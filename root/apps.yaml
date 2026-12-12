@@ -1,0 +1,35 @@
+schema: change-harness/apps/v0.1
+apps:
+  - slug: REPLACE_WITH_YOUR_ADJUDICATOR_SLUG
+    app_id: 0
+    client_id: REPLACE_WITH_YOUR_CLIENT_ID
+    installation_id: 0
+    key_rotated_at: "REPLACE_WITH_YYYY-MM-DD"
+    role: adjudicator
+    permissions:
+      checks: write
+      contents: read
+      metadata: read
+      pull_requests: read
+    repositories: []
+    notes: >
+      Adjudicator identity only. It creates verdict check-runs; it does not merge.
+      Fill app_id, client_id, installation_id, and repositories with your own values
+      after creating the App on your account or organization. Never reuse another
+      project's App identifiers.
+  - slug: REPLACE_WITH_YOUR_MERGER_SLUG
+    app_id: 0
+    client_id: REPLACE_WITH_YOUR_CLIENT_ID
+    installation_id: 0
+    key_rotated_at: "REPLACE_WITH_YYYY-MM-DD"
+    role: merger
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      metadata: read
+      pull_requests: write
+    repositories: []
+    notes: >
+      Merger identity only. It cannot create verdict checks. It must verify a
+      successful App-owned verdict and a consumed permit report before merging.

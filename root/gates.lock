@@ -1,0 +1,34 @@
+schema: change-harness/gates-lock/v0.1
+epoch: 0
+created_at: "REPLACE_WITH_ISO8601_TIMESTAMP"
+root:
+  trustees: root/trustees.yaml
+  public_key: root/trustees.public.pem
+  fingerprint: "REPLACE_WITH_ROOT_FINGERPRINT"
+  public_key_digest: sha256:REPLACE_WITH_COMPUTED_DIGEST
+app:
+  slug: REPLACE_WITH_YOUR_ADJUDICATOR_SLUG
+  app_id: 0
+  installation_id: 0
+gate:
+  version: 0.1.0.dev0
+  status: design-stage
+  commit: REPLACE_WITH_COMMIT_SHA
+  verifier: src/change_harness/verification/verify.py
+  verifier_digest: sha256:REPLACE_WITH_COMPUTED_DIGEST
+schemas:
+  change-contract: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  evidence-bundle: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  merge-permit: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  policy-decision: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  receipt: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  root-approval: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  public-key: sha256:REPLACE_WITH_COMPUTED_DIGEST
+trust:
+  evidence_public_key: root/trusted-evidence.pub
+  evidence_public_key_digest: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  permit_public_key: root/trusted-permit.pub
+  permit_public_key_digest: sha256:REPLACE_WITH_COMPUTED_DIGEST
+pins:
+  gate_scripts_digest: sha256:REPLACE_WITH_COMPUTED_DIGEST
+  gate_workflows_digest: sha256:REPLACE_WITH_COMPUTED_DIGEST

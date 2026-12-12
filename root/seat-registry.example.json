@@ -1,0 +1,26 @@
+{
+  "schema": "change-harness/seat-registry/v0.1",
+  "version": 1,
+  "epoch": 0,
+  "description": "Synthetic test-only example. Not a live root artifact. Unsigned candidate: contains no signature envelope, no key material, and is not signed.",
+  "bindings": [
+    {
+      "seat": "reviewer-1",
+      "principal": "example-agent-alpha",
+      "vendor": "example-vendor-a",
+      "model_family": "example-model-a",
+      "framework": "example-framework-a",
+      "context": "example-context-a",
+      "key_id": "example-key-alpha-not-real"
+    },
+    {
+      "seat": "reviewer-2",
+      "principal": "example-agent-beta",
+      "vendor": "example-vendor-b",
+      "model_family": "example-model-b",
+      "framework": "example-framework-b",
+      "context": "example-context-b",
+      "key_id": "example-key-beta-not-real"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+schema: change-harness/root-trustees/v0.1
+mode: solo
+threshold: 1
+trustees:
+  - id: REPLACE_WITH_YOUR_TRUSTEE_ID
+    kind: human
+    key_id: REPLACE_WITH_YOUR_KEY_ID
+    public_key: "REPLACE_WITH_PUBLIC_KEY"
+    key_custody: offline-hardware
+    backup: encrypted-offline
+    roles:
+      - root
+      - c0-approver
+      - revoker
+      - freeze
+notes: >
+  Template only. Replace every placeholder with your own trustee, key id, public key,
+  custody, and backup. Solo 1-of-1 root. The private key must never be stored in the
+  repository, CI, or any agent context. Upgrade to 2-of-3 when a second trustee exists.

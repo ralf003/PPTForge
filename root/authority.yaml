@@ -1,0 +1,76 @@
+schema: change-harness/authority/v0.1
+autonomy:
+  current_mode: R0-only-preview
+  target: L5-agent-native
+  current_risk_ceiling: R0
+  target_risk_ceiling: R3
+  human_per_change: none for R0; R1-R3 blocked until quorum/standing-grant wiring
+red_mode:
+  enabled: true
+  experimental: true
+  expires_at: "REPLACE_WITH_YYYY-MM-DD"
+  no_blocking_launch_gate: true
+  r3_allowlist: []
+  forbid_production_secret_repos: true
+  require_auto_freeze: true
+  require_budget_breaker: true
+  watermark_receipts: true
+risk:
+  classes:
+    R0:
+      description: docs, tests, dependency updates with provenance
+      auto_merge: true
+    R1:
+      description: small non-protected code changes
+      auto_merge: false
+      blocked_reason: agent quorum not wired
+    R2:
+      description: ordinary product code, contracts, schema, migrations, deploy configuration
+      auto_merge: false
+      blocked_reason: agent quorum/verification not wired
+    R3:
+      description: security, auth, release, infrastructure
+      auto_merge: false
+      blocked_reason: standing grant + quorum not wired
+    C0:
+      description: constitutional changes to gate, policy, root, agent permissions, keys
+      auto_merge: false
+      requires_root: true
+seats:
+  author:
+    principals: [agent:REPLACE_WITH_YOUR_AUTHOR]
+    write: [branch]
+  primary_reviewer:
+    principals: [agent:REPLACE_WITH_YOUR_PRIMARY_REVIEWER]
+    write: [attestation]
+  adversarial_reviewer:
+    principals: [agent:REPLACE_WITH_YOUR_ADVERSARIAL_REVIEWER]
+    write: [attestation]
+  contracts_reviewer:
+    principals: [agent:REPLACE_WITH_YOUR_CONTRACTS_REVIEWER]
+    write: [attestation]
+  docs_reviewer:
+    principals: [agent:REPLACE_WITH_YOUR_DOCS_REVIEWER]
+    write: [attestation]
+  fixer:
+    principals: [agent:REPLACE_WITH_YOUR_FIXER]
+    write: [fix-branch]
+  verifier:
+    principals: [service:REPLACE_WITH_YOUR_VERIFIER]
+    write: [attestation]
+  merger:
+    principals: [service:REPLACE_WITH_YOUR_MERGER_SERVICE]
+    write: [merge]
+  root:
+    principals: [human:REPLACE_WITH_YOUR_ROOT_PRINCIPAL]
+    write: [c0, revoke, freeze, policy]
+constraints:
+  author_may_not_review: true
+  author_may_not_merge: true
+  fixer_may_not_review_own_fix: true
+  independent_review:
+    require_distinct_vendor: true
+    require_distinct_model_family: true
+    require_distinct_framework: true
+    require_distinct_context: true
+  max_review_seats_per_change: 2

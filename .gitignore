@@ -20,3 +20,8 @@ review/
 *.pptx
 !examples/*.pptx
 .DS_Store
+
+# Change Harness local key material (public keys may be committed)
+*.enc
+*.key
+root/private/
