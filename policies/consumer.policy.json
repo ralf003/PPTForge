@@ -1,0 +1,31 @@
+{
+  "schema": "change-harness/policy-overlay/v0.1",
+  "profile": "pptforge-phase-b",
+  "extends": "universal",
+  "default_risk": "C0",
+  "risk_ceiling": "R2",
+  "c0": [
+    ".github/workflows/**",
+    "root/**",
+    "policies/**",
+    "ops/**"
+  ],
+  "demotions": [
+    "risk_overrides[README.md]",
+    "risk_overrides[docs/design/**]",
+    "risk_overrides[docs/reviews/**]",
+    "risk_overrides[docs/status.md]",
+    "risk_overrides[docs/plan.json]",
+    "risk_overrides[docs/roadmap.md]"
+  ],
+  "risk_overrides": {
+    "README.md": "R0",
+    "docs/design/**": "R0",
+    "docs/reviews/**": "R0",
+    "docs/status.md": "R0",
+    "docs/plan.json": "R0",
+    "docs/roadmap.md": "R0",
+    "src/pptforge/**": "R2",
+    "tests/**": "R1"
+  }
+}

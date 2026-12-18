@@ -39,9 +39,9 @@ jobs:
       - name: 私有泄漏扫描
         run: |
           # 按文件路径检测，避免内容关键词自我命中
-          if find . -path ./.git -prune -o \( -iname 'msyh*' -o -iname '*.pem' -o -iname 'id_rsa*' -o -path '*private_assets*' -o -iname '*.key' \) -print | grep -q .; then
+          if find . -path ./.git -prune -o -path ./root/trustees.public.pem -prune -o \( -iname 'msyh*' -o -iname '*.pem' -o -iname 'id_rsa*' -o -path '*private_assets*' -o -iname '*.key' \) -print | grep -q .; then
             echo "检测到私有字体/资产/私钥文件，阻断"
-            find . -path ./.git -prune -o \( -iname 'msyh*' -o -iname '*.pem' -o -iname 'id_rsa*' -o -path '*private_assets*' -o -iname '*.key' \) -print
+            find . -path ./.git -prune -o -path ./root/trustees.public.pem -prune -o \( -iname 'msyh*' -o -iname '*.pem' -o -iname 'id_rsa*' -o -path '*private_assets*' -o -iname '*.key' \) -print
             exit 1
           fi
           if grep -RIn "PRIVATE KEY" . --exclude-dir=.git --exclude=ci.yml; then

@@ -1,0 +1,37 @@
+schema: change-harness/consumer/v0.1
+repo: ralf003/PPTForge
+mode: enforce
+layout: lightweight
+autonomy: R2
+assurance: dual
+branch: main
+profile: profiles/r2.json
+root: existing
+app:
+  mode: existing
+  app_id: 6260238
+  installation_id: 193910755
+runner: github-hosted
+reviewers:
+  primary_reviewer:
+    principal: agent:kilo-cloud-primary
+  adversarial_reviewer:
+    principal: agent:workbuddy-personal-adversarial
+required_checks:
+  - quality (3.11)
+  - quality (3.12)
+  - quality (3.13)
+  - base-ref
+  - change-harness/verdict
+  - change-harness/root-approval
+merge_queue:
+  enabled: true
+  merge_method: SQUASH
+protections:
+  block_force_push: true
+  block_deletion: true
+  require_linear_history: true
+environment:
+  name: admission
+  deployment_branch: main
+  can_admins_bypass: false

@@ -1,0 +1,7 @@
+{
+  "required_seats": 2,
+  "require_distinct_vendor": true,
+  "require_distinct_model_family": true,
+  "require_distinct_framework": true,
+  "require_distinct_context": true
+}

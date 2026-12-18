@@ -1,0 +1,60 @@
+schema: change-harness/authority/v0.1
+autonomy:
+  current_mode: enforce
+  target: L5-agent-native
+  current_risk_ceiling: R2
+  target_risk_ceiling: R2
+  human_per_change: none for R0-R2 with a valid verdict; C0 requires the root principal
+risk:
+  classes:
+    R0:
+      description: docs-only and provenance-bearing dependency changes
+      auto_merge: true
+    R1:
+      description: tests-only changes
+      auto_merge: true
+    R2:
+      description: ordinary product source changes
+      auto_merge: true
+    R3:
+      description: high-risk changes are outside this R2 consumer ceiling
+      auto_merge: false
+      blocked_reason: consumer risk ceiling is R2; no effective R3 path
+    C0:
+      description: constitutional changes to gate, policy, root, agent permissions,
+        or keys
+      auto_merge: false
+      requires_root: true
+seats:
+  author:
+    principals:
+    - agent:pptforge-author
+    write:
+    - branch
+  primary_reviewer:
+    principals:
+    - agent:kilo-cloud-primary
+    write:
+    - attestation
+  adversarial_reviewer:
+    principals:
+    - agent:workbuddy-personal-adversarial
+    write:
+    - attestation
+  root:
+    principals:
+    - human:pptforge-root
+    write:
+    - c0
+    - revoke
+    - freeze
+    - policy
+constraints:
+  author_may_not_review: true
+  author_may_not_merge: true
+  fixer_may_not_review_own_fix: true
+  independent_review:
+    require_distinct_vendor: true
+    require_distinct_model_family: true
+    require_distinct_framework: true
+    require_distinct_context: true

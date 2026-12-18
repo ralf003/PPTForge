@@ -1,0 +1,34 @@
+schema: change-harness/apps/v0.1
+apps:
+- slug: pptforge-ch-adjudicator
+  app_id: 6260238
+  client_id: ''
+  installation_id: 193910755
+  key_rotated_at: ''
+  role: adjudicator
+  permissions:
+    checks: write
+    contents: read
+    metadata: read
+    pull_requests: read
+  repositories: []
+  notes: 'Adjudicator identity only. It creates verdict check-runs; it does not merge.
+
+    '
+- slug: pptforge-change-harness-merger
+  app_id: 6262140
+  client_id: ''
+  installation_id: 193957874
+  key_rotated_at: ''
+  role: merger
+  permissions:
+    actions: read
+    checks: read
+    contents: write
+    metadata: read
+    pull_requests: write
+  repositories: []
+  notes: 'Merger identity only. It cannot create verdict checks. It verifies a successful
+    App-owned verdict and a consumed permit before merging.
+
+    '
