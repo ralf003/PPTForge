@@ -1,0 +1,7 @@
+{
+  "schema": "change-harness/verification-provider/v0.1",
+  "provider": "base-ref",
+  "command": "python -m pytest",
+  "workflow": ".github/workflows/base-ref.yml",
+  "hidden_suite": "disabled"
+}

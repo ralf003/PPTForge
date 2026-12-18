@@ -1,0 +1,36 @@
+{
+  "assurance": "dual",
+  "reviewer_count": 2,
+  "schema": "change-harness/reviewer-plan/v0.1",
+  "seats": [
+    {
+      "agent": "kilo-cloud-primary",
+      "context": "primary_reviewer",
+      "execution": "http-json",
+      "framework": "kilo-cloud-primary",
+      "model_family": "vendor-managed-primary",
+      "owner": "ralf003",
+      "principal": "agent:kilo-cloud-primary",
+      "provider": "kilo-cloud",
+      "runner_location": "github-actions",
+      "seat": "primary_reviewer",
+      "signing": "runtime",
+      "vendor": "kilo-primary"
+    },
+    {
+      "agent": "workbuddy-personal-adversarial",
+      "context": "adversarial_reviewer",
+      "execution": "command",
+      "framework": "workbuddy-code-cli-adversarial",
+      "model_family": "vendor-managed-adversarial",
+      "owner": "ralf003",
+      "principal": "agent:workbuddy-personal-adversarial",
+      "provider": "workbuddy-code-cli",
+      "runner_location": "github-actions",
+      "seat": "adversarial_reviewer",
+      "signing": "runtime",
+      "vendor": "workbuddy-adversarial"
+    }
+  ],
+  "target_risk": "R2"
+}

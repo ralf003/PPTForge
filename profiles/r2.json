@@ -1,0 +1,59 @@
+{
+  "schema": "change-harness/verification-profile/v0.1",
+  "project": "pptforge",
+  "phases": {
+    "static": {
+      "command": "python -m ruff check src tests && python -m mypy src",
+      "timeout": 600
+    },
+    "build": {
+      "command": "pptforge build examples/sample_spec.yaml -o /tmp/sample.pptx",
+      "timeout": 900
+    },
+    "tests": {
+      "command": "python -m pytest",
+      "timeout": 1800
+    }
+  },
+  "cadences": {
+    "verify": [
+      "static",
+      "build",
+      "tests"
+    ],
+    "merge": [
+      "static",
+      "build",
+      "tests"
+    ],
+    "daily": [
+      "static",
+      "build",
+      "tests"
+    ],
+    "weekly": [
+      "merge"
+    ]
+  },
+  "risks": {
+    "R0": [
+      "static"
+    ],
+    "R1": [
+      "tests"
+    ],
+    "R2": [
+      "static",
+      "build",
+      "tests"
+    ]
+  },
+  "capability": {
+    "build": true,
+    "tests": true,
+    "docs": false,
+    "e2e": true,
+    "nonfunctional": false
+  },
+  "autonomy_ceiling": "R2"
+}

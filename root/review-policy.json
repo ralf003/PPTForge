@@ -1,0 +1,15 @@
+{
+  "schema": "change-harness/review-policy/v0.1",
+  "allowed_seats": [
+    "primary_reviewer",
+    "adversarial_reviewer"
+  ],
+  "rules": {
+    "R2": {
+      "required": 2,
+      "of": 2,
+      "waivers": []
+    }
+  },
+  "assurance": "dual"
+}

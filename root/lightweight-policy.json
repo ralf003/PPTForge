@@ -1,0 +1,34 @@
+{
+  "schema": "change-harness/lightweight-policy/v0.1",
+  "epoch": 1,
+  "root_fingerprint": "ad:64:0e:32:cd:f0:26:bf:21:20:b8:d9:76:53:2c:85:78:a8:26:8f:8c:60:71:b5:b1:9a:6a:82:fa:f4:0f:ad",
+  "valid_from": "2026-12-18T00:00:00Z",
+  "valid_until": "2027-12-18T00:00:00Z",
+  "reuse": {
+    "repository": "Agentic-Harness-Stack/change-harness",
+    "ref": "260fe9effa16346061df520c8f0eff14bcfc5a04"
+  },
+  "apps": {
+    "adjudicator": {
+      "app_id": 6260238,
+      "installation_id": 193910755
+    },
+    "merger": {
+      "app_id": 6262140,
+      "installation_id": 193957874
+    }
+  },
+  "evidence": {
+    "public_key": "root/trusted-evidence.pub",
+    "digest": "sha256:67f8edb366ef5b5aad00b28c1fc58b5fa7fd28c7f132f3cda1dd56a2cf64c437"
+  },
+  "permit": {
+    "public_key": "root/trusted-permit.pub",
+    "digest": "sha256:ff06e55276e410b728246874a84ef214688feadd342c8da8a35aa91811325235"
+  },
+  "constraints": {
+    "max_permit_ttl_seconds": 600
+  },
+  "external_tests": [],
+  "boundary_allowlist": []
+}

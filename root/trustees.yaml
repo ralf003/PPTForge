@@ -1,0 +1,22 @@
+schema: change-harness/root-trustees/v0.1
+mode: solo
+threshold: 1
+trustees:
+- id: pptforge-root
+  kind: human
+  key_id: pptforge-root-2026-12
+  public_key_file: root/trustees.public.pem
+  fingerprint: ad:64:0e:32:cd:f0:26:bf:21:20:b8:d9:76:53:2c:85:78:a8:26:8f:8c:60:71:b5:b1:9a:6a:82:fa:f4:0f:ad
+  key_custody: local-encrypted-file
+  backup: local-encrypted-copy
+  roles:
+  - root
+  - c0-approver
+  - revoker
+  - freeze
+created_at: '2026-12-18T00:00:00Z'
+notes: 'Solo 1-of-1 root for the PPTForge deployment. The encrypted private key is
+  stored outside the repository under the deployment state directory and is never
+  committed.
+
+  '

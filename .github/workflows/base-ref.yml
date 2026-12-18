@@ -1,0 +1,12 @@
+name: base-ref
+on:
+  pull_request_target:
+    branches: ["main"]
+permissions:
+  contents: read
+jobs:
+  base-ref:
+    uses: Agentic-Harness-Stack/change-harness/.github/workflows/base-ref.yml@eadcbe9c576255a288f1cbe644eebfda1917bd0e
+    with:
+      test-command: "python -m pytest"
+      timeout-seconds: 1800
