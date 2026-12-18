@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   base-ref:
-    uses: Agentic-Harness-Stack/change-harness/.github/workflows/base-ref.yml@eadcbe9c576255a288f1cbe644eebfda1917bd0e
+    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/base-ref.yml@f625d370c95e29a72fe33b3ac71efab7cdbc2388
     with:
       test-command: "python -m pytest"
       timeout-seconds: 1800
