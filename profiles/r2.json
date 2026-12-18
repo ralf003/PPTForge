@@ -11,8 +11,9 @@
       "timeout": 900
     },
     "tests": {
-      "command": "python -m pytest",
-      "timeout": 1800
+      "command": "python -m pytest --junitxml=junit.xml",
+      "timeout": 1800,
+      "junit": "junit.xml"
     }
   },
   "cadences": {
