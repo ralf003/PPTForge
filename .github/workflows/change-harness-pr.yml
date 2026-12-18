@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   change-harness-pr:
-    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-pr.yml@cd7c14a2352d7818d69bd5f9ced53def1ccaa7ce
+    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-pr.yml@2d8801c17d530ae36aa12fef4ef98507e9a0882b
     with:
       mode: enforce
       autonomy: R2
@@ -25,10 +25,10 @@ jobs:
       risk_policy: policies/consumer.policy.json
       external_tests: ""
   change-harness-verify:
-    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-verify.yml@cd7c14a2352d7818d69bd5f9ced53def1ccaa7ce
+    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-verify.yml@2d8801c17d530ae36aa12fef4ef98507e9a0882b
     with:
       profile: profiles/r2.json
       runner: '["ubuntu-latest"]'
       risk: R2
-      harness-ref: cd7c14a2352d7818d69bd5f9ced53def1ccaa7ce
+      harness-ref: 2d8801c17d530ae36aa12fef4ef98507e9a0882b
       setup: "python3 -m pip install --disable-pip-version-check -e .[dev]"
