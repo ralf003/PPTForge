@@ -76,7 +76,7 @@ jobs:
   review:
     needs: prepare
     runs-on: ubuntu-latest
-    environment: admission
+    environment: reviewer-attestations
     steps:
       - name: Check out trusted base for roster and policy
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
