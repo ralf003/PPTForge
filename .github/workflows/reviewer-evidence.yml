@@ -43,19 +43,21 @@ jobs:
           CONSUMER="$GITHUB_WORKSPACE/consumer"
           git -C "$CONSUMER" fetch --no-tags origin "$HEAD_SHA"
           git -C "$CONSUMER" cat-file -e "$HEAD_SHA^{commit}"
+          MERGE_BASE_SHA="$(git -C "$CONSUMER" merge-base "$BASE_SHA" "$HEAD_SHA")"
+          export MERGE_BASE_SHA
           TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
           if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then echo "missing policy file: $POLICY_PATH" >&2; exit 1; fi
           POLICY_DIGEST="sha256:$(sha256sum "$CONSUMER/$POLICY_PATH" | awk '{print $1}')"
           export TREE_SHA POLICY_DIGEST
           mkdir -p "$RUNNER_TEMP/review-request"
-          git -C "$CONSUMER" diff --no-ext-diff --no-textconv --binary "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/review-request/change.diff"
+          git -C "$CONSUMER" diff --no-ext-diff --no-textconv --binary "$MERGE_BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/review-request/change.diff"
           python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
           import json, os, sys
           document = {
               "schema": "change-harness/reviewer-request/v0.1",
               "repo": os.environ["REPO"],
               "change_id": os.environ["PR_NUMBER"],
-              "base_sha": os.environ["BASE_SHA"],
+              "base_sha": os.environ["MERGE_BASE_SHA"],
               "head_sha": os.environ["HEAD_SHA"],
               "tree_sha": os.environ["TREE_SHA"],
               "policy_digest": os.environ["POLICY_DIGEST"],
