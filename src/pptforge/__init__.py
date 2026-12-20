@@ -9,3 +9,5 @@ from pptforge.models import Deck, Page
 from pptforge.theme import Theme
 
 __all__ = ["Deck", "Page", "Theme", "__version__"]
+
+# canary: R2 change harness verification probe
