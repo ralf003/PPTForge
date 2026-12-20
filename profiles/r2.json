@@ -44,8 +44,6 @@
       "tests"
     ],
     "R2": [
-      "static",
-      "build",
       "tests"
     ]
   },
