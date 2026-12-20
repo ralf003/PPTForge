@@ -54,6 +54,7 @@ jobs:
       python_extras: dev
       external_tests: ""
       risk_policy: policies/consumer.policy.json
+      test_mode: profile
     # R1/R2/R3 refuse without these six repository variables; the
     # reusable workflow names any that are absent and fails closed.
     # Each is a repository-relative path to a committed file:
