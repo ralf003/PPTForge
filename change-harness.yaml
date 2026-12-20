@@ -25,7 +25,7 @@ required_checks:
   - change-harness/verdict
   - change-harness/root-approval
 merge_queue:
-  enabled: true
+  enabled: false
   merge_method: SQUASH
 protections:
   block_force_push: true
