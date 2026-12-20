@@ -97,7 +97,7 @@ jobs:
         with:
           repository: Agentic-Harness-Stack/change-harness-dist
           ref: ${{ vars.CHANGE_HARNESS_REF }}
-          path: ${{ runner.temp }}/change-harness-tools
+          path: change-harness-tools
           persist-credentials: false
 
       - name: Set up Python
@@ -116,7 +116,7 @@ jobs:
           npm ls -g --depth=0 @tencent-ai/codebuddy-code | grep -F "@tencent-ai/codebuddy-code@2.191.3"
 
       - name: Install pinned change-harness deployment package
-        run: python -m pip install --no-deps --disable-pip-version-check -e "$RUNNER_TEMP/change-harness-tools"
+        run: python -m pip install --no-deps --disable-pip-version-check -e "$GITHUB_WORKSPACE/change-harness-tools"
 
       - name: Install pinned cosign
         run: |
