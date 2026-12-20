@@ -165,14 +165,21 @@ jobs:
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP/reviewer-output" "$RUNNER_TEMP/reviewer-attestations.json" <<'PY'
-          import json, pathlib, sys
+          import base64, json, pathlib, sys
           root = pathlib.Path(sys.argv[1])
           documents = []
           for seat in ("primary_reviewer", "adversarial_reviewer"):
               path = root / seat / "attestation.json"
               if not path.is_file():
                   raise SystemExit(f"missing reviewer attestation for {seat}")
-              documents.append(json.loads(path.read_text(encoding="utf-8")))
+              raw = json.loads(path.read_text(encoding="utf-8"))
+              payload = json.loads(base64.b64decode(raw["payload"], validate=True))
+              signature = raw["signatures"][0]
+              document = dict(payload)
+              document["signature"] = signature["sig"]
+              if isinstance(signature.get("keyid"), str) and signature["keyid"]:
+                  document["key_id"] = signature["keyid"]
+              documents.append(document)
           with open(sys.argv[2], "w", encoding="utf-8") as handle:
               json.dump(documents, handle, indent=2, sort_keys=True)
               handle.write("\n")
