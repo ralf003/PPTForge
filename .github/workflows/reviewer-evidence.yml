@@ -27,6 +27,14 @@ jobs:
           persist-credentials: false
           path: consumer
 
+      - name: Check out pinned change-harness deployment package for policy digest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Agentic-Harness-Stack/change-harness-dist
+          ref: ${{ vars.CHANGE_HARNESS_REF }}
+          path: change-harness-tools
+          persist-credentials: false
+
       - name: Fetch head as data and render diff
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -47,7 +55,7 @@ jobs:
           export MERGE_BASE_SHA
           TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
           if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then echo "missing policy file: $POLICY_PATH" >&2; exit 1; fi
-          POLICY_DIGEST=$(python3 -c 'import hashlib,json,sys; d=json.load(open(sys.argv[1])); print("sha256:"+hashlib.sha256(json.dumps(d,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest())' "$CONSUMER/$POLICY_PATH")
+          POLICY_DIGEST=$(PYTHONPATH="$GITHUB_WORKSPACE/change-harness-tools/src" python3 -c 'import sys; from change_harness.policy import load_policy; from change_harness.verification.verify import digest; print(digest(load_policy(sys.argv[1])))' "$CONSUMER/$POLICY_PATH")
           CHANGED_PATHS_JSON="$(git -C "$CONSUMER" diff --name-only "$MERGE_BASE_SHA" "$HEAD_SHA" | python3 -c 'import json,sys; print(json.dumps([line.strip() for line in sys.stdin if line.strip()]))')"
           export TREE_SHA POLICY_DIGEST CHANGED_PATHS_JSON
           mkdir -p "$RUNNER_TEMP/review-request"
