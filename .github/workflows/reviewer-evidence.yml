@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out pull-request base (no PR code execution)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
@@ -66,7 +66,7 @@ jobs:
           PY
 
       - name: Upload review request artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           name: reviewer-request
           path: ${{ runner.temp }}/review-request/
@@ -79,7 +79,7 @@ jobs:
     environment: reviewer-attestations
     steps:
       - name: Check out trusted base for roster and policy
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 1
@@ -87,13 +87,13 @@ jobs:
           path: consumer
 
       - name: Download review request artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           name: reviewer-request
           path: ${{ runner.temp }}/review-request
 
       - name: Check out pinned change-harness deployment package
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           repository: Agentic-Harness-Stack/change-harness-dist
           ref: ${{ vars.CHANGE_HARNESS_REF }}
@@ -101,12 +101,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        uses: actions/setup-python@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           python-version: '3.12'
 
       - name: Set up Node.js for WorkBuddy Code CLI
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        uses: actions/setup-node@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           node-version: '20'
 
@@ -179,7 +179,7 @@ jobs:
           PY
 
       - name: Upload reviewer attestations
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@2f111076e25673e78ea87ec6d3b47a1d26168b33
         with:
           name: reviewer-attestations
           path: ${{ runner.temp }}/reviewer-attestations.json
