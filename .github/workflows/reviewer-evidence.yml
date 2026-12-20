@@ -46,6 +46,7 @@ jobs:
           TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
           if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then echo "missing policy file: $POLICY_PATH" >&2; exit 1; fi
           POLICY_DIGEST="sha256:$(sha256sum "$CONSUMER/$POLICY_PATH" | awk '{print $1}')"
+          export TREE_SHA POLICY_DIGEST
           mkdir -p "$RUNNER_TEMP/review-request"
           git -C "$CONSUMER" diff --no-ext-diff --no-textconv --binary "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/review-request/change.diff"
           python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
