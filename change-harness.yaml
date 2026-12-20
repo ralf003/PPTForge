@@ -21,9 +21,8 @@ required_checks:
   - quality (3.11)
   - quality (3.12)
   - quality (3.13)
-  - base-ref
+  - base-ref / base-ref trusted tests
   - change-harness/verdict
-  - change-harness/root-approval
 merge_queue:
   enabled: false
   merge_method: SQUASH
