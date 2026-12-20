@@ -47,7 +47,7 @@ jobs:
           export MERGE_BASE_SHA
           TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
           if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then echo "missing policy file: $POLICY_PATH" >&2; exit 1; fi
-          POLICY_DIGEST="sha256:$(sha256sum "$CONSUMER/$POLICY_PATH" | awk '{print $1}')"
+          POLICY_DIGEST=$(python3 -c 'import hashlib,json,sys; d=json.load(open(sys.argv[1])); print("sha256:"+hashlib.sha256(json.dumps(d,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest())' "$CONSUMER/$POLICY_PATH")
           CHANGED_PATHS_JSON="$(git -C "$CONSUMER" diff --name-only "$MERGE_BASE_SHA" "$HEAD_SHA" | python3 -c 'import json,sys; print(json.dumps([line.strip() for line in sys.stdin if line.strip()]))')"
           export TREE_SHA POLICY_DIGEST CHANGED_PATHS_JSON
           mkdir -p "$RUNNER_TEMP/review-request"
