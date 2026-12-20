@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   change-harness-pr:
-    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-pr.yml@403327b37e9bfc46fb8cb515411d78e055b7cd99
+    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-pr.yml@9f255350dfe055e663afce5349a94fb430a21f57
     with:
       mode: enforce
       autonomy: R2
@@ -25,7 +25,7 @@ jobs:
       risk_policy: policies/consumer.policy.json
       external_tests: ""
   change-harness-verify:
-    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-verify.yml@403327b37e9bfc46fb8cb515411d78e055b7cd99
+    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-verify.yml@9f255350dfe055e663afce5349a94fb430a21f57
     with:
       profile: profiles/r2.json
       runner: '["ubuntu-latest"]'
