@@ -1,0 +1,187 @@
+name: reviewer-evidence
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reviewer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.fork == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pull-request base (no PR code execution)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: consumer
+
+      - name: Fetch head as data and render diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          POLICY_PATH: ${{ vars.CHANGE_HARNESS_POLICY_PATH || 'policies/consumer.policy.json' }}
+        run: |
+          set -euo pipefail
+          case "$BASE_SHA" in (*[!0-9a-f]*|'') echo "invalid base sha" >&2; exit 1;; esac
+          case "$HEAD_SHA" in (*[!0-9a-f]*|'') echo "invalid head sha" >&2; exit 1;; esac
+          test "${#BASE_SHA}" -eq 40
+          test "${#HEAD_SHA}" -eq 40
+          CONSUMER="$GITHUB_WORKSPACE/consumer"
+          git -C "$CONSUMER" fetch --no-tags origin "$HEAD_SHA"
+          git -C "$CONSUMER" cat-file -e "$HEAD_SHA^{commit}"
+          TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
+          if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then echo "missing policy file: $POLICY_PATH" >&2; exit 1; fi
+          POLICY_DIGEST="sha256:$(sha256sum "$CONSUMER/$POLICY_PATH" | awk '{print $1}')"
+          export TREE_SHA POLICY_DIGEST
+          mkdir -p "$RUNNER_TEMP/review-request"
+          git -C "$CONSUMER" diff --no-ext-diff --no-textconv --binary "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/review-request/change.diff"
+          python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
+          import json, os, sys
+          document = {
+              "schema": "change-harness/reviewer-request/v0.1",
+              "repo": os.environ["REPO"],
+              "change_id": os.environ["PR_NUMBER"],
+              "base_sha": os.environ["BASE_SHA"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "tree_sha": os.environ["TREE_SHA"],
+              "policy_digest": os.environ["POLICY_DIGEST"],
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(document, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+
+      - name: Upload review request artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reviewer-request
+          path: ${{ runner.temp }}/review-request/
+          if-no-files-found: error
+          retention-days: 3
+
+  review:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: reviewer-attestations
+    steps:
+      - name: Check out trusted base for roster and policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: consumer
+
+      - name: Download review request artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: reviewer-request
+          path: ${{ runner.temp }}/review-request
+
+      - name: Check out pinned change-harness deployment package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Agentic-Harness-Stack/change-harness-dist
+          ref: ${{ vars.CHANGE_HARNESS_REF }}
+          path: change-harness-tools
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js for WorkBuddy Code CLI
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '20'
+
+      - name: Install pinned WorkBuddy Code CLI
+        run: |
+          npm install -g @tencent-ai/codebuddy-code@2.191.3
+          npm ls -g --depth=0 @tencent-ai/codebuddy-code | grep -F "@tencent-ai/codebuddy-code@2.191.3"
+
+      - name: Install pinned change-harness deployment package
+        run: python -m pip install --no-deps --disable-pip-version-check -e "$GITHUB_WORKSPACE/change-harness-tools"
+
+      - name: Install pinned cosign
+        run: |
+          curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 10 --max-time 120 -o /tmp/cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  /tmp/cosign" | sha256sum -c -
+          chmod +x /tmp/cosign
+
+      - name: Run primary reviewer (Kilo Cloud)
+        env:
+          CHANGE_HARNESS_REVIEWER_PRIMARY_REVIEWER_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_REVIEWER_PRIMARY_REVIEWER_PRIVATE_KEY }}
+          CHANGE_HARNESS_KILO_API_KEY: ${{ secrets.CHANGE_HARNESS_KILO_API_KEY }}
+        run: |
+          set -euo pipefail
+          ch reviewer run \
+            --root "$GITHUB_WORKSPACE/consumer" \
+            --seat primary_reviewer \
+            --provider kilo-cloud \
+            --request "$RUNNER_TEMP/review-request/request.json" \
+            --diff "$RUNNER_TEMP/review-request/change.diff" \
+            --output-dir "$RUNNER_TEMP/reviewer-output/primary_reviewer" \
+            --timeout 180 \
+            --cosign /tmp/cosign \
+            --signing-backend node
+
+      - name: Run adversarial reviewer (WorkBuddy Personal)
+        env:
+          CHANGE_HARNESS_REVIEWER_ADVERSARIAL_REVIEWER_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_REVIEWER_ADVERSARIAL_REVIEWER_PRIVATE_KEY }}
+          CHANGE_HARNESS_WORKBUDDY_API_KEY: ${{ secrets.CHANGE_HARNESS_WORKBUDDY_API_KEY }}
+          CODEBUDDY_API_KEY: ${{ secrets.CHANGE_HARNESS_WORKBUDDY_API_KEY }}
+          CODEBUDDY_INTERNET_ENVIRONMENT: internal
+        run: |
+          set -euo pipefail
+          ch reviewer run \
+            --root "$GITHUB_WORKSPACE/consumer" \
+            --seat adversarial_reviewer \
+            --provider workbuddy-code-cli \
+            --workbuddy-code-command codebuddy \
+            --request "$RUNNER_TEMP/review-request/request.json" \
+            --diff "$RUNNER_TEMP/review-request/change.diff" \
+            --output-dir "$RUNNER_TEMP/reviewer-output/adversarial_reviewer" \
+            --timeout 180 \
+            --cosign /tmp/cosign \
+            --signing-backend node
+
+      - name: Combine signed reviewer attestations
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/reviewer-output" "$RUNNER_TEMP/reviewer-attestations.json" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          documents = []
+          for seat in ("primary_reviewer", "adversarial_reviewer"):
+              path = root / seat / "attestation.json"
+              if not path.is_file():
+                  raise SystemExit(f"missing reviewer attestation for {seat}")
+              documents.append(json.loads(path.read_text(encoding="utf-8")))
+          with open(sys.argv[2], "w", encoding="utf-8") as handle:
+              json.dump(documents, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+
+      - name: Upload reviewer attestations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reviewer-attestations
+          path: ${{ runner.temp }}/reviewer-attestations.json
+          if-no-files-found: error
+          retention-days: 7
