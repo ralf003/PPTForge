@@ -76,3 +76,5 @@ def test_gates_catch_bounds_and_contrast() -> None:
     assert not report.ok
     assert any("越界" in i for i in report.issues)
     assert any("对比度" in i for i in report.issues)
+
+# canary: R1 change harness verification probe
