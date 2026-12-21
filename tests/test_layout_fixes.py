@@ -144,3 +144,30 @@ def test_all_skeletons_stress_cross_canvas(
     )
     report = run_gates(Presentation(str(out)))
     assert report.ok, f"{skeleton}/{theme_name} 未通过：{report.issues}"
+
+
+def test_summary_layout_with_subtitle_claim_and_items(tmp_path) -> None:
+    from tempfile import TemporaryDirectory
+
+    page = Page(
+        role="summary",
+        title="结论",
+        subtitle="三条收束",
+        claim="最终判断句",
+        items=[
+            Item(name="方向成立", desc="能力边界清晰"),
+            Item(name="路径可落地", desc="声明式加质量门"),
+        ],
+        note="备注",
+    )
+    with TemporaryDirectory() as tmp:
+        out = render_deck(Deck(title="t", pages=[page]), f"{tmp}/summary.pptx")
+        report = run_gates(Presentation(str(out)))
+        assert report.ok, report.issues
+        texts = [
+            shape.text_frame.text
+            for shape in Presentation(str(out)).slides[0].shapes
+            if shape.has_text_frame
+        ]
+        assert any("最终判断句" in t for t in texts)
+        assert any("三条收束" in t for t in texts)

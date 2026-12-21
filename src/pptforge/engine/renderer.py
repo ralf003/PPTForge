@@ -181,10 +181,10 @@ class Renderer:
         top_limit = 1.85
         if page.subtitle:
             self._add_text(
-                slide, 1.15, 1.48, 11.0, 0.45,
+                slide, 1.15, 1.58, 11.0, 0.42,
                 [(page.subtitle, s.section_label + 2, p.cyan, False)],
             )
-            top_limit = 2.10
+            top_limit = 2.16
         bottom_limit = 7.05
         items = page.items
         if not items:
