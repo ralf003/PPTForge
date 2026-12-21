@@ -1,6 +1,6 @@
 """Engine 与 Pipeline 之间的单一职责桥接。
 
-把角色闭环产出的 `Page`/`Deck` 落盘，再重新打开产物跑静态门：
+把角色闭环产出的 `Page`/`Deck` 落盘，再重新打开产物跑静态门与 OOXML 包校验：
 - 静态门通过：返回产物 `Path`；
 - 静态门不通过：抛 `EngineQualityError`，issues 原样透出，禁止静默交付。
 
@@ -16,6 +16,7 @@ from pptx import Presentation
 
 from pptforge.engine.renderer import Renderer
 from pptforge.gates.checks import GateReport, run_gates
+from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.models import Deck, Page
 from pptforge.theme import Theme
 
@@ -36,6 +37,9 @@ def render_deck_with_report(
     """渲染整份 Deck 并跑静态门，返回产物路径与门报告；门只跑一次供上层复用。"""
     out = Renderer(theme).save(deck, output)
     report = run_gates(Presentation(str(out)))
+    package_report = validate_pptx_package(out)
+    if package_report.issues:
+        report = GateReport(issues=[*report.issues, *package_report.issues])
     return out, report
 
 
