@@ -64,7 +64,7 @@ pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 | `hero` | 封面或全幅概念页 | 图片铺满整页，底部实色带压标题 |
 | `split` | 图文对照 | 左侧深色文字栏，右侧照片满高裁剪 |
 | `table` | 原生表格对比 | 可编辑表格，表头加深、隔行浅色，总行数上限 8 行（含表头） |
-| `chart` | 原生图表趋势 | column / bar / line / pie 可编辑图表，系列配色取自 theme |
+| `chart` | 原生图表趋势 | 原生可编辑图表（柱状/条形/折线/饼图），系列配色取自 theme |
 
 页面只声明 `skeleton` 与语义字段，坐标由引擎推导：
 
