@@ -22,9 +22,9 @@ This note records the post-deployment audit of the Change Harness admission path
 
 - Enabled repository variable `CHANGE_HARNESS_AUTHOR_OVERLAY=true` so the ADR 0009 self-review exclusion overlay is active on subsequent runs.
 - Branch deletion after merge is enabled at repository level (`deleteBranchOnMerge: true`).
-- The pinned public deployment package `Agentic-Harness-Stack/change-harness-dist` remains required by the reusable workflow pins; it is a public distribution package and should not be removed without a root-approved migration.
+- The former public deployment package `Agentic-Harness-Stack/change-harness-dist` has been retired and archived. Consumer-local workflows fetch the public pinned GHCR tool image `ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271`; no private harness checkout is used. Repository-level secret forwarding copies were removed after the inline enforce workflow moved privileged jobs back to the `admission` environment.
 
 ## Residual warnings to monitor
 
-- `onboard_app_id` / `onboard_app_private_key` remain unset; the harness checkout falls back to `github.token` while the pinned distribution repository is public. Configure App credentials if that repository becomes private.
-- The enforce run reports a non-blocking warning that the root-establishment head-tree checkout is unavailable; R2 admission passed, but C0/root-approval paths should be re-verified separately when changed.
+- The GHCR tool image is pinned by digest in consumer workflows; updating the package requires a root-approved workflow change.
+- Consumer-local reusable workflows (`change-harness-pr-reusable`, `change-harness-verify-reusable`, `base-ref-reusable`) and the inline enforce workflow must be kept aligned with the audited tool package.
