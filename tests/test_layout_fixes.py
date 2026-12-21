@@ -171,3 +171,29 @@ def test_summary_layout_with_subtitle_claim_and_items(tmp_path) -> None:
         ]
         assert any("最终判断句" in t for t in texts)
         assert any("三条收束" in t for t in texts)
+
+
+def test_summary_layout_many_items_and_claim_do_not_overlap(tmp_path) -> None:
+    page = Page(
+        role="summary",
+        title="结论",
+        claim="最终判断句",
+        items=[Item(name=f"要点{i}", desc=f"支撑说明{i}") for i in range(1, 5)],
+        note="备注",
+    )
+    out = render_deck(Deck(title="t", pages=[page]), tmp_path / "summary4.pptx")
+    report = run_gates(Presentation(str(out)))
+    assert report.ok, report.issues
+
+
+def test_summary_layout_without_items_still_renders_claim(tmp_path) -> None:
+    page = Page(role="summary", title="结论", claim="只有结论句", note="备注")
+    out = render_deck(Deck(title="t", pages=[page]), tmp_path / "summary0.pptx")
+    report = run_gates(Presentation(str(out)))
+    assert report.ok, report.issues
+    texts = [
+        shape.text_frame.text
+        for shape in Presentation(str(out)).slides[0].shapes
+        if shape.has_text_frame
+    ]
+    assert any("只有结论句" in t for t in texts)
