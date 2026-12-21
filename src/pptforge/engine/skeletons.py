@@ -87,10 +87,10 @@ def _fit_font_size(
     usable_w = max(0.2, box_w - 0.10)
     for size in range(base, min_size - 1, -1):
         measured = measure_text_width_in(text, size)
-        if measured is None:
-            width = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
-        else:
-            width = measured
+        # 保守取字符宽度估算与字体度量的较大值：本机可能回退到缺 CJK 字形的
+        # 字体而低估中文宽度，静态门/CI 环境则按宽松估算，必须两边都成立。
+        heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
+        width = max(heuristic, measured or 0.0)
         lines = max(1, math.ceil(width / usable_w))
         if lines * size * 1.28 / 72 <= box_h + 0.05:
             return size
