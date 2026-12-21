@@ -158,3 +158,28 @@ def test_extract_errors(tmp_path: Path) -> None:
     bad.write_bytes(b"not a pptx")
     with pytest.raises(ValueError):
         extract_deck(bad)
+
+
+def test_extract_generated_deck_notes(tmp_path: Path) -> None:
+    from pptforge.engine.renderer import render_deck
+    from pptforge.models import Deck, Item, Page
+
+    deck = Deck(
+        title="extract",
+        pages=[
+            Page(role="cover", title="封面", note="封面备注"),
+            Page(
+                role="content",
+                skeleton="track",
+                title="内容",
+                items=[Item(name="要点", desc="说明", value="12%")],
+                note="内容备注",
+            ),
+        ],
+    )
+    src = render_deck(deck, tmp_path / "generated.pptx")
+    ir = extract_deck(src)
+    assert len(ir.slides) == 2
+    assert ir.slides[0].notes == "封面备注"
+    assert ir.slides[1].notes == "内容备注"
+    assert any("内容" in element.all_text() for element in ir.all_elements())
