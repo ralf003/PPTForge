@@ -296,3 +296,58 @@ def test_transform_layout_fallback_records_rd006(tmp_path: Path) -> None:
     prs = Presentation(str(out))
     assert len(prs.slides) == 2
     assert run_gates(prs).ok
+
+
+def test_refine_cli_transform_and_error_paths(tmp_path: Path, capsys) -> None:
+    from pptforge.refine import cli as refine_cli
+
+    src = _rich_source(tmp_path)
+    tpl = _template(tmp_path)
+    before = _sha(src)
+    out = tmp_path / "out" / "cli.pptx"
+    report_path = tmp_path / "out" / "transform.json"
+    rc = refine_cli.main(
+        [
+            "transform",
+            str(src),
+            "--template",
+            str(tpl),
+            "--out",
+            str(out),
+            "--report",
+            str(report_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "transform 完成" in captured.out
+    assert out.is_file()
+    assert _sha(src) == before
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    assert data["coverage"]["total"] == 6
+    assert data["coverage"]["preserved"] == 5
+    assert data["template_origin"] == "template"
+
+    assert (
+        refine_cli.main(["transform", str(tmp_path / "missing.pptx"), "--out", str(out)])
+        == 2
+    )
+    assert "错误" in capsys.readouterr().err
+    assert refine_cli.main(["transform", str(src), "--out", str(src)]) == 2
+    assert "错误" in capsys.readouterr().err
+    assert (
+        refine_cli.main(
+            [
+                "transform",
+                str(src),
+                "--out",
+                str(tmp_path / "x.pptx"),
+                "--content-mode",
+                "normalize",
+            ]
+        )
+        == 2
+    )
+    assert "错误" in capsys.readouterr().err
+    assert _sha(src) == before
+
