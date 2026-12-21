@@ -11,7 +11,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from pptforge import __version__
+from pptforge.engine.preview import PreviewUnavailableError
 from pptforge.engine.renderer import Renderer
+from pptforge.engine.verify import verify_deck
+from pptforge.gates.ooxml_schema import SchemaValidatorUnavailable
 from pptforge.models import Deck
 from pptforge.roles.reviewer import Reviewer
 from pptforge.theme import FONT_FAMILY
@@ -89,6 +92,79 @@ def cmd_build(spec: Path, output: Path) -> int:
     out = Renderer().save(deck, output)
     print(f"已生成 {len(deck.pages)} 页：{out.resolve()}")
     return 0
+
+
+
+def cmd_verify(
+    spec: Path,
+    output: Path,
+    *,
+    dpi: int = 110,
+    preview_dir: Path | None = None,
+    schema: bool = False,
+    require_schema: bool = False,
+    report_path: Path | None = None,
+) -> int:
+    """可执行交付验证：静态/OOXML 预检 → 渲染预览 → 视觉门 → 可选 SDK 校验。"""
+    try:
+        deck = Deck.load(spec)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"无法加载 spec：{spec}：{exc}")
+        return 2
+    problems = deck.validate()
+    if problems:
+        print("Spec 校验失败：")
+        for p in problems:
+            print(" - " + p)
+        return 2
+    try:
+        result = verify_deck(
+            deck,
+            output,
+            preview_dir=preview_dir,
+            dpi=dpi,
+            run_schema=schema or require_schema,
+            require_schema=require_schema,
+        )
+    except PreviewUnavailableError as exc:
+        print(f"无法执行视觉验证：{exc}")
+        return 2
+    except SchemaValidatorUnavailable as exc:
+        print(f"无法执行 schema 校验：{exc}")
+        return 2
+
+    for page in result.visual_report.pages:
+        print(
+            f"P{page.page} 墨迹 {page.ink_ratio:.1%} / 最大空白块 {page.max_empty_ratio:.1%}"
+        )
+    if not result.gate_report.ok:
+        print("静态/OOXML 预检未通过：")
+        for issue in result.gate_report.issues:
+            print(" - " + issue)
+    if not result.visual_report.ok:
+        print("视觉门未通过：")
+        for issue in result.visual_report.issues:
+            print(" - " + issue)
+    if result.schema_status == "passed":
+        print("Open XML SDK schema 校验通过")
+    elif result.schema_status in ("failed", "error"):
+        print(f"Open XML SDK schema 校验未通过（{result.schema_status}）：")
+        for issue in (result.schema_report.issues if result.schema_report else []):
+            print(" - " + issue)
+    elif result.schema_status == "unavailable":
+        for note in result.notes:
+            print("提示：" + note)
+
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            json.dumps(result.summary(dpi), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    if result.ok:
+        print(f"交付验证通过：{result.pptx.resolve()}（{len(result.pngs)} 页）")
+        return 0
+    return 1
 
 
 def cmd_validate(spec: Path) -> int:
@@ -172,6 +248,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("spec", type=Path, help="YAML spec 文件")
     p_build.add_argument("-o", "--output", type=Path, required=True, help="输出 PPTX 路径")
 
+    p_verify = sub.add_parser(
+        "verify", help="交付验证：静态/OOXML 预检 + 渲染预览 + 视觉门 + 可选 SDK 校验"
+    )
+    p_verify.add_argument("spec", type=Path, help="YAML spec 文件")
+    p_verify.add_argument("-o", "--output", type=Path, required=True, help="输出 PPTX 路径")
+    p_verify.add_argument("--dpi", type=int, default=110, help="预览 PNG 分辨率（默认 110）")
+    p_verify.add_argument("--preview-dir", type=Path, default=None, help="预览中间产物目录")
+    p_verify.add_argument(
+        "--schema",
+        action="store_true",
+        help="若校验器可用则运行 Open XML SDK 校验",
+    )
+    p_verify.add_argument(
+        "--require-schema",
+        action="store_true",
+        help="强制要求 Open XML SDK 校验器；不可用时返回 2",
+    )
+    p_verify.add_argument("--report", type=Path, default=None, help="输出 JSON 验证报告路径")
+
     p_val = sub.add_parser("validate", help="仅校验 spec")
     p_val.add_argument("spec", type=Path, help="YAML spec 文件")
 
@@ -200,6 +295,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_doctor()
     if args.command == "build":
         return cmd_build(args.spec, args.output)
+    if args.command == "verify":
+        return cmd_verify(
+            args.spec,
+            args.output,
+            dpi=args.dpi,
+            preview_dir=args.preview_dir,
+            schema=args.schema,
+            require_schema=args.require_schema,
+            report_path=args.report,
+        )
     if args.command == "validate":
         return cmd_validate(args.spec)
     if args.command == "review":
