@@ -57,8 +57,12 @@ def test_chart_kinds_shapes_and_gates(kind: str, tmp_path: Path) -> None:
         Deck(title="t", pages=[_chart_page(kind)]), tmp_path / f"chart_{kind}.pptx"
     )
     assert report.ok, report.issues
-    shapes = list(Presentation(str(out)).slides[0].shapes)
-    assert any(getattr(shape, "has_chart", False) for shape in shapes)
+    prs = Presentation(str(out))
+    shapes = list(prs.slides[0].shapes)
+    chart_shape = next(
+        shape for shape in shapes if getattr(shape, "has_chart", False)
+    )
+    assert chart_shape.chart.font.name == "Microsoft YaHei"
 
 
 def test_table_contract_validation() -> None:
