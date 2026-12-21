@@ -171,18 +171,53 @@ class Renderer:
         p = self.theme.palette
         s = self.theme.scale
         slide = self._add_slide(p.dark)
+
+        # 标题区与内容页一致的强调竖条，保持全稿视觉语言统一
+        self._add_rect(slide, 0.9, 0.62, 0.12, 0.72, p.cyan)
         self._add_text(
-            slide, 0.9, 0.7, 11.5, 1.0,
-            [(page.title, s.page_title, p.cyan, True)],
+            slide, 1.15, 0.55, 11.0, 0.95,
+            [(page.title, s.page_title, p.white, True)],
         )
-        lines: list[tuple[str, int, str, bool]] = []
-        for item in page.items:
-            lines.append((item.name, s.item_name, p.white, True))
+        top_limit = 1.85
+        if page.subtitle:
+            self._add_text(
+                slide, 1.15, 1.48, 11.0, 0.45,
+                [(page.subtitle, s.section_label + 2, p.cyan, False)],
+            )
+            top_limit = 2.10
+        bottom_limit = 7.05
+        items = page.items
+        if not items:
+            if page.note:
+                slide.notes_slide.notes_text_frame.text = page.note
+            return
+        # 结论条目按横向整行排布：左侧强调条 + 判断句 + 支撑句；
+        # 条目少时垂直居中，避免旧版“文字堆在左中、右半屏空掉”。
+        gap = 0.28
+        available = max(1.2, bottom_limit - top_limit)
+        row_h = min(1.65, (available - gap * (len(items) - 1)) / len(items))
+        row_h = max(0.72, row_h)
+        total_h = row_h * len(items) + gap * (len(items) - 1)
+        y = top_limit + max(0.0, (available - total_h) / 2.0)
+        for idx, item in enumerate(items):
+            if idx > 0:
+                self._add_rect(slide, 0.95, y - gap / 2, 11.35, 0.012, p.panel)
+            self._add_rect(slide, 0.95, y + 0.06, 0.10, max(0.44, min(0.72, row_h - 0.12)), p.cyan)
+            self._add_text(
+                slide, 1.28, y, 10.85, 0.52,
+                [(item.name, s.item_name + 2, p.white, True)],
+            )
             if item.desc:
-                lines.append((item.desc, s.body, p.cyan, False))
-        self._add_text(
-            slide, 0.95, 1.8, 11.5, 5.0, lines, anchor=MSO_ANCHOR.MIDDLE
-        )
+                self._add_text(
+                    slide, 1.28, y + 0.52, 10.85, max(0.34, row_h - 0.52),
+                    [(item.desc, s.body, p.cyan, False)],
+                )
+            y += row_h + gap
+        if page.claim:
+            self._add_text(
+                slide, 1.28, bottom_limit - 0.42, 10.85, 0.42,
+                [(page.claim, s.caption + 2, p.white, True)],
+            )
         if page.note:
             slide.notes_slide.notes_text_frame.text = page.note
 
