@@ -71,7 +71,7 @@ jobs:
           set -euo pipefail
           image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
           docker pull "$image" >/dev/null
-          cid=$(docker create "$image")
+          cid=$(docker create "$image" /bin/true)
           mkdir -p .change-harness
           docker cp "$cid:/change-harness/." .change-harness
           docker rm -f "$cid" >/dev/null
