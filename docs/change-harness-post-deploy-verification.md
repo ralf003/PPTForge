@@ -22,7 +22,7 @@ This note records the post-deployment audit of the Change Harness admission path
 
 - Enabled repository variable `CHANGE_HARNESS_AUTHOR_OVERLAY=true` so the ADR 0009 self-review exclusion overlay is active on subsequent runs.
 - Branch deletion after merge is enabled at repository level (`deleteBranchOnMerge: true`).
-- The former public deployment package `Agentic-Harness-Stack/change-harness-dist` has been retired and archived. Consumer-local workflows fetch the public pinned GHCR tool image `ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271`; no private harness checkout is used. Repository-level secret forwarding copies were removed after the inline enforce workflow moved privileged jobs back to the `admission` environment.
+- The former public deployment package has been retired and removed. Consumer-local workflows fetch the public pinned GHCR tool image `ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271`; no private harness checkout is used. Repository-level secret forwarding copies were removed after the inline enforce workflow moved privileged jobs back to the `admission` environment.
 
 ## Residual warnings to monitor
 
