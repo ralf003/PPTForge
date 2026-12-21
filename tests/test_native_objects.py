@@ -78,6 +78,14 @@ def test_table_contract_validation() -> None:
         note="n",
     )
     assert any("空单元格" in problem for problem in empty_cell.validate())
+    too_wide = Page(
+        role="content",
+        skeleton="table",
+        title="t",
+        table=[["h"] * 7, ["v"] * 7],
+        note="n",
+    )
+    assert any("列数上限" in problem for problem in too_wide.validate())
 
 
 def test_chart_contract_validation() -> None:
@@ -112,6 +120,30 @@ def test_chart_contract_validation() -> None:
         note="n",
     )
     assert any("只支持单个 series" in problem for problem in pie_multi.validate())
+    bad_values = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="column",
+            categories=["Q1"],
+            series=[ChartSeries(label="A", values=[float("nan")])],
+        ),
+        note="n",
+    )
+    assert any("有限数" in problem for problem in bad_values.validate())
+    pie_negative = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="pie",
+            categories=["A", "B"],
+            series=[ChartSeries(label="A", values=[1, -1])],
+        ),
+        note="n",
+    )
+    assert any("饼图不接受负值" in problem for problem in pie_negative.validate())
 
 
 def test_deck_yaml_parses_table_and_chart(tmp_path: Path) -> None:

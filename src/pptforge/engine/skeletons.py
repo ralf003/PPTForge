@@ -21,7 +21,7 @@ from pptforge.engine.fonts import apply_paragraph_font
 from pptforge.engine.shapes import rgb as _rgb
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.engine.text_metrics import measure_text_width_in
-from pptforge.models import MAX_TABLE_ROWS, Page
+from pptforge.models import MAX_TABLE_COLS, MAX_TABLE_ROWS, Page
 from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, FontScale, Theme
 
 # 各骨架正文条目容量上限；超容量抛 ValueError，不静默截断。
@@ -605,6 +605,10 @@ def _table(r: Renderer, page: Page) -> None:
     limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
     x, w = 0.85, 11.63
     nrows, ncols = len(rows), len(rows[0])
+    if ncols > MAX_TABLE_COLS:
+        raise ValueError(
+            f"table 骨架列数上限 {MAX_TABLE_COLS} 列，收到 {ncols} 列"
+        )
     if any(len(row) != ncols for row in rows):
         raise ValueError("table 各行必须等列")
     available = max(0.5, limit - y0 - 0.15)

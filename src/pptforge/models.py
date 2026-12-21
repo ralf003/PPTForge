@@ -6,6 +6,7 @@ agent 只描述意图（页型、标题、要点、备注），不写坐标；
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,9 @@ ROLES = ("cover", "section", "content", "summary")
 # 受支持的骨架（可复用确定性版式）；具体布局由 engine/skeletons 实现
 SKELETONS = ("track", "stat", "topology", "hero", "split", "table", "chart")
 
-# 表格骨架总行数上限（含表头），避免投影可读性崩坏与版面挤压
+# 表格骨架总行数/列数上限（含表头），避免投影可读性崩坏与版面挤压
 MAX_TABLE_ROWS = 8
+MAX_TABLE_COLS = 6
 
 
 @dataclass
@@ -99,6 +101,10 @@ class Page:
         cols = len(self.table[0])
         if cols == 0:
             problems.append("table 至少需要一列")
+        if cols > MAX_TABLE_COLS:
+            problems.append(
+                f"table 骨架列数上限 {MAX_TABLE_COLS} 列，收到 {cols} 列"
+            )
         for i, row in enumerate(self.table):
             if len(row) != cols:
                 problems.append(f"table 第{i}行列数 {len(row)} 与表头列数 {cols} 不一致")
@@ -127,6 +133,10 @@ class Page:
                     f"chart series[{i}] 数值个数 {len(series.values)} 与 categories 数 "
                     f"{len(chart.categories)} 不一致"
                 )
+            if any(not math.isfinite(value) for value in series.values):
+                problems.append(f"chart series[{i}] 数值必须为有限数（禁止 NaN/Inf）")
+            if chart.kind == "pie" and any(value < 0 for value in series.values):
+                problems.append(f"chart series[{i}] 饼图不接受负值")
         return problems
 
 
