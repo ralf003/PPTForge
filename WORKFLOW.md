@@ -154,7 +154,7 @@ bash scripts/verify.sh --skip-visual   # 跳过 soffice / pdftoppm / check-visua
 
 ### 2.4 合并条件
 
-按 AGENTS.md 1.1：kilo-code-robot 无 critical 阻断 + 专项质量门（CI `quality` job）全绿，才允许合并。自动合并只对自己的 agent 发起的 PR 生效；外部/陌生人 PR 不自动合并。分支保护当前未落地，见第 6 节。
+按 AGENTS.md 1.1：评审无 critical 阻断 + 专项质量门全绿 + change-harness verdict 通过，才允许合并。合并由仓库 ruleset `change-harness-gate` 的 required checks 裁决（`quality (3.11/3.12/3.13)`、`base-ref / base-ref trusted tests`、`change-harness/verdict`，strict）；C0 变更另须 root 审批（verdict 校验签名 `root-approval` artifact），见第 6 节。自动合并只对自己的 agent 发起的 PR 生效；外部/陌生人 PR 不自动合并。
 
 ## 3. 评审分级与打回
 
@@ -213,7 +213,7 @@ bash scripts/verify.sh --skip-visual   # 跳过 soffice / pdftoppm / check-visua
 
 ## 6. 当前阶段的例外与未落地事项
 
-1. **分支保护未配置**：`main` 的保护规则尚未在 GitHub 网页落地；脚本 `ops/branch-protection.sh` 已就绪，需 admin 凭据（`gh auth login` 或 `GITHUB_TOKEN`）执行一次，执行后用 `gh api repos/ralf003/PPTForge/branches/main/protection` 回读验证。脚本设定：required check 只设 `quality`，`render-preview` 非阻断，`required_approving_review_count = 0`，禁止 force push 与删分支。
+1. **分支保护（已落地，ruleset）**：`main` 由 repository ruleset `change-harness-gate` 保护，required checks 与 `change-harness.yaml` 的 `required_checks` 同源：`quality (3.11/3.12/3.13)`、`base-ref / base-ref trusted tests`、`change-harness/verdict`（strict required checks）；禁止 force push、删除分支与非线历史，admin 同样受约束。不再使用 classic branch protection；`ops/branch-protection.sh` 改为只读漂移校验（对照 `root/ruleset.json`），不修改配置。C0 变更（`policies/consumer.policy.json` 的 c0 路径 + 默认 C0）须 root 审批：root 用 `ch root upload-approval` 生成签名 pair 后 `workflow_dispatch` `change-harness-verdict.yml` 上传，verdict workflow 解析并验签 `root-approval` artifact，缺失则无法合并。
 2. **Kilo 白名单需人工确认**：Kilo 默认忽略 bot 生成的 PR；本项目实现工作主要由 agent 完成，须在 Kilo 配置里把自己的实现 agent 账户加入评审白名单，否则评审静默失效。该配置在仓库外，需人工核对。
 3. **render-preview 刻意非阻断**：job 级 `continue-on-error: true` 保留，apt 抖动不阻断合并；这不等于视觉可以放行，交付前本地必须全量跑 `verify.sh`。
 4. **真实 LLM 未接入验证**：`OpenAICompatibleBackend` 代码已就位，但未接真实端点跑通过 Director / Researcher / Reviewer 语义路径；当前测试全部走 `ReplayBackend` 回放。
