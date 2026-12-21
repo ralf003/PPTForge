@@ -142,7 +142,7 @@ jobs:
       - name: Reject placeholder pins and verify workflow boundaries
         run: |
           set -euo pipefail
-          if grep -R "REPLACE_WITH_PINNED_COMMIT_SHA" .github >/dev/null 2>&1; then
+          if grep -R --exclude=change-harness-pr-reusable.yml "REPLACE_WITH_PINNED_COMMIT_SHA" .github >/dev/null 2>&1; then
             echo "consumer workflow still contains REPLACE_WITH_PINNED_COMMIT_SHA; rerun ch bootstrap --ref <audited-sha>" >&2
             exit 1
           fi
