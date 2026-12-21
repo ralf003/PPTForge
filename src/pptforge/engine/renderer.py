@@ -2,6 +2,9 @@
 
 agent 不写坐标；本模块按页型与内容量计算位置，保证投影级字号、
 微软雅黑字体、不溢出，并在保存前修复 OOXML 轴 ID。
+
+骨架坐标以 theme 的基准画布（13.333×7.5）声明，渲染时按实际画布尺寸映射，
+因此同一份内容在 16:9 / 4:3 等尺寸下均不越界。
 """
 
 from __future__ import annotations
@@ -9,18 +12,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from pptx import Presentation
-from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 from pptforge.engine.fonts import apply_paragraph_font
 from pptforge.engine.ooxml_fix import fix_chart_axis_ids
+from pptforge.engine.shapes import rgb as _rgb
+from pptforge.engine.shapes import strip_theme_style
+from pptforge.engine.theme_xml import apply_theme_xml
 from pptforge.models import Deck, Item, Page
-from pptforge.theme import Theme
-
-
-def _rgb(hex_color: str) -> RGBColor:
-    return RGBColor.from_string(hex_color)
+from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, Theme
 
 
 class Renderer:
@@ -31,11 +33,22 @@ class Renderer:
         self.prs.slide_width = Inches(t.slide_width_in)
         self.prs.slide_height = Inches(t.slide_height_in)
         self._blank_layout = self.prs.slide_layouts[6]
+        # 基准画布 -> 实际画布映射；字体按较短边缩放并保底 min_font_pt
+        self._sx = t.slide_width_in / SLIDE_WIDTH_IN
+        self._sy = t.slide_height_in / SLIDE_HEIGHT_IN
+        self._font_scale = min(self._sx, self._sy)
+
+    def _box(self, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
+        return x * self._sx, y * self._sy, w * self._sx, h * self._sy
+
+    def _font_pt(self, size: int) -> int:
+        floor = self.theme.layout.min_font_pt
+        return max(floor, round(size * self._font_scale))
 
     def _add_slide(self, bg_color: str):
         slide = self.prs.slides.add_slide(self._blank_layout)
         rect = slide.shapes.add_shape(
-            1,  # MSO_SHAPE.RECTANGLE
+            MSO_SHAPE.RECTANGLE,
             Inches(0),
             Inches(0),
             self.prs.slide_width,
@@ -44,8 +57,30 @@ class Renderer:
         rect.fill.solid()
         rect.fill.fore_color.rgb = _rgb(bg_color)
         rect.line.fill.background()
-        rect.shadow.inherit = False
+        strip_theme_style(rect)
+        # 供骨架层按同一画布映射绘制形状/图片
+        slide._pptforge_scale = (self._sx, self._sy)
         return slide
+
+    def _add_rect(
+        self,
+        slide,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        color: str,
+        shape=MSO_SHAPE.RECTANGLE,
+    ):
+        bx, by, bw, bh = self._box(x, y, w, h)
+        s = slide.shapes.add_shape(
+            shape, Inches(bx), Inches(by), Inches(bw), Inches(bh)
+        )
+        s.fill.solid()
+        s.fill.fore_color.rgb = _rgb(color)
+        s.line.fill.background()
+        strip_theme_style(s)
+        return s
 
     def _add_text(
         self,
@@ -58,7 +93,8 @@ class Renderer:
         anchor: MSO_ANCHOR = MSO_ANCHOR.TOP,
         align: PP_ALIGN = PP_ALIGN.LEFT,
     ):
-        box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        bx, by, bw, bh = self._box(x, y, w, h)
+        box = slide.shapes.add_textbox(Inches(bx), Inches(by), Inches(bw), Inches(bh))
         tf = box.text_frame
         tf.word_wrap = True
         tf.vertical_anchor = anchor
@@ -67,7 +103,7 @@ class Renderer:
             para.alignment = align
             run = para.add_run()
             run.text = text
-            run.font.size = Pt(size)
+            run.font.size = Pt(self._font_pt(size))
             run.font.bold = bold
             run.font.color.rgb = _rgb(color)
             apply_paragraph_font(para, self.theme.font_family)
@@ -78,14 +114,8 @@ class Renderer:
         p = self.theme.palette
         s = self.theme.scale
         slide = self._add_slide(p.dark)
-        # 左侧蓝色强调竖条
-        bar = slide.shapes.add_shape(
-            1, Inches(0.9), Inches(2.55), Inches(0.14), Inches(2.0)
-        )
-        bar.fill.solid()
-        bar.fill.fore_color.rgb = _rgb(p.cyan)
-        bar.line.fill.background()
-        bar.shadow.inherit = False
+        # 左侧强调竖条（与骨架统一按基准画布映射）
+        self._add_rect(slide, 0.9, 2.55, 0.14, 2.0, p.cyan)
 
         lines = [(page.title, s.cover_title, p.white, True)]
         if page.subtitle:
@@ -112,13 +142,7 @@ class Renderer:
         s = self.theme.scale
         slide = self._add_slide(p.bg)
         # 标题 + 强调竖条
-        bar = slide.shapes.add_shape(
-            1, Inches(0.7), Inches(0.55), Inches(0.12), Inches(0.7)
-        )
-        bar.fill.solid()
-        bar.fill.fore_color.rgb = _rgb(p.blue)
-        bar.line.fill.background()
-        bar.shadow.inherit = False
+        self._add_rect(slide, 0.7, 0.55, 0.12, 0.7, p.blue)
         self._add_text(
             slide, 0.95, 0.5, 11.6, 0.9,
             [(page.title, s.page_title, p.dark, True)],
@@ -132,7 +156,7 @@ class Renderer:
         s = self.theme.scale
         top = 1.7
         available = 5.4
-        # 条目在可用垂直空间内均匀撑满，避免下半页留白
+        # 条目在可用垂直空间内均匀撑满
         row_h = available / max(1, len(items))
         for i, item in enumerate(items):
             y = top + i * row_h
@@ -183,6 +207,7 @@ class Renderer:
             raise ValueError("Deck 校验失败：" + "；".join(problems))
         for page in deck.pages:
             self._dispatch(page)
+        apply_theme_xml(self.prs, self.theme)
         fix_chart_axis_ids(self.prs)
 
     def save(self, deck: Deck, path: str | Path) -> Path:

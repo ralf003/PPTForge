@@ -1,14 +1,15 @@
-"""设计系统：色板、投影级字号、字体与画布尺寸。
+"""设计系统：色板、投影级字号、字体、画布与布局 token。
 
 所有视觉决策统一从这里取，禁止在渲染代码里散落硬编码。
 字体默认微软雅黑（Microsoft YaHei），latin 与 eastAsia 同名。
+骨架坐标以 13.333×7.5 基准画布声明，由 Renderer 按实际画布尺寸等比映射。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# 画布：16:9，单位英寸
+# 基准画布：16:9，单位英寸（骨架坐标的声明空间）
 SLIDE_WIDTH_IN = 13.333
 SLIDE_HEIGHT_IN = 7.5
 
@@ -48,6 +49,25 @@ class FontScale:
     body: int = 18
     caption: int = 14
     footnote: int = 13
+    # 指标大数字分档字号（stat 骨架）
+    value_xl: int = 66
+    value_lg: int = 52
+    value_md: int = 42
+    value_sm: int = 34
+    value_boost: int = 8
+
+
+@dataclass(frozen=True)
+class LayoutSpec:
+    """基准画布（13.333×7.5）下的布局 token（英寸）。"""
+
+    content_top: float = 1.75
+    content_bottom: float = 7.10
+    claim_band_top: float = 5.95
+    claim_band_h: float = 1.55
+    hero_band_h: float = 2.60
+    split_col_w: float = 5.05
+    min_font_pt: int = 13
 
 
 @dataclass(frozen=True)
@@ -57,6 +77,7 @@ class Theme:
     font_family: str = FONT_FAMILY
     palette: Palette = field(default_factory=Palette)
     scale: FontScale = field(default_factory=FontScale)
+    layout: LayoutSpec = field(default_factory=LayoutSpec)
     slide_width_in: float = SLIDE_WIDTH_IN
     slide_height_in: float = SLIDE_HEIGHT_IN
 

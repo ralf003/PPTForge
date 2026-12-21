@@ -7,6 +7,7 @@ Designer 只选骨架并填语义（名称/描述/量化），坐标全部由本
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -14,22 +15,11 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches
 
+from pptforge.engine.shapes import rgb as _rgb
+from pptforge.engine.shapes import strip_theme_style
+from pptforge.engine.text_metrics import measure_text_width_in
 from pptforge.models import Page
-from pptforge.theme import Theme
-
-if TYPE_CHECKING:  # 仅类型引用，避免循环导入
-    from pptforge.engine.renderer import Renderer
-
-CENTER = PP_ALIGN.CENTER
-LEFT = PP_ALIGN.LEFT
-MIDDLE = MSO_ANCHOR.MIDDLE
-
-# 内容区边界（英寸）：标题区之下到页脚之上
-CONTENT_TOP = 1.75
-CONTENT_BOTTOM = 7.10
-# 有结论带时，内容区需为其让出空间
-CLAIM_BAND_TOP = 5.95
-CLAIM_BAND_H = 1.55
+from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, FontScale, Theme
 
 # 各骨架正文条目容量上限；超容量抛 ValueError，不静默截断。
 # hero 不消费 items，不设容量口径。
@@ -40,19 +30,32 @@ SKELETON_CAPACITY: dict[str, int] = {
     "split": 4,
 }
 
+if TYPE_CHECKING:  # 仅类型引用，避免循环导入
+    from pptforge.engine.renderer import Renderer
+
+CENTER = PP_ALIGN.CENTER
+LEFT = PP_ALIGN.LEFT
+MIDDLE = MSO_ANCHOR.MIDDLE
+
+
+def _scale_for(slide) -> tuple[float, float]:
+    pair = getattr(slide, "_pptforge_scale", (1.0, 1.0))
+    return float(pair[0]), float(pair[1])
+
+
+def _box(slide, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
+    sx, sy = _scale_for(slide)
+    return x * sx, y * sy, w * sx, h * sy
+
 
 def _no_shadow(shape) -> None:
-    """彻底去效果：add_shape 会带 <p:style> 引用主题 effectRef，只清 spPr 无效。"""
-    from pptx.oxml.ns import qn
-
-    sp = shape._element
-    for el in sp.findall(qn("p:style")):
-        sp.remove(el)
-    shape.shadow.inherit = False
+    """兼容入口：统一委托 shapes.strip_theme_style 删除 <p:style>。"""
+    strip_theme_style(shape)
 
 
 def _rect(slide, x: float, y: float, w: float, h: float, color: str, shape=MSO_SHAPE.RECTANGLE):
-    s = slide.shapes.add_shape(shape, Inches(x), Inches(y), Inches(w), Inches(h))
+    bx, by, bw, bh = _box(slide, x, y, w, h)
+    s = slide.shapes.add_shape(shape, Inches(bx), Inches(by), Inches(bw), Inches(bh))
     s.fill.solid()
     s.fill.fore_color.rgb = _rgb(color)
     s.line.fill.background()
@@ -62,16 +65,9 @@ def _rect(slide, x: float, y: float, w: float, h: float, color: str, shape=MSO_S
     return s
 
 
-def _rgb(hex_color: str):
-    from pptforge.engine.renderer import _rgb as _r
-
-    return _r(hex_color)
-
-
 def _circle(slide, cx: float, cy: float, d: float, color: str):
-    s = slide.shapes.add_shape(
-        MSO_SHAPE.OVAL, Inches(cx - d / 2), Inches(cy - d / 2), Inches(d), Inches(d)
-    )
+    bx, by, bw, bh = _box(slide, cx - d / 2, cy - d / 2, d, d)
+    s = slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(bx), Inches(by), Inches(bw), Inches(bh))
     s.fill.solid()
     s.fill.fore_color.rgb = _rgb(color)
     s.line.fill.background()
@@ -79,11 +75,37 @@ def _circle(slide, cx: float, cy: float, d: float, color: str):
     return s
 
 
+def _fit_font_size(
+    text: str,
+    base: int,
+    box_w: float,
+    box_h: float,
+    *,
+    min_size: int = 18,
+) -> int:
+    """在给定基准文本框内选能容纳的最大字号（按全角 1.0/半角 0.55 em 估算）。"""
+    usable_w = max(0.2, box_w - 0.10)
+    for size in range(base, min_size - 1, -1):
+        measured = measure_text_width_in(text, size)
+        if measured is None:
+            width = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
+        else:
+            width = measured
+        lines = max(1, math.ceil(width / usable_w))
+        if lines * size * 1.28 / 72 <= box_h + 0.05:
+            return size
+    return min_size
+
+
 def _header(r: Renderer, slide, page: Page, theme: Theme) -> float:
-    """统一标题区：强调竖条 + 单行标题 + 可选口径句，返回内容起始 y。"""
+    """统一标题区：强调竖条 + 自适应标题 + 可选口径句，返回内容起始 y。"""
     p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
     _rect(slide, 0.75, 0.55, 0.12, 0.72, p.blue)
-    r._add_text(slide, 1.0, 0.45, 11.4, 0.95, [(page.title, s.page_title - 2, p.dark, True)])
+    title_size = _fit_font_size(
+        page.title, s.page_title - 2, 11.4, 0.95, min_size=min_fs
+    )
+    r._add_text(slide, 1.0, 0.45, 11.4, 0.95, [(page.title, title_size, p.dark, True)])
     y = 1.50
     if page.subtitle:
         r._add_text(
@@ -91,28 +113,33 @@ def _header(r: Renderer, slide, page: Page, theme: Theme) -> float:
             [(page.subtitle, s.section_label + 2, p.mute, False)],
         )
         y += 0.55
-    return max(CONTENT_TOP, y + 0.10)
+    return max(theme.layout.content_top, y + 0.10)
 
 
 def _claim_band(r: Renderer, slide, page: Page, theme: Theme) -> None:
     """整幅深色结论带：把"往哪走"落在页脚；claim 含换行时第二行小字作支撑。"""
     p, s = theme.palette, theme.scale
-    _rect(slide, 0, CLAIM_BAND_TOP, theme.slide_width_in, CLAIM_BAND_H, p.dark)
+    min_fs = theme.layout.min_font_pt
+    band_top = theme.layout.claim_band_top
+    band_h = theme.layout.claim_band_h
+    _rect(slide, 0, band_top, SLIDE_WIDTH_IN, band_h, p.dark)
     lines = (page.claim or "").split("\n")
     main = lines[0].strip()
     sub = lines[1].strip() if len(lines) > 1 and lines[1].strip() else None
-    size = s.item_name + 4 if len(main) <= 26 else s.item_name
+    base_size = s.item_name + 4 if len(main) <= 26 else s.item_name
     if sub:
+        size = _fit_font_size(main, base_size, 11.6, 0.62, min_size=min_fs)
         r._add_text(
-            slide, 0.95, CLAIM_BAND_TOP + 0.26, 11.6, 0.62, [(main, size, p.white, True)]
+            slide, 0.95, band_top + 0.26, 11.6, 0.62, [(main, size, p.white, True)]
         )
         r._add_text(
-            slide, 0.95, CLAIM_BAND_TOP + 0.92, 11.6, 0.48,
+            slide, 0.95, band_top + 0.92, 11.6, 0.48,
             [(sub, s.section_label + 1, p.cyan, False)],
         )
     else:
+        size = _fit_font_size(main, base_size, 11.6, 0.70, min_size=min_fs)
         r._add_text(
-            slide, 0.95, CLAIM_BAND_TOP + 0.45, 11.6, 0.7, [(main, size, p.white, True)]
+            slide, 0.95, band_top + 0.45, 11.6, 0.70, [(main, size, p.white, True)]
         )
 
 
@@ -141,18 +168,19 @@ def _track(r: Renderer, page: Page) -> None:
     """
     theme = r.theme
     p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
     slide = r._add_slide(p.bg)
     y0 = _header(r, slide, page, theme)
 
     nodes = page.items
     n = len(nodes)
 
-    limit = CLAIM_BAND_TOP - 0.15 if page.claim else CONTENT_BOTTOM
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
 
     if n == 1:
         item = nodes[0]
         color = _node_color(p, 0, 1)
-        cx = theme.slide_width_in / 2
+        cx = SLIDE_WIDTH_IN / 2
         block_w = 7.6
         d = 0.70
         desc_h = 0.62 if item.desc else 0.0
@@ -166,21 +194,26 @@ def _track(r: Renderer, page: Page) -> None:
         _rect(slide, cx - 5.17, cy - 0.02, 10.33, 0.04, p.mute)
         _circle(slide, cx, cy, d, color)
         ty = top + d + 0.16
+        name_size = _fit_font_size(item.name, s.item_name + 6, block_w, 0.60, min_size=min_fs)
         r._add_text(
             slide, cx - block_w / 2, ty, block_w, 0.60,
-            [(item.name, s.item_name + 6, p.dark, True)], align=CENTER,
+            [(item.name, name_size, p.dark, True)], align=CENTER,
         )
         ty += 0.60 + (0.16 if item.desc else 0.0)
         if item.desc:
+            desc_size = _fit_font_size(item.desc, s.body, block_w, desc_h, min_size=min_fs)
             r._add_text(
                 slide, cx - block_w / 2, ty, block_w, desc_h,
-                [(item.desc, s.body, p.mute, False)], align=CENTER,
+                [(item.desc, desc_size, p.mute, False)], align=CENTER,
             )
             ty += desc_h + 0.16
         if item.value:
+            value_size = _fit_font_size(
+                item.value, s.caption + 4, block_w, value_h, min_size=min_fs
+            )
             r._add_text(
                 slide, cx - block_w / 2, ty, block_w, value_h,
-                [(item.value, s.caption + 4, color, True)], align=CENTER,
+                [(item.value, value_size, p.dark, True)], align=CENTER,
             )
 
         if page.claim:
@@ -205,19 +238,23 @@ def _track(r: Renderer, page: Page) -> None:
         d = 0.30 + (0.28 * i / (n - 1) if n > 1 else 0.0)
         color = _node_color(p, i, n)
         _circle(slide, cx, y_track, d, color)
+        name_size = _fit_font_size(item.name, s.item_name, card_w, 0.56, min_size=min_fs)
         r._add_text(
-            slide, cx - card_w / 2, y_track - 2.05, card_w, 0.48,
-            [(item.name, s.item_name, p.dark, True)], align=CENTER,
+            slide, cx - card_w / 2, y_track - 2.13, card_w, 0.56,
+            [(item.name, name_size, p.dark, True)], align=CENTER,
         )
         if item.desc:
+            desc_size = _fit_font_size(item.desc, s.body - 2, card_w, 0.86, min_size=min_fs)
             r._add_text(
-                slide, cx - card_w / 2, y_track - 1.57, card_w, 0.58,
-                [(item.desc, s.body - 2, p.mute, False)], align=CENTER,
+                slide, cx - card_w / 2, y_track - 1.57, card_w, 0.86,
+                [(item.desc, desc_size, p.mute, False)], align=CENTER,
             )
         if item.value:
+            # 量化值用正文深色，避免琥珀等警示色在浅底上对比度不足（ST004）
+            value_size = _fit_font_size(item.value, s.caption, card_w, 0.34, min_size=min_fs)
             r._add_text(
-                slide, cx - card_w / 2, y_track - 0.95, card_w, 0.40,
-                [(item.value, s.caption, color, True)], align=CENTER,
+                slide, cx - card_w / 2, y_track - 0.68, card_w, 0.34,
+                [(item.value, value_size, p.dark, True)], align=CENTER,
             )
 
     if page.claim:
@@ -226,16 +263,16 @@ def _track(r: Renderer, page: Page) -> None:
 
 
 # ---------------- 骨架：stat（数据特写） ----------------
-def _value_size(text: str) -> int:
+def _value_size(text: str, scale: FontScale) -> int:
     """按字符长度自适应字号，避免长数字溢出。"""
     n = len(text)
     if n <= 3:
-        return 66
+        return scale.value_xl
     if n <= 5:
-        return 52
+        return scale.value_lg
     if n <= 7:
-        return 42
-    return 34
+        return scale.value_md
+    return scale.value_sm
 
 
 def _stat(r: Renderer, page: Page) -> None:
@@ -246,13 +283,14 @@ def _stat(r: Renderer, page: Page) -> None:
     """
     theme = r.theme
     p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
     slide = r._add_slide(p.bg)
     y0 = _header(r, slide, page, theme)
 
     items = page.items
     n = len(items)
 
-    limit = CLAIM_BAND_TOP - 0.15 if page.claim else CONTENT_BOTTOM
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
     x0, x1 = 1.00, 12.33
     step = (x1 - x0) / n
 
@@ -267,20 +305,24 @@ def _stat(r: Renderer, page: Page) -> None:
             value = raw_value.strip()
             block_h = 1.50 + 0.16 + 0.50 + 0.85
             top = y0 + max(0.10, (limit - y0 - block_h) / 2)
+            value_base = min(s.value_xl, _value_size(value, s) + s.value_boost)
+            value_fit = _fit_font_size(value, value_base, inner, 1.50, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top, inner, 1.50,
-                [(value, min(66, _value_size(value) + 8), p.blue, True)],
+                [(value, value_fit, p.blue, True)],
                 align=CENTER, anchor=MIDDLE,
             )
             _rect(slide, cx - rule_w / 2, top + 1.62, rule_w, 0.06, p.blue)
+            name_size = _fit_font_size(item.name, s.item_name + 2, inner, 0.50, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top + 1.78, inner, 0.50,
-                [(item.name, s.item_name + 2, p.dark, True)], align=CENTER,
+                [(item.name, name_size, p.dark, True)], align=CENTER,
             )
             if item.desc:
+                desc_size = _fit_font_size(item.desc, s.body, inner, 0.85, min_size=min_fs)
                 r._add_text(
                     slide, cx - inner / 2, top + 2.34, inner, 0.85,
-                    [(item.desc, s.body, p.mute, False)], align=CENTER,
+                    [(item.desc, desc_size, p.mute, False)], align=CENTER,
                 )
         else:
             # 无量化值：不渲染大号占位符；名称作为主元素落在一条全宽内容条内
@@ -291,16 +333,19 @@ def _stat(r: Renderer, page: Page) -> None:
             top = y0 + max(0.10, (limit - y0 - block_h) / 2)
             _rect(slide, x0, top, x1 - x0, bar_h, p.tint, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
             _rect(slide, x0 + 0.04, top + 0.08, 0.10, bar_h - 0.16, p.dark)
+            bar_name_base = min(36, s.item_name + 12)
+            bar_name_size = _fit_font_size(item.name, bar_name_base, inner, bar_h, min_size=min_fs)
             r._add_text(
                 slide, x0 + 0.36, top, inner, bar_h,
-                [(item.name, min(36, s.item_name + 12), p.dark, True)],
+                [(item.name, bar_name_size, p.dark, True)],
                 align=CENTER, anchor=MIDDLE,
             )
             _rect(slide, cx - 1.20, top + bar_h + 0.12, 2.40, 0.06, p.blue)
             if item.desc:
+                desc_size = _fit_font_size(item.desc, s.body, inner, 0.85, min_size=min_fs)
                 r._add_text(
                     slide, cx - inner / 2, top + bar_h + 0.28, inner, 0.85,
-                    [(item.desc, s.body, p.mute, False)], align=CENTER,
+                    [(item.desc, desc_size, p.mute, False)], align=CENTER,
                 )
         if page.claim:
             _claim_band(r, slide, page, theme)
@@ -308,26 +353,41 @@ def _stat(r: Renderer, page: Page) -> None:
         return
 
     # 块高由内容决定，再在内容区垂直居中——不靠撑满底板制造空卡片
-    block_h = 1.30 + 0.16 + 0.50 + 0.80
+    block_h = 1.30 + 0.16 + 0.62 + 0.80
     top = y0 + max(0.10, (limit - y0 - block_h) / 2)
 
     for i, item in enumerate(items):
         cx = x0 + step * (i + 0.5)
         inner = step - 0.55
-        value = item.value or "—"
-        r._add_text(
-            slide, cx - inner / 2, top, inner, 1.30,
-            [(value, _value_size(value), p.blue, True)], align=CENTER, anchor=MIDDLE,
-        )
-        _rect(slide, cx - 0.60, top + 1.42, 1.20, 0.06, p.blue)
-        r._add_text(
-            slide, cx - inner / 2, top + 1.58, inner, 0.50,
-            [(item.name, s.item_name, p.dark, True)], align=CENTER,
-        )
-        if item.desc:
+        metric = item.value.strip() if item.value and item.value.strip() else None
+        if metric:
+            metric_base = _value_size(metric, s)
+            metric_size = _fit_font_size(metric, metric_base, inner, 1.30, min_size=min_fs)
             r._add_text(
-                slide, cx - inner / 2, top + 2.14, inner, 0.85,
-                [(item.desc, s.body - 3, p.mute, False)], align=CENTER,
+                slide, cx - inner / 2, top, inner, 1.30,
+                [(metric, metric_size, p.blue, True)], align=CENTER, anchor=MIDDLE,
+            )
+            _rect(slide, cx - 0.60, top + 1.42, 1.20, 0.06, p.blue)
+            name_size = _fit_font_size(item.name, s.item_name, inner, 0.62, min_size=min_fs)
+            r._add_text(
+                slide, cx - inner / 2, top + 1.58, inner, 0.62,
+                [(item.name, name_size, p.dark, True)], align=CENTER,
+            )
+            desc_top = top + 2.26
+        else:
+            # 无量化值时不渲染大号占位符：名称作为主元素落在指标位
+            name_size = _fit_font_size(item.name, s.item_name + 4, inner, 1.30, min_size=min_fs)
+            r._add_text(
+                slide, cx - inner / 2, top, inner, 1.30,
+                [(item.name, name_size, p.dark, True)], align=CENTER, anchor=MIDDLE,
+            )
+            _rect(slide, cx - 0.60, top + 1.42, 1.20, 0.06, p.blue)
+            desc_top = top + 1.58
+        if item.desc:
+            desc_size = _fit_font_size(item.desc, s.body - 3, inner, 0.85, min_size=min_fs)
+            r._add_text(
+                slide, cx - inner / 2, desc_top, inner, 0.85,
+                [(item.desc, desc_size, p.mute, False)], align=CENTER,
             )
 
     if page.claim:
@@ -344,13 +404,14 @@ def _topology(r: Renderer, page: Page) -> None:
     """
     theme = r.theme
     p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
     slide = r._add_slide(p.bg)
     y0 = _header(r, slide, page, theme)
 
     layers = page.items
     n = len(layers)
 
-    limit = CLAIM_BAND_TOP - 0.15 if page.claim else CONTENT_BOTTOM
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
     x, w = 1.00, 11.33
     label_w = 1.72
 
@@ -361,21 +422,25 @@ def _topology(r: Renderer, page: Page) -> None:
         fill = p.tint
         _rect(slide, x, top, w, box_h, fill, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
         _rect(slide, x + 0.04, top + 0.08, 0.10, box_h - 0.16, p.dark)
+        name_size = _fit_font_size(item.name, s.item_name + 2, label_w, box_h, min_size=min_fs)
         r._add_text(
             slide, x + 0.36, top, label_w, box_h,
-            [(item.name, s.item_name + 2, p.dark, True)], anchor=MIDDLE,
+            [(item.name, name_size, p.dark, True)], anchor=MIDDLE,
         )
         if item.desc:
+            desc_size = _fit_font_size(
+                item.desc, s.body, w - label_w - 0.90, box_h, min_size=min_fs
+            )
             r._add_text(
                 slide, x + 0.36 + label_w, top, w - label_w - 0.90, box_h,
-                [(item.desc, s.body, p.mute, False)], anchor=MIDDLE,
+                [(item.desc, desc_size, p.mute, False)], anchor=MIDDLE,
             )
         if page.claim:
             _claim_band(r, slide, page, theme)
         _notes(slide, page)
         return
 
-    gap = 0.30 if n >= 4 else 0.40
+    gap = 0.22 if n >= 5 else (0.30 if n >= 4 else 0.40)
     # 有结论带时只在其上方排布，与 track/stat 共用同一垂直边界；
     # 层条撑满可用高度（设 1.60 上限保版式），修掉 n<4 时底部整片留白。
     box_h = min(1.60, (limit - y0 - gap * (n - 1)) / n)
@@ -389,14 +454,18 @@ def _topology(r: Renderer, page: Page) -> None:
             slide, x + 0.04, y + 0.08, 0.10, box_h - 0.16,
             p.dark if i == n - 1 else p.blue,
         )
+        name_size = _fit_font_size(item.name, s.item_name, label_w, box_h, min_size=min_fs)
         r._add_text(
             slide, x + 0.36, y, label_w, box_h,
-            [(item.name, s.item_name, p.dark, True)], anchor=MIDDLE,
+            [(item.name, name_size, p.dark, True)], anchor=MIDDLE,
         )
         if item.desc:
+            desc_size = _fit_font_size(
+                item.desc, s.body - 2, w - label_w - 0.90, box_h, min_size=min_fs
+            )
             r._add_text(
                 slide, x + 0.36 + label_w, y, w - label_w - 0.90, box_h,
-                [(item.desc, s.body - 2, p.mute, False)], anchor=MIDDLE,
+                [(item.desc, desc_size, p.mute, False)], anchor=MIDDLE,
             )
         if i < n - 1:
             _rect(
@@ -409,16 +478,14 @@ def _topology(r: Renderer, page: Page) -> None:
 
 
 # ---------------- 骨架：hero（全幅图） ----------------
-HERO_BAND_H = 2.60
-
-
 def _fill_picture(slide, path: str, x: float, y: float, w: float, h: float):
     """按目标框裁剪铺满，不拉伸变形。"""
-    pic = slide.shapes.add_picture(str(path), Inches(x), Inches(y), Inches(w), Inches(h))
+    bx, by, bw, bh = _box(slide, x, y, w, h)
+    pic = slide.shapes.add_picture(str(path), Inches(bx), Inches(by), Inches(bw), Inches(bh))
     iw, ih = pic.image.size  # (px_w, px_h)
     if not iw or not ih:
         return pic
-    img_r, box_r = iw / ih, w / h
+    img_r, box_r = iw / ih, bw / bh
     if img_r > box_r:  # 图更宽 → 左右各裁一半
         cut = (1 - box_r / img_r) / 2
         pic.crop_left = cut
@@ -434,72 +501,88 @@ def _hero(r: Renderer, page: Page) -> None:
     """全幅图打底，底部实色带压标题与判断句；不用半透明，避免跨端渲染差异。"""
     theme = r.theme
     p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
     slide = r._add_slide(p.dark)
     if page.image:
-        _fill_picture(slide, page.image, 0, 0, theme.slide_width_in, theme.slide_height_in)
+        _fill_picture(slide, page.image, 0, 0, SLIDE_WIDTH_IN, SLIDE_HEIGHT_IN)
 
-    band_y = theme.slide_height_in - HERO_BAND_H
-    _rect(slide, 0, band_y, theme.slide_width_in, HERO_BAND_H, p.dark)
+    band_h = theme.layout.hero_band_h
+    band_y = SLIDE_HEIGHT_IN - band_h
+    _rect(slide, 0, band_y, SLIDE_WIDTH_IN, band_h, p.dark)
     _rect(slide, 0.92, band_y + 0.40, 0.12, 0.66, p.cyan)
+    _add_title_size = _fit_font_size(page.title, s.cover_title - 10, 11.2, 0.92)
     r._add_text(
         slide, 1.18, band_y + 0.30, 11.2, 0.92,
-        [(page.title, s.cover_title - 10, p.white, True)],
+        [(page.title, _add_title_size, p.white, True)],
     )
     if page.subtitle:
+        subtitle_size = _fit_font_size(page.subtitle, s.cover_sub - 6, 11.2, 0.52, min_size=min_fs)
         r._add_text(
             slide, 1.18, band_y + 1.24, 11.2, 0.52,
-            [(page.subtitle, s.cover_sub - 6, p.cyan, False)],
+            [(page.subtitle, subtitle_size, p.cyan, False)],
         )
     if page.claim:
         main = (page.claim or "").split("\n")[0]
+        claim_size = _fit_font_size(main, s.body - 4, 11.2, 0.52, min_size=min_fs)
         r._add_text(
-            slide, 1.18, band_y + 1.82, 11.2, 0.52, [(main, s.body - 4, p.white, False)]
+            slide, 1.18, band_y + 1.82, 11.2, 0.52, [(main, claim_size, p.white, False)]
         )
     _notes(slide, page)
 
 
 # ---------------- 骨架：split（左文右图） ----------------
-SPLIT_COL_W = 5.05
-
-
 def _split(r: Renderer, page: Page) -> None:
     """左侧实色文字栏，右侧图满高；文字与图各占一侧，互不压盖。"""
     theme = r.theme
     p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
     slide = r._add_slide(p.panel)
+    col_w = theme.layout.split_col_w
     if page.image:
         _fill_picture(
-            slide, page.image, SPLIT_COL_W, 0,
-            theme.slide_width_in - SPLIT_COL_W, theme.slide_height_in,
+            slide, page.image, col_w, 0,
+            SLIDE_WIDTH_IN - col_w, SLIDE_HEIGHT_IN,
         )
-    _rect(slide, 0, 0, SPLIT_COL_W, theme.slide_height_in, p.panel)
+    _rect(slide, 0, 0, col_w, SLIDE_HEIGHT_IN, p.panel)
     _rect(slide, 0.62, 0.60, 0.10, 0.60, p.cyan)
+    split_title_size = _fit_font_size(page.title, s.page_title - 8, col_w - 1.3, 0.95)
     r._add_text(
-        slide, 0.88, 0.50, SPLIT_COL_W - 1.3, 0.95,
-        [(page.title, s.page_title - 8, p.white, True)],
+        slide, 0.88, 0.50, col_w - 1.3, 0.95,
+        [(page.title, split_title_size, p.white, True)],
     )
     if page.subtitle:
+        sub_size = _fit_font_size(
+            page.subtitle, s.section_label + 1, col_w - 1.3, 0.45, min_size=min_fs
+        )
         r._add_text(
-            slide, 0.88, 1.48, SPLIT_COL_W - 1.3, 0.45,
-            [(page.subtitle, s.section_label + 1, p.cyan, False)],
+            slide, 0.88, 1.48, col_w - 1.3, 0.45,
+            [(page.subtitle, sub_size, p.cyan, False)],
         )
 
     items = page.items
     top = 2.20
-    bottom = 7.02
+    bottom = theme.layout.claim_band_top - 0.10 if page.claim else 7.02
     row = (bottom - top) / max(1, len(items))
     for item in items:
+        item_name_size = _fit_font_size(
+            item.name, s.item_name - 2, col_w - 1.2, 0.46, min_size=min_fs
+        )
         r._add_text(
-            slide, 0.88, top, SPLIT_COL_W - 1.2, 0.46,
-            [(item.name, s.item_name - 2, p.white, True)],
+            slide, 0.88, top, col_w - 1.2, 0.46,
+            [(item.name, item_name_size, p.white, True)],
         )
         if item.desc:
+            desc_h = max(0.38, row - 0.58)
+            desc_size = _fit_font_size(item.desc, s.body - 4, col_w - 1.2, desc_h, min_size=min_fs)
             r._add_text(
-                slide, 0.88, top + 0.52, SPLIT_COL_W - 1.2, max(0.38, row - 0.58),
-                [(item.desc, s.body - 4, p.cyan, False)],
+                slide, 0.88, top + 0.52, col_w - 1.2, desc_h,
+                [(item.desc, desc_size, p.cyan, False)],
             )
         top += row
+    if page.claim:
+        _claim_band(r, slide, page, theme)
     _notes(slide, page)
+
 
 
 REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
