@@ -1,0 +1,232 @@
+"""RF-006 regression: verbatim controlled rebuild from a RefinePlan."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from pptx import Presentation
+from pptx.chart.data import CategoryChartData
+from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
+from pptx.util import Inches, Pt
+
+from pptforge.gates.checks import run_gates
+from pptforge.gates.ooxml import validate_pptx_package
+from pptforge.refine.extract import extract_deck
+from pptforge.refine.ooxml import list_layouts
+from pptforge.refine.plan import plan_deck
+from pptforge.refine.transform import (
+    TRANSFORM_SCHEMA_VERSION,
+    TransformReport,
+    transform_deck,
+    write_transform_report,
+)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _text(slide, left, top, width, height, text, *, size, color="0B1F3A"):
+    box = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = text
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(size)
+    run.font.color.rgb = RGBColor.from_string(color)
+    return box
+
+
+def _rich_source(tmp_path: Path) -> Path:
+    image_path = tmp_path / "pic.png"
+    Image.new("RGB", (120, 80), (30, 90, 150)).save(image_path)
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    first = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(first, 1, 1, 8, 1.2, "季度复盘", size=32)
+    first.notes_slide.notes_text_frame.text = "第一页备注"
+
+    second = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(second, 1, 1, 6, 0.8, "核心结论", size=24)
+    table = second.shapes.add_table(2, 2, Inches(1), Inches(2.2), Inches(6), Inches(1.8)).table
+    table.cell(0, 0).text = "指标"
+    table.cell(0, 1).text = "值"
+    table.cell(1, 0).text = "成功率"
+    table.cell(1, 1).text = "68%"
+    chart_data = CategoryChartData()
+    chart_data.categories = ["Q1", "Q2"]
+    chart_data.add_series("改造前", [12, 18])
+    chart = second.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED,
+        Inches(7.5),
+        Inches(2.2),
+        Inches(5),
+        Inches(3.5),
+        chart_data,
+    ).chart
+    chart.has_title = True
+    chart.chart_title.text_frame.text = "季度趋势"
+    second.shapes.add_picture(str(image_path), Inches(1), Inches(4.5), Inches(2.4), Inches(1.5))
+    oval = second.shapes.add_shape(
+        MSO_SHAPE.OVAL, Inches(11), Inches(5.5), Inches(0.6), Inches(0.6)
+    )
+    oval.name = "装饰圆"
+    second.notes_slide.notes_text_frame.text = "第二页备注"
+    out = tmp_path / "source.pptx"
+    prs.save(str(out))
+    return out
+
+
+def _template(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.save(str(tmp_path / "template.pptx"))
+    return tmp_path / "template.pptx"
+
+
+def _theme_bytes(path: Path) -> bytes:
+    with zipfile.ZipFile(path) as zf:
+        return zf.read("ppt/theme/theme1.xml")
+
+
+def test_transform_rebuilds_native_objects_and_reports_coverage(tmp_path: Path) -> None:
+    src = _rich_source(tmp_path)
+    tpl = _template(tmp_path)
+    out = tmp_path / "out" / "optimized.pptx"
+    before = _sha(src)
+    report = transform_deck(src, out, template=tpl)
+    assert isinstance(report, TransformReport)
+    assert _sha(src) == before
+    assert out.is_file()
+    assert report.schema_version == TRANSFORM_SCHEMA_VERSION
+    assert report.source_sha256 == before
+    assert report.output_path == str(out.resolve())
+    assert report.content_mode == "verbatim"
+    assert report.template_origin == "template"
+    assert report.template_path == str(tpl.resolve())
+    assert report.slides_written == 2
+    assert report.notes_migrated == 2
+    assert report.media_reused == 1
+
+    ir = extract_deck(src)
+    source_ids = [element.id for element in ir.all_elements()]
+    assert [m.source_id for m in report.mappings] == source_ids
+    coverage = report.coverage
+    assert coverage["total"] == len(source_ids)
+    assert (
+        coverage["preserved"] + coverage["unsupported"] + coverage["needs_user"]
+        == coverage["total"]
+    )
+    assert coverage["unsupported"] == 1
+    assert coverage["needs_user"] == 0
+    assert report.unsupported and len(report.unsupported) == 1
+    unsupported = next(m for m in report.mappings if m.status == "unsupported")
+    assert unsupported.kind == "other" and unsupported.target_page is None
+
+    assert validate_pptx_package(out).ok
+    prs = Presentation(str(out))
+    assert run_gates(prs).ok
+    assert len(prs.slides) == 2
+    # template theme/master/layout inherited
+    assert len(list_layouts(prs)) >= 11
+    assert _theme_bytes(out) == _theme_bytes(tpl)
+    assert prs.slide_width == Presentation(str(tpl)).slide_width
+
+    first, second = prs.slides[0], prs.slides[1]
+    first_texts = [shape.text_frame.text for shape in first.shapes if shape.has_text_frame]
+    assert "季度复盘" in first_texts
+    assert first.has_notes_slide
+    assert first.notes_slide.notes_text_frame.text == "第一页备注"
+
+    table_shapes = [shape for shape in second.shapes if getattr(shape, "has_table", False)]
+    assert len(table_shapes) == 1
+    table = table_shapes[0].table
+    assert [[table.cell(r, c).text for c in range(2)] for r in range(2)] == [
+        ["指标", "值"],
+        ["成功率", "68%"],
+    ]
+    chart_shapes = [shape for shape in second.shapes if getattr(shape, "has_chart", False)]
+    assert len(chart_shapes) == 1
+    chart = chart_shapes[0].chart
+    assert chart.chart_title.text_frame.text == "季度趋势"
+    assert [float(v) for v in chart.series[0].values] == [12.0, 18.0]
+    assert chart.series[0].name == "改造前"
+    pictures = [shape for shape in second.shapes if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
+    assert len(pictures) == 1
+    assert second.notes_slide.notes_text_frame.text == "第二页备注"
+    # unsupported oval was not recreated
+    assert not any(shape.name == "装饰圆" for shape in second.shapes)
+
+
+def test_transform_without_template_inherits_source_theme(tmp_path: Path) -> None:
+    src = _rich_source(tmp_path)
+    out = tmp_path / "out" / "inherited.pptx"
+    report = transform_deck(src, out)
+    assert report.template_origin == "source"
+    assert report.template_path is None
+    assert _theme_bytes(out) == _theme_bytes(src)
+    prs = Presentation(str(out))
+    assert len(list_layouts(prs)) >= 11
+    assert run_gates(prs).ok
+
+
+def test_transform_accepts_plan_and_validates_consistency(tmp_path: Path) -> None:
+    src = _rich_source(tmp_path)
+    plan = plan_deck(src)
+    out = tmp_path / "out" / "from_plan.pptx"
+    report = transform_deck(src, out, plan=plan)
+    assert report.coverage["total"] == len(plan.pages[0].elements) + len(
+        plan.pages[1].elements
+    )
+
+    with pytest.raises(ValueError, match="需人工确认"):
+        single = tmp_path / "single.pptx"
+        prs = Presentation()
+        prs.slide_width = Inches(13.333)
+        prs.slide_height = Inches(7.5)
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        _text(slide, 1, 1, 2.0, 0.4, "这是一段明显超出文本框容量的长文本内容" * 3, size=20)
+        prs.save(str(single))
+        transform_deck(single, tmp_path / "out" / "single_out.pptx")
+
+    with pytest.raises(ValueError, match="不一致"):
+        transform_deck(single, tmp_path / "out" / "mismatch.pptx", plan=plan)
+
+    with pytest.raises(ValueError, match="仅支持 verbatim"):
+        transform_deck(src, tmp_path / "out" / "normalize.pptx", content_mode="normalize")
+
+    with pytest.raises(ValueError, match="不能与源文件相同"):
+        transform_deck(src, src)
+
+    with pytest.raises(FileNotFoundError):
+        transform_deck(tmp_path / "missing.pptx", tmp_path / "out" / "missing_out.pptx")
+
+
+def test_transform_report_is_json_serializable(tmp_path: Path) -> None:
+    src = _rich_source(tmp_path)
+    report = transform_deck(src, tmp_path / "out" / "report.pptx")
+    payload = json.loads(report.to_json())
+    assert payload["schema_version"] == TRANSFORM_SCHEMA_VERSION
+    assert set(payload) >= {
+        "source_path",
+        "source_sha256",
+        "output_path",
+        "template_origin",
+        "content_mode",
+        "slides_written",
+        "coverage",
+        "unsupported",
+        "fallbacks",
+        "mappings",
+    }
+    assert payload["coverage"]["total"] == len(payload["mappings"])
+    target = write_transform_report(report, tmp_path / "out" / "transform.json")
+    loaded = json.loads(target.read_text(encoding="utf-8"))
+    assert loaded == payload
+    assert report.to_json() == report.to_json()
