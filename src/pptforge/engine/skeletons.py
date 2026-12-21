@@ -590,6 +590,17 @@ def _split(r: Renderer, page: Page) -> None:
 
 
 # ---------------- 骨架：table（原生表格） ----------------
+def _table_char_em(ch: str) -> float:
+    return 0.55 if ord(ch) < 128 else 1.0
+
+
+def _table_wrapped_lines(text: str, size_pt: float, usable_w: float) -> int:
+    if usable_w <= 0:
+        return 1
+    width_in = sum(_table_char_em(ch) * size_pt / 72 for ch in text)
+    return max(1, math.ceil(width_in / usable_w))
+
+
 def _table(r: Renderer, page: Page) -> None:
     """原生可编辑表格：表头加深，隔行浅色，文字走主题字体与投影级字号。"""
     theme = r.theme
@@ -604,8 +615,22 @@ def _table(r: Renderer, page: Page) -> None:
     x, w = 0.85, 11.63
     nrows, ncols = len(rows), len(rows[0])
     available = max(0.5, limit - y0 - 0.15)
-    row_h = min(0.78, available / nrows)
-    table_h = row_h * nrows
+    base_h = min(0.78, available / nrows)
+    usable_w = w / ncols - 0.16
+    row_heights: list[float] = []
+    for ri, row in enumerate(rows):
+        size_pt = r._font_pt(s.body if ri == 0 else s.section_label + 2)
+        lines = 1
+        for text in row:
+            lines = max(lines, _table_wrapped_lines(str(text), size_pt, usable_w))
+        need_h = lines * size_pt * 1.28 / 72 + 0.08
+        row_heights.append(max(base_h, need_h))
+    table_h = sum(row_heights)
+    if table_h > available + 1e-6:
+        raise ValueError(
+            f"table 骨架内容超出可用区域：行高合计 {table_h:.2f}in，"
+            f"可用 {available:.2f}in；请精简单元格或拆页"
+        )
     top = y0 + max(0.10, (limit - y0 - table_h) / 2)
     bx, by, bw, bh = _box(slide, x, top, w, table_h)
     shape = slide.shapes.add_table(
@@ -614,8 +639,8 @@ def _table(r: Renderer, page: Page) -> None:
     table = shape.table
     for ci in range(ncols):
         table.columns[ci].width = Inches(bw / ncols)
-    for ri in range(nrows):
-        table.rows[ri].height = Inches(bh / nrows)
+    for ri, height in enumerate(row_heights):
+        table.rows[ri].height = Inches(height)
     for ri, row in enumerate(rows):
         for ci, text in enumerate(row):
             cell = table.cell(ri, ci)

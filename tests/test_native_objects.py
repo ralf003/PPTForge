@@ -268,3 +268,19 @@ def test_skeleton_render_rejects_invalid_table_and_chart_directly() -> None:
     )
     with pytest.raises(ValueError, match="数据不合法"):
         render_skeleton(Renderer(), bad_chart)
+
+
+def test_table_rejects_wrapped_content_overflow(tmp_path: Path) -> None:
+    long_cell = "很长的中文单元格内容测试换行行为会不会撑高行高导致表格越界"[:48]
+    rows = [["列1", "列2", "列3", "列4", "列5", "列6"]]
+    rows.extend([[long_cell] * 6 for _ in range(7)])
+    page = Page(
+        role="content",
+        skeleton="table",
+        title="宽表压力测试",
+        table=rows,
+        claim="结论带是否被表格覆盖",
+        note="n",
+    )
+    with pytest.raises(ValueError, match="超出可用区域"):
+        render_deck_with_report(Deck(title="t", pages=[page]), tmp_path / "wide.pptx")
