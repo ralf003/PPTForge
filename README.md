@@ -54,7 +54,7 @@ pdftoppm -png -r 110 /tmp/out.pdf /tmp/slide
 pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 ```
 
-## 视觉语法：五个骨架
+## 视觉语法：七个骨架
 
 | 骨架 | 承载的语义 | 图面形态 |
 | --- | --- | --- |
@@ -63,6 +63,8 @@ pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 | `topology` | 分层架构 | 层条自上而下，左侧层级标识，层间箭头 |
 | `hero` | 封面或全幅概念页 | 图片铺满整页，底部实色带压标题 |
 | `split` | 图文对照 | 左侧深色文字栏，右侧照片满高裁剪 |
+| `table` | 原生表格对比 | 可编辑表格，表头加深、隔行浅色，总行数上限 8 行（含表头） |
+| `chart` | 原生图表趋势 | column / bar / line / pie 可编辑图表，系列配色取自 theme |
 
 页面只声明 `skeleton` 与语义字段，坐标由引擎推导：
 
@@ -104,7 +106,7 @@ pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 
 当前是 **P0**，接口在 0.x 不承诺稳定。
 
-- 已实现：五骨架、静态质量门、视觉门、CLI（build / validate / check-visual / doctor）、单页与多页五角色端到端出 PPTX，以及 Deck 级大纲冻结（cover/section/content/summary 自动生产），静态门兜底。
+- 已实现：七骨架（含原生 table/chart）、静态质量门、视觉门、CLI（build / validate / check-visual / doctor）、单页与多页五角色端到端出 PPTX，以及 Deck 级大纲冻结（cover/section/content/summary 自动生产），静态门兜底。
 - 未实现：真实 LLM 后端产出验证、现有 PPT 的反向解析与优化、原生图表与表格渲染、MCP 入口。
 
 未实现的能力不会写进“已实现”清单。
