@@ -1,0 +1,259 @@
+"""Extract auditable ContentIR from an existing PPTX without modifying it."""
+
+from __future__ import annotations
+
+import hashlib
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.presentation import Presentation as PptxPresentation
+
+from pptforge.refine.ir import (
+    ChartSeriesData,
+    ContentIR,
+    MediaAsset,
+    SourceElement,
+    SourceSlide,
+    TextParagraph,
+    TextRun,
+)
+
+_EMU_PER_INCH = 914400
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _inches(value) -> float | None:
+    if value is None:
+        return None
+    return round(float(value) / _EMU_PER_INCH, 4)
+
+
+def _bbox(shape) -> dict[str, Any]:
+    return {
+        "left_in": _inches(getattr(shape, "left", None)),
+        "top_in": _inches(getattr(shape, "top", None)),
+        "width_in": _inches(getattr(shape, "width", None)),
+        "height_in": _inches(getattr(shape, "height", None)),
+    }
+
+
+def _extract_paragraphs(text_frame) -> list[TextParagraph]:
+    paragraphs: list[TextParagraph] = []
+    for para in text_frame.paragraphs:
+        runs: list[TextRun] = []
+        for run in para.runs:
+            color_hex: str | None = None
+            try:
+                rgb = run.font.color.rgb
+                if rgb is not None:
+                    color_hex = str(rgb)
+            except Exception:
+                color_hex = None
+            size_pt: float | None = None
+            if run.font.size is not None:
+                size_pt = round(float(run.font.size.pt), 2)
+            runs.append(
+                TextRun(
+                    text=run.text,
+                    bold=run.font.bold,
+                    italic=run.font.italic,
+                    font_name=run.font.name,
+                    size_pt=size_pt,
+                    color_hex=color_hex,
+                )
+            )
+        paragraphs.append(
+            TextParagraph(text=para.text, runs=runs, level=int(para.level))
+        )
+    return paragraphs
+
+
+def _extract_table(shape) -> list[list[str]]:
+    table = shape.table
+    return [
+        [table.cell(row_idx, col_idx).text for col_idx in range(len(table.columns))]
+        for row_idx in range(len(table.rows))
+    ]
+
+
+def _chart_title(chart) -> str | None:
+    try:
+        if chart.has_title and chart.chart_title is not None:
+            text = str(chart.chart_title.text_frame.text).strip()
+            return text or None
+    except Exception:
+        return None
+    return None
+
+
+def _extract_chart(shape) -> dict:
+    chart = shape.chart
+    chart_type = str(chart.chart_type)
+    categories: list[str] = []
+    series: list[ChartSeriesData] = []
+    try:
+        plots = list(chart.plots)
+        if plots:
+            categories = [str(category) for category in plots[0].categories]
+    except Exception:
+        categories = []
+    for chart_series in chart.series:
+        try:
+            label = str(chart_series.name)
+        except Exception:
+            label = ""
+        try:
+            values = [float(value) for value in chart_series.values]
+        except Exception:
+            values = []
+        series.append(ChartSeriesData(label=label, values=values))
+    return {
+        "chart_type": chart_type,
+        "chart_title": _chart_title(chart),
+        "chart_categories": categories,
+        "chart_series": series,
+    }
+
+
+def _media_index(source: Path) -> list[MediaAsset]:
+    assets: list[MediaAsset] = []
+    with zipfile.ZipFile(source) as zf:
+        for name in sorted(zf.namelist()):
+            if not name.startswith("ppt/media/"):
+                continue
+            data = zf.read(name)
+            assets.append(
+                MediaAsset(
+                    part_name=name,
+                    sha256=_sha256_bytes(data),
+                    size_bytes=len(data),
+                )
+            )
+    return assets
+
+
+def _picture_media(shape, media_by_hash: dict[str, MediaAsset]) -> dict:
+    media_part: str | None = None
+    media_sha: str | None = None
+    alt_text: str | None = None
+    try:
+        nv_pr = shape._element.nvPicPr.cNvPr
+        alt_text = nv_pr.get("descr") or nv_pr.get("title") or None
+    except Exception:
+        alt_text = None
+    try:
+        blob = shape.image.blob
+        media_sha = _sha256_bytes(blob)
+        asset = media_by_hash.get(media_sha)
+        if asset is not None:
+            media_part = asset.part_name
+    except Exception:
+        media_sha = None
+    return {"media_part": media_part, "media_sha256": media_sha, "alt_text": alt_text}
+
+
+def _extract_shape(
+    shape,
+    element_id: str,
+    media_by_hash: dict[str, MediaAsset],
+) -> SourceElement:
+    base: dict[str, Any] = {
+        "id": element_id,
+        "name": str(getattr(shape, "name", "")),
+        **_bbox(shape),
+    }
+    shape_type = getattr(shape, "shape_type", None)
+    if shape_type == MSO_SHAPE_TYPE.GROUP:
+        children: list[SourceElement] = []
+        for idx, child in enumerate(shape.shapes):
+            children.append(
+                _extract_shape(child, f"{element_id}.s{idx + 1}", media_by_hash)
+            )
+        return SourceElement(kind="group", children=children, **base)
+    if getattr(shape, "has_table", False):
+        return SourceElement(kind="table", table_rows=_extract_table(shape), **base)
+    if getattr(shape, "has_chart", False):
+        return SourceElement(kind="chart", **_extract_chart(shape), **base)
+    if shape_type == MSO_SHAPE_TYPE.PICTURE:
+        media = _picture_media(shape, media_by_hash)
+        return SourceElement(kind="picture", **media, **base)
+    if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
+        return SourceElement(
+            kind="text", paragraphs=_extract_paragraphs(shape.text_frame), **base
+        )
+    reason = f"shape_type={shape_type}"
+    return SourceElement(kind="other", unsupported_reason=reason, **base)
+
+
+def _role_hint(index: int, total: int, layout_name: str, elements: list[SourceElement]) -> str:
+    name = layout_name.casefold()
+    if "title slide" in name or index == 1:
+        return "cover"
+    if "section" in name or "divider" in name:
+        return "section"
+    if index == total and len(elements) <= 3 and all(
+        element.kind in ("text", "other") for element in elements
+    ):
+        return "summary"
+    return "content"
+
+
+def _extract_slide(
+    slide,
+    index: int,
+    total: int,
+    media_by_hash: dict[str, MediaAsset],
+) -> SourceSlide:
+    layout_name = str(slide.slide_layout.name)
+    elements = [
+        _extract_shape(shape, f"p{index}:s{shape_idx}", media_by_hash)
+        for shape_idx, shape in enumerate(slide.shapes, start=1)
+    ]
+    notes = ""
+    if slide.has_notes_slide:
+        notes = str(slide.notes_slide.notes_text_frame.text)
+    return SourceSlide(
+        index=index,
+        layout_name=layout_name,
+        role_hint=_role_hint(index, total, layout_name, elements),
+        notes=notes,
+        elements=elements,
+    )
+
+
+def extract_deck(source: str | Path) -> ContentIR:
+    """Read source PPTX and return ContentIR; source file is opened read-only."""
+    src = Path(source)
+    if not src.is_file():
+        raise FileNotFoundError(f"源 PPTX 不存在：{src}")
+    source_bytes = src.read_bytes()
+    source_sha = _sha256_bytes(source_bytes)
+    try:
+        prs: PptxPresentation = Presentation(str(src))
+    except Exception as exc:
+        raise ValueError(f"无法打开 PPTX（{src}）：{exc}") from exc
+    media = _media_index(src)
+    media_by_hash = {asset.sha256: asset for asset in media}
+    slides = list(prs.slides)
+    source_slides = [
+        _extract_slide(slide, index, len(slides), media_by_hash)
+        for index, slide in enumerate(slides, start=1)
+    ]
+    ir = ContentIR(
+        source_path=str(src.resolve()),
+        source_sha256=source_sha,
+        slide_width_in=_inches(prs.slide_width),
+        slide_height_in=_inches(prs.slide_height),
+        slides=source_slides,
+        media=media,
+    )
+    problems = ir.validate()
+    if problems:
+        raise ValueError("提取结果校验失败：" + "；".join(problems))
+    return ir

@@ -25,3 +25,26 @@ __all__ = [
     "save_presentation",
     "strip_slides",
 ]
+
+
+from pptforge.refine.extract import extract_deck
+from pptforge.refine.ir import (
+    ChartSeriesData,
+    ContentIR,
+    MediaAsset,
+    SourceElement,
+    SourceSlide,
+    TextParagraph,
+    TextRun,
+)
+
+__all__ += [
+    "ChartSeriesData",
+    "ContentIR",
+    "MediaAsset",
+    "SourceElement",
+    "SourceSlide",
+    "TextParagraph",
+    "TextRun",
+    "extract_deck",
+]
