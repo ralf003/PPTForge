@@ -69,7 +69,7 @@ jobs:
       - name: Fetch pinned Change Harness package from GHCR
         run: |
           set -euo pipefail
-          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:544df67a148d5f0a79d4ac565c1827b9104f88a1da1e422726cfa934ab53fa64"
           docker pull "$image" >/dev/null
           cid=$(docker create "$image" /bin/true)
           mkdir -p .change-harness
