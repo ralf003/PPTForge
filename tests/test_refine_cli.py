@@ -7,7 +7,6 @@ import json
 import shutil
 from pathlib import Path
 
-import pytest
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
@@ -218,11 +217,7 @@ def test_refine_transform_preview_requires_renderer(
     assert not (out_dir / "preview-after").exists()
 
 
-@pytest.mark.skipif(
-    shutil.which("soffice") is None or shutil.which("pdftoppm") is None,
-    reason="renderer unavailable",
-)
-def test_refine_transform_preview_renders_before_after(tmp_path: Path) -> None:
+def test_refine_transform_preview_renders_or_exits_cleanly(tmp_path: Path) -> None:
     src = _source(tmp_path)
     out_dir = tmp_path / "deliver"
     rc = cli.main(
@@ -235,6 +230,15 @@ def test_refine_transform_preview_renders_before_after(tmp_path: Path) -> None:
             "--preview",
         ]
     )
+    renderer = (
+        shutil.which("soffice") is not None
+        and shutil.which("pdftoppm") is not None
+    )
+    if not renderer:
+        assert rc == 2
+        assert not (out_dir / "optimized.pptx").exists()
+        assert not (out_dir / "report.json").exists()
+        return
     assert rc == 0
     before_pngs = list((out_dir / "preview-before").glob("*.png"))
     after_pngs = list((out_dir / "preview-after").glob("*.png"))
