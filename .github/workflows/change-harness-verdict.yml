@@ -176,7 +176,7 @@ jobs:
       - name: Resolve risk and head tree for verification
         id: verify_inputs
         env:
-          RISK_POLICY: ${{ policies/consumer.policy.json }}
+          RISK_POLICY: ${{ 'policies/consumer.policy.json' }}
         run: |
           PYTHONPATH=.change-harness/src python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
@@ -200,7 +200,7 @@ jobs:
         # (scripts/ci/prepare_test_deps.sh). Two copies is what let verdict run
         # without the extras and skip the PyNaCl-gated attestation tests.
         env:
-          PYTHON_EXTRAS: ${{ dev }}
+          PYTHON_EXTRAS: ${{ 'dev' }}
           UV_VERSION: "0.12.17"
         run: bash .change-harness/scripts/ci/prepare_test_deps.sh
       - name: Run trusted tests (no keys)
@@ -210,7 +210,7 @@ jobs:
           BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
           HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
         run: |
-          python3 .change-harness/scripts/trusted_tests.py --base "$BASE" --head "$HEAD" --out "$RUNNER_TEMP/trusted-tests.json" --timeout 900 --strict --source-paths "${{ src }}" --external-tests "" --deps-dir "${DEPS_DIR:-}" --test-command "python3 -P -m unittest discover -s tests"
+          python3 .change-harness/scripts/trusted_tests.py --base "$BASE" --head "$HEAD" --out "$RUNNER_TEMP/trusted-tests.json" --timeout 900 --strict --source-paths "${{ 'src' }}" --external-tests "" --deps-dir "${DEPS_DIR:-}" --test-command "python3 -P -m unittest discover -s tests"
 
       - name: Run profile tests (JUnit, no keys)
         if: true
@@ -221,7 +221,7 @@ jobs:
         run: |
           python3 .change-harness/scripts/run_profile.py --tests-only \
             --root . \
-            --profile "${{ profiles/r2.json }}" \
+            --profile "${{ 'profiles/r2.json' }}" \
             --risk R1 \
             --base "$BASE" \
             --head "$HEAD" \
@@ -230,7 +230,7 @@ jobs:
         env:
           PYTHONPATH: .change-harness/src
           HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
-          RISK_POLICY: ${{ policies/consumer.policy.json }}
+          RISK_POLICY: ${{ 'policies/consumer.policy.json' }}
         run: |
           TRUSTED_POLICY="${RISK_POLICY:-$(echo .change-harness/policies/universal.policy.json)}"
           python3 .change-harness/scripts/run_admission_tests.py --tests-dir "" --repo . --head "$HEAD" --trusted-src .change-harness/src --trusted-policy "$TRUSTED_POLICY" --out "$RUNNER_TEMP/hidden-tests.json"
@@ -258,7 +258,7 @@ jobs:
           PY
           )
           python3 .change-harness/scripts/verification_report.py \
-            --profile "${{ profiles/r2.json }}" \
+            --profile "${{ 'profiles/r2.json' }}" \
             --cadence verify \
             --risk "$RISK" \
             --trusted-tests "$TRUSTED" \
@@ -836,7 +836,7 @@ jobs:
               echo "subject tree is not a 40-hex SHA; refusing admission" >&2
               exit 1
             fi
-            POLICY_PATH="${{ policies/consumer.policy.json }}"
+            POLICY_PATH="${{ 'policies/consumer.policy.json' }}"
             if [ -z "$POLICY_PATH" ]; then POLICY_PATH=".change-harness/policies/universal.policy.json"; fi
             POLICY_DIGEST=$(PYTHONPATH=.change-harness/src python3 -c 'import sys; from change_harness.policy import load_policy; from change_harness.verification.verify import digest; print(digest(load_policy(sys.argv[1])))' "$POLICY_PATH")
             EVIDENCE_DIGEST="$EVIDENCE_BUNDLE_DIGEST"
@@ -880,7 +880,7 @@ jobs:
           # step because ESTABLISHMENT_ARGS is built in this one.
           GH_TOKEN: ${{ github.token }}
           RISK: ${{ needs.test.outputs.risk }}
-          RISK_POLICY: ${{ policies/consumer.policy.json }}
+          RISK_POLICY: ${{ 'policies/consumer.policy.json' }}
         run: |
           set -euo pipefail
           POLICY_FILE="${RISK_POLICY:-$(echo .change-harness/policies/universal.policy.json)}"
@@ -949,7 +949,7 @@ jobs:
             --base "$BASE" \
             --head "$PR_HEAD_SHA" \
             --policy "$POLICY_FILE" \
-            --admission-profile "${{ profiles/r2.json }}" \
+            --admission-profile "${{ 'profiles/r2.json' }}" \
             --test-evidence "$RUNNER_TEMP/trusted-tests/trusted-tests.json" \
             --hidden-tests "$RUNNER_TEMP/hidden-tests/hidden-tests.json" \
             --cosign /tmp/cosign \
@@ -1052,7 +1052,7 @@ jobs:
           PERMIT_PASSWORD: ${{ secrets.CHANGE_HARNESS_PERMIT_PASSWORD }}
           ADJUDICATOR_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
           ADJUDICATOR_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
-          ROOT_APPROVAL_POLICY: ${{ policies/consumer.policy.json }}
+          ROOT_APPROVAL_POLICY: ${{ 'policies/consumer.policy.json' }}
         run: |
           # The evidence step exits non-zero when it rejects a change, so this
           # step also covers a non-zero exit from a later command. Every
@@ -1413,7 +1413,7 @@ jobs:
           HEAD_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_sha"])' "$PERMIT")
           TREE_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_tree_sha"])' "$PERMIT")
           python3 .change-harness/scripts/verification_report.py --verify \
-            --report "$REPORT" --profile "${{ profiles/r2.json }}" --cadence verify \
+            --report "$REPORT" --profile "${{ 'profiles/r2.json' }}" --cadence verify \
             --risk "$RISK" --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$TREE_SHA" \
             --require-artifact-digest
       - name: Predict the merge tree
