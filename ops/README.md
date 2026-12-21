@@ -4,22 +4,23 @@
 
 ## branch-protection.sh
 
-配置 `main` 分支保护，落地"核心质量门阻断、渲染回看非阻断"的人机边界：
+只读校验 `main` 的仓库 ruleset `change-harness-gate` 是否与 `root/ruleset.json` 一致（漂移则非零退出）；**不修改任何 GitHub 配置**。
 
-- **required status check 只设 `quality`**：核心质量门（Ruff/Mypy/Pytest/静态质量门/泄漏扫描）全绿才允许合并。
-- `render-preview` 不设为 required：apt 安装 LibreOffice 的环境抖动不阻断合并。
-- `required_approving_review_count = 0`：技术正确性由质量硬门与评审委员会裁决，不要求人工 approval；人只保留意图/授权与最终视觉确认。
-- 禁止 force push 与删除分支，admin 同样受规则约束。
-执行（需 admin 凭据，二选一）：
+按 change-harness 轻量布局：
+
+- `main` 由 repository ruleset `change-harness-gate` 保护（不再使用 classic branch protection）；required checks 与 `change-harness.yaml` 的 `required_checks` 同源：`quality (3.11)`、`quality (3.12)`、`quality (3.13)`、`base-ref / base-ref trusted tests`、`change-harness/verdict`；strict required checks。
+- 禁止 force push、删除分支与非线历史；`bypass_actors` 为空，admin 同样受规则约束。
+- `render-preview` 不设为 required：apt 安装 LibreOffice 的环境抖动不阻断合并（非阻断不等于视觉可放行）。
+- 技术正确性由质量硬门 + change-harness 评审委员会裁决（`required_approving_review_count = 0`）；人只保留意图/授权与最终视觉确认。
+- C0 变更（`policies/consumer.policy.json` 的 `c0` 路径 + 默认 C0）须 root 审批：root 用 `ch root upload-approval` 生成签名 pair，再 `workflow_dispatch` `change-harness-verdict.yml` 上传；verdict workflow 解析并验签 `root-approval` artifact，缺失则无法合并。
+
+执行（只读凭据，二选一）：
 
 ```bash
 gh auth login            # 方式一：gh 登录态
-export GITHUB_TOKEN=<admin PAT>   # 方式二：令牌
+export GITHUB_TOKEN=<read PAT>   # 方式二：令牌
 ./ops/branch-protection.sh
 ```
-
-当前会话未配置 admin 凭据，脚本已就绪、待凭据可用时执行一次；执行后可用
-`gh api repos/ralf003/PPTForge/branches/main/protection` 回读验证。
 
 ## verify.sh（本地一键全套验收）
 
