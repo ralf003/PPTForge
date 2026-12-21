@@ -90,6 +90,14 @@ def test_table_contract_validation() -> None:
         note="n",
     )
     assert any("列数上限" in problem for problem in too_wide.validate())
+    too_long = Page(
+        role="content",
+        skeleton="table",
+        title="t",
+        table=[["h"], ["字" * 60]],
+        note="n",
+    )
+    assert any("字上限" in problem for problem in too_long.validate())
 
 
 def test_chart_contract_validation() -> None:

@@ -122,7 +122,7 @@ class Reviewer:
                     "critical",
                     f"{prefix} / skeleton",
                     "content 页未选骨架",
-                    "按内容形态选一个骨架（track/stat/topology/hero/split）",
+                    "按内容形态选一个骨架（track/stat/topology/hero/split/table/chart）",
                 )
             )
 

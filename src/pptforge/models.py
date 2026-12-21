@@ -22,6 +22,7 @@ SKELETONS = ("track", "stat", "topology", "hero", "split", "table", "chart")
 # 表格骨架总行数/列数上限（含表头），避免投影可读性崩坏与版面挤压
 MAX_TABLE_ROWS = 8
 MAX_TABLE_COLS = 6
+MAX_TABLE_CELL_CHARS = 48
 
 
 @dataclass
@@ -110,6 +111,12 @@ class Page:
                 problems.append(f"table 第{i}行列数 {len(row)} 与表头列数 {cols} 不一致")
             if any(not str(cell).strip() for cell in row):
                 problems.append(f"table 第{i}行存在空单元格")
+            for j, cell in enumerate(row):
+                if len(str(cell).strip()) > MAX_TABLE_CELL_CHARS:
+                    problems.append(
+                        f"table 单元格({i},{j}) 超过 {MAX_TABLE_CELL_CHARS} 字上限，"
+                        "易撑高行高破坏版面"
+                    )
         return problems
 
     def _validate_chart(self) -> list[str]:
