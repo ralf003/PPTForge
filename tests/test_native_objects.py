@@ -239,3 +239,32 @@ def test_reviewer_screen_fields_include_table_and_chart_text() -> None:
     )
     chart_verdict = Reviewer().review_page(chart_page)
     assert sum(1 for f in chart_verdict.findings if f.code == "RV006") >= 2
+
+
+def test_skeleton_render_rejects_invalid_table_and_chart_directly() -> None:
+    from pptforge.engine.renderer import Renderer
+    from pptforge.engine.skeletons import render_skeleton
+
+    bad_table = Page(
+        role="content",
+        skeleton="table",
+        title="t",
+        table=[["a"], ["x", "y"]],
+        note="n",
+    )
+    with pytest.raises(ValueError, match="数据不合法"):
+        render_skeleton(Renderer(), bad_table)
+
+    bad_chart = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="column",
+            categories=["Q1", "Q2"],
+            series=[ChartSeries(label="A", values=[1])],
+        ),
+        note="n",
+    )
+    with pytest.raises(ValueError, match="数据不合法"):
+        render_skeleton(Renderer(), bad_chart)

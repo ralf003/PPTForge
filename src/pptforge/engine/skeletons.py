@@ -22,7 +22,7 @@ from pptforge.engine.fonts import apply_paragraph_font
 from pptforge.engine.shapes import rgb as _rgb
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.engine.text_metrics import measure_text_width_in
-from pptforge.models import MAX_TABLE_COLS, MAX_TABLE_ROWS, Page
+from pptforge.models import Page
 from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, FontScale, Theme
 
 # 各骨架正文条目容量上限；超容量抛 ValueError，不静默截断。
@@ -594,24 +594,15 @@ def _table(r: Renderer, page: Page) -> None:
     """原生可编辑表格：表头加深，隔行浅色，文字走主题字体与投影级字号。"""
     theme = r.theme
     p, s = theme.palette, theme.scale
+    problems = page._validate_table()
+    if problems:
+        raise ValueError("table 骨架数据不合法：" + "；".join(problems))
     rows = page.table or []
-    if len(rows) < 2 or not rows[0]:
-        raise ValueError("table 骨架需要至少两行且非空的表格数据")
-    if len(rows) > MAX_TABLE_ROWS:
-        raise ValueError(
-            f"table 骨架总行数上限 {MAX_TABLE_ROWS} 行（含表头），收到 {len(rows)} 行"
-        )
     slide = r._add_slide(p.bg)
     y0 = _header(r, slide, page, theme)
     limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
     x, w = 0.85, 11.63
     nrows, ncols = len(rows), len(rows[0])
-    if ncols > MAX_TABLE_COLS:
-        raise ValueError(
-            f"table 骨架列数上限 {MAX_TABLE_COLS} 列，收到 {ncols} 列"
-        )
-    if any(len(row) != ncols for row in rows):
-        raise ValueError("table 各行必须等列")
     available = max(0.5, limit - y0 - 0.15)
     row_h = min(0.78, available / nrows)
     table_h = row_h * nrows
@@ -629,6 +620,7 @@ def _table(r: Renderer, page: Page) -> None:
         for ci, text in enumerate(row):
             cell = table.cell(ri, ci)
             cell.text = str(text)
+            cell.text_frame.word_wrap = True
             cell.margin_left = Inches(0.08)
             cell.margin_right = Inches(0.08)
             cell.margin_top = Inches(0.04)
@@ -667,10 +659,13 @@ def _chart(r: Renderer, page: Page) -> None:
     theme = r.theme
     p, s = theme.palette, theme.scale
     spec = page.chart
-    if spec is None:
+    problems = page._validate_chart()
+    if problems:
+        raise ValueError("chart 骨架数据不合法：" + "；".join(problems))
+    if spec is None:  # pragma: no cover - _validate_chart 已拦截
         raise ValueError("chart 骨架缺少 chart 声明")
     chart_type = _CHART_TYPES.get(spec.kind)
-    if chart_type is None:
+    if chart_type is None:  # pragma: no cover - _validate_chart 已拦截
         raise ValueError(f"不支持的图表类型：{spec.kind!r}")
     slide = r._add_slide(p.bg)
     y0 = _header(r, slide, page, theme)
