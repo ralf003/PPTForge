@@ -30,6 +30,16 @@ from pptforge.refine.ooxml import (
     save_presentation,
     strip_slides,
 )
+from pptforge.refine.plan import (
+    CONTENT_MODES,
+    PLAN_SCHEMA_VERSION,
+    PlanElement,
+    PlanPage,
+    RefinePlan,
+    build_plan,
+    plan_deck,
+    write_plan_json,
+)
 from pptforge.refine.template import (
     FallbackNote,
     LayoutMatch,
@@ -41,6 +51,8 @@ from pptforge.refine.template import (
 )
 
 __all__ = [
+    "CONTENT_MODES",
+    "PLAN_SCHEMA_VERSION",
     "RULE_CODES",
     "ChartSeriesData",
     "CheckStatus",
@@ -51,7 +63,10 @@ __all__ = [
     "LayoutMatch",
     "MediaAsset",
     "PlaceholderInfo",
+    "PlanElement",
+    "PlanPage",
     "RefineFinding",
+    "RefinePlan",
     "SourceElement",
     "SourceSlide",
     "TemplateBase",
@@ -60,6 +75,7 @@ __all__ = [
     "TextRun",
     "ThemeProfile",
     "add_slide_with_layout",
+    "build_plan",
     "diagnose_file",
     "diagnose_ir",
     "extract_deck",
@@ -70,6 +86,8 @@ __all__ = [
     "load_template_base",
     "load_template_profile",
     "match_layout",
+    "plan_deck",
     "save_presentation",
     "strip_slides",
+    "write_plan_json",
 ]
