@@ -11,3 +11,5 @@ from pptforge.theme import Theme
 __all__ = ["Deck", "Page", "Theme", "__version__"]
 
 # canary: R2 change harness verification probe
+
+# canary: local GHCR workflow R2 verification probe
