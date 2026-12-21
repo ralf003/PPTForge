@@ -117,6 +117,8 @@ class Page:
             problems.append("chart 需要 categories")
         if not chart.series:
             problems.append("chart 至少需要一个 series")
+        if chart.kind == "pie" and chart.series and len(chart.series) != 1:
+            problems.append("chart kind='pie' 只支持单个 series（多系列会静默丢数据）")
         for i, series in enumerate(chart.series):
             if not series.label.strip():
                 problems.append(f"chart series[{i}].label 不能为空")

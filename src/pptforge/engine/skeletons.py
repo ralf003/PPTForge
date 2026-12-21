@@ -681,6 +681,8 @@ def _chart(r: Renderer, page: Page) -> None:
         chart_type, Inches(bx), Inches(by), Inches(bw), Inches(bh), data
     )
     chart = frame.chart
+    chart.font.name = theme.font_family
+    chart.font.size = Pt(r._font_pt(s.caption))
     chart.has_title = True
     title = spec.title or page.title
     chart.chart_title.text_frame.text = title
@@ -691,6 +693,22 @@ def _chart(r: Renderer, page: Page) -> None:
             run.font.bold = True
             run.font.color.rgb = _rgb(p.dark)
             apply_paragraph_font(para, theme.font_family)
+    # 系列配色从 theme palette 取，保持设计系统单源；饼图按扇区着色
+    series_colors = [p.blue, p.cyan, p.amber, p.red, p.tint_alt]
+    if spec.kind == "pie" and chart.series:
+        for idx, point in enumerate(chart.series[0].points):
+            point.format.fill.solid()
+            point.format.fill.fore_color.rgb = _rgb(
+                series_colors[idx % len(series_colors)]
+            )
+    else:
+        for idx, series in enumerate(chart.series):
+            color = series_colors[idx % len(series_colors)]
+            if spec.kind == "line":
+                series.format.line.color.rgb = _rgb(color)
+            else:
+                series.format.fill.solid()
+                series.format.fill.fore_color.rgb = _rgb(color)
     chart.has_legend = len(spec.series) > 1
     if chart.has_legend and chart.legend is not None:
         chart.legend.include_in_layout = False

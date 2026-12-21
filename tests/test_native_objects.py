@@ -97,6 +97,21 @@ def test_chart_contract_validation() -> None:
     assert any("数值个数" in problem for problem in problems)
     missing = Page(role="content", skeleton="chart", title="t", note="n")
     assert any("缺少 chart" in problem for problem in missing.validate())
+    pie_multi = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="pie",
+            categories=["Q1", "Q2"],
+            series=[
+                ChartSeries(label="A", values=[1, 2]),
+                ChartSeries(label="B", values=[2, 1]),
+            ],
+        ),
+        note="n",
+    )
+    assert any("只支持单个 series" in problem for problem in pie_multi.validate())
 
 
 def test_deck_yaml_parses_table_and_chart(tmp_path: Path) -> None:
