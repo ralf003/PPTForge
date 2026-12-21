@@ -11,14 +11,17 @@ import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from pptx.chart.data import CategoryChartData
+from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 
+from pptforge.engine.fonts import apply_paragraph_font
 from pptforge.engine.shapes import rgb as _rgb
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.engine.text_metrics import measure_text_width_in
-from pptforge.models import Page
+from pptforge.models import MAX_TABLE_ROWS, Page
 from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, FontScale, Theme
 
 # 各骨架正文条目容量上限；超容量抛 ValueError，不静默截断。
@@ -585,12 +588,126 @@ def _split(r: Renderer, page: Page) -> None:
 
 
 
+# ---------------- 骨架：table（原生表格） ----------------
+def _table(r: Renderer, page: Page) -> None:
+    """原生可编辑表格：表头加深，隔行浅色，文字走主题字体与投影级字号。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    rows = page.table or []
+    if len(rows) < 2 or not rows[0]:
+        raise ValueError("table 骨架需要至少两行且非空的表格数据")
+    if len(rows) > MAX_TABLE_ROWS:
+        raise ValueError(
+            f"table 骨架总行数上限 {MAX_TABLE_ROWS} 行（含表头），收到 {len(rows)} 行"
+        )
+    slide = r._add_slide(p.bg)
+    y0 = _header(r, slide, page, theme)
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
+    x, w = 0.85, 11.63
+    nrows, ncols = len(rows), len(rows[0])
+    if any(len(row) != ncols for row in rows):
+        raise ValueError("table 各行必须等列")
+    available = max(0.5, limit - y0 - 0.15)
+    row_h = min(0.78, available / nrows)
+    table_h = row_h * nrows
+    top = y0 + max(0.10, (limit - y0 - table_h) / 2)
+    bx, by, bw, bh = _box(slide, x, top, w, table_h)
+    shape = slide.shapes.add_table(
+        nrows, ncols, Inches(bx), Inches(by), Inches(bw), Inches(bh)
+    )
+    table = shape.table
+    for ci in range(ncols):
+        table.columns[ci].width = Inches(bw / ncols)
+    for ri in range(nrows):
+        table.rows[ri].height = Inches(bh / nrows)
+    for ri, row in enumerate(rows):
+        for ci, text in enumerate(row):
+            cell = table.cell(ri, ci)
+            cell.text = str(text)
+            cell.margin_left = Inches(0.08)
+            cell.margin_right = Inches(0.08)
+            cell.margin_top = Inches(0.04)
+            cell.margin_bottom = Inches(0.04)
+            cell.vertical_anchor = MIDDLE
+            cell.fill.solid()
+            if ri == 0:
+                cell.fill.fore_color.rgb = _rgb(p.dark)
+            else:
+                cell.fill.fore_color.rgb = _rgb(p.white if ri % 2 == 1 else p.tint)
+            for para in cell.text_frame.paragraphs:
+                para.alignment = LEFT
+                for run in para.runs:
+                    run.font.size = Pt(
+                        r._font_pt(s.body if ri == 0 else s.section_label + 2)
+                    )
+                    run.font.bold = ri == 0
+                    run.font.color.rgb = _rgb(p.white if ri == 0 else p.dark)
+                    apply_paragraph_font(para, theme.font_family)
+    if page.claim:
+        _claim_band(r, slide, page, theme)
+    _notes(slide, page)
+
+
+# ---------------- 骨架：chart（原生图表） ----------------
+_CHART_TYPES = {
+    "column": XL_CHART_TYPE.COLUMN_CLUSTERED,
+    "bar": XL_CHART_TYPE.BAR_CLUSTERED,
+    "line": XL_CHART_TYPE.LINE_MARKERS,
+    "pie": XL_CHART_TYPE.PIE,
+}
+
+
+def _chart(r: Renderer, page: Page) -> None:
+    """原生可编辑图表（柱/条/折线/饼），数据与备注口径可追溯。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    spec = page.chart
+    if spec is None:
+        raise ValueError("chart 骨架缺少 chart 声明")
+    chart_type = _CHART_TYPES.get(spec.kind)
+    if chart_type is None:
+        raise ValueError(f"不支持的图表类型：{spec.kind!r}")
+    slide = r._add_slide(p.bg)
+    y0 = _header(r, slide, page, theme)
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
+    x, y, w = 0.85, y0 + 0.10, 11.63
+    h = max(1.5, limit - y - 0.15)
+    bx, by, bw, bh = _box(slide, x, y, w, h)
+    data = CategoryChartData()
+    data.categories = list(spec.categories)
+    for series in spec.series:
+        data.add_series(series.label, series.values)
+    frame = slide.shapes.add_chart(
+        chart_type, Inches(bx), Inches(by), Inches(bw), Inches(bh), data
+    )
+    chart = frame.chart
+    chart.has_title = True
+    title = spec.title or page.title
+    chart.chart_title.text_frame.text = title
+    for para in chart.chart_title.text_frame.paragraphs:
+        para.alignment = CENTER
+        for run in para.runs:
+            run.font.size = Pt(r._font_pt(s.section_label + 2))
+            run.font.bold = True
+            run.font.color.rgb = _rgb(p.dark)
+            apply_paragraph_font(para, theme.font_family)
+    chart.has_legend = len(spec.series) > 1
+    if chart.has_legend and chart.legend is not None:
+        chart.legend.include_in_layout = False
+    if page.claim:
+        _claim_band(r, slide, page, theme)
+    _notes(slide, page)
+
+
+
 REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
     "track": _track,
     "stat": _stat,
     "topology": _topology,
     "hero": _hero,
     "split": _split,
+    "table": _table,
+    "chart": _chart,
 }
 
 
