@@ -166,3 +166,24 @@ def test_design_without_principles_subtitle_is_none() -> None:
         cards=[ClaimCard(claim="卡一", support="支持句", evidence=["证据一"])],
     )
     assert design(brief).subtitle is None
+
+def test_repair_truncation_respects_limits_and_clears_warnings() -> None:
+    brief = _brief()
+    page = Page(
+        role="content",
+        title="这是一个明显超过二十八个字上限的长标题并且包含很多判断细节无法一次说完",
+        skeleton="track",
+        items=[Item(name="一", desc="很长的描述" * 5)],
+        note="旧备注",
+    )
+    verdict = Verdict(
+        findings=[
+            Finding("RV004", "warning", "P1 / items[0].desc", "描述长", "压关键词"),
+            Finding("RV007", "warning", "P1 / title", "标题长", "截标题"),
+        ]
+    )
+    repaired = repair(brief, page, verdict)
+    assert len(repaired.items[0].desc or "") <= 24
+    assert len(repaired.title) <= 28
+    again = Reviewer().review_page(repaired)
+    assert not any(f.code in ("RV004", "RV007") for f in again.findings)

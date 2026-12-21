@@ -238,7 +238,8 @@ def repair(brief: ResearchBrief, page: Page, verdict: Verdict) -> Page:
     if "RV004" in codes:
         for item in new.items:
             if item.desc and len(item.desc.strip()) > _DESC_LIMIT:
-                item.desc = item.desc.strip()[:_DESC_LIMIT] + "…"
+                trimmed = item.desc.strip()[:_DESC_LIMIT - 1].rstrip()
+                item.desc = trimmed + "…"
 
     # RV005：stat 条目补不出量化值时，骨架降为 track，不再强求大数字
     if "RV005" in codes and new.skeleton == "stat":
@@ -250,7 +251,8 @@ def repair(brief: ResearchBrief, page: Page, verdict: Verdict) -> Page:
 
     # RV007：标题截断到判断句长度
     if "RV007" in codes and new.title and len(new.title.strip()) > _TITLE_LIMIT:
-        new.title = new.title.strip()[:_TITLE_LIMIT] + "…"
+        trimmed_title = new.title.strip()[:_TITLE_LIMIT - 1].rstrip()
+        new.title = trimmed_title + "…"
 
     problems = new.validate()
     if problems:
