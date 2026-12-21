@@ -133,3 +133,36 @@ def test_deck_yaml_parses_table_and_chart(tmp_path: Path) -> None:
     assert chart is not None
     assert chart.kind == "line"
     assert chart.series[0].values == [1.0, 2.5]
+
+
+def test_chart_without_explicit_title_does_not_duplicate_page_title(tmp_path: Path) -> None:
+    page = _chart_page("column")
+    order = Deck(title="t", pages=[page])
+    out, report = render_deck_with_report(order, tmp_path / "no_title.pptx")
+    assert report.ok, report.issues
+    prs = Presentation(str(out))
+    chart_shape = next(
+        shape for shape in prs.slides[0].shapes if getattr(shape, "has_chart", False)
+    )
+    assert chart_shape.chart.has_title is False
+
+
+def test_pie_chart_keeps_category_legend(tmp_path: Path) -> None:
+    page = Page(
+        role="content",
+        skeleton="chart",
+        title="占比",
+        chart=ChartSpec(
+            kind="pie",
+            categories=["A", "B", "C"],
+            series=[ChartSeries(label="份额", values=[50, 30, 20])],
+        ),
+        note="n",
+    )
+    out, report = render_deck_with_report(Deck(title="t", pages=[page]), tmp_path / "pie.pptx")
+    assert report.ok, report.issues
+    prs = Presentation(str(out))
+    chart_shape = next(
+        shape for shape in prs.slides[0].shapes if getattr(shape, "has_chart", False)
+    )
+    assert chart_shape.chart.has_legend is True

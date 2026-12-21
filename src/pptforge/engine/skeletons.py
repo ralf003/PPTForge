@@ -683,16 +683,18 @@ def _chart(r: Renderer, page: Page) -> None:
     chart = frame.chart
     chart.font.name = theme.font_family
     chart.font.size = Pt(r._font_pt(s.caption))
-    chart.has_title = True
-    title = spec.title or page.title
-    chart.chart_title.text_frame.text = title
-    for para in chart.chart_title.text_frame.paragraphs:
-        para.alignment = CENTER
-        for run in para.runs:
-            run.font.size = Pt(r._font_pt(s.section_label + 2))
-            run.font.bold = True
-            run.font.color.rgb = _rgb(p.dark)
-            apply_paragraph_font(para, theme.font_family)
+    # 只有显式提供 chart.title 时才在图内加标题，避免与页面标题重复
+    title = (spec.title or "").strip()
+    chart.has_title = bool(title)
+    if title:
+        chart.chart_title.text_frame.text = title
+        for para in chart.chart_title.text_frame.paragraphs:
+            para.alignment = CENTER
+            for run in para.runs:
+                run.font.size = Pt(r._font_pt(s.section_label + 2))
+                run.font.bold = True
+                run.font.color.rgb = _rgb(p.dark)
+                apply_paragraph_font(para, theme.font_family)
     # 系列配色从 theme palette 取，保持设计系统单源；饼图按扇区着色
     series_colors = [p.blue, p.cyan, p.amber, p.red, p.tint_alt]
     if spec.kind == "pie" and chart.series:
@@ -709,7 +711,10 @@ def _chart(r: Renderer, page: Page) -> None:
             else:
                 series.format.fill.solid()
                 series.format.fill.fore_color.rgb = _rgb(color)
-    chart.has_legend = len(spec.series) > 1
+    # 多系列需要图例；饼图需要图例标注扇区对应类别
+    chart.has_legend = len(spec.series) > 1 or (
+        spec.kind == "pie" and len(spec.categories) > 1
+    )
     if chart.has_legend and chart.legend is not None:
         chart.legend.include_in_layout = False
     if page.claim:
