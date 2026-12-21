@@ -233,7 +233,7 @@ jobs:
           RISK_POLICY: ${{ 'policies/consumer.policy.json' }}
         run: |
           TRUSTED_POLICY="${RISK_POLICY:-$(echo .change-harness/policies/universal.policy.json)}"
-          python3 .change-harness/scripts/run_admission_tests.py --tests-dir "" --repo . --head "$HEAD" --trusted-src .change-harness/src --trusted-policy "$TRUSTED_POLICY" --out "$RUNNER_TEMP/hidden-tests.json"
+          python3 .change-harness/scripts/run_admission_tests.py --tests-dir ".change-harness/gate/admission-tests" --repo . --head "$HEAD" --trusted-src .change-harness/src --trusted-policy "$TRUSTED_POLICY" --out "$RUNNER_TEMP/hidden-tests.json"
       - name: Build the R1 verification report
         if: steps.verify_inputs.outputs.risk == 'R1' || steps.verify_inputs.outputs.risk == 'R2' || steps.verify_inputs.outputs.risk == 'R3'
         env:
