@@ -26,7 +26,7 @@
 
 ## 协作纪律
 
-- 任务卡与证据落盘（docs/research、ADR、PR 描述、渲染 PNG、命令输出）；不依赖聊天上下文。
+- 任务卡与证据落盘（docs/design/research、ADR、PR 描述、渲染 PNG、命令输出）；不依赖聊天上下文。
 - R1/R2/R3 不改生产代码；隔离 spike 在临时 worktree/脚本并记录命令与结果；不混入主干。
 - 契约变更/新增依赖/治理路径按 `owner/reviewer` 与 R2/C0 分类走 ADR/PR；C0 变更（`.github/**`、`root/**`、`scripts/**`、依赖变更）单独排期与 root approval。
 - 任何“更好/已验证”的声明必须附可复现证据；缺工具/凭据/审批时标 `blocked`/`unavailable`，不得假绿。
