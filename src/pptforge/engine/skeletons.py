@@ -15,6 +15,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 from pptforge.engine.fonts import apply_paragraph_font
@@ -687,6 +688,14 @@ def _chart(r: Renderer, page: Page) -> None:
     chart = frame.chart
     chart.font.name = theme.font_family
     chart.font.size = Pt(r._font_pt(s.caption))
+    # 图表全局字体同时补齐 eastAsia / cs，避免中文轴标签与图例回退到默认字体
+    chart_font_rpr = chart.font._rPr
+    for tag in ("a:ea", "a:cs"):
+        font_el = chart_font_rpr.find(qn(tag))
+        if font_el is None:
+            font_el = chart_font_rpr.makeelement(qn(tag), {})
+            chart_font_rpr.append(font_el)
+        font_el.set("typeface", theme.font_family)
     # 只有显式提供 chart.title 时才在图内加标题，避免与页面标题重复
     title = (spec.title or "").strip()
     chart.has_title = bool(title)

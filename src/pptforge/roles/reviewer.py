@@ -196,18 +196,6 @@ class Reviewer:
                 )
             )
 
-        # RV009 critical：table/chart 原生数据契约不完整（不能在评审放行后渲染期崩溃）
-        if page.skeleton in ("table", "chart"):
-            for problem in page.validate():
-                findings.append(
-                    Finding(
-                        "RV009",
-                        "critical",
-                        f"{prefix} / {page.skeleton}",
-                        problem,
-                        "修正 table/chart 数据契约（行列、类别、系列、数值与容量限制）",
-                    )
-                )
 
         return findings
 

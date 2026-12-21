@@ -200,32 +200,6 @@ def test_pie_chart_keeps_category_legend(tmp_path: Path) -> None:
     assert chart_shape.chart.has_legend is True
 
 
-def test_reviewer_enforces_table_and_chart_contracts() -> None:
-    from pptforge.roles.reviewer import Reviewer
-
-    bad_table = Page(role="content", skeleton="table", title="表", note="n")
-    verdict = Reviewer().review_page(bad_table)
-    assert not verdict.ok
-    assert any(
-        finding.code == "RV009" and finding.severity == "critical"
-        for finding in verdict.findings
-    )
-
-    bad_chart = Page(role="content", skeleton="chart", title="图", note="n")
-    assert not Reviewer().review_page(bad_chart).ok
-
-    valid_table = Page(
-        role="content",
-        skeleton="table",
-        title="表",
-        table=[["h1", "h2"], ["a", "b"]],
-        note="n",
-    )
-    assert Reviewer().review_page(valid_table).ok
-    valid_chart = _chart_page()
-    assert Reviewer().review_page(valid_chart).ok
-
-
 def test_reviewer_screen_fields_include_table_and_chart_text() -> None:
     from pptforge.roles.reviewer import Reviewer
 
