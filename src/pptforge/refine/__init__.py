@@ -18,6 +18,16 @@ from pptforge.refine.ir import (
     TextParagraph,
     TextRun,
 )
+from pptforge.refine.normalize import (
+    DEFAULT_RULES,
+    NORMALIZE_SCHEMA_VERSION,
+    NormalizeReport,
+    NormalizeResult,
+    RuleDiff,
+    TextChangeRecord,
+    normalize_ir,
+    normalize_text,
+)
 from pptforge.refine.ooxml import (
     LayoutInfo,
     PlaceholderInfo,
@@ -102,4 +112,12 @@ __all__ = [
     "TransformReport",
     "transform_deck",
     "write_transform_report",
+    "DEFAULT_RULES",
+    "NORMALIZE_SCHEMA_VERSION",
+    "NormalizeReport",
+    "NormalizeResult",
+    "RuleDiff",
+    "TextChangeRecord",
+    "normalize_ir",
+    "normalize_text",
 ]
