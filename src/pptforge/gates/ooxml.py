@@ -10,6 +10,7 @@ import posixpath
 import re
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 from pptforge.gates.checks import GateReport
@@ -74,9 +75,12 @@ def _rels_source_dir(rels_name: str) -> str:
 
 
 def _resolve_target(source_dir: str, target: str) -> str:
-    if target.startswith("/"):
-        return posixpath.normpath(target.lstrip("/"))
-    joined = posixpath.join(source_dir, target) if source_dir else target
+    # OPC relationship targets are URI references: decode percent-encoding and
+    # ignore fragments before resolving to a ZIP member name.
+    clean = unquote(target.split("#", 1)[0])
+    if clean.startswith("/"):
+        return posixpath.normpath(clean.lstrip("/"))
+    joined = posixpath.join(source_dir, clean) if source_dir else clean
     return posixpath.normpath(joined)
 
 
@@ -111,7 +115,18 @@ def validate_pptx_package(path: Path | str) -> GateReport:
             )
             return GateReport(issues)
 
+        seen_members: set[str] = set()
         for info in infos:
+            if info.filename in seen_members:
+                issues.append(
+                    _issue(
+                        "OOXML008",
+                        info.filename,
+                        f"压缩包存在重复成员名：{info.filename!r}",
+                        "移除重复 ZIP 成员，避免读取与校验解析到不同副本",
+                    )
+                )
+            seen_members.add(info.filename)
             reason = _unsafe_member_reason(info.filename)
             if reason is not None:
                 issues.append(
@@ -188,6 +203,16 @@ def validate_pptx_package(path: Path | str) -> GateReport:
                             name,
                             f"XML 部件实际解压大小超过上限 {MAX_XML_BYTES}：{name}",
                             "拒绝异常压缩头部或超大 XML 部件",
+                        )
+                    )
+                    continue
+                if re.search(rb"<!\s*(?:DOCTYPE|ENTITY)", data, flags=re.IGNORECASE):
+                    issues.append(
+                        _issue(
+                            "OOXML008",
+                            name,
+                            f"XML 部件包含 DTD/ENTITY 声明，拒绝实体扩展风险：{name}",
+                            "移除 DTD/ENTITY 声明，使用纯元素与属性表达内容",
                         )
                     )
                     continue
