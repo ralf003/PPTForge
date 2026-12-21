@@ -196,6 +196,19 @@ class Reviewer:
                 )
             )
 
+        # RV009 critical：table/chart 原生数据契约不完整（不能在评审放行后渲染期崩溃）
+        if page.skeleton in ("table", "chart"):
+            for problem in page.validate():
+                findings.append(
+                    Finding(
+                        "RV009",
+                        "critical",
+                        f"{prefix} / {page.skeleton}",
+                        problem,
+                        "修正 table/chart 数据契约（行列、类别、系列、数值与容量限制）",
+                    )
+                )
+
         return findings
 
     def _deck_level(self, deck: Deck) -> list[Finding]:
@@ -236,6 +249,16 @@ class Reviewer:
             fields.append((f"items[{i}].name", item.name))
             fields.append((f"items[{i}].desc", item.desc))
             fields.append((f"items[{i}].value", item.value))
+        if page.table:
+            for row_idx, row in enumerate(page.table):
+                for col_idx, cell in enumerate(row):
+                    fields.append((f"table[{row_idx}][{col_idx}]", str(cell)))
+        if page.chart:
+            fields.append(("chart.title", page.chart.title))
+            for i, category in enumerate(page.chart.categories):
+                fields.append((f"chart.categories[{i}]", category))
+            for i, series in enumerate(page.chart.series):
+                fields.append((f"chart.series[{i}].label", series.label))
         return fields
 
     # ---- 可选语义评审（不可复现，最高 warning） ----
