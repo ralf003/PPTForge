@@ -1,0 +1,120 @@
+name: change-harness-verify-reusable
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: Consumer verification profile path
+        required: true
+        type: string
+      runner:
+        description: JSON runner labels
+        required: false
+        default: '["ubuntu-latest"]'
+        type: string
+      python-version:
+        description: Python version used to run the profile executor
+        required: false
+        default: "3.12"
+        type: string
+      risk:
+        description: Risk class for this verify pass
+        required: false
+        default: R0
+        type: string
+      setup:
+        description: Optional shell setup command
+        required: false
+        default: ""
+        type: string
+      harness-ref:
+        description: Audited change-harness commit SHA (no mutable default)
+        required: true
+        type: string
+    secrets:
+      onboard_app_id:
+        description: >-
+          App id whose installation can read the harness repository. Optional: empty
+          falls back to secrets.mechanism_token, then to github.token.
+        required: false
+      onboard_app_private_key:
+        description: >-
+          Private key for onboard_app_id. Delivered as a secret so it never travels
+          through workflow inputs.
+        required: false
+      mechanism_token:
+        description: Read token for the private change-harness repository
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 20
+    env:
+      ONBOARD_APP_ID: ${{ secrets.onboard_app_id }}
+      ONBOARD_APP_PRIVATE_KEY: ${{ secrets.onboard_app_private_key }}
+    steps:
+
+
+      - name: Checkout consumer head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: consumer
+
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p .change-harness
+          docker cp "$cid:/change-harness/." .change-harness
+          docker rm -f "$cid" >/dev/null
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Consumer setup
+        if: inputs.setup != ''
+        shell: bash
+        working-directory: consumer
+        run: ${{ inputs.setup }}
+
+      - name: Run profile
+        shell: bash
+        working-directory: consumer
+        env:
+          PROFILE: ${{ inputs.profile }}
+          RISK: ${{ inputs.risk }}
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          TREE="$(git rev-parse HEAD^{tree})"
+          python ../.change-harness/scripts/run_profile.py \
+            --root . \
+            --profile "$PROFILE" \
+            --cadence verify \
+            --risk "$RISK" \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --tree "$TREE" \
+            --phase-results-out "$RUNNER_TEMP/change-harness-phases.json" \
+            --report-out "$RUNNER_TEMP/change-harness-verification.json"
+
+      - name: Upload verification artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: change-harness-verification
+          path: |
+            ${{ runner.temp }}/change-harness-verification.json
+            ${{ runner.temp }}/change-harness-phases.json
+          if-no-files-found: error
+          retention-days: 14

@@ -42,57 +42,1532 @@ permissions:
   id-token: write
 
 jobs:
-  change-harness-enforce:
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
-    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-enforce.yml@ed30c5ee60871c1f425a652d0a5bcd6405289bc1
-    with:
-      mode: enforce
-      autonomy: R2
-      profile: profiles/r2.json
-      runner: '["ubuntu-latest"]'
-      source_paths: src
-      python_extras: dev
-      external_tests: ""
-      risk_policy: policies/consumer.policy.json
-      test_mode: profile
-    secrets:
-      CHANGE_HARNESS_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
-      CHANGE_HARNESS_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_APP_PRIVATE_KEY }}
-      CHANGE_HARNESS_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
-      CHANGE_HARNESS_MERGER_APP_ID: ${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}
-      CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY }}
-      CHANGE_HARNESS_MERGER_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_MERGER_INSTALLATION_ID }}
-      CHANGE_HARNESS_EVIDENCE_KEY: ${{ secrets.CHANGE_HARNESS_EVIDENCE_KEY }}
-      CHANGE_HARNESS_EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
-      CHANGE_HARNESS_PERMIT_KEY: ${{ secrets.CHANGE_HARNESS_PERMIT_KEY }}
-      CHANGE_HARNESS_PERMIT_PASSWORD: ${{ secrets.CHANGE_HARNESS_PERMIT_PASSWORD }}
-    # R1/R2/R3 refuse without these six repository variables; the
-    # reusable workflow names any that are absent and fails closed.
-    # Each is a repository-relative path to a committed file:
-    #   CHANGE_HARNESS_SEAT_REGISTRY             (e.g. root/seat-registry.json)
-    #   CHANGE_HARNESS_SEAT_REGISTRY_BUNDLE      (its signature bundle)
-    #   CHANGE_HARNESS_SEAT_REGISTRY_PUBLIC_KEY  (root public key)
-    #   CHANGE_HARNESS_ATTESTATIONS              (reviewer attestations)
-    #   CHANGE_HARNESS_QUORUM_POLICY             (required_seats + independence)
-    #   CHANGE_HARNESS_ATTESTATION_KEYS_DIR      (directory of agent .pub keys)
-    #   CHANGE_HARNESS_REQUIRED_SEATS            (integer quorum size)
+  inspect:
+    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch'
+    runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      id-token: write
+    env:
+      ONBOARD_APP_ID: ${{ secrets.onboard_app_id }}
+      ONBOARD_APP_PRIVATE_KEY: ${{ secrets.onboard_app_private_key }}
+    steps:
 
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p .change-harness
+          docker cp "$cid:/change-harness/." .change-harness
+          docker rm -f "$cid" >/dev/null
+      - name: Download and inspect raw artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence-sanitized"
+          ARTIFACT_ID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/$RUN_ID/artifacts" | jq -r '.artifacts[] | select(.name=="evidence-raw") | .id' | head -1)
+          if [ -z "$ARTIFACT_ID" ]; then echo "raw evidence artifact missing"; exit 1; fi
+          curl -fsSL -L -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ARTIFACT_ID/zip" -o "$RUNNER_TEMP/evidence.zip"
+      - name: Get main-run OIDC token
+        run: |
+          TOKEN=$(curl -fsSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=change-harness" | jq -r .value)
+          umask 077
+          printf '%s' "$TOKEN" > "$RUNNER_TEMP/oidc.jwt"
+      - name: Inspect artifact with main OIDC
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          python3 .change-harness/scripts/inspect_artifact.py --zip "$RUNNER_TEMP/evidence.zip" --out "$RUNNER_TEMP/evidence-sanitized/evidence-raw.json" --oidc-verifier .change-harness/gate/github/verify_oidc.mjs --oidc-token-file "$RUNNER_TEMP/oidc.jwt" --repo "${{ github.repository }}" --ref "refs/heads/main" --caller-workflow change-harness-verdict.yml --self-run --run-id "${{ github.run_id }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: evidence-sanitized
+          path: ${{ runner.temp }}/evidence-sanitized/evidence-raw.json
+          if-no-files-found: error
+
+  test:
+    # The same precondition `inspect` and `verify` use, and for the same reason:
+    # this job's outputs feed `verify`, which does not run when the calling
+    # workflow did not succeed. Running the suite anyway spends a runner and
+    # produces a risk class that nothing consumes, and it makes the two jobs
+    # disagree about when the gate applies -- which is how a pull request ends
+    # up with no verdict at all: test ran, verify did not, nobody published.
+    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch'
+    runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
+    outputs:
+      risk: ${{ steps.verify_inputs.outputs.risk }}
+      tree: ${{ steps.verify_inputs.outputs.tree }}
+    permissions:
+      contents: read
+    env:
+      ONBOARD_APP_ID: ${{ secrets.onboard_app_id }}
+      ONBOARD_APP_PRIVATE_KEY: ${{ secrets.onboard_app_private_key }}
+    steps:
+
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p .change-harness
+          docker cp "$cid:/change-harness/." .change-harness
+          docker rm -f "$cid" >/dev/null
+      - name: Set up writable Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ '3.12' }}
+      - name: Fetch PR commits
+        env:
+          BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+        run: |
+          if [ -z "$BASE" ] || [ -z "$HEAD" ]; then echo "PR base/head missing"; exit 1; fi
+          git fetch --no-tags --force origin "$BASE" "$HEAD"
+          test "$(git cat-file -t "$BASE")" = commit
+          test "$(git cat-file -t "$HEAD")" = commit
+      - name: Compute subject evidence (no keys)
+        env:
+          # Same baseline as verdict.yml: diff against merge-base(BASE, HEAD),
+          # never the PR's stale base sha. Without this the auto-merge path
+          # counts every other PR that landed on main after this PR opened,
+          # so the enforce file count can never match the API's
+          # `.changed_files` (which is base...head).
+          BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+        run: |
+          python3 .change-harness/scripts/subject_evidence.py --repo . --base "$BASE" --head "$HEAD" --baseline merge-base --out "$RUNNER_TEMP/subject-evidence.json"
+      - name: Bind base_sha to the merge-base
+        env:
+          BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+          SUBJECT: ${{ runner.temp }}/subject-evidence.json
+        run: |
+          # Mirrors verdict.yml: bind here, where the full history and both
+          # commits are present, rather than in the verify job.
+          SUBJECT_BASE=$(jq -r '.base_sha // empty' "$SUBJECT")
+          if [ -z "$SUBJECT_BASE" ]; then
+            echo "subject evidence baseline commit is missing"; exit 1
+          fi
+          EXPECTED_MERGE_BASE=$(git merge-base "$BASE" "$HEAD")
+          if [ -z "$EXPECTED_MERGE_BASE" ]; then
+            echo "no merge-base for $BASE and $HEAD"; exit 1
+          fi
+          if [ "$EXPECTED_MERGE_BASE" != "$SUBJECT_BASE" ]; then
+            echo "subject evidence base_sha is not merge-base(base, head): $SUBJECT_BASE vs $EXPECTED_MERGE_BASE"
+            exit 1
+          fi
+      - name: Resolve risk and head tree for verification
+        id: verify_inputs
+        env:
+          RISK_POLICY: ${{ policies/consumer.policy.json }}
+        run: |
+          PYTHONPATH=.change-harness/src python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from change_harness.policy import classify, load_policy
+
+          policy_path = os.environ["RISK_POLICY"].strip() or ".change-harness/policies/universal.policy.json"
+          subject = json.load(open(os.environ["RUNNER_TEMP"] + "/subject-evidence.json", encoding="utf-8"))
+          paths = []
+          for item in subject.get("files", []):
+              for key in ("path", "previous_filename"):
+                  value = item.get(key)
+                  if isinstance(value, str) and value:
+                      paths.append(value)
+          decision = classify(paths, load_policy(policy_path))
+          print("risk=" + decision["risk"])
+          print("tree=" + subject["tree_sha"])
+          PY
+      - name: Prepare Python dependencies
+        # Single implementation shared with the factory verdict workflow
+        # (scripts/ci/prepare_test_deps.sh). Two copies is what let verdict run
+        # without the extras and skip the PyNaCl-gated attestation tests.
+        env:
+          PYTHON_EXTRAS: ${{ dev }}
+          UV_VERSION: "0.12.17"
+        run: bash .change-harness/scripts/ci/prepare_test_deps.sh
+      - name: Run trusted tests (no keys)
+        if: false
+        env:
+          PYTHONPATH: .change-harness/src
+          BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+        run: |
+          python3 .change-harness/scripts/trusted_tests.py --base "$BASE" --head "$HEAD" --out "$RUNNER_TEMP/trusted-tests.json" --timeout 900 --strict --source-paths "${{ src }}" --external-tests "" --deps-dir "${DEPS_DIR:-}" --test-command "python3 -P -m unittest discover -s tests"
+
+      - name: Run profile tests (JUnit, no keys)
+        if: true
+        env:
+          PYTHONPATH: .change-harness/src
+          BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+        run: |
+          python3 .change-harness/scripts/run_profile.py --tests-only \
+            --root . \
+            --profile "${{ profiles/r2.json }}" \
+            --risk R1 \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --trusted-tests-out "$RUNNER_TEMP/trusted-tests.json"
+      - name: Run main-controlled admission tests (no keys)
+        env:
+          PYTHONPATH: .change-harness/src
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+          RISK_POLICY: ${{ policies/consumer.policy.json }}
+        run: |
+          TRUSTED_POLICY="${RISK_POLICY:-$(echo .change-harness/policies/universal.policy.json)}"
+          python3 .change-harness/scripts/run_admission_tests.py --tests-dir "" --repo . --head "$HEAD" --trusted-src .change-harness/src --trusted-policy "$TRUSTED_POLICY" --out "$RUNNER_TEMP/hidden-tests.json"
+      - name: Build the R1 verification report
+        if: steps.verify_inputs.outputs.risk == 'R1' || steps.verify_inputs.outputs.risk == 'R2' || steps.verify_inputs.outputs.risk == 'R3'
+        env:
+          PYTHONPATH: .change-harness/src
+          RISK: ${{ steps.verify_inputs.outputs.risk }}
+          TREE: ${{ steps.verify_inputs.outputs.tree }}
+          BASE: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          HEAD: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+          TRUSTED: ${{ runner.temp }}/trusted-tests.json
+          HIDDEN: ${{ runner.temp }}/hidden-tests.json
+        run: |
+          ARTIFACT=$(python3 - <<'PY'
+          import json
+          import os
+          from change_harness.verify import digest
+
+          def load(path):
+              with open(path, encoding="utf-8-sig") as handle:
+                  return json.load(handle)
+
+          print(digest({"trusted_tests": load(os.environ["TRUSTED"]), "hidden_tests": load(os.environ["HIDDEN"])}))
+          PY
+          )
+          python3 .change-harness/scripts/verification_report.py \
+            --profile "${{ profiles/r2.json }}" \
+            --cadence verify \
+            --risk "$RISK" \
+            --trusted-tests "$TRUSTED" \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --tree "$TREE" \
+            --artifact-digest "$ARTIFACT" \
+            --out "$RUNNER_TEMP/verification.json" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        # Always upload: a fail-closed trusted-tests run is exactly when the
+        # evidence (ok/missing_ids/setup_failed/error) is needed, and without
+        # `always()` the consumer sees only `failure` with an empty log (#295).
+        if: always()
+        with:
+          name: hidden-tests
+          path: ${{ runner.temp }}/hidden-tests.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: trusted-tests
+          path: ${{ runner.temp }}/trusted-tests.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: subject-evidence
+          path: ${{ runner.temp }}/subject-evidence.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.verify_inputs.outputs.risk == 'R1' || steps.verify_inputs.outputs.risk == 'R2' || steps.verify_inputs.outputs.risk == 'R3'
+        with:
+          name: verification-report
+          path: ${{ runner.temp }}/verification.json
+          if-no-files-found: warn
+
+  verify:
+    needs: [inspect, test]
+    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch'
+    runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
+    environment: admission
+    outputs:
+      pr: ${{ steps.pr.outputs.pr }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      checks: write
+    env:
+      ONBOARD_APP_ID: ${{ secrets.onboard_app_id }}
+      ONBOARD_APP_PRIVATE_KEY: ${{ secrets.onboard_app_private_key }}
+    steps:
+
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          # Same reason as verdict.yml: the merge-base binding needs both commits.
+          fetch-depth: 0
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p .change-harness
+          docker cp "$cid:/change-harness/." .change-harness
+          docker rm -f "$cid" >/dev/null
+      - name: Install pinned cosign
+        run: |
+          curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 10 --max-time 120 -o /tmp/cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  /tmp/cosign" | sha256sum -c -
+          chmod +x /tmp/cosign
+      - name: Verify lightweight policy and trust bindings
+        run: |
+          /tmp/cosign verify-blob --key root/trustees.public.pem --bundle root/lightweight-policy.bundle --insecure-ignore-tlog=true root/lightweight-policy.json
+          # --git-dir names the harness checkout: reuse.ref -> workflow-sha
+          # ancestry lives in the harness history. The consumer checkout above
+          # has no harness commits; using it made every pin move fail the
+          # reuse-sha check. The harness checkout is fetched with full history
+          # for this job.
+          python3 .change-harness/scripts/check_lightweight_trust.py \
+            --root-dir . \
+            --git-dir .change-harness \
+            --policy root/lightweight-policy.json \
+            --bundle root/lightweight-policy.bundle \
+            --trustees root/trustees.yaml \
+            --trustees-public root/trustees.public.pem \
+            --evidence-pub root/trusted-evidence.pub \
+            --permit-pub root/trusted-permit.pub \
+            --workflow-sha "9576f83ff26f638f6dd9196ca97b37326b03cfb5" \
+            --adjudicator-app-id "${{ secrets.CHANGE_HARNESS_APP_ID }}" \
+            --merger-app-id "${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}" \
+            --cosign /tmp/cosign
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: subject-evidence
+          path: ${{ runner.temp }}/subject-evidence
+      - name: Resolve PR authorization
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SUBJECT="$RUNNER_TEMP/subject-evidence/subject-evidence.json"
+          if [ ! -f "$SUBJECT" ]; then echo "subject evidence artifact missing"; exit 1; fi
+          if ! jq -e '.files | type == "array"' "$SUBJECT" >/dev/null; then echo "subject evidence files are invalid"; exit 1; fi
+          PR=$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")
+          if [ -z "$PR" ]; then echo "no PR associated with run"; exit 1; fi
+          PR_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pulls/$PR")
+          BASE=$(echo "$PR_JSON" | jq -r '.base.sha')
+          PR_HEAD=$(echo "$PR_JSON" | jq -r '.head["sha"]')
+          PR_BASE_REF=$(echo "$PR_JSON" | jq -r '.base.ref')
+          PR_HEAD_REPO=$(echo "$PR_JSON" | jq -r '.head.repo.full_name')
+          if [ "$PR_BASE_REF" != "main" ]; then echo "PR base is not main; refusing"; exit 1; fi
+          if [ "$PR_HEAD_REPO" != "${{ github.repository }}" ]; then echo "fork PR; refusing auto-merge"; exit 1; fi
+          SUBJECT_BASE=$(jq -r '.base_sha // empty' "$SUBJECT")
+          SUBJECT_HEAD=$(jq -r '.head_sha // empty' "$SUBJECT")
+          SUBJECT_BASE_INPUT=$(jq -r '.base_input_sha // empty' "$SUBJECT")
+          SUBJECT_BASELINE=$(jq -r '.baseline // empty' "$SUBJECT")
+          # Mirrors verdict.yml: two separate facts, two separate assertions:
+          #   * the subject was computed from THIS PR's base and head (inputs);
+          #   * it used the merge-base baseline, so `.base_sha` is the
+          #     merge-base commit and deliberately NOT the PR base sha.
+          if [ "$SUBJECT_BASE_INPUT" != "$BASE" ] || [ "$SUBJECT_HEAD" != "$PR_HEAD" ]; then
+            echo "subject evidence base/head mismatch"; exit 1
+          fi
+          if [ "$SUBJECT_BASELINE" != "merge-base" ]; then
+            echo "subject evidence not computed from the merge-base baseline: '$SUBJECT_BASELINE'"; exit 1
+          fi
+          if [ -z "$SUBJECT_BASE" ]; then
+            echo "subject evidence baseline commit is missing"; exit 1
+          fi
+          LOGICAL_FILES=$(jq '.files | length' "$SUBJECT")
+          CHANGED_FILES=$(echo "$PR_JSON" | jq -r '.changed_files')
+          if [ "$LOGICAL_FILES" -ne "$CHANGED_FILES" ] || [ "$LOGICAL_FILES" -ge 3000 ]; then
+            echo "PR file count mismatch or at cap: logical $LOGICAL_FILES vs API $CHANGED_FILES"; exit 1
+          fi
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          echo "head=$PR_HEAD" >> "$GITHUB_OUTPUT"
+          echo "PR=$PR" >> "$GITHUB_ENV"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          echo "PR_HEAD_SHA=$PR_HEAD" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: evidence-sanitized
+          path: ${{ runner.temp }}/evidence-sanitized
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: trusted-tests
+          path: ${{ runner.temp }}/trusted-tests
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: hidden-tests
+          path: ${{ runner.temp }}/hidden-tests
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.test.outputs.risk == 'R1' || needs.test.outputs.risk == 'R2' || needs.test.outputs.risk == 'R3'
+        with:
+          name: verification-report
+          path: ${{ runner.temp }}/verification-report
+      # ADR 0013: a C0 approval is an artifact of the owner's upload run, not a
+      # file in the PR. The upload is a separate workflow_dispatch run, so first
+      # resolve the newest successful upload that actually carries a
+      # root-approval artifact, then download across runs by run-id. Without the
+      # run-id the action defaults to this workflow_run and never finds the pair.
+      - name: Resolve the root-approval upload run bound to this pull request
+        id: upload-run
+        if: needs.test.outputs.risk == 'C0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # This workflow never runs on `pull_request`: it is a reusable
+          # workflow_call invoked from a workflow_run caller, so there is no
+          # `github.event.pull_request` here. The associated PR comes from the
+          # triggering workflow_run's pull_requests[0], the same source the
+          # subject-evidence step above already uses (line ~566). Reading
+          # github.event.pull_request.number here yields an empty string on
+          # every run and fails each C0 approval resolution (issue #604).
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io
+          import json
+          import os
+          import urllib.request
+          import zipfile
+
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr_number = str(os.environ.get("PR_NUMBER") or "").strip()
+          if not pr_number:
+              # Defensive fallback: read the workflow_run payload directly if the
+              # expression ever resolves empty, so the message names the real
+              # problem (no PR on the run) instead of blaming the event type.
+              try:
+                  with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+                      event = json.load(event_file)
+                  prs = (event.get("workflow_run") or {}).get("pull_requests") or []
+                  if prs:
+                      pr_number = str(prs[0].get("number") or "").strip()
+              except (KeyError, ValueError, OSError):
+                  pr_number = ""
+          if not pr_number:
+              raise SystemExit(
+                  "the triggering workflow_run carries no associated pull request; "
+                  "cannot select a root approval"
+              )
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+          }
+
+          def get(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req) as resp:
+                  return json.load(resp)
+
+          # The head sha is read from the API rather than from the event payload:
+          # this job holds the admission environment, so it must not pull a ref
+          # out of the untrusted pull_request context.
+          pr_head = str(
+              get(f"{api}/repos/{repo}/pulls/{pr_number}")["head"]["sha"]
+          )
+
+          class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new is not None:
+                      new.headers = {
+                          key: value for key, value in new.headers.items()
+                          if key.lower() != "authorization"
+                      }
+                  return new
+
+          _artifact_opener = urllib.request.build_opener(_NoAuthRedirect())
+
+          def fetch_zip(url):
+              # The artifact endpoint needs the job token on the first request,
+              # then redirects to a presigned object-storage URL that rejects a
+              # forwarded Authorization header.
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with _artifact_opener.open(req) as resp:
+                  return zipfile.ZipFile(io.BytesIO(resp.read()))
+
+          def read_json(archive, name):
+              try:
+                  return json.loads(archive.read(name).decode("utf-8"))
+              except KeyError:
+                  return None
+
+          def approval_matches(archive):
+              """Return (ok, reason) for an artifact that claims to be an approval."""
+              meta = read_json(archive, "pr.json")
+              doc = read_json(archive, "root-approval.json")
+              if not isinstance(meta, dict) or not isinstance(doc, dict):
+                  return False, "artifact is missing pr.json or root-approval.json"
+              try:
+                  bound_pr = str(int(meta.get("pr")))
+              except (TypeError, ValueError):
+                  return False, "pr.json has no usable pr number"
+              if bound_pr != pr_number:
+                  return False, "approval is bound to PR #" + bound_pr
+              head = str(doc.get("head_sha") or "")
+              if pr_head and head != pr_head:
+                  return False, "approval head_sha " + head[:12] + " is not this PR head"
+              signature = doc.get("signature")
+              sig = ""
+              if isinstance(signature, dict):
+                  sig = str(signature.get("sig") or "")
+              if not sig or sig == "UNSIGNED":
+                  return False, "approval is still unsigned"
+              return True, "matched"
+
+          runs = get(
+              f"{api}/repos/{repo}/actions/runs"
+              "?event=workflow_dispatch&per_page=50"
+          )["workflow_runs"]
+
+          reasons = []
+          for run in runs:
+              if run.get("conclusion") != "success":
+                  continue
+              arts = get(run["artifacts_url"])["artifacts"]
+              chosen = [a for a in arts if a["name"] == "root-approval"]
+              if not chosen:
+                  continue
+              artifact = chosen[0]
+              if artifact.get("expired"):
+                  reasons.append(f"run {run['id']}: artifact expired")
+                  continue
+              ok, reason = approval_matches(fetch_zip(artifact["archive_download_url"]))
+              if not ok:
+                  reasons.append(f"run {run['id']}: {reason}")
+                  continue
+              rid = str(run["id"])
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("run-id=" + rid + "\n")
+              print("resolved upload run:", rid, "for PR #" + pr_number)
+              break
+          else:
+              detail = "; ".join(reasons) if reasons else "no root-approval artifacts"
+              raise SystemExit(
+                  "no signed root-approval upload run is bound to PR #"
+                  + pr_number + " (" + detail + ")"
+              )
+          PY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.test.outputs.risk == 'C0'
+        continue-on-error: true
+        with:
+          name: root-approval
+          path: ${{ runner.temp }}/root-approval
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.upload-run.outputs.run-id }}
+      - name: Materialize verifier secrets
+        env:
+          APP_KEY: ${{ secrets.CHANGE_HARNESS_APP_PRIVATE_KEY }}
+          EVIDENCE_KEY: ${{ secrets.CHANGE_HARNESS_EVIDENCE_KEY }}
+          PERMIT_KEY: ${{ secrets.CHANGE_HARNESS_PERMIT_KEY }}
+        run: |
+          umask 077
+          printf '%s' "$APP_KEY" > "$RUNNER_TEMP/app.pem"
+          printf '%s' "$EVIDENCE_KEY" > "$RUNNER_TEMP/evidence.key"
+          printf '%s' "$PERMIT_KEY" > "$RUNNER_TEMP/permit.key"
+      - name: Compute evidence bundle digest
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/subject-evidence/subject-evidence.json" "$GITHUB_REPOSITORY" "$PR" "$BASE" "$PR_HEAD_SHA" >> "$GITHUB_ENV" <<'PY'
+          import hashlib, json, sys
+          subject = json.load(open(sys.argv[1], encoding="utf-8"))
+          paths = []
+          for item in subject.get("files", []):
+              if isinstance(item, dict):
+                  for key in ("path", "previous_filename"):
+                      value = item.get(key)
+                      if isinstance(value, str) and value:
+                          paths.append(value)
+          binding = {
+              "repo": sys.argv[2],
+              "change_id": sys.argv[3],
+              "base_sha": sys.argv[4],
+              "head_sha": sys.argv[5],
+              "tree_sha": subject.get("tree_sha"),
+              "paths": paths,
+          }
+          raw = json.dumps(binding, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+          print("EVIDENCE_BUNDLE_DIGEST=sha256:" + hashlib.sha256(raw).hexdigest())
+          PY
+
+      - name: Download reviewer attestations for the PR head
+        if: needs.test.outputs.risk != 'R0' && needs.test.outputs.risk != 'C0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/reviewer-artifacts"
+          mkdir -p "$RUNNER_TEMP/reviewer-artifacts"
+          rm -f "$RUNNER_TEMP/reviewer-attestations.json"
+          run_id=""
+          conclusion=""
+          for attempt in $(seq 1 36); do
+            payload=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/reviewer-evidence.yml/runs?head_sha=$PR_HEAD_SHA&per_page=20" 2>/dev/null || true)
+            pair=$(printf '%s' "$payload" | jq -r --arg sha "$PR_HEAD_SHA" '[.workflow_runs[] | select(.head_sha == $sha)] | sort_by(.created_at) | last | "\(.id // "")\t\(.conclusion // "")"' 2>/dev/null || true)
+            run_id=${pair%%$'\t'*}
+            conclusion=${pair#*$'\t'}
+            if [ -n "$run_id" ] && [ "$conclusion" = "success" ]; then break; fi
+            if [ -n "$run_id" ] && { [ "$conclusion" = "failure" ] || [ "$conclusion" = "cancelled" ]; }; then break; fi
+            run_id=""
+            sleep 10
+          done
+          echo "reviewer run lookup: id=${run_id:-none} conclusion=${conclusion:-none}"
+          if [ -n "$run_id" ] && [ "$conclusion" = "success" ]; then
+            if ! gh run download "$run_id" \
+              --repo "$GITHUB_REPOSITORY" \
+              --name reviewer-attestations \
+              --dir "$RUNNER_TEMP/reviewer-artifacts"; then
+              echo "reviewer attestations artifact download failed" >&2
+            fi
+          fi
+          found=$(find "$RUNNER_TEMP/reviewer-artifacts" -type f -name '*attestations.json' | head -n 1 || true)
+          if [ -n "$found" ]; then cp "$found" "$RUNNER_TEMP/reviewer-attestations.json"; fi
+          if [ -s "$RUNNER_TEMP/reviewer-attestations.json" ]; then
+            echo "reviewer attestations artifact downloaded"
+          else
+            echo "no successful reviewer attestations artifact found for $PR_HEAD_SHA; quorum inputs will decide"
+          fi
+      - name: Resolve admission quorum inputs
+        id: quorum-inputs
+        env:
+          SEAT_REGISTRY: ${{ vars.CHANGE_HARNESS_SEAT_REGISTRY }}
+          SEAT_REGISTRY_BUNDLE: ${{ vars.CHANGE_HARNESS_SEAT_REGISTRY_BUNDLE }}
+          SEAT_REGISTRY_PUBLIC_KEY: ${{ vars.CHANGE_HARNESS_SEAT_REGISTRY_PUBLIC_KEY }}
+          ATTESTATIONS: ${{ vars.CHANGE_HARNESS_ATTESTATIONS }}
+          QUORUM_POLICY: ${{ vars.CHANGE_HARNESS_QUORUM_POLICY }}
+          ATTESTATION_KEYS_DIR: ${{ vars.CHANGE_HARNESS_ATTESTATION_KEYS_DIR }}
+          REQUIRED_SEATS: ${{ vars.CHANGE_HARNESS_REQUIRED_SEATS }}
+          HARNESS: .change-harness
+          # ADR 0009 author overlay opt-in. Unset/empty/false keeps admission
+          # author-agnostic; only an explicit true adds --author arguments.
+          CHANGE_HARNESS_AUTHOR_OVERLAY: ${{ vars.CHANGE_HARNESS_AUTHOR_OVERLAY }}
+          GH_TOKEN: ${{ github.token }}
+          # Same source as the evidence step below. RISK has to be here, not
+          # read later: this step is what decides whether a verdict is built.
+          RISK: ${{ needs.test.outputs.risk }}
+          # The subject the verdict binds to. Read from the API, never from
+          # the workflow_run payload: this privileged job is boundary-checked
+          # so it does not read the PR object out of the event, and the head sha
+          # in a PR event is the contributor's own value. `pull/heads/<ref>` is
+          # the head the server fetched for this run and `^...` is the base it
+          # ran against, so both are facts of the run being judged.
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          # R1/R2/R3 need the signed seat registry, the reviewer attestations,
+          # the quorum policy and the per-agent public keys passed to
+          # `scripts/trusted_evidence.py`. Passing all five flags is not enough:
+          # `--seat-registry` without its detached bundle, trusted public key
+          # and pinned key digest refuses, and `--attestations` without
+          # `--attestation-public-keys-dir` refuses. So "the wiring exists" is
+          # these six values together, and the earlier all-or-nothing test lives
+          # in this step rather than in six separate scripts. Each value is a
+          # repository-relative path to a file the deployment already commits;
+          # none of them carries key material.
+          case "$RISK" in
+            R1|R2|R3) ;;
+            *) exit 0 ;;
+          esac
+          # The subject is the head "Resolve PR authorization" already fetched
+          # from `/pulls/<n>` and cross-checked against the evidence at
+          # `SUBJECT_HEAD != PR_HEAD -> exit 1`. Reading it again here from
+          # `commits/pull/heads/<n>` would be a second, independent read of the
+          # same fact: a force-push between the two reads would attest one head
+          # and merge another. One read, one subject.
+          SUBJECT_HEAD="$PR_HEAD_SHA"
+          # Admission inputs and trusted_evidence must use the same subject
+          # base: the PR base, not the head's first parent. A multi-commit PR
+          # whose parent is not the base would otherwise fail closed.
+          SUBJECT_BASE="$BASE"
+          if [ -z "$SUBJECT_BASE" ]; then
+            echo "cannot resolve the PR base for ${SUBJECT_HEAD}; refusing" >&2
+            exit 1
+          fi
+          if [ -s "$RUNNER_TEMP/reviewer-attestations.json" ]; then
+            ATTESTATIONS="$RUNNER_TEMP/reviewer-attestations.json"
+          fi
+          QUORUM_ARGS=()
+          MISSING=()
+          require() {
+            # $1 name the operator sees, $2 value, $3 flag, $4 extra path side
+            if [ -z "$2" ]; then MISSING+=("$1"); return 0; fi
+            # The last argument selects the check: a file must exist, a
+            # directory must exist (the per-agent key directory is a
+            # directory). Both are refused by name, so the operator is told
+            # which variable is wrong rather than which flag failed.
+            case "$4" in
+              path)
+                [ -f "$2" ] || {
+                  echo "admission input $1 names $2, which is not a file in this checkout; refusing" >&2
+                  exit 1
+                }
+                ;;
+              dir)
+                [ -d "$2" ] || {
+                  echo "admission input $1 names $2, which is not a directory in this checkout; refusing" >&2
+                  exit 1
+                }
+                ;;
+            esac
+            QUORUM_ARGS+=("$3" "$2")
+          }
+          require CHANGE_HARNESS_SEAT_REGISTRY "$SEAT_REGISTRY" --seat-registry path
+          require CHANGE_HARNESS_SEAT_REGISTRY_BUNDLE "$SEAT_REGISTRY_BUNDLE" --seat-registry-signature-bundle path
+          require CHANGE_HARNESS_SEAT_REGISTRY_PUBLIC_KEY "$SEAT_REGISTRY_PUBLIC_KEY" --seat-registry-public-key path
+          require CHANGE_HARNESS_ATTESTATIONS "$ATTESTATIONS" --attestations path
+          require CHANGE_HARNESS_QUORUM_POLICY "$QUORUM_POLICY" --quorum-policy path
+          require CHANGE_HARNESS_ATTESTATION_KEYS_DIR "$ATTESTATION_KEYS_DIR" --attestation-public-keys-dir dir
+          if [ -n "$SEAT_REGISTRY_PUBLIC_KEY" ]; then
+            # The public key is a committed file; its digest is the pin the
+            # registry signature verifies against. Hash the file rather than
+            # asking for a second variable that could silently disagree with
+            # the key actually checked.
+            QUORUM_ARGS+=(--seat-registry-public-key-digest "sha256:$(sha256sum "$SEAT_REGISTRY_PUBLIC_KEY" | cut -d' ' -f1)")
+          fi
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "$RISK needs a signed seat registry, its bundle, its public key, the reviewer attestations, the quorum policy, and the attestation public-keys directory; missing: ${MISSING[*]}" >&2
+            echo "Set these repository variables (Settings -> Secrets and variables -> Actions -> Variables): ${MISSING[*]}. See docs/operations/r1/r1-canary.md." >&2
+            # A quorum size is the one value with no path to check, so it is
+            # named in the same report rather than in a second run that would
+            # cost the author another round trip.
+            if [ -z "${REQUIRED_SEATS:-}" ] || [ "$REQUIRED_SEATS" -lt 1 ]; then
+              echo "Also set CHANGE_HARNESS_REQUIRED_SEATS to the integer seat count for $RISK; this workflow never invents a quorum size." >&2
+            fi
+            exit 1
+          fi
+          # ADR 0009 author overlay is opt-in. The base admission contract is
+          # author-agnostic: an unset, empty, or false CHANGE_HARNESS_AUTHOR_OVERLAY
+          # passes no --author, so no attestation is excluded on author grounds.
+          # An unrecognized non-empty value is refused instead of silently
+          # disabling or enabling the overlay.
+          AUTHOR_OVERLAY_ENABLED=false
+          case "$(printf '%s' "${CHANGE_HARNESS_AUTHOR_OVERLAY:-}" | tr '[:upper:]' '[:lower:]')" in
+            ""|false|off|0) ;;
+            true|on|1) AUTHOR_OVERLAY_ENABLED=true ;;
+            *)
+              echo "CHANGE_HARNESS_AUTHOR_OVERLAY must be true or false; got '${CHANGE_HARNESS_AUTHOR_OVERLAY:-}'; refusing" >&2
+              exit 1
+              ;;
+          esac
+          AUTHOR_ARGS=()
+          if [ "$AUTHOR_OVERLAY_ENABLED" = "true" ]; then
+            # Resolve the author from the live PR object, not from the
+            # workflow_run payload: exclusion must be deterministic against the
+            # same PR whose base/head the verdict binds. The admission principal
+            # is the explicit `github:<login>` form, so only an attestation whose
+            # principal is exactly that string can be the author. Mapping a
+            # seat principal such as `agent:alpha` or `human:alice` to a GitHub
+            # login is not done here; that mapping remains a deployment residual.
+            AUTHOR_LOGIN=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .user.login) || {
+              echo "cannot resolve the author of PR $PR_NUMBER; refusing" >&2
+              exit 1
+            }
+            if [ -z "$AUTHOR_LOGIN" ]; then
+              echo "PR $PR_NUMBER has no author login; refusing" >&2
+              exit 1
+            fi
+            AUTHOR_ARGS+=(--author "github:$AUTHOR_LOGIN")
+            AUTHOR_ALIAS=$(PYTHONPATH="$HARNESS/src" python3 -c 'import sys; from pathlib import Path; from change_harness.consumer_config import load_config; c=load_config(Path(sys.argv[1])); print(c.author or "")' "$GITHUB_WORKSPACE/change-harness.yaml" 2>/dev/null || true)
+            if [ -n "$AUTHOR_ALIAS" ]; then
+              AUTHOR_ARGS+=(--author "$AUTHOR_ALIAS")
+            fi
+          else
+            # Compensating detective control: make the weaker policy visible in
+            # the log and on the PR check instead of silently dropping the only
+            # live self-review exclusion. Admission remains author-agnostic;
+            # the deployment must either enable the overlay or enforce
+            # author/reviewer separation outside admission and record that risk
+            # acceptance (docs/design/admission/author-principal-mapping.md).
+            echo "::warning title=Author overlay disabled::CHANGE_HARNESS_AUTHOR_OVERLAY is not true; admission is author-agnostic and self-review exclusion is NOT enforced. Enable the ADR 0009 overlay or apply the documented out-of-band compensating control."
+            {
+              echo "### Author overlay disabled"
+              echo ""
+              echo "The ADR 0009 author overlay is off (\`CHANGE_HARNESS_AUTHOR_OVERLAY\` is not \`true\`). Admission is author-agnostic; **self-review exclusion is not enforced** by this verdict. Enable the overlay or apply the documented out-of-band control and record the risk acceptance."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          ADMISSION_INPUTS=""
+          if [ -f "$ATTESTATIONS" ] && grep -q '"schema": *"change-harness/admission-inputs/v0.1"' "$ATTESTATIONS"; then
+            # The value already points at a verdict produced by
+            # scripts/check_admission_inputs.py: that IS the admission-inputs
+            # verdict, so nothing is rebuilt.
+            ADMISSION_INPUTS="$ATTESTATIONS"
+          fi
+          # `trusted_evidence.py` refuses a quorum-bearing risk without
+          # --admission-inputs. When the deployment published no verdict, one is
+          # produced here from the same signed registry and attestations, with
+          # the deployment's own harness scripts. Building it in CI does not
+          # weaken anything: the registry signature, the attestation signatures
+          # and the quorum still have to verify. It is the reason an R1 PR has
+          # a path at all - the missing verdict is what blocked every non-C0 PR.
+          if [ -z "$ADMISSION_INPUTS" ]; then
+            ADMISSION_INPUTS="$RUNNER_TEMP/admission-inputs.json"
+            if [ -z "${REQUIRED_SEATS:-}" ] || [ "$REQUIRED_SEATS" -lt 1 ]; then
+              echo "$RISK has no CHANGE_HARNESS_REQUIRED_SEATS; refusing to invent a quorum size" >&2
+              exit 1
+            fi
+            SUBJECT_TREE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SUBJECT_HEAD" --jq .commit.tree.sha) || {
+              echo "cannot resolve the subject tree; refusing admission" >&2
+              exit 1
+            }
+            if ! [[ "$SUBJECT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "subject tree is not a 40-hex SHA; refusing admission" >&2
+              exit 1
+            fi
+            POLICY_PATH="${{ policies/consumer.policy.json }}"
+            if [ -z "$POLICY_PATH" ]; then POLICY_PATH=".change-harness/policies/universal.policy.json"; fi
+            POLICY_DIGEST=$(PYTHONPATH=.change-harness/src python3 -c 'import sys; from change_harness.policy import load_policy; from change_harness.verification.verify import digest; print(digest(load_policy(sys.argv[1])))' "$POLICY_PATH")
+            EVIDENCE_DIGEST="$EVIDENCE_BUNDLE_DIGEST"
+            python3 "$HARNESS/scripts/check_admission_inputs.py" \
+              --seat-registry "$SEAT_REGISTRY" \
+              --attestations "$ATTESTATIONS" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pr "$PR_NUMBER" \
+              --base "$SUBJECT_BASE" \
+              --head "$SUBJECT_HEAD" \
+              --tree "$SUBJECT_TREE" \
+              --policy-digest "$POLICY_DIGEST" \
+              --evidence-digest "$EVIDENCE_DIGEST" \
+              "${AUTHOR_ARGS[@]}" \
+              --max-attestation-ttl-seconds 86400 \
+              --required-seats "$REQUIRED_SEATS" \
+              --public-key "$SEAT_REGISTRY_PUBLIC_KEY" \
+              --agent-keys-dir "$ATTESTATION_KEYS_DIR" \
+              --cosign /tmp/cosign \
+              --out "$ADMISSION_INPUTS" || ADMISSION_STATUS=$?
+            # "did not pass" (exit 1) is a rejection, not a broken workflow: the
+            # verdict file is written and trusted_evidence.py names the failing
+            # seat or signature for the author. Exit 2, or a nonzero exit with no
+            # file, is unusable input - that is a workflow error.
+            if [ "${ADMISSION_STATUS:-0}" -ne 0 ] && [ ! -f "$ADMISSION_INPUTS" ]; then
+              echo "check_admission_inputs.py failed ($ADMISSION_STATUS) and produced no verdict" >&2
+              exit 1
+            fi
+          fi
+          {
+            echo "quorum_args<<EOF"
+            printf '%s\n' "${QUORUM_ARGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "admission_inputs=$ADMISSION_INPUTS" >> "$GITHUB_OUTPUT"
+      - name: Recompute trusted evidence
+        env:
+          EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
+          # Used only to ask the API whether this run's actor is the
+          # repository owner (ADR 0028). Added here rather than in a later
+          # step because ESTABLISHMENT_ARGS is built in this one.
+          GH_TOKEN: ${{ github.token }}
+          RISK: ${{ needs.test.outputs.risk }}
+          RISK_POLICY: ${{ policies/consumer.policy.json }}
+        run: |
+          set -euo pipefail
+          POLICY_FILE="${RISK_POLICY:-$(echo .change-harness/policies/universal.policy.json)}"
+          REPORT_ARGS=()
+          # Declared for every risk: an empty array expands to nothing, so an
+          # R0/C0 run passes no admission flag at all. Declaring it only in the
+          # R1+ arm left the trusted_evidence call referencing an unset array
+          # (`set -u` aborts), and a pre-declared empty string passed
+          # `--admission-inputs ""`, which is a path, not "absent".
+          ADMISSION_ARGS=()
+          # The harness checkout this workflow already made. The identical
+          # scripts run here, so the verdict and the evidence agree byte for
+          # byte instead of being rebuilt from a second source.
+          HARNESS=".change-harness"
+          case "$RISK" in
+            R1|R2|R3)
+              REPORT="$RUNNER_TEMP/verification-report/verification.json"
+              if [ ! -f "$REPORT" ]; then echo "R1 verification report is missing; refusing to compute evidence" >&2; exit 1; fi
+              EVIDENCE_PASSWORD=$(printf '%s' "$EVIDENCE_PASSWORD" | tr -d '\r\n')
+              EVIDENCE_DIGEST=$(jq -r '.evidence.digest' root/lightweight-policy.json)
+              /tmp/cosign signing-config create --no-default-fulcio --no-default-oidc --no-default-rekor --no-default-tsa --out "$RUNNER_TEMP/verification-signing-config.json" >/dev/null
+              COSIGN_PASSWORD="$EVIDENCE_PASSWORD" /tmp/cosign sign-blob --key "$RUNNER_TEMP/evidence.key" --bundle "$RUNNER_TEMP/verification.bundle" --signing-config "$RUNNER_TEMP/verification-signing-config.json" "$REPORT"
+              REPORT_ARGS=(
+                --verification-report "$REPORT"
+                --verification-report-signature-bundle "$RUNNER_TEMP/verification.bundle"
+                --verification-report-public-key root/trusted-evidence.pub
+                --verification-report-public-key-digest "$EVIDENCE_DIGEST"
+                --require-verification-report-signature
+              )
+              # Quorum inputs resolve in their own step so a missing one names
+              # every missing variable at once, and so a risk that does not
+              # need them never reads them. ADMISSION_ARGS is empty for a
+              # deployment with no signed registry - `trusted_evidence.py`
+              # then rejects the R1+ change instead of this workflow guessing.
+              ADMISSION_ARGS=(
+                ${{ steps.quorum-inputs.outputs.quorum_args }}
+                --admission-inputs "${{ steps.quorum-inputs.outputs.admission_inputs }}"
+              )
+              ;;
+            R0)
+              # R0 is docs, tests and provenance-carrying dependency updates: the
+              # class every policy marks `auto_merge: true`. It carries no R1
+              # verification report and needs no root approval, so its evidence
+              # bundle is the whole record - same shape as C0, and it proceeds.
+              ;;
+            C0)
+              # ADR 0013: C0 needs the evidence bundle and a permit, but not
+              # an R1 verification report. Its authority is the root approval,
+              # which `ch verify` checks in the Sign/consume step below.
+              ;;
+            *)
+              echo "risk '$RISK' has no evidence path in the enforce workflow; refusing" >&2
+              exit 1
+              ;;
+          esac
+          # `set -e` would end the step at the first non-zero exit, and a rejected
+          # change still needs its report signed and published so the author is told
+          # why. Suspending it around this one call gives the real status; `if ! cmd`
+          # would not, because `!` inverts the result and `$?` then always reads 0.
+          set +e
+          PYTHONPATH=.change-harness/src python3 .change-harness/scripts/trusted_evidence.py \
+            --raw "$RUNNER_TEMP/evidence-sanitized/evidence-raw.json" \
+            --subject-evidence "$RUNNER_TEMP/subject-evidence/subject-evidence.json" \
+            --repo "${{ github.repository }}" \
+            --pr "$PR" \
+            --base "$BASE" \
+            --head "$PR_HEAD_SHA" \
+            --policy "$POLICY_FILE" \
+            --admission-profile "${{ profiles/r2.json }}" \
+            --test-evidence "$RUNNER_TEMP/trusted-tests/trusted-tests.json" \
+            --hidden-tests "$RUNNER_TEMP/hidden-tests/hidden-tests.json" \
+            --cosign /tmp/cosign \
+            "${ADMISSION_ARGS[@]}" \
+            --out-evidence "$RUNNER_TEMP/evidence.json" \
+            --out-report "$RUNNER_TEMP/report.json" \
+            "${REPORT_ARGS[@]}"
+          evidence_status=$?
+          set -e
+          if [ "$evidence_status" -ne 0 ] && [ ! -f "$RUNNER_TEMP/report.json" ]; then
+            echo "evidence computation failed (exit $evidence_status) and produced no report; refusing" >&2
+            exit 1
+          fi
+          echo "evidence exit status: $evidence_status"
+          # Signatures over a report that says "do not merge" are still produced, so
+          # the publisher signs the same artefact the verifier saw. Skipping them
+          # because the verdict is red would make the red verdict the unsigned one,
+          # and nobody could tell a real failure from a tampered one.
+          # trusted_evidence.py writes --out-report only when it rejects: on success
+          # the record is evidence.json, and the success report is produced by
+          # `ch verify --report-out` in the next step. jq on a missing file printed
+          # nothing, so every accepted change landed in `0:*` and was refused
+          # (#535; LegacyPilot #271 at 7b27f62, verdict run 47039011450: "succeeded but
+          # the report is not a success"). A missing report on exit 0 is the
+          # success shape; a present one must say success.
+          report_conclusion=none
+          if [ -f "$RUNNER_TEMP/report.json" ]; then
+            report_conclusion="$(jq -r '.conclusion // empty' "$RUNNER_TEMP/report.json")"
+          fi
+          case "${evidence_status}:${report_conclusion}" in
+            0:none|0:success) ;;
+            0:*)
+              echo "evidence script succeeded but the report is not a success; refusing" >&2
+              exit 1
+              ;;
+            *:success)
+              echo "evidence script failed but the report claims success; refusing" >&2
+              exit 1
+              ;;
+            *)
+              # The evidence script rejected this change: there is no
+              # evidence.json, only the report that says why. Exiting 0 here
+              # used to hand the next step an artefact that does not exist, so
+              # it died inside `cosign sign-blob` with "open ...: no such file
+              # or directory" and the real rejection never reached the PR
+              # (LegacyPilot #291, run 47389860612). Fail the step carrying the
+              # report's own reason; the always-run publish step then posts it.
+              echo "evidence computation was rejected (exit $evidence_status); no evidence bundle was produced" >&2
+              jq -r '.verification.errors[]? // empty' "$RUNNER_TEMP/report.json" 2>/dev/null | head -20 >&2 || true
+              # Say which stage refused. Without this the PR shows a red
+              # verdict check and the operator has to guess whether the report
+              # was lost, the signer broke, or the evidence itself was refused.
+              # The report that survives on this path is the one
+              # trusted_evidence.py wrote when it rejected, so the reason in it
+              # is the real reason.
+              {
+                echo '### Change Harness: evidence rejected before signing'
+                echo
+                echo 'No `evidence.json` was produced, so nothing was signed or consumed.'
+                echo 'The evidence stage refused this change. Reasons:'
+                echo
+                echo '```'
+                jq -r '.verification.errors[]? // empty' "$RUNNER_TEMP/report.json" 2>/dev/null | head -20 || true
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+              exit 1
+              ;;
+          esac
+      - name: Explain the evidence rejection
+        # A rejected change has no evidence bundle, so there is nothing to sign
+        # or consume. This step runs only in that case and publishes the report
+        # the evidence step already wrote, so the verdict check names the real
+        # reason instead of a file-not-found from the signing step. On the
+        # accepted path report.json does not exist and this step is a no-op.
+        if: always() && !cancelled()
+        env:
+          EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
+          # check_run.mjs authenticates as the adjudicator App: it exits 2
+          # without GH_APP_ID / GH_INSTALLATION_ID / GH_APP_KEY. Publishing the
+          # rejection is the whole point of this step, so carrying only the
+          # signing password made it fail exactly when it was needed.
+          GH_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+          GH_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
+          GH_APP_KEY: ${{ runner.temp }}/app.pem
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/evidence.json" ] && exit 0
+          [ -f "$RUNNER_TEMP/report.json" ] || exit 0
+          if [ ! -f "$RUNNER_TEMP/app.pem" ]; then
+            echo "the adjudicator app key is missing; cannot publish the rejection check" >&2
+            exit 1
+          fi
+          EVIDENCE_PASSWORD=$(printf '%s' "$EVIDENCE_PASSWORD" | tr -d '\r\n')
+          /tmp/cosign signing-config create --no-default-fulcio --no-default-oidc --no-default-rekor --no-default-tsa --out "$RUNNER_TEMP/report-signing-config.json" >/dev/null
+          COSIGN_PASSWORD="$EVIDENCE_PASSWORD" /tmp/cosign sign-blob --key "$RUNNER_TEMP/evidence.key" --bundle "$RUNNER_TEMP/report.bundle" --signing-config "$RUNNER_TEMP/report-signing-config.json" "$RUNNER_TEMP/report.json"
+          node .change-harness/gate/github/check_run.mjs --report "$RUNNER_TEMP/report.json"
+      - name: Sign, consume, verify
+        env:
+          EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
+          PERMIT_PASSWORD: ${{ secrets.CHANGE_HARNESS_PERMIT_PASSWORD }}
+          ADJUDICATOR_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+          ADJUDICATOR_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
+          ROOT_APPROVAL_POLICY: ${{ policies/consumer.policy.json }}
+        run: |
+          # The evidence step exits non-zero when it rejects a change, so this
+          # step also covers a non-zero exit from a later command. Every
+          # artefact the chain below consumes is produced by the command just
+          # before it: evidence.json by the evidence step (absent on a
+          # rejection), permit.json by permit_issue.py (absent when it refuses
+          # to mint a permit, e.g. a FAIL verdict). Check each one, and say why
+          # instead of letting cosign report "no such file or directory".
+          if [ ! -f "$RUNNER_TEMP/evidence.json" ]; then
+            # Step 19's rejection branch. Stated as a branch rather than
+            # relying on `set -e` to abort inside `cosign sign-blob`: an abort
+            # there is indistinguishable from a lost artifact, and leaves the
+            # verifier's own report unwritten. Say which stage refused, write
+            # the summary, write no report, and call no signer.
+            echo "evidence was rejected before signing; see 'Sign, consume, verify' in this job" >&2
+            if [ -f "$RUNNER_TEMP/report.json" ]; then
+              echo "the evidence stage reported:" >&2
+              jq -r '.verification.errors[]? // empty' "$RUNNER_TEMP/report.json" 2>/dev/null | head -20 >&2 || true
+              {
+                echo '### Change Harness: evidence rejected before signing'
+                echo
+                echo 'The evidence stage refused this change; nothing was signed or consumed.'
+                echo
+                echo '```'
+                jq -r '.verification.errors[]? // empty' "$RUNNER_TEMP/report.json" 2>/dev/null | head -20 || true
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            else
+              echo "and it left no report.json to explain why" >&2
+            fi
+            exit 1
+          fi
+          EVIDENCE_PASSWORD=$(printf '%s' "$EVIDENCE_PASSWORD" | tr -d '\r\n')
+          PERMIT_PASSWORD=$(printf '%s' "$PERMIT_PASSWORD" | tr -d '\r\n')
+          EVIDENCE_DIGEST=$(jq -r '.evidence.digest' root/lightweight-policy.json)
+          PERMIT_DIGEST=$(jq -r '.permit.digest' root/lightweight-policy.json)
+          # ADR 0013: the trustee record names the only key id an
+          # approval may use. A missing record is a fail-closed error,
+          # not an empty default.
+          # `key_id:` never carries the "- " list marker: it is a continuation
+          # line under a trustee block, so `sed 's/^- key_id:'` matched nothing
+          # and this failed closed on every consumer run. Read the first
+          # trustee block's key_id instead of guessing at its indentation.
+          ROOT_KEY_ID=$(awk '
+            /^[[:space:]]*-[[:space:]]+id:/ { in_block = 1; next }
+            in_block && /^[[:space:]]+key_id:/ {
+              sub(/^[[:space:]]+key_id:[[:space:]]*/, "");
+              gsub(/[[:space:]]+$/, "");
+              print; exit
+            }
+          ' root/trustees.yaml)
+          if [ -z "$ROOT_KEY_ID" ]; then echo "root/trustees.yaml has no key_id for the first trustee; refusing" >&2; exit 1; fi
+          # ADR 0028: who may install a root without a root's signature.
+          #
+          # The actor is github.actor - who triggered this run - and that alone
+          # entitles nobody: for a pull request from a fork it is an outside
+          # contributor. It is only the question. `--repository` names the
+          # repository the question is asked about, and `--gate-token` (this
+          # job's token) is what asks GitHub whether that actor may act on it.
+          # Only admin/maintain count; a missing token, a network failure, or
+          # an unknown role is a refusal, never an admission. Neither value is
+          # read from the diff, and the token is passed as an argument, never
+          # echoed and never written to the evidence.
+          ESTABLISHMENT_OWNER="${{ github.actor }}"
+          # The head tree is a second checkout of the SAME repository, reached
+          # through PR_HEAD_SHA, which "Resolve PR authorization" read from the
+          # API and matched against the subject evidence before this step runs.
+          ESTABLISHMENT_HEAD_DIR="$RUNNER_TEMP/head"
+          if [ ! -f "$ESTABLISHMENT_HEAD_DIR/root/trustees.yaml" ] && [ ! -f "$ESTABLISHMENT_HEAD_DIR/root/trust-policy.json" ]; then
+            echo "::warning::head-tree checkout unavailable at $ESTABLISHMENT_HEAD_DIR; the root establishment path declines to judge and C0 changes keep failing as before"
+          fi
+          ESTABLISHMENT_ARGS=(--establishment-owner "$ESTABLISHMENT_OWNER" --repository "${{ github.repository }}" --head-tree "$ESTABLISHMENT_HEAD_DIR")
+          if [ -n "$GH_TOKEN" ]; then
+            ESTABLISHMENT_ARGS+=(--gate-token "$GH_TOKEN")
+          fi
+          POLICY_EPOCH=$(jq -r '.epoch' root/lightweight-policy.json)
+          export PYTHONPATH=.change-harness/src
+          # A report on disk is not a reason to stop. The old line here was
+          # `if [ -f report.json ]; then exit 0; fi`, which skipped signing the
+          # evidence, issuing the permit, consuming it and verifying it whenever
+          # a report was present -- including the failure report the evidence
+          # script writes precisely when it rejects a change. The verdict was
+          # then published from an artefact that no verifier had ever seen.
+          # The evidence step above exits 0 only for a report worth signing.
+          /tmp/cosign signing-config create --no-default-fulcio --no-default-oidc --no-default-rekor --no-default-tsa --out "$RUNNER_TEMP/signing-config.json" >/dev/null
+          COSIGN_PASSWORD="$EVIDENCE_PASSWORD" /tmp/cosign sign-blob --key "$RUNNER_TEMP/evidence.key" --bundle "$RUNNER_TEMP/evidence.bundle" --signing-config "$RUNNER_TEMP/signing-config.json" "$RUNNER_TEMP/evidence.json"
+          APP_ARGS=()
+          if [ -n "$ADJUDICATOR_APP_ID" ] && [ -n "$ADJUDICATOR_INSTALLATION_ID" ]; then
+            APP_ARGS=(--app-id "$ADJUDICATOR_APP_ID" --installation-id "$ADJUDICATOR_INSTALLATION_ID")
+          fi
+          IDENTITY_ARGS=()
+          if [ -n "$ADJUDICATOR_APP_ID" ] && [ -n "$ADJUDICATOR_INSTALLATION_ID" ]; then
+            IDENTITY_ARGS=(--expected-app-id "$ADJUDICATOR_APP_ID" --expected-installation-id "$ADJUDICATOR_INSTALLATION_ID")
+          fi
+          if ! python3 .change-harness/scripts/permit_issue.py \
+            --bundle "$RUNNER_TEMP/evidence.json" \
+            --out "$RUNNER_TEMP/permit.json" \
+            --gates root/lightweight-policy.json \
+            --trust-policy root/lightweight-policy.json \
+            --epoch "$POLICY_EPOCH" \
+            --revocation-digest "$(PYTHONPATH=.change-harness/src python3 -c 'from change_harness.verification.verify import digest; print(digest({"revoked": []}))')" \
+            "${APP_ARGS[@]}"; then
+            echo "no permit was issued for this evidence; refusing to sign or consume it" >&2
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/permit.json" ]; then
+            echo "permit_issue.py exited 0 but wrote no permit.json; refusing" >&2
+            exit 1
+          fi
+          COSIGN_PASSWORD="$PERMIT_PASSWORD" /tmp/cosign sign-blob --key "$RUNNER_TEMP/permit.key" --bundle "$RUNNER_TEMP/permit.bundle" --signing-config "$RUNNER_TEMP/signing-config.json" "$RUNNER_TEMP/permit.json"
+          if [ ! -s "$RUNNER_TEMP/permit.bundle" ]; then
+            echo "the permit signature bundle is missing; refusing to consume an unsigned permit" >&2
+            exit 1
+          fi
+          if python3 -m change_harness.admission_cli consume --bundle "$RUNNER_TEMP/evidence.json" --permit "$RUNNER_TEMP/permit.json" --request-id "$GITHUB_RUN_ID" --ledger-dir "$RUNNER_TEMP/ledger" --signature-bundle "$RUNNER_TEMP/evidence.bundle" --public-key root/trusted-evidence.pub --public-key-digest "$EVIDENCE_DIGEST" --permit-signature-bundle "$RUNNER_TEMP/permit.bundle" --permit-public-key root/trusted-permit.pub --permit-public-key-digest "$PERMIT_DIGEST" --cosign /tmp/cosign "${IDENTITY_ARGS[@]}" --lightweight-policy root/lightweight-policy.json --expected-workflow-path .github/workflows/change-harness-verdict.yml \
+              --root-approval "$RUNNER_TEMP/root-approval/root-approval.json" --root-approval-bundle "$RUNNER_TEMP/root-approval/root-approval.json.bundle" --root-key-id "$ROOT_KEY_ID" "${ESTABLISHMENT_ARGS[@]}" \
+              --base-tree . --root-approval-policy "${ROOT_APPROVAL_POLICY:-root/risk-policy.overlay.json}" --root-approval-schema .change-harness/spec/admission/schemas/root-approval.schema.json --root-approval-pr "$PR"; then
+            python3 -m change_harness.admission_cli verify --bundle "$RUNNER_TEMP/evidence.json" --permit "$RUNNER_TEMP/permit.json" --ledger-dir "$RUNNER_TEMP/ledger" --request-id "$GITHUB_RUN_ID" --signature-bundle "$RUNNER_TEMP/evidence.bundle" --public-key root/trusted-evidence.pub --public-key-digest "$EVIDENCE_DIGEST" --permit-signature-bundle "$RUNNER_TEMP/permit.bundle" --permit-public-key root/trusted-permit.pub --permit-public-key-digest "$PERMIT_DIGEST" --cosign /tmp/cosign "${IDENTITY_ARGS[@]}" --lightweight-policy root/lightweight-policy.json --expected-workflow-path .github/workflows/change-harness-verdict.yml --report-out "$RUNNER_TEMP/report.json" \
+              --root-approval "$RUNNER_TEMP/root-approval/root-approval.json" --root-approval-bundle "$RUNNER_TEMP/root-approval/root-approval.json.bundle" --root-key-id "$ROOT_KEY_ID" "${ESTABLISHMENT_ARGS[@]}" \
+              --base-tree . --root-approval-policy "${ROOT_APPROVAL_POLICY:-root/risk-policy.overlay.json}" --root-approval-schema .change-harness/spec/admission/schemas/root-approval.schema.json --root-approval-pr "$PR" || true
+          else
+            python3 -m change_harness.admission_cli verify --bundle "$RUNNER_TEMP/evidence.json" --permit "$RUNNER_TEMP/permit.json" --signature-bundle "$RUNNER_TEMP/evidence.bundle" --public-key root/trusted-evidence.pub --public-key-digest "$EVIDENCE_DIGEST" --permit-signature-bundle "$RUNNER_TEMP/permit.bundle" --permit-public-key root/trusted-permit.pub --permit-public-key-digest "$PERMIT_DIGEST" --cosign /tmp/cosign "${IDENTITY_ARGS[@]}" --lightweight-policy root/lightweight-policy.json --expected-workflow-path .github/workflows/change-harness-verdict.yml --report-out "$RUNNER_TEMP/report.json" \
+              --root-approval "$RUNNER_TEMP/root-approval/root-approval.json" --root-approval-bundle "$RUNNER_TEMP/root-approval/root-approval.json.bundle" --root-key-id "$ROOT_KEY_ID" "${ESTABLISHMENT_ARGS[@]}" \
+              --base-tree . --root-approval-policy "${ROOT_APPROVAL_POLICY:-root/risk-policy.overlay.json}" --root-approval-schema .change-harness/spec/admission/schemas/root-approval.schema.json --root-approval-pr "$PR" || true
+          fi
+      - name: Publish App-owned verdict
+        env:
+          EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
+          GH_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+          GH_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
+          GH_APP_KEY: ${{ runner.temp }}/app.pem
+          GH_HEAD_SHA: ${{ steps.pr.outputs.head }}
+        run: |
+          EVIDENCE_PASSWORD=$(printf '%s' "$EVIDENCE_PASSWORD" | tr -d '\r\n')
+          /tmp/cosign signing-config create --no-default-fulcio --no-default-oidc --no-default-rekor --no-default-tsa --out "$RUNNER_TEMP/report-signing-config.json" >/dev/null
+          COSIGN_PASSWORD="$EVIDENCE_PASSWORD" /tmp/cosign sign-blob --key "$RUNNER_TEMP/evidence.key" --bundle "$RUNNER_TEMP/report.bundle" --signing-config "$RUNNER_TEMP/report-signing-config.json" "$RUNNER_TEMP/report.json"
+          node .change-harness/gate/github/check_run.mjs --report "$RUNNER_TEMP/report.json"
+      - name: Notify author when blocked
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f "$RUNNER_TEMP/report.json" ] || exit 0
+          CONCLUSION=$(jq -r '.conclusion' "$RUNNER_TEMP/report.json")
+          [ "$CONCLUSION" = "success" ] && exit 0
+          MARKER="<!-- change-harness:needs-author -->"
+          if gh pr view "$PR" --json comments --jq '.comments[].body' | grep -qF "$MARKER"; then exit 0; fi
+          ERRORS=$(jq -r '.verification.errors[]?' "$RUNNER_TEMP/report.json" | head -20)
+          [ -n "$ERRORS" ] || ERRORS="blocked by change-harness verdict"
+          {
+            printf '%s\n\n' "$MARKER"
+            printf 'Change Harness could not admit this change yet (head `%s`).\n\n' "$PR_HEAD_SHA"
+            printf 'Please update the PR or provide the missing evidence.\n\n'
+            printf 'Reasons:\n```\n%s\n```\n' "$ERRORS"
+          } > "$RUNNER_TEMP/comment.md"
+          gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: needs.test.outputs.risk == 'R1' || needs.test.outputs.risk == 'R2' || needs.test.outputs.risk == 'R3'
+        with:
+          name: verification-report-signed
+          path: |
+            ${{ runner.temp }}/verification-report/verification.json
+            ${{ runner.temp }}/verification.bundle
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        # The merge job's authorisation is this artefact. On a rejection the
+        # steps above have already failed, so a default `success()` would skip
+        # the upload and the merge job would find nothing to read - the
+        # published rejection would never reach the check. This upload is part
+        # of publishing a rejection, so it runs exactly when the rejection
+        # publisher does. Its path list still names files a rejection does not
+        # produce, hence `if-no-files-found: warn` below rather than `error`.
+        if: always() && !cancelled()
+        with:
+          name: verdict-report
+          path: |
+            ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/report.bundle
+            ${{ runner.temp }}/permit.json
+            ${{ runner.temp }}/permit.bundle
+            ${{ runner.temp }}/evidence.json
+            ${{ runner.temp }}/evidence.bundle
+          # A rejected change is published (the step above signs the rejection
+          # report so the check names the reason) with no evidence or permit:
+          # those artefacts are what a *passing* change produces. Failing the
+          # upload on their absence turned a published rejection back into an
+          # unexplained red run. What must exist on every path is report.json.
+          if-no-files-found: warn
+      - name: Enforce verdict conclusion
+        if: always()
+        run: |
+          REPORT="$RUNNER_TEMP/report.json"
+          if [ ! -f "$REPORT" ]; then
+            echo "No verdict report was produced; failing closed." >&2
+            exit 1
+          fi
+          CONCLUSION=$(jq -r '.conclusion // empty' "$REPORT")
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "Verdict conclusion is '${CONCLUSION:-missing}'; failing the job." >&2
+            # A red check that says only "failure" leaves the author with
+            # nothing to change. report.json already carries the verifier's
+            # own reasons in .verification.errors[]; publish them where the
+            # author looks (step summary) and as annotations, and fail closed
+            # when the report carries no reason at all rather than inventing
+            # one. Measured on enforce run 47637450323: step 24 read a report
+            # whose conclusion was 'failure' and printed only that string.
+            ERRORS=$(jq -r '.verification.errors[]? // empty' "$REPORT" 2>/dev/null | head -20 || true)
+            {
+              echo '### Change Harness: verdict failed'
+              echo
+              echo "Conclusion: \`${CONCLUSION:-missing}\`"
+              echo
+              if [ -n "$ERRORS" ]; then
+                echo 'The verifier refused this change. Reasons:'
+                echo
+                echo '```'
+                printf '%s\n' "$ERRORS"
+                echo '```'
+              else
+                echo 'The report carries no `verification.errors[]`; there is no reason to show.'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            # Annotations travel to the PR's checks UI, which is where an author
+            # looks first; the summary is the fallback. One annotation per
+            # reason, escaped for the workflow-command syntax (a raw '%' or
+            # newline would otherwise truncate the annotation).
+            if [ -n "$ERRORS" ]; then
+              while IFS= read -r reason; do
+                [ -n "$reason" ] || continue
+                escaped=$(printf '%s' "$reason" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g')
+                echo "::error title=change-harness verdict::${escaped}"
+              done <<< "$ERRORS"
+            fi
+            exit 1
+          fi
+          echo "Verdict conclusion is success."
+
+  merge:
+    needs: verify
+    # Verify fails on a rejected change (that is what turns the required check
+    # red), but the verdict must still be published: the merge job is what
+    # posts change-harness/verdict. Requiring verify to succeed made a rejected
+    # PR fail with a bare red check and no App-owned conclusion, so consumers
+    # only ever saw the signer's file-not-found (LegacyPilot #291). Every step that
+    # actually merges is still gated on `steps.verdict.outputs.conclusion ==
+    # 'success'`, and this job only reads `needs.verify.outputs.pr`.
+    if: "!cancelled() && github.event_name != 'workflow_dispatch'"
+    runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
+    environment: admission
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    env:
+      ONBOARD_APP_ID: ${{ secrets.onboard_app_id }}
+      ONBOARD_APP_PRIVATE_KEY: ${{ secrets.onboard_app_private_key }}
+    steps:
+
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p .change-harness
+          docker cp "$cid:/change-harness/." .change-harness
+          docker rm -f "$cid" >/dev/null
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verdict-report
+          path: ${{ runner.temp }}/verdict-report
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          name: verification-report-signed
+          path: ${{ runner.temp }}/verification-report-signed
+      - name: Check out the pull request head (root establishment)
+        # ADR 0028: the establishment classifier compares the base tree against the
+        # head tree. Reading only the base tree cannot detect a removal - the
+        # deleted file is still there on the side being read - so this checkout is
+        # a precondition, not a convenience.
+        #
+        # This is a whole repository tree, so it must not land inside the base
+        # tree. `path: _head` would put it at `./_head` within the base checkout,
+        # next to that checkout's `.change-harness`, and any relative --head-tree
+        # would then be resolved against whatever process cwd the step happens to
+        # have. `runner.temp` is outside the workspace and its absolute path is
+        # what --head-tree is given; nothing depends on the working directory.
+        # If the checkout fails, --head-tree points at nothing, the classifier
+        # declines to judge, and C0 keeps failing as today.
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PR_HEAD_SHA }}
+          path: ${{ runner.temp }}/head
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install pinned cosign
+        run: |
+          curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 10 --max-time 120 -o /tmp/cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  /tmp/cosign" | sha256sum -c -
+          chmod +x /tmp/cosign
+      - name: Read verdict conclusion
+        id: verdict
+        run: |
+          REPORT="$RUNNER_TEMP/verdict-report/report.json"
+          if [ ! -f "$REPORT" ]; then
+            echo "No verdict report was produced; nothing to merge." >> "$GITHUB_STEP_SUMMARY"
+            echo "conclusion=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CONC=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("conclusion",""))' "$REPORT")
+          echo "conclusion=$CONC" >> "$GITHUB_OUTPUT"
+          if [ "$CONC" != "success" ]; then
+            echo "Verdict is '$CONC'; no signed authorization exists, so nothing is merged." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Verify signed authorization
+        if: steps.verdict.outputs.conclusion == 'success'
+        run: |
+          /tmp/cosign verify-blob --key root/trusted-evidence.pub --bundle "$RUNNER_TEMP/verdict-report/evidence.bundle" --insecure-ignore-tlog=true "$RUNNER_TEMP/verdict-report/evidence.json"
+          /tmp/cosign verify-blob --key root/trusted-permit.pub --bundle "$RUNNER_TEMP/verdict-report/permit.bundle" --insecure-ignore-tlog=true "$RUNNER_TEMP/verdict-report/permit.json"
+          /tmp/cosign verify-blob --key root/trusted-evidence.pub --bundle "$RUNNER_TEMP/verdict-report/report.bundle" --insecure-ignore-tlog=true "$RUNNER_TEMP/verdict-report/report.json"
+          if [ -f "$RUNNER_TEMP/verification-report-signed/verification-report/verification.json" ]; then
+            /tmp/cosign verify-blob --key root/trusted-evidence.pub --bundle "$RUNNER_TEMP/verification-report-signed/verification.bundle" --insecure-ignore-tlog=true "$RUNNER_TEMP/verification-report-signed/verification-report/verification.json"
+          fi
+      - name: Materialize merger key
+        if: steps.verdict.outputs.conclusion == 'success'
+        env:
+          MERGER_KEY: ${{ secrets.CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s' "$MERGER_KEY" > "$RUNNER_TEMP/merger.pem"
+      - name: Bind the verification report to the permit
+        if: steps.verdict.outputs.conclusion == 'success'
+        env:
+          PYTHONPATH: .change-harness/src
+        run: |
+          set -euo pipefail
+          PERMIT="$RUNNER_TEMP/verdict-report/permit.json"
+          RISK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("risk_class",""))' "$PERMIT")
+          if [ "$RISK" = "R0" ]; then exit 0; fi
+          if [ "$RISK" = "C0" ]; then
+            # ADR 0013: a C0 change has no R1 verification report to bind. Its
+            # authority is the root approval, which `ch verify` in the verify
+            # job already checked against this permit. Requiring the R1 report
+            # here kept C0 unmergeable even with a valid approval.
+            echo "C0 change: approval checked in the verify job; no R1 report to bind"
+            exit 0
+          fi
+          REPORT="$RUNNER_TEMP/verification-report-signed/verification-report/verification.json"
+          if [ ! -f "$REPORT" ]; then echo "$RISK verdict has no signed verification report; refusing to merge" >&2; exit 1; fi
+          BASE_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base_sha"])' "$PERMIT")
+          HEAD_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_sha"])' "$PERMIT")
+          TREE_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_tree_sha"])' "$PERMIT")
+          python3 .change-harness/scripts/verification_report.py --verify \
+            --report "$REPORT" --profile "${{ profiles/r2.json }}" --cadence verify \
+            --risk "$RISK" --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$TREE_SHA" \
+            --require-artifact-digest
+      - name: Predict the merge tree
+        if: steps.verdict.outputs.conclusion == 'success'
+        run: |
+          python3 .change-harness/scripts/merge_tree_check.py \
+            --permit "$RUNNER_TEMP/verdict-report/permit.json" \
+            --base "$(git rev-parse HEAD)" --fetch
+      - name: Merge only on success
+        if: steps.verdict.outputs.conclusion == 'success'
+        env:
+          GH_MERGER_APP_ID: ${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}
+          GH_MERGER_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_MERGER_INSTALLATION_ID }}
+          GH_MERGER_APP_KEY: ${{ runner.temp }}/merger.pem
+          CHANGE_HARNESS_ADJUDICATOR_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+          CHANGE_HARNESS_ADJUDICATOR_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
+          CHANGE_HARNESS_COSIGN: /tmp/cosign
+        run: |
+          REPORT="$RUNNER_TEMP/verdict-report/report.json"
+          node .change-harness/gate/github/merge_pr.mjs --repo "${{ github.repository }}" --pr "${{ needs.verify.outputs.pr }}" --report "$REPORT" --permit "$RUNNER_TEMP/verdict-report/permit.json"
+
+  # ADR 0013 §6 upload half, reusable form. The caller's workflow_dispatch is
+  # the trigger; this job is the only thing it does. Two files in, one artifact
+  # out. It runs no verifier and holds no key: it cannot decide whether the
+  # approval is valid, that is verify_documents in the workflow_run path against
+  # the PR's live base/head/tree. Everything here is shape-checking so a
+  # malformed dispatch fails fast instead of minting a half-artifact. Keep the
+  # checks in lockstep with verdict.yml's root-approval-upload.
   root-approval-upload:
     if: github.event_name == 'workflow_dispatch'
-    uses: Agentic-Harness-Stack/change-harness-dist/.github/workflows/change-harness-enforce.yml@ed30c5ee60871c1f425a652d0a5bcd6405289bc1
-    with:
-      root_approval_upload: true
-      upload_pr: ${{ inputs.pr }}
-      root_approval_b64: ${{ inputs.root_approval_b64 }}
-      root_approval_bundle_b64: ${{ inputs.root_approval_bundle_b64 }}
-    secrets:
-      CHANGE_HARNESS_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
-      CHANGE_HARNESS_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_APP_PRIVATE_KEY }}
-      CHANGE_HARNESS_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
-      CHANGE_HARNESS_MERGER_APP_ID: ${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}
-      CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY }}
-      CHANGE_HARNESS_MERGER_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_MERGER_INSTALLATION_ID }}
-      CHANGE_HARNESS_EVIDENCE_KEY: ${{ secrets.CHANGE_HARNESS_EVIDENCE_KEY }}
-      CHANGE_HARNESS_EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
-      CHANGE_HARNESS_PERMIT_KEY: ${{ secrets.CHANGE_HARNESS_PERMIT_KEY }}
-      CHANGE_HARNESS_PERMIT_PASSWORD: ${{ secrets.CHANGE_HARNESS_PERMIT_PASSWORD }}
+    runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Decode and shape-check the approval pair
+        env:
+          PR_INPUT: ${{ github.event.inputs.pr }}
+          DOCUMENT_B64: ${{ github.event.inputs.root_approval_b64 }}
+          BUNDLE_B64: ${{ github.event.inputs.root_approval_bundle_b64 }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/root-approval"
+          mkdir -p "$OUT"
+          case "$PR_INPUT" in
+            ''|*[!0-9]*) echo "pr input is not a number: '$PR_INPUT'"; exit 1 ;;
+          esac
+          # `printf '%s' | base64 -d` and not a heredoc: a trailing newline would
+          # change the document bytes the sidecar fingerprint binds.
+          printf '%s' "$DOCUMENT_B64" | base64 -d > "$OUT/root-approval.json"
+          printf '%s' "$BUNDLE_B64" | base64 -d > "$OUT/root-approval.json.bundle"
+          # The PR number is written beside the pair and uploaded with it, so a
+          # pair offered for one PR cannot silently be used for another.
+          printf '{"pr": %s}\n' "$PR_INPUT" > "$OUT/pr.json"
+          # Read the PR's live head before any artifact exists, so a stale
+          # approval fails the upload instead of minting an artifact that can
+          # never verify against this PR.
+          PR_LIVE_HEAD=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/pulls/$PR_INPUT" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
+          case "$PR_LIVE_HEAD" in
+            ????????????????????????????????????????) ;;
+            *) echo "could not read the live head of PR #$PR_INPUT: '$PR_LIVE_HEAD'"; exit 1 ;;
+          esac
+          echo "live head of PR #$PR_INPUT is $PR_LIVE_HEAD"
+          python3 - "$OUT" "$PR_LIVE_HEAD" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          document_path = out / "root-approval.json"
+          bundle_path = out / "root-approval.json.bundle"
+          document = json.loads(document_path.read_text(encoding="utf-8-sig"))
+          envelope = json.loads(bundle_path.read_text(encoding="utf-8-sig"))
+          problems = []
+          if document.get("schema") != "change-harness/root-approval/v0.1":
+              problems.append("document schema is not root-approval/v0.1")
+          head = document.get("head_sha")
+          if not isinstance(head, str) or len(head) != 40:
+              problems.append("head_sha is not a 40-character commit id")
+          if envelope.get("document") != "root-approval.json":
+              problems.append("sidecar does not name root-approval.json")
+          # The sidecar fingerprint binds approval_signing_bytes: the document
+          # with its own signature field removed, re-serialised canonical
+          # compact (the same bytes build_bundle hashes via bind_approval_payload).
+          # Hashing the whole file would never match a self-signed document.
+          signing_body = {k: v for k, v in document.items() if k != "signature"}
+          signing_bytes = json.dumps(
+              signing_body, sort_keys=True, separators=(",", ":")
+          ).encode()
+          fingerprint = "sha256:" + hashlib.sha256(signing_bytes).hexdigest()
+          if envelope.get("fingerprint") != fingerprint:
+              problems.append("sidecar fingerprint does not bind the uploaded bytes")
+          if envelope.get("key_id") != document.get("root_key_id"):
+              problems.append("sidecar key_id differs from the document root_key_id")
+          live_head = sys.argv[2].strip().lower()
+          if isinstance(head, str) and head.strip().lower() != live_head:
+              problems.append(
+                  f"head_sha {head} is not the PR's live head {live_head}"
+              )
+          if problems:
+              print("upload refused: " + "; ".join(problems))
+              sys.exit(1)
+          # Store the matching signature in the document as well as the sidecar
+          # so workflow_run selection can reject unsigned documents without
+          # downloading and parsing the bundle first. The fingerprint above is
+          # computed with the signature field omitted and remains unchanged.
+          signature = envelope.get("signature")
+          if not isinstance(signature, str) or not signature:
+              print("upload refused: sidecar has no signature")
+              sys.exit(1)
+          signature_field = document.get("signature")
+          if not isinstance(signature_field, dict):
+              signature_field = {"alg": "cosign-ecdsa-sha2-384"}
+          signature_field = dict(signature_field)
+          signature_field["sig"] = signature
+          document["signature"] = signature_field
+          document_path.write_text(
+              json.dumps(document, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(f"head_sha={head} artifact_dir={out}")
+          PY
+
+      # The name must be exactly `root-approval`: the workflow_run verdict
+      # downloads that name, for a C0 change, from this run. Artifacts are
+      # scoped to a run, so this cannot reach a workflow_run execution.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: root-approval
+          path: |
+            ${{ runner.temp }}/root-approval/root-approval.json
+            ${{ runner.temp }}/root-approval/root-approval.json.bundle
+            ${{ runner.temp }}/root-approval/pr.json
+          if-no-files-found: error
+          retention-days: 7
+
+      # A green run of this job means "the pair was saved for this PR", not
+      # "the change is approved". Say so in the run summary.
+      - name: State what a green upload does and does not mean
+        run: |
+          {
+            echo "### Root approval saved for PR #${{ github.event.inputs.pr }}"
+            echo
+            echo "The pair is in this run's \`root-approval\` artifact, bound to"
+            echo "PR #${{ github.event.inputs.pr }} and to that PR's head commit that was"
+            echo "live when this ran. **This is not an approval.**"
+            echo
+            echo "The decision is made by the verdict workflow, which reads this"
+            echo "artifact against the PR's live base/head/\`result_tree_sha\`,"
+            echo "recomputes the C0 digests from the base tree, and verifies the"
+            echo "signature. Wait for \`change-harness/verdict\` on PR #${{ github.event.inputs.pr }}."
+          } >> "$GITHUB_STEP_SUMMARY"

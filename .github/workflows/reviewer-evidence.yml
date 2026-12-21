@@ -27,13 +27,15 @@ jobs:
           persist-credentials: false
           path: consumer
 
-      - name: Check out pinned change-harness deployment package for policy digest
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: Agentic-Harness-Stack/change-harness-dist
-          ref: ${{ vars.CHANGE_HARNESS_REF }}
-          path: change-harness-tools
-          persist-credentials: false
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p change-harness-tools
+          docker cp "$cid:/change-harness/." change-harness-tools
+          docker rm -f "$cid" >/dev/null
 
       - name: Fetch head as data and render diff
         env:
@@ -115,13 +117,15 @@ jobs:
           name: reviewer-request
           path: ${{ runner.temp }}/review-request
 
-      - name: Check out pinned change-harness deployment package
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: Agentic-Harness-Stack/change-harness-dist
-          ref: ${{ vars.CHANGE_HARNESS_REF }}
-          path: change-harness-tools
-          persist-credentials: false
+      - name: Fetch pinned Change Harness package from GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/agentic-harness-stack/change-harness-tool@sha256:0e59557cd731783cbfb547dece1fae8905d20cfc46f39aee0cc5bfb5fcd3e271"
+          docker pull "$image" >/dev/null
+          cid=$(docker create "$image")
+          mkdir -p change-harness-tools
+          docker cp "$cid:/change-harness/." change-harness-tools
+          docker rm -f "$cid" >/dev/null
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
