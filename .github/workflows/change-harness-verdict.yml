@@ -62,7 +62,7 @@ jobs:
       - name: Fetch pinned Change Harness package from GHCR
         run: |
           set -euo pipefail
-          image="ghcr.io/agentic-harness-stack/change-harness@sha256:544df67a148d5f0a79d4ac565c1827b9104f88a1da1e422726cfa934ab53fa64"
+          image="ghcr.io/agentic-harness-stack/change-harness@sha256:6d0e652abfbb727c6030bee42ddb2be575b6b6904caf3200984e187e91515422"
           docker pull "$image" >/dev/null
           cid=$(docker create "$image" /bin/true)
           mkdir -p .change-harness
@@ -122,7 +122,7 @@ jobs:
       - name: Fetch pinned Change Harness package from GHCR
         run: |
           set -euo pipefail
-          image="ghcr.io/agentic-harness-stack/change-harness@sha256:544df67a148d5f0a79d4ac565c1827b9104f88a1da1e422726cfa934ab53fa64"
+          image="ghcr.io/agentic-harness-stack/change-harness@sha256:6d0e652abfbb727c6030bee42ddb2be575b6b6904caf3200984e187e91515422"
           docker pull "$image" >/dev/null
           cid=$(docker create "$image" /bin/true)
           mkdir -p .change-harness
@@ -320,7 +320,7 @@ jobs:
       - name: Fetch pinned Change Harness package from GHCR
         run: |
           set -euo pipefail
-          image="ghcr.io/agentic-harness-stack/change-harness@sha256:544df67a148d5f0a79d4ac565c1827b9104f88a1da1e422726cfa934ab53fa64"
+          image="ghcr.io/agentic-harness-stack/change-harness@sha256:6d0e652abfbb727c6030bee42ddb2be575b6b6904caf3200984e187e91515422"
           docker pull "$image" >/dev/null
           cid=$(docker create "$image" /bin/true)
           mkdir -p .change-harness
@@ -348,7 +348,7 @@ jobs:
             --trustees-public root/trustees.public.pem \
             --evidence-pub root/trusted-evidence.pub \
             --permit-pub root/trusted-permit.pub \
-            --workflow-sha "9576f83ff26f638f6dd9196ca97b37326b03cfb5" \
+            --workflow-sha "19063a8f5dfb470546e96569a83c99c367165daa" \
             --adjudicator-app-id "${{ secrets.CHANGE_HARNESS_APP_ID }}" \
             --merger-app-id "${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}" \
             --cosign /tmp/cosign
@@ -1318,7 +1318,7 @@ jobs:
       - name: Fetch pinned Change Harness package from GHCR
         run: |
           set -euo pipefail
-          image="ghcr.io/agentic-harness-stack/change-harness@sha256:544df67a148d5f0a79d4ac565c1827b9104f88a1da1e422726cfa934ab53fa64"
+          image="ghcr.io/agentic-harness-stack/change-harness@sha256:6d0e652abfbb727c6030bee42ddb2be575b6b6904caf3200984e187e91515422"
           docker pull "$image" >/dev/null
           cid=$(docker create "$image" /bin/true)
           mkdir -p .change-harness
