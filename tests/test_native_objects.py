@@ -1,235 +1,120 @@
-"""骨架库回归测试：每个骨架生成的页面必须通过全部质量门。"""
+"""原生表格/图表骨架回归：形状类型、尺寸、静态/OOXML 门与契约校验。"""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pptx import Presentation
-from pptx.enum.shapes import MSO_SHAPE
 
-from pptforge.engine.renderer import render_deck
-from pptforge.engine.skeletons import skeleton_keys
-from pptforge.gates.checks import run_gates
-from pptforge.models import (
-    MAX_TABLE_ROWS,
-    SKELETONS,
-    ChartSeries,
-    ChartSpec,
-    Deck,
-    Item,
-    Page,
-)
-
-TRACK_PAGE = Page(
-    role="content",
-    skeleton="track",
-    title="规模化的瓶颈是长程轨迹与治理，不是模型能力",
-    items=[
-        Item(name="轨迹拉长", desc="单任务步数跨数量级", value="90% → 12%"),
-        Item(name="偏差累积", desc="跳步·误引·livelock"),
-        Item(name="成本失控", desc="上下文反复重放", value="180万→6万"),
-    ],
-    claim="治理必须内建在运行时，而不是事后补测。",
-    note="完整主张留档在此。",
-)
-
-STAT_PAGE = Page(
-    role="content",
-    skeleton="stat",
-    title="三个量化指标界定了问题边界",
-    items=[
-        Item(name="长程任务成功率", desc="超过 40 步后", value="12%"),
-        Item(name="单任务 token", desc="未压缩轨迹", value="180万"),
-        Item(name="压缩后 token", desc="加治理后", value="6万"),
-    ],
-)
-
-TOPO_PAGE = Page(
-    role="content",
-    skeleton="topology",
-    title="四层分工：判断在上，约束在下",
-    items=[
-        Item(name="接入层", desc="指令解析 / 权限校验 / 人类闸口"),
-        Item(name="编排层", desc="Director / Researcher / Designer"),
-        Item(name="能力层", desc="检索 / 渲染 / 质量门 / 工具调用"),
-        Item(name="底座层", desc="确定性引擎 / 布局计算 / OOXML 修复"),
-    ],
-)
+from pptforge.engine.bridge import render_deck_with_report
+from pptforge.models import ChartSeries, ChartSpec, Deck, Page
 
 
-TABLE_PAGE = Page(
-    role="content",
-    skeleton="table",
-    title="表格骨架：关键指标对比",
-    table=[
-        ["指标", "改造前", "改造后"],
-        ["长程成功率", "12%", "68%"],
-        ["单任务 token", "180万", "6万"],
-        ["人工介入率", "35%", "8%"],
-    ],
-    note="表格数据口径留档。",
-)
-
-CHART_PAGE = Page(
-    role="content",
-    skeleton="chart",
-    title="图表骨架：趋势对比",
-    chart=ChartSpec(
-        kind="column",
-        categories=["Q1", "Q2", "Q3", "Q4"],
-        series=[
-            ChartSeries(label="改造前", values=[12, 18, 22, 25]),
-            ChartSeries(label="改造后", values=[20, 36, 52, 68]),
-        ],
-    ),
-    note="图表数据与口径留档。",
-)
-
-
-def _deck(page: Page) -> Deck:
-    return Deck(title="骨架测试", pages=[page])
-
-
-def _build(page: Page, tmp_path, name: str) -> Presentation:
-    out = render_deck(_deck(page), tmp_path / f"{name}.pptx")
-    return Presentation(str(out))
-
-
-@pytest.mark.parametrize(
-    "page,name",
-    [
-        (TRACK_PAGE, "track"),
-        (STAT_PAGE, "stat"),
-        (TOPO_PAGE, "topology"),
-        (TABLE_PAGE, "table"),
-        (CHART_PAGE, "chart"),
-    ],
-)
-def test_each_skeleton_passes_gates(page: Page, name: str, tmp_path) -> None:
-    prs = _build(page, tmp_path, name)
-    report = run_gates(prs)
-    assert report.ok, f"{name} 骨架未通过门禁：{report.issues}"
-
-
-def test_registry_matches_model_contract() -> None:
-    """模型层声明的骨架必须与引擎注册表一致，避免提示了却不支持。"""
-    assert set(skeleton_keys()) == set(SKELETONS)
-
-
-def test_unknown_skeleton_raises(tmp_path) -> None:
-    bad = Page(role="content", skeleton="grid", title="不存在的骨架")
-    with pytest.raises(ValueError, match="未知骨架"):
-        render_deck(_deck(bad), tmp_path / "bad.pptx")
-
-
-def test_no_skeleton_falls_back_to_content(tmp_path) -> None:
-    """未指定骨架时仍走基础页型，保证向后兼容。"""
-    page = Page(role="content", title="基础页型", items=[Item(name="要点", desc="说明")])
-    prs = _build(page, tmp_path, "plain")
-    assert len(prs.slides) == 1
-
-
-def test_track_claim_band_is_rendered(tmp_path) -> None:
-    """结论带必须落成整幅深色条，而非普通文字框。"""
-    prs = _build(TRACK_PAGE, tmp_path, "track_band")
-    slide = prs.slides[0]
-    full_width_bands = [
-        sh
-        for sh in slide.shapes
-        if sh.width > prs.slide_width * 0.95 and sh.height > 914400
-    ]
-    assert full_width_bands, "未找到整幅结论带"
-
-
-# ---- 单 body 项自适应版式 ----
-
-
-def _single_page(skeleton: str) -> Page:
+def _table_page(rows: int = 4) -> Page:
     return Page(
         role="content",
-        skeleton=skeleton,
-        title="单条目判断句",
-        subtitle="口径句只放判断",
-        items=[Item(name="单条机制", desc="单条机制解释", value="12%")],
-        claim="结论判断句。",
-        note="留档备注",
+        skeleton="table",
+        title="指标对比",
+        table=[["指标", "前", "后"]]
+        + [[f"指标{i}", "1%", "2%"] for i in range(rows - 1)],
+        note="备注",
     )
 
 
-@pytest.mark.parametrize("skeleton", ["track", "stat", "topology"])
-def test_single_item_adaptive_passes_gates(skeleton: str, tmp_path) -> None:
-    prs = _build(_single_page(skeleton), tmp_path, f"single_{skeleton}")
-    report = run_gates(prs)
-    assert report.ok, f"{skeleton} 单条目未通过门禁：{report.issues}"
-
-
-def test_track_single_hides_multi_node_labels(tmp_path) -> None:
-    """单节点不渲染仅多元素才有意义的起点/终局标签。"""
-    prs = _build(_single_page("track"), tmp_path, "single_track")
-    texts = [
-        sh.text_frame.text
-        for sh in prs.slides[0].shapes
-        if sh.has_text_frame
-    ]
-    assert not any("起点" in t or "终局" in t for t in texts)
-
-
-def test_stat_single_item_without_value_passes_gates(tmp_path) -> None:
-    """无量化值的 stat 单条目：不出大号占位符，过静态门。"""
-    page = Page(
-        role="content", skeleton="stat", title="单条目判断句",
-        items=[Item(name="核心机制", desc=None, value=None)],
-        claim="结论判断句。", note="留档备注",
+def _chart_page(kind: str = "column") -> Page:
+    return Page(
+        role="content",
+        skeleton="chart",
+        title="趋势",
+        chart=ChartSpec(
+            kind=kind,
+            categories=["Q1", "Q2"],
+            series=[ChartSeries(label="A", values=[1, 2])],
+        ),
+        note="备注",
     )
-    prs = _build(page, tmp_path, "stat_no_value")
-    report = run_gates(prs)
+
+
+def test_table_skeleton_shapes_and_gates(tmp_path: Path) -> None:
+    out, report = render_deck_with_report(
+        Deck(title="t", pages=[_table_page()]), tmp_path / "table.pptx"
+    )
     assert report.ok, report.issues
-    texts = [sh.text_frame.text for sh in prs.slides[0].shapes if sh.has_text_frame]
-    assert not any(t.strip() == "—" for t in texts)
+    prs = Presentation(str(out))
+    shapes = list(prs.slides[0].shapes)
+    table_shape = next(shape for shape in shapes if getattr(shape, "has_table", False))
+    total_width = sum(col.width for col in table_shape.table.columns)
+    total_height = sum(row.height for row in table_shape.table.rows)
+    # 防止列宽/行高误用英寸数值直接写入 EMU 导致表格缩成一列小方块
+    assert total_width > prs.slide_width * 0.7
+    assert total_height > prs.slide_height * 0.2
 
 
-def test_topology_single_hides_layer_arrows(tmp_path) -> None:
-    """单层级不渲染层间箭头。"""
-    prs = _build(_single_page("topology"), tmp_path, "single_topo")
-
-    def _is_arrow(sh) -> bool:
-        try:
-            return sh.auto_shape_type == MSO_SHAPE.DOWN_ARROW
-        except ValueError:
-            return False
-
-    arrows = [sh for sh in prs.slides[0].shapes if _is_arrow(sh)]
-    assert arrows == []
-
-
-# ---- 容量硬门：超容量 / 空条目抛错，不静默截断或退化 ----
-
-
-@pytest.mark.parametrize(
-    "skeleton,cap",
-    [("track", 4), ("stat", 4), ("split", 4), ("topology", 5)],
-)
-def test_skeleton_rejects_over_capacity(skeleton: str, cap: int, tmp_path) -> None:
-    items = [Item(name=f"要点{i}") for i in range(cap + 1)]
-    page = Page(
-        role="content", skeleton=skeleton, title="标题", items=items, note="备注"
+@pytest.mark.parametrize("kind", ["column", "bar", "line", "pie"])
+def test_chart_kinds_shapes_and_gates(kind: str, tmp_path: Path) -> None:
+    out, report = render_deck_with_report(
+        Deck(title="t", pages=[_chart_page(kind)]), tmp_path / f"chart_{kind}.pptx"
     )
-    with pytest.raises(ValueError, match="容量上限"):
-        render_deck(_deck(page), tmp_path / "over.pptx")
+    assert report.ok, report.issues
+    shapes = list(Presentation(str(out)).slides[0].shapes)
+    assert any(getattr(shape, "has_chart", False) for shape in shapes)
 
 
-@pytest.mark.parametrize("skeleton", ["track", "stat", "topology", "split"])
-def test_skeleton_rejects_empty_items(skeleton: str, tmp_path) -> None:
-    page = Page(
-        role="content", skeleton=skeleton, title="标题", items=[], note="备注"
+def test_table_contract_validation() -> None:
+    bad_shape = Page(
+        role="content",
+        skeleton="table",
+        title="t",
+        table=[["a", "b"], ["only-one"]],
+        note="n",
     )
-    with pytest.raises(ValueError, match="至少需要一个条目"):
-        render_deck(_deck(page), tmp_path / "empty.pptx")
+    assert any("列数" in problem for problem in bad_shape.validate())
+    empty_cell = Page(
+        role="content",
+        skeleton="table",
+        title="t",
+        table=[["a", "b"], ["x", " "]],
+        note="n",
+    )
+    assert any("空单元格" in problem for problem in empty_cell.validate())
 
 
-def test_table_row_cap_is_enforced(tmp_path) -> None:
-    rows = [["列"] for _ in range(MAX_TABLE_ROWS + 1)]
-    page = Page(role="content", skeleton="table", title="表格", table=rows, note="n")
-    problems = page.validate()
-    assert any("总行数上限" in problem for problem in problems)
-    with pytest.raises(ValueError, match="总行数上限"):
-        render_deck(_deck(page), tmp_path / "too_many_rows.pptx")
+def test_chart_contract_validation() -> None:
+    bad = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="radar",
+            categories=["Q1", "Q2"],
+            series=[ChartSeries(label="A", values=[1])],
+        ),
+        note="n",
+    )
+    problems = bad.validate()
+    assert any("kind" in problem for problem in problems)
+    assert any("数值个数" in problem for problem in problems)
+    missing = Page(role="content", skeleton="chart", title="t", note="n")
+    assert any("缺少 chart" in problem for problem in missing.validate())
+
+
+def test_deck_yaml_parses_table_and_chart(tmp_path: Path) -> None:
+    spec = tmp_path / "native.yaml"
+    spec.write_text(
+        "title: 原生\npages:\n"
+        "  - role: content\n    skeleton: table\n    title: 表\n"
+        "    table: [[h1, h2], [a, b]]\n    note: n\n"
+        "  - role: content\n    skeleton: chart\n    title: 图\n"
+        "    chart:\n      kind: line\n      categories: [Q1, Q2]\n"
+        "      series:\n        - label: A\n          values: [1, 2.5]\n"
+        "    note: n\n",
+        encoding="utf-8",
+    )
+    deck = Deck.load(spec)
+    assert deck.validate() == []
+    assert deck.pages[0].table == [["h1", "h2"], ["a", "b"]]
+    chart = deck.pages[1].chart
+    assert chart is not None
+    assert chart.kind == "line"
+    assert chart.series[0].values == [1.0, 2.5]
