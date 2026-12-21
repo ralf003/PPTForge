@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import zipfile
@@ -18,9 +19,11 @@ from pptx.util import Inches, Pt
 
 from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
+from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ooxml import list_layouts
-from pptforge.refine.plan import plan_deck
+from pptforge.refine.plan import build_plan, plan_deck
+from pptforge.refine.template import load_template_profile
 from pptforge.refine.transform import (
     TRANSFORM_SCHEMA_VERSION,
     TransformReport,
@@ -230,3 +233,66 @@ def test_transform_report_is_json_serializable(tmp_path: Path) -> None:
     loaded = json.loads(target.read_text(encoding="utf-8"))
     assert loaded == payload
     assert report.to_json() == report.to_json()
+
+
+def _split_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(slide, 1, 1, 2.0, 0.4, "这是一段明显超出文本框容量的长文本内容" * 3, size=20)
+    _text(slide, 1, 2.2, 4, 0.8, "第二页内容", size=18)
+    slide.notes_slide.notes_text_frame.text = "拆分页备注"
+    out = tmp_path / "split.pptx"
+    prs.save(str(out))
+    return out
+
+
+def test_transform_executes_planned_split_pages(tmp_path: Path) -> None:
+    src = _split_source(tmp_path)
+    plan = plan_deck(src)
+    page = plan.pages[0]
+    assert page.action == "split" and page.target_pages == [1, 2]
+    out = tmp_path / "out" / "split_out.pptx"
+    report = transform_deck(src, out, plan=plan)
+    assert report.slides_written == 2
+    assert report.coverage["preserved"] == 2
+    assert report.coverage["unsupported"] == 0
+    by_id = {m.source_id: m for m in report.mappings}
+    assert by_id["p1:s1"].target_page == 1
+    assert by_id["p1:s2"].target_page == 2
+    prs = Presentation(str(out))
+    assert len(prs.slides) == 2
+    first_text = "\n".join(
+        shape.text_frame.text for shape in prs.slides[0].shapes if shape.has_text_frame
+    )
+    second_text = "\n".join(
+        shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame
+    )
+    assert "这是一段明显超出文本框容量的长文本内容" in first_text
+    assert "第二页内容" in second_text
+    assert prs.slides[0].has_notes_slide
+    assert prs.slides[0].notes_slide.notes_text_frame.text == "拆分页备注"
+    assert not prs.slides[1].has_notes_slide
+    assert report.notes_migrated == 1
+    assert validate_pptx_package(out).ok
+
+
+def test_transform_layout_fallback_records_rd006(tmp_path: Path) -> None:
+    src = _rich_source(tmp_path)
+    tpl = _template(tmp_path)
+    ir = extract_deck(src)
+    profile = dataclasses.replace(
+        load_template_profile(src, template=tpl), layouts=[]
+    )
+    plan = build_plan(ir, diagnose_ir(ir), profile)
+    assert all(page.layout_name is None for page in plan.pages)
+    out = tmp_path / "out" / "fallback.pptx"
+    report = transform_deck(src, out, template=tpl, plan=plan)
+    assert report.slides_written == 2
+    assert report.coverage["preserved"] == 5
+    rd006 = [note for note in report.fallbacks if note.get("code") == "RD006"]
+    assert any("回退基础版式" in note["message"] for note in rd006)
+    prs = Presentation(str(out))
+    assert len(prs.slides) == 2
+    assert run_gates(prs).ok
