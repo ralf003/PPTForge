@@ -166,15 +166,6 @@ def build_plan(
                 }
             )
         overflow = slide.index in overflow_pages
-        target_pages = [cursor, cursor + 1] if overflow else [cursor]
-        cursor += len(target_pages)
-        if overflow:
-            action = "split"
-        elif layout_ok:
-            action = "layout"
-        else:
-            action = "skeleton"
-
         flat = slide.flat_elements()
         planned: list[PlanElement] = []
         for element in flat:
@@ -196,26 +187,39 @@ def build_plan(
                         source_id=element.id,
                         kind=element.kind,
                         action=element_action,
-                        target_page=target_pages[0],
+                        target_page=None,
                     )
                 )
 
-        page_needs_user: list[str] = []
         placeable = [item for item in planned if item.action != "unsupported"]
-        if overflow:
-            if len(placeable) >= 2:
-                split_at = math.ceil(len(placeable) / 2)
-                for item in placeable[:split_at]:
-                    item.target_page = target_pages[0]
-                for item in placeable[split_at:]:
-                    item.target_page = target_pages[1]
-            elif len(placeable) == 1:
-                page_needs_user.append(
-                    f"P{slide.index} 仅单个内容元素超容量，需人工确认拆页方式"
-                )
+        page_needs_user: list[str] = []
+        split_page = overflow and len(placeable) >= 2
+        if split_page:
+            target_pages = [cursor, cursor + 1]
+            action = "split"
+        else:
+            target_pages = [cursor]
+            action = "layout" if layout_ok else "skeleton"
+        cursor += len(target_pages)
+        if split_page:
+            split_at = math.ceil(len(placeable) / 2)
+            for item in placeable[:split_at]:
+                item.target_page = target_pages[0]
+            for item in placeable[split_at:]:
+                item.target_page = target_pages[1]
         else:
             for item in placeable:
                 item.target_page = target_pages[0]
+            if overflow:
+                if len(placeable) == 1:
+                    page_needs_user.append(
+                        f"P{slide.index} 仅单个内容元素超容量，需人工确认拆页方式"
+                        "（当前计划按单页保留）"
+                    )
+                else:
+                    page_needs_user.append(
+                        f"P{slide.index} 内容超容量但无可放置元素（仅不支持对象），需人工确认"
+                    )
 
         pages.append(
             PlanPage(
@@ -236,6 +240,16 @@ def build_plan(
     for finding in report.findings:
         if finding.code == "RD005":
             global_needs_user.append(f"{finding.message}（需人工确认删减/合并）")
+
+    target_page_total = cursor - 1
+    if page_limit is not None and target_page_total > page_limit:
+        rd005_reported = any(finding.code == "RD005" for finding in report.findings)
+        if not rd005_reported or target_page_total != len(ir.slides):
+            split_pages = [page.source_page for page in pages if page.action == "split"]
+            global_needs_user.append(
+                f"计划目标页数 {target_page_total} 超过目标上限 {page_limit}"
+                f"（源 {len(ir.slides)} 页，拆页来源页 {split_pages}），需人工确认删减/合并"
+            )
 
     template_path = profile.path if profile.origin == "template" else None
     return RefinePlan(

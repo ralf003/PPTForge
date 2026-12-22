@@ -15,7 +15,7 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
 
 from pptforge.refine import cli
-from pptforge.refine.diagnose import diagnose_ir
+from pptforge.refine.diagnose import DiagnoseReport, RefineFinding, diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.plan import (
     CONTENT_MODES,
@@ -186,12 +186,44 @@ def test_plan_single_element_overflow_needs_user(tmp_path: Path) -> None:
     plan = plan_deck(_single_overflow_source(tmp_path))
     assert len(plan.pages) == 1
     page = plan.pages[0]
-    assert page.action == "split"
-    assert page.target_pages == [1, 2]
+    assert page.action == "layout"
+    assert page.target_pages == [1]
     assert page.elements[0].action == "preserve"
     assert page.elements[0].target_page == 1
     assert any("仅单个内容元素超容量" in item for item in page.needs_user)
     assert any("仅单个内容元素超容量" in item for item in plan.needs_user)
+
+
+def test_plan_overflow_without_placeable_elements_needs_user(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(2), Inches(2), Inches(1), Inches(1))
+    src = tmp_path / "oval_only.pptx"
+    prs.save(str(src))
+    ir = extract_deck(src)
+    report = DiagnoseReport(
+        source_path=ir.source_path,
+        source_sha256=ir.source_sha256,
+        slide_count=1,
+        element_count=1,
+        findings=[
+            RefineFinding(
+                code="RD003",
+                severity="warning",
+                message="overflow",
+                fix="x",
+                page=1,
+            )
+        ],
+    )
+    plan = build_plan(ir, report, load_template_profile(src))
+    page = plan.pages[0]
+    assert page.action == "layout"
+    assert page.target_pages == [1]
+    assert page.elements[0].action == "unsupported"
+    assert any("无可放置元素" in item for item in page.needs_user)
 
 
 def test_plan_page_limit_needs_user(tmp_path: Path) -> None:
@@ -202,6 +234,10 @@ def test_plan_page_limit_needs_user(tmp_path: Path) -> None:
     under = plan_deck(src, page_limit=5)
     assert under.page_limit == 5
     assert not any("超过目标上限" in item for item in under.needs_user)
+
+    split_over = plan_deck(src, page_limit=3)
+    assert split_over.page_limit == 3
+    assert any("计划目标页数 4 超过目标上限 3" in item for item in split_over.needs_user)
 
 
 def test_plan_content_modes(tmp_path: Path) -> None:
