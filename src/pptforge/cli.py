@@ -390,7 +390,10 @@ def _refine_transform(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         if args.preview:
-            from pptforge.engine.preview import preview_pptx
+            from pptforge.engine.preview import (
+                PreviewUnavailableError,
+                preview_pptx,
+            )
 
             try:
                 preview_pptx(args.source, staging / "preview-before")
