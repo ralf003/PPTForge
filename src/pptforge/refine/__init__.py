@@ -50,6 +50,14 @@ from pptforge.refine.plan import (
     plan_deck,
     write_plan_json,
 )
+from pptforge.refine.rewrite import (
+    REWRITE_SCHEMA_VERSION,
+    RewriteChange,
+    RewriteReport,
+    RewriteUnit,
+    collect_rewrite_units,
+    rewrite_ir,
+)
 from pptforge.refine.template import (
     FallbackNote,
     LayoutMatch,
@@ -120,4 +128,10 @@ __all__ = [
     "TextChangeRecord",
     "normalize_ir",
     "normalize_text",
+    "REWRITE_SCHEMA_VERSION",
+    "RewriteChange",
+    "RewriteReport",
+    "RewriteUnit",
+    "collect_rewrite_units",
+    "rewrite_ir",
 ]
