@@ -4,6 +4,7 @@ name: change-harness-pr
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: change-harness-pr-${{ github.event.pull_request.number }}
@@ -15,6 +16,7 @@ permissions:
 
 jobs:
   change-harness-pr:
+    if: github.event.pull_request.draft == false
     uses: ./.github/workflows/change-harness-pr-reusable.yml
     with:
       mode: enforce
@@ -26,6 +28,7 @@ jobs:
       external_tests: ""
       test_mode: profile
   change-harness-verify:
+    if: github.event.pull_request.draft == false
     uses: ./.github/workflows/change-harness-verify-reusable.yml
     with:
       profile: profiles/r2.json
