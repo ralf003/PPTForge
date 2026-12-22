@@ -41,8 +41,46 @@ permissions:
   id-token: write
 
 jobs:
+  draft_guard:
+    if: github.event_name == 'workflow_run'
+    runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PR=$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")
+          RUN_ID=$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")
+          if [ -n "$PR" ]; then
+            DRAFT=$(gh api "repos/$REPO/pulls/$PR" --jq '.draft // false')
+            if [ "$DRAFT" = "true" ]; then
+              echo "draft PR #$PR: skipping verdict pipeline"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          RAN=0
+          if [ -n "$RUN_ID" ]; then
+            RAN=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion == "success" and (.name == "change-harness-pr / preflight" or .name == "change-harness-verify / verify"))] | length')
+          fi
+          if [ "$RAN" -lt 2 ]; then
+            echo "upstream verification jobs did not execute successfully (ran=$RAN): skipping verdict pipeline"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
   inspect:
-    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch'
+    needs: draft_guard
+    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch' && needs.draft_guard.outputs.skip != 'true'
     runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
     permissions:
       contents: read
@@ -102,7 +140,8 @@ jobs:
     # produces a risk class that nothing consumes, and it makes the two jobs
     # disagree about when the gate applies -- which is how a pull request ends
     # up with no verdict at all: test ran, verify did not, nobody published.
-    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch'
+    needs: draft_guard
+    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch' && needs.draft_guard.outputs.skip != 'true'
     runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
     outputs:
       risk: ${{ steps.verify_inputs.outputs.risk }}
@@ -295,8 +334,8 @@ jobs:
           if-no-files-found: warn
 
   verify:
-    needs: [inspect, test]
-    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch'
+    needs: [draft_guard, inspect, test]
+    if: github.event.workflow_run.conclusion == 'success' && github.event_name != 'workflow_dispatch' && needs.draft_guard.outputs.skip != 'true'
     runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
     environment: admission
     outputs:
@@ -895,6 +934,12 @@ jobs:
           IDENTITY_ARGS=()
           if [ -n "${ADJUDICATOR_APP_ID:-}" ] && [ -n "${ADJUDICATOR_INSTALLATION_ID:-}" ]; then
             IDENTITY_ARGS=(--app-id "$ADJUDICATOR_APP_ID" --installation-id "$ADJUDICATOR_INSTALLATION_ID")
+            echo "adjudicator identity: app-id=${ADJUDICATOR_APP_ID} installation-id=${ADJUDICATOR_INSTALLATION_ID}"
+          elif [ -n "${ADJUDICATOR_APP_ID:-}" ] || [ -n "${ADJUDICATOR_INSTALLATION_ID:-}" ]; then
+            echo "::error::CHANGE_HARNESS_APP_ID and CHANGE_HARNESS_INSTALLATION_ID must be configured together" >&2
+            exit 1
+          else
+            echo "adjudicator identity: none configured; using harness default identity"
           fi
           # The harness checkout this workflow already made. The identical
           # scripts run here, so the verdict and the evidence agree byte for
@@ -1297,7 +1342,7 @@ jobs:
           echo "Verdict conclusion is success."
 
   merge:
-    needs: verify
+    needs: [verify, draft_guard]
     # Verify fails on a rejected change (that is what turns the required check
     # red), but the verdict must still be published: the merge job is what
     # posts change-harness/verdict. Requiring verify to succeed made a rejected
@@ -1305,7 +1350,7 @@ jobs:
     # only ever saw the signer's file-not-found (LegacyPilot #291). Every step that
     # actually merges is still gated on `steps.verdict.outputs.conclusion ==
     # 'success'`, and this job only reads `needs.verify.outputs.pr`.
-    if: "!cancelled() && github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'"
+    if: "!cancelled() && github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && needs.draft_guard.outputs.skip != 'true'"
     runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
     environment: admission
     permissions:
