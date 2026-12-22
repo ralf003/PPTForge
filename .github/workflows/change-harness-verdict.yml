@@ -880,6 +880,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RISK: ${{ needs.test.outputs.risk }}
           RISK_POLICY: ${{ 'policies/consumer.policy.json' }}
+          ADJUDICATOR_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+          ADJUDICATOR_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
         run: |
           set -euo pipefail
           POLICY_FILE="${RISK_POLICY:-$(echo .change-harness/policies/universal.policy.json)}"
@@ -890,6 +892,10 @@ jobs:
           # (`set -u` aborts), and a pre-declared empty string passed
           # `--admission-inputs ""`, which is a path, not "absent".
           ADMISSION_ARGS=()
+          IDENTITY_ARGS=()
+          if [ -n "${ADJUDICATOR_APP_ID:-}" ] && [ -n "${ADJUDICATOR_INSTALLATION_ID:-}" ]; then
+            IDENTITY_ARGS=(--app-id "$ADJUDICATOR_APP_ID" --installation-id "$ADJUDICATOR_INSTALLATION_ID")
+          fi
           # The harness checkout this workflow already made. The identical
           # scripts run here, so the verdict and the evidence agree byte for
           # byte instead of being rebuilt from a second source.
@@ -952,6 +958,7 @@ jobs:
             --test-evidence "$RUNNER_TEMP/trusted-tests/trusted-tests.json" \
             --hidden-tests "$RUNNER_TEMP/hidden-tests/hidden-tests.json" \
             --cosign /tmp/cosign \
+            "${IDENTITY_ARGS[@]}" \
             "${ADMISSION_ARGS[@]}" \
             --out-evidence "$RUNNER_TEMP/evidence.json" \
             --out-report "$RUNNER_TEMP/report.json" \
@@ -1298,7 +1305,7 @@ jobs:
     # only ever saw the signer's file-not-found (LegacyPilot #291). Every step that
     # actually merges is still gated on `steps.verdict.outputs.conclusion ==
     # 'success'`, and this job only reads `needs.verify.outputs.pr`.
-    if: "!cancelled() && github.event_name != 'workflow_dispatch'"
+    if: "!cancelled() && github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'"
     runs-on: ${{ fromJSON('["ubuntu-latest"]') }}
     environment: admission
     permissions:
