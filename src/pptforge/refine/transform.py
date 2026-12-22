@@ -101,12 +101,14 @@ class TransformReport:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
 
 
-def _load_media(source: Path) -> dict[str, bytes]:
+def _load_media(source: Path, wanted: set[str]) -> dict[str, bytes]:
     media: dict[str, bytes] = {}
+    if not wanted:
+        return media
     with zipfile.ZipFile(source) as zf:
-        for name in zf.namelist():
-            if name.startswith("ppt/media/"):
-                media[name] = zf.read(name)
+        available = set(zf.namelist())
+        for name in sorted(wanted & available):
+            media[name] = zf.read(name)
     return media
 
 
@@ -430,9 +432,19 @@ def transform_deck(
     source_w = ir.slide_width_in or _DEFAULT_SOURCE_W
     source_h = ir.slide_height_in or _DEFAULT_SOURCE_H
 
-    media = _load_media(source_path)
     media_by_sha = {asset.sha256: asset.part_name for asset in ir.media}
     element_by_id, source_page_by_id = _source_element_maps(ir)
+    needed_media: set[str] = set()
+    for picture_element in element_by_id.values():
+        if picture_element.kind != "picture":
+            continue
+        if picture_element.media_part:
+            needed_media.add(picture_element.media_part)
+        elif picture_element.media_sha256:
+            part = media_by_sha.get(picture_element.media_sha256)
+            if part:
+                needed_media.add(part)
+    media = _load_media(source_path, needed_media)
     slides_by_index = {slide.index: slide for slide in ir.slides}
 
     fallbacks: list[dict[str, str]] = [dict(note) for note in plan.fallbacks]

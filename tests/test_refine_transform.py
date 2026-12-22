@@ -671,3 +671,39 @@ def test_transform_uses_uniform_scale_and_centers_source_canvas(tmp_path: Path) 
     assert picture.width == pytest.approx(Inches(1.8), abs=Inches(0.05))
     assert picture.height == pytest.approx(Inches(1.125), abs=Inches(0.05))
 
+
+def test_load_media_reads_only_requested_parts(tmp_path: Path) -> None:
+    import zipfile
+
+    from pptforge.refine.transform import _load_media
+
+    archive = tmp_path / "media.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("ppt/media/a.png", b"A")
+        zf.writestr("ppt/media/big.mp4", b"B" * 100000)
+    media = _load_media(archive, {"ppt/media/a.png"})
+    assert media == {"ppt/media/a.png": b"A"}
+    assert _load_media(archive, set()) == {}
+
+
+def test_refine_cli_transform_rejects_non_json_report_before_writing(
+    tmp_path: Path, capsys
+) -> None:
+    from pptforge.refine import cli as refine_cli
+
+    src = _rich_source(tmp_path)
+    out = tmp_path / "out" / "res.pptx"
+    rc = refine_cli.main(
+        [
+            "transform",
+            str(src),
+            "--out",
+            str(out),
+            "--report",
+            str(tmp_path / "notes.txt"),
+        ]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert not out.exists()
+

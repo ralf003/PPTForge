@@ -155,6 +155,9 @@ def _same_path(first: Path, second: Path) -> bool:
 def _run_transform(args: argparse.Namespace) -> int:
     if args.transform_report:
         report_path = Path(args.transform_report)
+        if report_path.suffix.lower() != ".json":
+            print("错误：--report 路径必须以 .json 结尾", file=sys.stderr)
+            return 2
         protected_paths = [Path(args.source), Path(args.transform_out)]
         if args.template:
             protected_paths.append(Path(args.template))
@@ -184,7 +187,7 @@ def _run_transform(args: argparse.Namespace) -> int:
     if args.transform_report:
         try:
             write_transform_report(report, args.transform_report)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(f"错误：写入 transform 报告失败：{exc}", file=sys.stderr)
             return 2
     print(
