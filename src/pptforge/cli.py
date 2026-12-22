@@ -293,10 +293,53 @@ def _refine_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _commit_delivery(
+    staging: Path,
+    out_dir: Path,
+    files: Sequence[str],
+    dirs: Sequence[str],
+) -> None:
+    backup = Path(tempfile.mkdtemp(prefix=".refine-backup-", dir=str(out_dir)))
+    backed: list[tuple[Path, Path]] = []
+    placed: list[Path] = []
+    try:
+        for name in files:
+            target = out_dir / name
+            if target.exists():
+                bak = backup / name
+                os.replace(target, bak)
+                backed.append((target, bak))
+            os.replace(staging / name, target)
+            placed.append(target)
+        for name in dirs:
+            target = out_dir / name
+            if target.exists():
+                bak = backup / name
+                os.replace(target, bak)
+                backed.append((target, bak))
+            os.replace(staging / name, target)
+            placed.append(target)
+    except OSError:
+        for target in reversed(placed):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink()
+        for target, bak in reversed(backed):
+            if bak.exists() and not target.exists():
+                os.replace(bak, target)
+        raise
+    finally:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def _refine_transform(args: argparse.Namespace) -> int:
     from pptforge.refine.plan import plan_deck
     from pptforge.refine.transform import transform_deck, write_transform_report
 
+    if args.content_mode != "verbatim":
+        print("错误：transform v1 仅支持 verbatim 模式", file=sys.stderr)
+        return 2
     if args.preview and (
         shutil.which("soffice") is None or shutil.which("pdftoppm") is None
     ):
@@ -321,7 +364,11 @@ def _refine_transform(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"错误：无法创建交付目录：{exc}", file=sys.stderr)
         return 2
-    staging = Path(tempfile.mkdtemp(prefix=".refine-", dir=str(out_dir)))
+    try:
+        staging = Path(tempfile.mkdtemp(prefix=".refine-", dir=str(out_dir)))
+    except OSError as exc:
+        print(f"错误：无法创建交付暂存目录：{exc}", file=sys.stderr)
+        return 2
     try:
         optimized = staging / "optimized.pptx"
         report = transform_deck(
@@ -351,14 +398,13 @@ def _refine_transform(args: argparse.Namespace) -> int:
             except PreviewUnavailableError as exc:
                 print(f"错误：{exc}", file=sys.stderr)
                 return 2
-        for name in ("optimized.pptx", "report.json", "content-map.json"):
-            os.replace(staging / name, out_dir / name)
-        if args.preview:
-            for sub in ("preview-before", "preview-after"):
-                target = out_dir / sub
-                if target.exists():
-                    shutil.rmtree(target)
-                os.replace(staging / sub, target)
+        delivery_dirs = ("preview-before", "preview-after") if args.preview else ()
+        _commit_delivery(
+            staging,
+            out_dir,
+            ("optimized.pptx", "report.json", "content-map.json"),
+            delivery_dirs,
+        )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2

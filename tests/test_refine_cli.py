@@ -246,3 +246,83 @@ def test_refine_transform_preview_renders_or_exits_cleanly(tmp_path: Path) -> No
     assert (out_dir / "optimized.pptx").is_file()
     assert (out_dir / "report.json").is_file()
     assert (out_dir / "content-map.json").is_file()
+
+
+def test_refine_transform_rejects_non_verbatim_upfront(tmp_path: Path, capsys) -> None:
+    src = _source(tmp_path)
+    out_dir = tmp_path / "deliver"
+    rc = cli.main(
+        [
+            "refine",
+            "transform",
+            str(src),
+            "--out-dir",
+            str(out_dir),
+            "--content-mode",
+            "rewrite",
+        ]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert not out_dir.exists()
+
+
+def test_refine_transform_staging_failure_returns_2(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    def boom(*_args, **_kwargs):
+        raise OSError("no space")
+
+    src = _source(tmp_path)
+    out_dir = tmp_path / "deliver"
+    monkeypatch.setattr("tempfile.mkdtemp", boom)
+    rc = cli.main(["refine", "transform", str(src), "--out-dir", str(out_dir)])
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+
+
+def test_refine_transform_delivery_rolls_back_on_commit_failure(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    import os
+
+    src = _source(tmp_path)
+    out_dir = tmp_path / "deliver"
+    out_dir.mkdir()
+    existing = out_dir / "optimized.pptx"
+    existing.write_text("OLD", encoding="utf-8")
+    real_replace = os.replace
+
+    def flaky(src_path, dst_path):
+        if Path(dst_path).name == "report.json" and Path(dst_path).parent == out_dir:
+            raise OSError("disk full")
+        return real_replace(src_path, dst_path)
+
+    monkeypatch.setattr("pptforge.cli.os.replace", flaky)
+    rc = cli.main(["refine", "transform", str(src), "--out-dir", str(out_dir)])
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert existing.read_text(encoding="utf-8") == "OLD"
+    assert not (out_dir / "report.json").exists()
+
+
+def test_refine_transform_preview_error_path_is_caught(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    import pptforge.engine.preview as preview_module
+    from pptforge.engine.preview import PreviewUnavailableError
+
+    def raise_unavailable(*_args, **_kwargs):
+        raise PreviewUnavailableError("无渲染")
+
+    src = _source(tmp_path)
+    out_dir = tmp_path / "deliver"
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/true")
+    monkeypatch.setattr(preview_module, "preview_pptx", raise_unavailable)
+    rc = cli.main(
+        ["refine", "transform", str(src), "--out-dir", str(out_dir), "--preview"]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert not (out_dir / "optimized.pptx").exists()
+
