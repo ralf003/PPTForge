@@ -11,10 +11,13 @@ import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from pptx.chart.data import CategoryChartData
+from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 
+from pptforge.engine.fonts import apply_paragraph_font, set_chart_font
 from pptforge.engine.shapes import rgb as _rgb
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.engine.text_metrics import measure_text_width_in
@@ -585,12 +588,179 @@ def _split(r: Renderer, page: Page) -> None:
 
 
 
+# ---------------- 骨架：table（原生表格） ----------------
+def _table_char_em(ch: str) -> float:
+    return 0.55 if ord(ch) < 128 else 1.0
+
+
+def _table_wrapped_lines(text: str, size_pt: float, usable_w: float) -> int:
+    if usable_w <= 0:
+        return 1
+    width_in = sum(_table_char_em(ch) * size_pt / 72 for ch in text)
+    return max(1, math.ceil(width_in / usable_w))
+
+
+def _table(r: Renderer, page: Page) -> None:
+    """原生可编辑表格：表头加深，隔行浅色，文字走主题字体与投影级字号。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    problems = page._validate_table()
+    if problems:
+        raise ValueError("table 骨架数据不合法：" + "；".join(problems))
+    rows = page.table or []
+    slide = r._add_slide(p.bg)
+    y0 = _header(r, slide, page, theme)
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
+    x, w = 0.85, 11.63
+    nrows, ncols = len(rows), len(rows[0])
+    available = max(0.5, limit - y0 - 0.15)
+    base_h = min(0.78, available / nrows)
+    usable_w = w / ncols - 0.16
+    row_heights: list[float] = []
+    for ri, row in enumerate(rows):
+        size_pt = r._font_pt(s.body if ri == 0 else s.section_label + 2)
+        lines = 1
+        for text in row:
+            lines = max(lines, _table_wrapped_lines(str(text), size_pt, usable_w))
+        need_h = lines * size_pt * 1.28 / 72 + 0.08
+        row_heights.append(max(base_h, need_h))
+    table_h = sum(row_heights)
+    if table_h > available + 1e-6:
+        raise ValueError(
+            f"table 骨架内容超出可用区域：行高合计 {table_h:.2f}in，"
+            f"可用 {available:.2f}in；请精简单元格或拆页"
+        )
+    top = y0 + max(0.10, (limit - y0 - table_h) / 2)
+    bx, by, bw, bh = _box(slide, x, top, w, table_h)
+    shape = slide.shapes.add_table(
+        nrows, ncols, Inches(bx), Inches(by), Inches(bw), Inches(bh)
+    )
+    table = shape.table
+    for ci in range(ncols):
+        table.columns[ci].width = Inches(bw / ncols)
+    for ri, height in enumerate(row_heights):
+        table.rows[ri].height = Inches(height)
+    for ri, row in enumerate(rows):
+        for ci, text in enumerate(row):
+            cell = table.cell(ri, ci)
+            cell.text = str(text)
+            cell.text_frame.word_wrap = True
+            cell.margin_left = Inches(0.08)
+            cell.margin_right = Inches(0.08)
+            cell.margin_top = Inches(0.04)
+            cell.margin_bottom = Inches(0.04)
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            cell.fill.solid()
+            if ri == 0:
+                cell.fill.fore_color.rgb = _rgb(p.dark)
+            else:
+                cell.fill.fore_color.rgb = _rgb(p.white if ri % 2 == 1 else p.tint)
+            for para in cell.text_frame.paragraphs:
+                para.alignment = PP_ALIGN.LEFT
+                for run in para.runs:
+                    run.font.size = Pt(
+                        r._font_pt(s.body if ri == 0 else s.section_label + 2)
+                    )
+                    run.font.bold = ri == 0
+                    run.font.color.rgb = _rgb(p.white if ri == 0 else p.dark)
+                apply_paragraph_font(para, theme.font_family)
+    if page.claim:
+        _claim_band(r, slide, page, theme)
+    _notes(slide, page)
+
+
+# ---------------- 骨架：chart（原生图表） ----------------
+_CHART_TYPES = {
+    "column": XL_CHART_TYPE.COLUMN_CLUSTERED,
+    "bar": XL_CHART_TYPE.BAR_CLUSTERED,
+    "line": XL_CHART_TYPE.LINE_MARKERS,
+    "pie": XL_CHART_TYPE.PIE,
+}
+
+
+def _chart(r: Renderer, page: Page) -> None:
+    """原生可编辑图表（柱/条/折线/饼），数据与备注口径可追溯。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    spec = page.chart
+    problems = page._validate_chart()
+    if problems:
+        raise ValueError("chart 骨架数据不合法：" + "；".join(problems))
+    if spec is None:  # pragma: no cover - _validate_chart 已拦截
+        raise ValueError("chart 骨架缺少 chart 声明")
+    chart_type = _CHART_TYPES.get(spec.kind)
+    if chart_type is None:  # pragma: no cover - _validate_chart 已拦截
+        raise ValueError(f"不支持的图表类型：{spec.kind!r}")
+    slide = r._add_slide(p.bg)
+    y0 = _header(r, slide, page, theme)
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
+    x, y, w = 0.85, y0 + 0.10, 11.63
+    available = limit - y - 0.15
+    if available < 1.2:
+        raise ValueError(
+            f"chart 骨架可用高度不足：{available:.2f}in（需 ≥1.2in）；"
+            "请精简标题或拆页"
+        )
+    h = available
+    bx, by, bw, bh = _box(slide, x, y, w, h)
+    data = CategoryChartData()
+    data.categories = list(spec.categories)
+    for series in spec.series:
+        data.add_series(series.label, series.values)
+    frame = slide.shapes.add_chart(
+        chart_type, Inches(bx), Inches(by), Inches(bw), Inches(bh), data
+    )
+    chart = frame.chart
+    set_chart_font(chart, theme.font_family)
+    chart.font.size = Pt(r._font_pt(s.caption))
+    # 只有显式提供 chart.title 时才在图内加标题，避免与页面标题重复
+    title = (spec.title or "").strip()
+    chart.has_title = bool(title)
+    if title:
+        chart.chart_title.text_frame.text = title
+        for para in chart.chart_title.text_frame.paragraphs:
+            para.alignment = PP_ALIGN.CENTER
+            for run in para.runs:
+                run.font.size = Pt(r._font_pt(s.section_label + 2))
+                run.font.bold = True
+                run.font.color.rgb = _rgb(p.dark)
+            apply_paragraph_font(para, theme.font_family)
+    # 系列配色从 theme palette 取，保持设计系统单源；饼图按扇区着色
+    series_colors = [p.blue, p.cyan, p.amber, p.red, p.tint_alt]
+    if spec.kind == "pie" and chart.series:
+        for idx, point in enumerate(chart.series[0].points):
+            point.format.fill.solid()
+            point.format.fill.fore_color.rgb = _rgb(
+                series_colors[idx % len(series_colors)]
+            )
+    else:
+        for idx, series in enumerate(chart.series):
+            color = series_colors[idx % len(series_colors)]
+            if spec.kind == "line":
+                series.format.line.color.rgb = _rgb(color)
+            else:
+                series.format.fill.solid()
+                series.format.fill.fore_color.rgb = _rgb(color)
+    # 多系列需要图例；饼图需要图例标注扇区对应类别
+    chart.has_legend = len(spec.series) > 1 or (
+        spec.kind == "pie" and len(spec.categories) > 1
+    )
+    if chart.has_legend and chart.legend is not None:
+        chart.legend.include_in_layout = False
+    if page.claim:
+        _claim_band(r, slide, page, theme)
+    _notes(slide, page)
+
+
+
 REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
     "track": _track,
     "stat": _stat,
     "topology": _topology,
     "hero": _hero,
     "split": _split,
+    "table": _table,
+    "chart": _chart,
 }
 
 

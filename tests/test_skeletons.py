@@ -9,7 +9,15 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptforge.engine.renderer import render_deck
 from pptforge.engine.skeletons import skeleton_keys
 from pptforge.gates.checks import run_gates
-from pptforge.models import SKELETONS, Deck, Item, Page
+from pptforge.models import (
+    MAX_TABLE_ROWS,
+    SKELETONS,
+    ChartSeries,
+    ChartSpec,
+    Deck,
+    Item,
+    Page,
+)
 
 TRACK_PAGE = Page(
     role="content",
@@ -48,6 +56,35 @@ TOPO_PAGE = Page(
 )
 
 
+TABLE_PAGE = Page(
+    role="content",
+    skeleton="table",
+    title="表格骨架：关键指标对比",
+    table=[
+        ["指标", "改造前", "改造后"],
+        ["长程成功率", "12%", "68%"],
+        ["单任务 token", "180万", "6万"],
+        ["人工介入率", "35%", "8%"],
+    ],
+    note="表格数据口径留档。",
+)
+
+CHART_PAGE = Page(
+    role="content",
+    skeleton="chart",
+    title="图表骨架：趋势对比",
+    chart=ChartSpec(
+        kind="column",
+        categories=["Q1", "Q2", "Q3", "Q4"],
+        series=[
+            ChartSeries(label="改造前", values=[12, 18, 22, 25]),
+            ChartSeries(label="改造后", values=[20, 36, 52, 68]),
+        ],
+    ),
+    note="图表数据与口径留档。",
+)
+
+
 def _deck(page: Page) -> Deck:
     return Deck(title="骨架测试", pages=[page])
 
@@ -58,7 +95,14 @@ def _build(page: Page, tmp_path, name: str) -> Presentation:
 
 
 @pytest.mark.parametrize(
-    "page,name", [(TRACK_PAGE, "track"), (STAT_PAGE, "stat"), (TOPO_PAGE, "topology")]
+    "page,name",
+    [
+        (TRACK_PAGE, "track"),
+        (STAT_PAGE, "stat"),
+        (TOPO_PAGE, "topology"),
+        (TABLE_PAGE, "table"),
+        (CHART_PAGE, "chart"),
+    ],
 )
 def test_each_skeleton_passes_gates(page: Page, name: str, tmp_path) -> None:
     prs = _build(page, tmp_path, name)
@@ -180,3 +224,12 @@ def test_skeleton_rejects_empty_items(skeleton: str, tmp_path) -> None:
     )
     with pytest.raises(ValueError, match="至少需要一个条目"):
         render_deck(_deck(page), tmp_path / "empty.pptx")
+
+
+def test_table_row_cap_is_enforced(tmp_path) -> None:
+    rows = [["列"] for _ in range(MAX_TABLE_ROWS + 1)]
+    page = Page(role="content", skeleton="table", title="表格", table=rows, note="n")
+    problems = page.validate()
+    assert any("总行数上限" in problem for problem in problems)
+    with pytest.raises(ValueError, match="总行数上限"):
+        render_deck(_deck(page), tmp_path / "too_many_rows.pptx")
