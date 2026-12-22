@@ -161,6 +161,7 @@ jobs:
             --root "$GITHUB_WORKSPACE/consumer" \
             --seat primary_reviewer \
             --provider kilo-cloud \
+            --model deepseek/deepseek-v4.1-flash-1214 \
             --request "$RUNNER_TEMP/review-request/request.json" \
             --diff "$RUNNER_TEMP/review-request/change.diff" \
             --output-dir "$RUNNER_TEMP/reviewer-output/primary_reviewer" \
