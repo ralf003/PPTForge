@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -141,20 +142,83 @@ def _scaled_box(
         or element.height_in is None
     ):
         return 0.85, 1.75, max(1.0, target_w - 1.7), min(2.0, max(0.5, target_h - 2.0))
-    sx = target_w / source_w if source_w > 0 else 1.0
-    sy = target_h / source_h if source_h > 0 else 1.0
-    left = min(max(0.0, element.left_in * sx), max(0.0, target_w - 0.2))
-    top = min(max(0.0, element.top_in * sy), max(0.0, target_h - 0.2))
-    width = max(0.2, min(element.width_in * sx, target_w - left))
-    height = max(0.2, min(element.height_in * sy, target_h - top))
+    if source_w <= 0 or source_h <= 0:
+        scale = 1.0
+    else:
+        scale = min(target_w / source_w, target_h / source_h)
+    offset_x = (target_w - source_w * scale) / 2
+    offset_y = (target_h - source_h * scale) / 2
+    left = min(max(0.0, offset_x + element.left_in * scale), max(0.0, target_w - 0.2))
+    top = min(max(0.0, offset_y + element.top_in * scale), max(0.0, target_h - 0.2))
+    width = max(0.2, min(element.width_in * scale, target_w - left))
+    height = max(0.2, min(element.height_in * scale, target_h - top))
     return left, top, width, height
+
+
+_CHART_TYPE_NAMES = (
+    "AREA",
+    "AREA_STACKED",
+    "AREA_STACKED_100",
+    "BAR_CLUSTERED",
+    "BAR_STACKED",
+    "BAR_STACKED_100",
+    "BAR_OF_PIE",
+    "COLUMN_CLUSTERED",
+    "COLUMN_STACKED",
+    "COLUMN_STACKED_100",
+    "DOUGHNUT",
+    "DOUGHNUT_EXPLODED",
+    "LINE",
+    "LINE_MARKERS",
+    "LINE_MARKERS_STACKED",
+    "LINE_MARKERS_STACKED_100",
+    "LINE_STACKED",
+    "LINE_STACKED_100",
+    "PIE",
+    "PIE_EXPLODED",
+    "PIE_OF_PIE",
+    "RADAR",
+    "RADAR_FILLED",
+    "RADAR_MARKERS",
+    "XY_SCATTER",
+    "XY_SCATTER_LINES",
+    "XY_SCATTER_LINES_NO_MARKERS",
+    "XY_SCATTER_SMOOTH",
+    "XY_SCATTER_SMOOTH_NO_MARKERS",
+    "BUBBLE",
+    "BUBBLE_THREE_D_EFFECT",
+    "THREE_D_AREA",
+    "THREE_D_AREA_STACKED",
+    "THREE_D_AREA_STACKED_100",
+    "THREE_D_BAR_CLUSTERED",
+    "THREE_D_BAR_STACKED",
+    "THREE_D_BAR_STACKED_100",
+    "THREE_D_COLUMN",
+    "THREE_D_COLUMN_CLUSTERED",
+    "THREE_D_COLUMN_STACKED",
+    "THREE_D_COLUMN_STACKED_100",
+    "THREE_D_LINE",
+    "THREE_D_PIE",
+    "THREE_D_PIE_EXPLODED",
+    "STOCK_HLC",
+    "STOCK_OHLC",
+    "STOCK_VHLC",
+    "STOCK_VOHLC",
+    "SURFACE",
+    "SURFACE_TOP_VIEW",
+    "SURFACE_TOP_VIEW_WIREFRAME",
+    "SURFACE_WIREFRAME",
+)
+_CHART_TYPES: dict[str, Any] = {
+    name: getattr(XL_CHART_TYPE, name) for name in _CHART_TYPE_NAMES
+}
 
 
 def _xl_chart_type(chart_type: str | None) -> Any | None:
     if not chart_type:
         return None
     name = chart_type.split(" ")[0].split("(")[0].strip().upper()
-    return XL_CHART_TYPE.__members__.get(name)
+    return _CHART_TYPES.get(name)
 
 
 def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
@@ -264,7 +328,7 @@ def _place_element(
 ) -> tuple[str, str]:
     if element.kind == "text":
         _add_text(slide, element, box)
-        return "preserved", ""
+        return "preserved", "文本版式（对齐/行距/边距等）为近似重建"
     if element.kind == "table":
         if (
             not element.table_rows
@@ -535,9 +599,10 @@ def _atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        current_umask = os.umask(0)
-        os.umask(current_umask)
-        os.chmod(tmp_name, 0o666 & ~current_umask)
+        if path.exists():
+            os.chmod(tmp_name, stat.S_IMODE(path.stat().st_mode))
+        else:
+            os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -548,7 +613,17 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 
 def write_transform_report(report: TransformReport, path: str | Path) -> Path:
-    """原子写入 transform 覆盖报告 JSON。"""
+    """原子写入 transform 覆盖报告 JSON；拒绝覆盖源/模板/输出 PPTX 或非 .json 路径。"""
     target = Path(path)
+    protected = [
+        value
+        for value in (report.source_path, report.output_path, report.template_path)
+        if value
+    ]
+    for value in protected:
+        if _same_file(target, Path(value)):
+            raise ValueError("transform 报告路径不能与源/模板/输出文件相同")
+    if target.suffix.lower() != ".json":
+        raise ValueError("transform 报告路径必须以 .json 结尾")
     _atomic_write_text(target, report.to_json() + "\n")
     return target

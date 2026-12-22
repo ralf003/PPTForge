@@ -628,14 +628,46 @@ def test_xl_chart_type_rejects_dunder_names() -> None:
     assert _xl_chart_type("__members__ (0)") is None
 
 
-def test_write_transform_report_respects_umask(tmp_path: Path) -> None:
+def test_write_transform_report_mode_and_guards(tmp_path: Path) -> None:
     import stat as stat_module
 
     src = _rich_source(tmp_path)
-    report = transform_deck(src, tmp_path / "out" / "x.pptx")
+    out = tmp_path / "out" / "x.pptx"
+    report = transform_deck(src, out)
     target = tmp_path / "out" / "r.json"
-    current_umask = os.umask(0)
-    os.umask(current_umask)
     write_transform_report(report, target)
-    assert stat_module.S_IMODE(target.stat().st_mode) == 0o666 & ~current_umask
+    assert stat_module.S_IMODE(target.stat().st_mode) == 0o644
+    os.chmod(target, 0o640)
+    write_transform_report(report, target)
+    assert stat_module.S_IMODE(target.stat().st_mode) == 0o640
+    with pytest.raises(ValueError, match="不能与源"):
+        write_transform_report(report, src)
+    with pytest.raises(ValueError, match="不能与源"):
+        write_transform_report(report, out)
+    with pytest.raises(ValueError, match="json"):
+        write_transform_report(report, tmp_path / "out" / "r.txt")
+
+
+def test_transform_uses_uniform_scale_and_centers_source_canvas(tmp_path: Path) -> None:
+    src = _rich_source(tmp_path)
+    tpl = _template(tmp_path)
+    out = tmp_path / "out" / "scaled.pptx"
+    transform_deck(src, out, template=tpl)
+    prs = Presentation(str(out))
+    title = next(
+        shape
+        for shape in prs.slides[0].shapes
+        if shape.has_text_frame and shape.text_frame.text == "季度复盘"
+    )
+    assert title.left == pytest.approx(Inches(0.75), abs=Inches(0.05))
+    assert title.top == pytest.approx(Inches(1.6875), abs=Inches(0.05))
+    assert title.width == pytest.approx(Inches(6.0), abs=Inches(0.05))
+    assert title.height == pytest.approx(Inches(0.9), abs=Inches(0.05))
+    picture = next(
+        shape
+        for shape in prs.slides[1].shapes
+        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE
+    )
+    assert picture.width == pytest.approx(Inches(1.8), abs=Inches(0.05))
+    assert picture.height == pytest.approx(Inches(1.125), abs=Inches(0.05))
 
