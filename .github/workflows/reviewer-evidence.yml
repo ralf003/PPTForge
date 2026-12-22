@@ -165,7 +165,10 @@ jobs:
             --request "$RUNNER_TEMP/review-request/request.json" \
             --diff "$RUNNER_TEMP/review-request/change.diff" \
             --output-dir "$RUNNER_TEMP/reviewer-output/primary_reviewer" \
-            --timeout 180 \
+            --timeout 540 \
+            --attempt-timeout 180 \
+            --retries 2 \
+            --retry-delay 5 \
             --cosign /tmp/cosign \
             --signing-backend node
 
@@ -185,7 +188,10 @@ jobs:
             --request "$RUNNER_TEMP/review-request/request.json" \
             --diff "$RUNNER_TEMP/review-request/change.diff" \
             --output-dir "$RUNNER_TEMP/reviewer-output/adversarial_reviewer" \
-            --timeout 180 \
+            --timeout 540 \
+            --attempt-timeout 180 \
+            --retries 2 \
+            --retry-delay 5 \
             --cosign /tmp/cosign \
             --signing-backend node
 
