@@ -15,10 +15,9 @@ from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
-from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
-from pptforge.engine.fonts import apply_paragraph_font
+from pptforge.engine.fonts import apply_paragraph_font, set_chart_font
 from pptforge.engine.shapes import rgb as _rgb
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.engine.text_metrics import measure_text_width_in
@@ -650,21 +649,21 @@ def _table(r: Renderer, page: Page) -> None:
             cell.margin_right = Inches(0.08)
             cell.margin_top = Inches(0.04)
             cell.margin_bottom = Inches(0.04)
-            cell.vertical_anchor = MIDDLE
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
             cell.fill.solid()
             if ri == 0:
                 cell.fill.fore_color.rgb = _rgb(p.dark)
             else:
                 cell.fill.fore_color.rgb = _rgb(p.white if ri % 2 == 1 else p.tint)
             for para in cell.text_frame.paragraphs:
-                para.alignment = LEFT
+                para.alignment = PP_ALIGN.LEFT
                 for run in para.runs:
                     run.font.size = Pt(
                         r._font_pt(s.body if ri == 0 else s.section_label + 2)
                     )
                     run.font.bold = ri == 0
                     run.font.color.rgb = _rgb(p.white if ri == 0 else p.dark)
-                    apply_paragraph_font(para, theme.font_family)
+                apply_paragraph_font(para, theme.font_family)
     if page.claim:
         _claim_band(r, slide, page, theme)
     _notes(slide, page)
@@ -696,7 +695,13 @@ def _chart(r: Renderer, page: Page) -> None:
     y0 = _header(r, slide, page, theme)
     limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
     x, y, w = 0.85, y0 + 0.10, 11.63
-    h = max(1.5, limit - y - 0.15)
+    available = limit - y - 0.15
+    if available < 1.2:
+        raise ValueError(
+            f"chart 骨架可用高度不足：{available:.2f}in（需 ≥1.2in）；"
+            "请精简标题或拆页"
+        )
+    h = available
     bx, by, bw, bh = _box(slide, x, y, w, h)
     data = CategoryChartData()
     data.categories = list(spec.categories)
@@ -706,28 +711,20 @@ def _chart(r: Renderer, page: Page) -> None:
         chart_type, Inches(bx), Inches(by), Inches(bw), Inches(bh), data
     )
     chart = frame.chart
-    chart.font.name = theme.font_family
+    set_chart_font(chart, theme.font_family)
     chart.font.size = Pt(r._font_pt(s.caption))
-    # 图表全局字体同时补齐 eastAsia / cs，避免中文轴标签与图例回退到默认字体
-    chart_font_rpr = chart.font._rPr
-    for tag in ("a:ea", "a:cs"):
-        font_el = chart_font_rpr.find(qn(tag))
-        if font_el is None:
-            font_el = chart_font_rpr.makeelement(qn(tag), {})
-            chart_font_rpr.append(font_el)
-        font_el.set("typeface", theme.font_family)
     # 只有显式提供 chart.title 时才在图内加标题，避免与页面标题重复
     title = (spec.title or "").strip()
     chart.has_title = bool(title)
     if title:
         chart.chart_title.text_frame.text = title
         for para in chart.chart_title.text_frame.paragraphs:
-            para.alignment = CENTER
+            para.alignment = PP_ALIGN.CENTER
             for run in para.runs:
                 run.font.size = Pt(r._font_pt(s.section_label + 2))
                 run.font.bold = True
                 run.font.color.rgb = _rgb(p.dark)
-                apply_paragraph_font(para, theme.font_family)
+            apply_paragraph_font(para, theme.font_family)
     # 系列配色从 theme palette 取，保持设计系统单源；饼图按扇区着色
     series_colors = [p.blue, p.cyan, p.amber, p.red, p.tint_alt]
     if spec.kind == "pie" and chart.series:

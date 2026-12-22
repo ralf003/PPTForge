@@ -23,6 +23,9 @@ SKELETONS = ("track", "stat", "topology", "hero", "split", "table", "chart")
 MAX_TABLE_ROWS = 8
 MAX_TABLE_COLS = 6
 MAX_TABLE_CELL_CHARS = 48
+MAX_CHART_CATEGORIES = 12
+MAX_CHART_SERIES = 8
+MAX_CHART_LABEL_CHARS = 40
 
 
 @dataclass
@@ -128,13 +131,34 @@ class Page:
             problems.append(f"chart kind={chart.kind!r} 不受支持（column/bar/line/pie）")
         if not chart.categories:
             problems.append("chart 需要 categories")
+        if len(chart.categories) > MAX_CHART_CATEGORIES:
+            problems.append(
+                f"chart categories 数量上限 {MAX_CHART_CATEGORIES} 个，"
+                f"收到 {len(chart.categories)} 个"
+            )
+        for i, category in enumerate(chart.categories):
+            text = str(category).strip()
+            if not text:
+                problems.append(f"chart categories[{i}] 不能为空")
+            elif len(text) > MAX_CHART_LABEL_CHARS:
+                problems.append(
+                    f"chart categories[{i}] 超过 {MAX_CHART_LABEL_CHARS} 字上限"
+                )
         if not chart.series:
             problems.append("chart 至少需要一个 series")
+        if len(chart.series) > MAX_CHART_SERIES:
+            problems.append(
+                f"chart series 数量上限 {MAX_CHART_SERIES} 个，收到 {len(chart.series)} 个"
+            )
         if chart.kind == "pie" and chart.series and len(chart.series) != 1:
             problems.append("chart kind='pie' 只支持单个 series（多系列会静默丢数据）")
         for i, series in enumerate(chart.series):
             if not series.label.strip():
                 problems.append(f"chart series[{i}].label 不能为空")
+            elif len(series.label.strip()) > MAX_CHART_LABEL_CHARS:
+                problems.append(
+                    f"chart series[{i}].label 超过 {MAX_CHART_LABEL_CHARS} 字上限"
+                )
             if len(series.values) != len(chart.categories):
                 problems.append(
                     f"chart series[{i}] 数值个数 {len(series.values)} 与 categories 数 "

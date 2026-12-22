@@ -284,3 +284,94 @@ def test_table_rejects_wrapped_content_overflow(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="超出可用区域"):
         render_deck_with_report(Deck(title="t", pages=[page]), tmp_path / "wide.pptx")
+
+
+def test_chart_validation_limits_and_empty_labels() -> None:
+    too_many_categories = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="column",
+            categories=[f"c{i}" for i in range(13)],
+            series=[ChartSeries(label="A", values=[1] * 13)],
+        ),
+        note="n",
+    )
+    assert any("categories 数量上限" in p for p in too_many_categories.validate())
+    empty_category = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="column",
+            categories=["Q1", "  "],
+            series=[ChartSeries(label="A", values=[1, 2])],
+        ),
+        note="n",
+    )
+    assert any("不能为空" in p for p in empty_category.validate())
+    too_many_series = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="column",
+            categories=["Q1"],
+            series=[ChartSeries(label=f"S{i}", values=[1]) for i in range(9)],
+        ),
+        note="n",
+    )
+    assert any("series 数量上限" in p for p in too_many_series.validate())
+    long_label = Page(
+        role="content",
+        skeleton="chart",
+        title="t",
+        chart=ChartSpec(
+            kind="column",
+            categories=["超长分类" * 12],
+            series=[ChartSeries(label="A", values=[1])],
+        ),
+        note="n",
+    )
+    assert any("字上限" in p for p in long_label.validate())
+
+
+def test_chart_font_sets_ea_and_cs_in_schema_order(tmp_path: Path) -> None:
+    out, report = render_deck_with_report(
+        Deck(title="t", pages=[_chart_page()]), tmp_path / "chart_font.pptx"
+    )
+    assert report.ok, report.issues
+    prs = Presentation(str(out))
+    chart_shape = next(
+        shape for shape in prs.slides[0].shapes if getattr(shape, "has_chart", False)
+    )
+    chart = chart_shape.chart
+    assert chart.font.name == "Microsoft YaHei"
+    xml = chart.part.blob.decode("utf-8")
+    start = xml.find("defRPr")
+    segment = xml[start : start + 600]
+    assert segment.find("<a:latin") != -1
+    assert segment.find("<a:ea") != -1
+    assert segment.find("<a:cs") != -1
+    assert segment.find("<a:latin") < segment.find("<a:ea") < segment.find("<a:cs")
+    assert 'typeface="Microsoft YaHei"' in segment
+
+
+def test_chart_skeleton_guards_available_height(monkeypatch) -> None:
+    from pptforge.engine import skeletons
+    from pptforge.engine.renderer import Renderer
+    from pptforge.engine.skeletons import render_skeleton
+
+    page = Page(
+        role="content",
+        skeleton="chart",
+        title="趋势",
+        chart=_chart_page().chart,
+        claim="结论带",
+        note="n",
+    )
+    monkeypatch.setattr(skeletons, "_header", lambda *args, **kwargs: 7.0)
+    with pytest.raises(ValueError, match="可用高度不足"):
+        render_skeleton(Renderer(), page)
+
