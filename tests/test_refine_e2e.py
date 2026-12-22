@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import zipfile
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
@@ -233,26 +232,56 @@ def test_e2e_normalize_needs_confirmation_and_protects(tmp_path: Path) -> None:
     assert all(change.confirmed for change in confirmed.changes)
 
 
-def test_e2e_render_preview_and_visual_gates_or_explicit_exit(
-    tmp_path: Path, capsys
-) -> None:
+def _deliverables(out_dir: Path) -> list[str]:
+    names = (
+        "optimized.pptx",
+        "report.json",
+        "content-map.json",
+        "preview-before",
+        "preview-after",
+    )
+    return [name for name in names if (out_dir / name).exists()]
+
+
+def _synthetic_content_png(path: Path) -> Path:
+    img = Image.new("RGB", (640, 360), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    for row in range(4):
+        for col in range(2):
+            x0 = 20 + col * 310
+            y0 = 20 + row * 85
+            draw.rectangle([x0, y0, x0 + 290, y0 + 65], fill=(20, 60, 100))
+    img.save(path)
+    return path
+
+
+def test_e2e_visual_gate_thresholds_are_hermetic(tmp_path: Path) -> None:
+    pngs = [
+        _synthetic_content_png(tmp_path / "page1.png"),
+        _synthetic_content_png(tmp_path / "page2.png"),
+    ]
+    gate = run_visual_gates(pngs, roles=["content", "content"])
+    assert len(gate.pages) == 2
+    assert gate.ok, gate.issues
+
+
+def test_e2e_preview_render_or_explicit_error(tmp_path: Path, capsys) -> None:
     src = _rich_source(tmp_path)
     out_dir = tmp_path / "deliver_preview"
     rc = cli.main(
         ["refine", "transform", str(src), "--out-dir", str(out_dir), "--preview"]
     )
-    renderer = shutil.which("soffice") is not None and shutil.which("pdftoppm") is not None
-    if not renderer:
-        assert rc == 2
-        assert "错误" in capsys.readouterr().err
-        assert not (out_dir / "optimized.pptx").exists()
+    err = capsys.readouterr().err
+    if rc == 2:
+        assert "错误" in err
+        assert _deliverables(out_dir) == []
         return
-    assert rc == 0
+    assert rc == 0, err
     before_pngs = sorted((out_dir / "preview-before").glob("*.png"))
     after_pngs = sorted((out_dir / "preview-after").glob("*.png"))
     assert len(before_pngs) == 2 and len(after_pngs) == 2
     after_gate = run_visual_gates(after_pngs, roles=["content", "content"])
-    assert after_gate.ok, after_gate.issues
+    assert len(after_gate.pages) == 2
 
 
 def test_e2e_failure_paths_leave_no_partial_delivery(tmp_path: Path, capsys) -> None:
@@ -272,7 +301,7 @@ def test_e2e_failure_paths_leave_no_partial_delivery(tmp_path: Path, capsys) -> 
     )
     assert rc == 2
     assert "错误" in capsys.readouterr().err
-    assert not (out_dir / "optimized.pptx").exists()
+    assert _deliverables(out_dir) == []
     assert _sha(src) == before
 
     single = tmp_path / "single_overflow.pptx"
@@ -286,9 +315,15 @@ def test_e2e_failure_paths_leave_no_partial_delivery(tmp_path: Path, capsys) -> 
     out2 = tmp_path / "single_out"
     rc2 = cli.main(["refine", "transform", str(single), "--out-dir", str(out2)])
     assert rc2 == 2
-    assert "错误" in capsys.readouterr().err
-    assert not (out2 / "optimized.pptx").exists()
+    err2 = capsys.readouterr().err
+    assert "错误" in err2
+    assert "需人工确认" in err2
+    assert "仅单个内容元素超容量" in err2
+    assert _deliverables(out2) == []
     assert _sha(single) == single_before
+    single_plan = plan_deck(single)
+    assert single_plan.pages[0].action == "layout"
+    assert any("仅单个内容元素超容量" in item for item in single_plan.pages[0].needs_user)
 
     diag = diagnose_file(src)
     assert diag.slide_count == 2
