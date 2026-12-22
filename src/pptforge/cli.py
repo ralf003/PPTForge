@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -238,6 +240,261 @@ def cmd_check_visual(
     return 1
 
 
+
+def _write_outputs_atomically(outputs: Sequence[tuple[Path, str]]) -> None:
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for target, content in outputs:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o644)
+            staged.append((target, Path(tmp_name)))
+        backups: list[tuple[Path, Path]] = []
+        placed: list[Path] = []
+        try:
+            for target, tmp_path in staged:
+                if target.exists():
+                    bak = target.with_name(f".{target.name}.bak-{os.getpid()}")
+                    os.replace(target, bak)
+                    backups.append((target, bak))
+                os.replace(tmp_path, target)
+                placed.append(target)
+        except OSError:
+            for target in reversed(placed):
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            for target, bak in reversed(backups):
+                try:
+                    os.replace(bak, target)
+                except OSError:
+                    pass
+            raise
+        else:
+            for _target, bak in backups:
+                try:
+                    bak.unlink()
+                except OSError:
+                    pass
+    finally:
+        for _target, tmp_path in staged:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _refine_diagnose(args: argparse.Namespace) -> int:
+    from pptforge.refine.diagnose import diagnose_file
+    from pptforge.refine.report import render_markdown
+
+    try:
+        report = diagnose_file(args.source, page_limit=args.page_limit)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    wrote = False
+    try:
+        outputs: list[tuple[Path, str]] = []
+        if args.report:
+            outputs.append((Path(args.report), report.to_json() + "\n"))
+        if args.markdown:
+            outputs.append((Path(args.markdown), render_markdown(report)))
+        if outputs:
+            _write_outputs_atomically(outputs)
+            wrote = True
+    except OSError as exc:
+        print(f"错误：写入报告失败：{exc}", file=sys.stderr)
+        return 2
+    if not wrote:
+        print(report.to_json())
+    else:
+        print(f"refine diagnose 完成：{report.slide_count} 页，{len(report.findings)} 条发现")
+    return 0
+
+
+def _refine_plan(args: argparse.Namespace) -> int:
+    from pptforge.refine.plan import plan_deck, write_plan_json
+
+    try:
+        plan = plan_deck(
+            args.source,
+            template=args.template,
+            content_mode=args.content_mode,
+            page_limit=args.page_limit,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.out:
+        try:
+            write_plan_json(plan, args.out)
+        except OSError as exc:
+            print(f"错误：写入计划失败：{exc}", file=sys.stderr)
+            return 2
+        print(f"refine plan 完成：{len(plan.pages)} 页计划 -> {args.out}")
+    else:
+        print(plan.to_json())
+    return 0
+
+
+def _commit_delivery(
+    staging: Path,
+    out_dir: Path,
+    files: Sequence[str],
+    dirs: Sequence[str],
+    prune: Sequence[str] = (),
+) -> None:
+    backup = Path(tempfile.mkdtemp(prefix=".refine-backup-", dir=str(out_dir)))
+    backed: list[tuple[Path, Path]] = []
+    placed: list[Path] = []
+    keep_backup = False
+    try:
+        for name in tuple(files) + tuple(dirs):
+            target = out_dir / name
+            if target.exists():
+                bak = backup / name
+                os.replace(target, bak)
+                backed.append((target, bak))
+            os.replace(staging / name, target)
+            placed.append(target)
+        for name in prune:
+            target = out_dir / name
+            if target.exists():
+                bak = backup / name
+                os.replace(target, bak)
+                backed.append((target, bak))
+    except OSError as commit_exc:
+        problems: list[str] = []
+        for target in reversed(placed):
+            try:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+            except OSError as exc:
+                problems.append(f"清理 {target} 失败：{exc}")
+        for target, bak in reversed(backed):
+            try:
+                os.replace(bak, target)
+            except OSError as exc:
+                problems.append(f"恢复 {target} 失败：{exc}")
+        if problems:
+            keep_backup = True
+            raise OSError(
+                f"交付提交失败（{commit_exc}）且回滚不完整，备份保留在 {backup}："
+                + "；".join(problems)
+            ) from commit_exc
+        raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def _refine_transform(args: argparse.Namespace) -> int:
+    from pptforge.refine.plan import plan_deck
+    from pptforge.refine.transform import transform_deck, write_transform_report
+
+    if args.content_mode != "verbatim":
+        print("错误：transform v1 仅支持 verbatim 模式", file=sys.stderr)
+        return 2
+    if args.preview and (
+        shutil.which("soffice") is None or shutil.which("pdftoppm") is None
+    ):
+        print(
+            "错误：未找到 soffice/pdftoppm，无法执行 --preview（渲染环境不可用）",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        plan = plan_deck(
+            args.source,
+            template=args.template,
+            content_mode=args.content_mode,
+            page_limit=args.page_limit,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out_dir)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"错误：无法创建交付目录：{exc}", file=sys.stderr)
+        return 2
+    try:
+        staging = Path(tempfile.mkdtemp(prefix=".refine-", dir=str(out_dir)))
+    except OSError as exc:
+        print(f"错误：无法创建交付暂存目录：{exc}", file=sys.stderr)
+        return 2
+    try:
+        optimized = staging / "optimized.pptx"
+        report = transform_deck(
+            args.source,
+            optimized,
+            template=args.template,
+            plan=plan,
+            content_mode=args.content_mode,
+        )
+        write_transform_report(report, staging / "report.json")
+        content_map = {
+            "schema_version": report.schema_version,
+            "source_sha256": report.source_sha256,
+            "coverage": report.coverage,
+            "mappings": [mapping.to_dict() for mapping in report.mappings],
+        }
+        (staging / "content-map.json").write_text(
+            json.dumps(content_map, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if args.preview:
+            from pptforge.engine.preview import preview_pptx
+
+            try:
+                preview_pptx(args.source, staging / "preview-before")
+                preview_pptx(optimized, staging / "preview-after")
+            except Exception as exc:
+                print(f"错误：预览渲染失败：{exc}", file=sys.stderr)
+                return 2
+        delivery_dirs = ("preview-before", "preview-after") if args.preview else ()
+        prune_dirs = () if args.preview else ("preview-before", "preview-after")
+        _commit_delivery(
+            staging,
+            out_dir,
+            ("optimized.pptx", "report.json", "content-map.json"),
+            delivery_dirs,
+            prune_dirs,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(
+        f"refine transform 完成：{report.slides_written} 页，"
+        f"preserved {report.coverage.get('preserved', 0)}/{report.coverage.get('total', 0)}"
+        f" -> {out_dir}"
+    )
+    return 0
+
+
+def cmd_refine(args: argparse.Namespace) -> int:
+    if args.refine_command == "diagnose":
+        return _refine_diagnose(args)
+    if args.refine_command == "plan":
+        return _refine_plan(args)
+    if args.refine_command == "transform":
+        return _refine_transform(args)
+    return 2
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pptforge", description="声明式工程化 PPT 工具链")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -285,6 +542,46 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="按页序给页型，逗号分隔（cover,section,content,summary），用于分档阈值",
     )
+
+    p_refine = sub.add_parser(
+        "refine", help="现有 PPTX 的 Refine：diagnose / plan / transform"
+    )
+    refine_sub = p_refine.add_subparsers(dest="refine_command", required=True)
+
+    r_diag = refine_sub.add_parser("diagnose", help="只读诊断现有 PPTX")
+    r_diag.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
+    r_diag.add_argument("--report", type=Path, default=None, help="写入 JSON 诊断报告")
+    r_diag.add_argument("--markdown", type=Path, default=None, help="写入 Markdown 诊断报告")
+    r_diag.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
+
+    r_plan = refine_sub.add_parser("plan", help="生成可审阅改造计划（JSON）")
+    r_plan.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
+    r_plan.add_argument("--template", type=Path, default=None, help="目标模板 PPTX（可选）")
+    r_plan.add_argument(
+        "--content-mode",
+        choices=("verbatim", "normalize", "rewrite"),
+        default="verbatim",
+        help="内容模式（默认 verbatim）",
+    )
+    r_plan.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
+    r_plan.add_argument("--out", type=Path, default=None, help="写入计划 JSON 路径")
+
+    r_tr = refine_sub.add_parser("transform", help="按计划重建新 PPTX 并写交付包")
+    r_tr.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
+    r_tr.add_argument("--out-dir", type=Path, required=True, help="交付目录")
+    r_tr.add_argument("--template", type=Path, default=None, help="目标模板 PPTX（可选）")
+    r_tr.add_argument(
+        "--content-mode",
+        choices=("verbatim", "normalize", "rewrite"),
+        default="verbatim",
+        help="内容模式（transform v1 仅支持 verbatim）",
+    )
+    r_tr.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
+    r_tr.add_argument(
+        "--preview",
+        action="store_true",
+        help="渲染 before/after 预览 PNG（需要 soffice/pdftoppm）",
+    )
     return parser
 
 
@@ -312,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-visual":
         roles = args.roles.split(",") if args.roles else None
         return cmd_check_visual(args.pngs, args.min_ink, args.max_empty, roles)
+    if args.command == "refine":
+        return cmd_refine(args)
     return 1
 
 
