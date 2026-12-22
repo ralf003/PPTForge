@@ -58,13 +58,18 @@ jobs:
           set -euo pipefail
           PR=$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")
           HEAD_SHA=$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")
+          HEAD_BRANCH=$(jq -r '.workflow_run.head_branch // empty' "$GITHUB_EVENT_PATH")
+          HEAD_REPO=$(jq -r '.workflow_run.head_repository.full_name // empty' "$GITHUB_EVENT_PATH")
           EVENT=$(jq -r '.workflow_run.event // empty' "$GITHUB_EVENT_PATH")
-          if [ -z "$PR" ] && [ -n "$HEAD_SHA" ]; then
-            CANDIDATES=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" 2>/dev/null || echo '[]')
-            PR=$(printf '%s' "$CANDIDATES" | jq -r --arg sha "$HEAD_SHA" '[.[] | select(.state == "open" and .head.sha == $sha)] | if length == 1 then .[0].number else empty end')
+          if [ -z "$PR" ] && [ -n "$HEAD_BRANCH" ]; then
+            OWNER="${HEAD_REPO%%/*}"
+            if [ -z "$OWNER" ]; then OWNER="${REPO%%/*}"; fi
+            HEAD_QUERY="${OWNER}:${HEAD_BRANCH}"
+            CANDIDATES=$(gh api "repos/$REPO/pulls?state=open&head=$HEAD_QUERY" 2>/dev/null || echo '[]')
+            PR=$(printf '%s' "$CANDIDATES" | jq -r 'if length == 1 then .[0].number else empty end')
             if [ -z "$PR" ]; then
-              COUNT=$(printf '%s' "$CANDIDATES" | jq -r --arg sha "$HEAD_SHA" '[.[] | select(.state == "open" and .head.sha == $sha)] | length')
-              echo "::warning title=draft_guard::cannot uniquely resolve open PR for head $HEAD_SHA (candidates=$COUNT); proceeding without draft skip"
+              COUNT=$(printf '%s' "$CANDIDATES" | jq -r 'length')
+              echo "::warning title=draft_guard::cannot uniquely resolve open PR for head ${HEAD_QUERY} (candidates=$COUNT); proceeding without draft skip"
             fi
           fi
           if [ -z "$PR" ]; then
@@ -947,17 +952,14 @@ jobs:
           ADMISSION_ARGS=()
           IDENTITY_ARGS=()
           if [ -n "${ADJUDICATOR_APP_ID:-}" ] && [ -n "${ADJUDICATOR_INSTALLATION_ID:-}" ]; then
-            if python3 "$HARNESS/scripts/trusted_evidence.py" --help 2>&1 | grep -q -- "--app-id"; then
-              IDENTITY_ARGS=(--app-id "$ADJUDICATOR_APP_ID" --installation-id "$ADJUDICATOR_INSTALLATION_ID")
-              echo "adjudicator identity: configured via secrets"
-            else
-              echo "::warning title=adjudicator identity::trusted_evidence.py does not support --app-id; using default identity"
-            fi
+            IDENTITY_ARGS=(--app-id "$ADJUDICATOR_APP_ID" --installation-id "$ADJUDICATOR_INSTALLATION_ID")
+            echo "adjudicator identity: configured via secrets"
           elif [ -n "${ADJUDICATOR_APP_ID:-}" ] || [ -n "${ADJUDICATOR_INSTALLATION_ID:-}" ]; then
             echo "::warning title=adjudicator identity::only one of CHANGE_HARNESS_APP_ID/CHANGE_HARNESS_INSTALLATION_ID is set; using default identity"
           else
             echo "adjudicator identity: none configured; using harness default identity"
           fi
+          unset ADJUDICATOR_APP_ID ADJUDICATOR_INSTALLATION_ID
           case "$RISK" in
             R1|R2|R3)
               REPORT="$RUNNER_TEMP/verification-report/verification.json"
