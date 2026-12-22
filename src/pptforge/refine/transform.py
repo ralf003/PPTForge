@@ -1,0 +1,620 @@
+"""Refine 受控重建（RF-006，verbatim 核心）。
+
+按 RefinePlan 以模板/源稿为基底重建新 PPTX：
+- 只读：源文件永不修改；输出必须是独立路径（不得等于源路径）；
+- 基底：``load_template_base`` + ``strip_slides`` → 继承 template/source 的 theme/master/layout；
+- 每页按计划版式新建 slide，清除克隆占位符后按源元素几何等比映射放置内容：
+  text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、notes 迁移；
+- 不支持/缺失项显式进入 report（status=unsupported/needs_user），不静默丢失；
+- 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
+- 仅支持 verbatim 模式（normalize/rewrite 由 RF-008/009 实现）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import stat
+import tempfile
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pptx.chart.data import CategoryChartData
+from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE
+from pptx.util import Inches, Pt
+
+from pptforge.refine.extract import extract_deck
+from pptforge.refine.ir import ContentIR, SourceElement
+from pptforge.refine.ooxml import (
+    LayoutInfo,
+    add_slide_with_layout,
+    find_layout,
+    list_layouts,
+    load_template_base,
+    save_presentation,
+    strip_slides,
+)
+from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, plan_deck
+
+TRANSFORM_SCHEMA_VERSION = 1
+_DEFAULT_SOURCE_W = 13.333
+_DEFAULT_SOURCE_H = 7.5
+_EMU_PER_INCH = 914400
+
+
+@dataclass
+class ElementMapping:
+    """一个源元素的覆盖结果：preserved / unsupported / needs_user。"""
+
+    source_id: str
+    kind: str
+    status: str
+    source_page: int
+    target_page: int | None
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class TransformReport:
+    schema_version: int = TRANSFORM_SCHEMA_VERSION
+    source_path: str = ""
+    source_sha256: str = ""
+    output_path: str = ""
+    template_origin: str = "source"
+    template_path: str | None = None
+    content_mode: str = "verbatim"
+    slides_written: int = 0
+    mappings: list[ElementMapping] = field(default_factory=list)
+    coverage: dict[str, int] = field(default_factory=dict)
+    unsupported: list[str] = field(default_factory=list)
+    fallbacks: list[dict[str, str]] = field(default_factory=list)
+    notes_migrated: int = 0
+    media_reused: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "source_path": self.source_path,
+            "source_sha256": self.source_sha256,
+            "output_path": self.output_path,
+            "template_origin": self.template_origin,
+            "template_path": self.template_path,
+            "content_mode": self.content_mode,
+            "slides_written": self.slides_written,
+            "coverage": dict(self.coverage),
+            "unsupported": list(self.unsupported),
+            "fallbacks": [dict(note) for note in self.fallbacks],
+            "notes_migrated": self.notes_migrated,
+            "media_reused": self.media_reused,
+            "mappings": [mapping.to_dict() for mapping in self.mappings],
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
+
+
+def _load_media(source: Path, wanted: set[str]) -> dict[str, bytes]:
+    media: dict[str, bytes] = {}
+    if not wanted:
+        return media
+    with zipfile.ZipFile(source) as zf:
+        available = set(zf.namelist())
+        for name in sorted(wanted & available):
+            media[name] = zf.read(name)
+    return media
+
+
+def _fallback_layout(prs) -> LayoutInfo:
+    layouts = list_layouts(prs)
+    if not layouts:
+        raise ValueError("模板基底无可用版式")
+    for layout in layouts:
+        name = layout.name.casefold()
+        if "blank" in name or "空白" in name:
+            return layout
+    return layouts[0]
+
+
+def _remove_placeholders(slide) -> None:
+    for shape in list(slide.shapes):
+        if getattr(shape, "is_placeholder", False):
+            element = shape._element
+            element.getparent().remove(element)
+
+
+def _scaled_box(
+    element: SourceElement,
+    source_w: float,
+    source_h: float,
+    target_w: float,
+    target_h: float,
+) -> tuple[float, float, float, float]:
+    if (
+        element.left_in is None
+        or element.top_in is None
+        or element.width_in is None
+        or element.height_in is None
+    ):
+        return 0.85, 1.75, max(1.0, target_w - 1.7), min(2.0, max(0.5, target_h - 2.0))
+    if source_w <= 0 or source_h <= 0:
+        scale = 1.0
+    else:
+        scale = min(target_w / source_w, target_h / source_h)
+    offset_x = (target_w - source_w * scale) / 2
+    offset_y = (target_h - source_h * scale) / 2
+    left = min(max(0.0, offset_x + element.left_in * scale), max(0.0, target_w - 0.2))
+    top = min(max(0.0, offset_y + element.top_in * scale), max(0.0, target_h - 0.2))
+    width = max(0.2, min(element.width_in * scale, target_w - left))
+    height = max(0.2, min(element.height_in * scale, target_h - top))
+    return left, top, width, height
+
+
+_CHART_TYPE_NAMES = (
+    "AREA",
+    "AREA_STACKED",
+    "AREA_STACKED_100",
+    "BAR_CLUSTERED",
+    "BAR_STACKED",
+    "BAR_STACKED_100",
+    "BAR_OF_PIE",
+    "COLUMN_CLUSTERED",
+    "COLUMN_STACKED",
+    "COLUMN_STACKED_100",
+    "DOUGHNUT",
+    "DOUGHNUT_EXPLODED",
+    "LINE",
+    "LINE_MARKERS",
+    "LINE_MARKERS_STACKED",
+    "LINE_MARKERS_STACKED_100",
+    "LINE_STACKED",
+    "LINE_STACKED_100",
+    "PIE",
+    "PIE_EXPLODED",
+    "PIE_OF_PIE",
+    "RADAR",
+    "RADAR_FILLED",
+    "RADAR_MARKERS",
+)
+_CHART_TYPES: dict[str, Any] = {
+    name: getattr(XL_CHART_TYPE, name)
+    for name in _CHART_TYPE_NAMES
+    if hasattr(XL_CHART_TYPE, name)
+}
+
+
+def _xl_chart_type(chart_type: str | None) -> Any | None:
+    if not chart_type:
+        return None
+    name = chart_type.split(" ")[0].split("(")[0].strip().upper()
+    return _CHART_TYPES.get(name)
+
+
+def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+    left, top, width, height = box
+    shape = slide.shapes.add_textbox(
+        Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    frame = shape.text_frame
+    frame.word_wrap = True
+    first = True
+    for para in element.paragraphs:
+        out_para = frame.paragraphs[0] if first else frame.add_paragraph()
+        first = False
+        out_para.level = max(0, min(8, para.level))
+        for run in para.runs:
+            out_run = out_para.add_run()
+            out_run.text = run.text
+            if run.bold is not None:
+                out_run.font.bold = run.bold
+            if run.italic is not None:
+                out_run.font.italic = run.italic
+            if run.size_pt is not None:
+                out_run.font.size = Pt(run.size_pt)
+            if run.font_name:
+                out_run.font.name = run.font_name
+            if run.color_hex:
+                out_run.font.color.rgb = RGBColor.from_string(run.color_hex)
+
+
+def _add_table(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+    rows = element.table_rows
+    left, top, width, height = box
+    nrows = len(rows)
+    ncols = max((len(row) for row in rows), default=0)
+    shape = slide.shapes.add_table(
+        nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    table = shape.table
+    for ci in range(ncols):
+        table.columns[ci].width = Inches(width / ncols)
+    for ri in range(nrows):
+        table.rows[ri].height = Inches(height / nrows)
+    for ri, row in enumerate(rows):
+        for ci in range(ncols):
+            text = row[ci] if ci < len(row) else ""
+            cell = table.cell(ri, ci)
+            cell.text = str(text)
+            cell.text_frame.word_wrap = True
+
+
+def _add_chart(
+    slide,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    chart_kind: Any,
+) -> None:
+    left, top, width, height = box
+    data = CategoryChartData()
+    data.categories = list(element.chart_categories)
+    for series in element.chart_series:
+        data.add_series(series.label, list(series.values))
+    frame = slide.shapes.add_chart(
+        chart_kind,
+        Inches(left),
+        Inches(top),
+        Inches(width),
+        Inches(height),
+        data,
+    )
+    title = (element.chart_title or "").strip()
+    if title:
+        chart = frame.chart
+        chart.has_title = True
+        chart.chart_title.text_frame.text = title
+
+
+def _add_picture(
+    slide,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    media: dict[str, bytes],
+    media_by_sha: dict[str, str],
+) -> bool:
+    data = media.get(element.media_part) if element.media_part else None
+    if data is None and element.media_sha256:
+        part = media_by_sha.get(element.media_sha256)
+        if part:
+            data = media.get(part)
+    if data is None:
+        return False
+    left, top, width, height = box
+    try:
+        slide.shapes.add_picture(
+            io.BytesIO(data), Inches(left), Inches(top), Inches(width), Inches(height)
+        )
+    except Exception:
+        return False
+    return True
+
+
+def _place_element(
+    slide,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    media: dict[str, bytes],
+    media_by_sha: dict[str, str],
+) -> tuple[str, str]:
+    if element.kind == "text":
+        _add_text(slide, element, box)
+        return "preserved", "文本版式（对齐/行距/边距等）为近似重建"
+    if element.kind == "table":
+        if (
+            not element.table_rows
+            or max((len(row) for row in element.table_rows), default=0) == 0
+        ):
+            return "needs_user", "表格无数据"
+        _add_table(slide, element, box)
+        return "preserved", "表格样式/列宽为近似重建"
+    if element.kind == "chart":
+        if not element.chart_series:
+            return "needs_user", "图表缺少系列数据"
+        if not element.chart_categories:
+            return "needs_user", "图表缺少分类数据"
+        chart_kind = _xl_chart_type(element.chart_type)
+        if chart_kind is None:
+            return "needs_user", f"不支持的图表类型：{element.chart_type!r}"
+        expected = len(element.chart_categories)
+        if any(len(series.values) != expected for series in element.chart_series):
+            return "needs_user", "图表系列数值数量与分类数量不一致"
+        _add_chart(slide, element, box, chart_kind)
+        return "preserved", ""
+    if element.kind == "picture":
+        if _add_picture(slide, element, box, media, media_by_sha):
+            return "preserved", ""
+        return "needs_user", "图片媒体缺失或无法解码"
+    if element.kind == "group":
+        return "needs_user", "group 容器待按子元素结果判定"
+    return "needs_user", f"未支持的 kind={element.kind}"
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
+def _source_element_maps(
+    ir: ContentIR,
+) -> tuple[dict[str, SourceElement], dict[str, int]]:
+    elements: dict[str, SourceElement] = {}
+    pages: dict[str, int] = {}
+    for slide in ir.slides:
+        for element in slide.flat_elements():
+            elements[element.id] = element
+            pages[element.id] = slide.index
+    return elements, pages
+
+
+def transform_deck(
+    source: str | Path,
+    output: str | Path,
+    *,
+    template: str | Path | None = None,
+    plan: RefinePlan | None = None,
+    content_mode: str = "verbatim",
+) -> TransformReport:
+    """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
+    if content_mode != "verbatim":
+        raise ValueError(
+            "transform v1 仅支持 verbatim 模式（normalize/rewrite 由后续卡片实现）"
+        )
+    source_path = Path(source)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"源 PPTX 不存在：{source_path}")
+    out_path = Path(output)
+    if _same_file(out_path, source_path):
+        raise ValueError("输出路径不能与源文件相同（源文件只读）")
+    if template is not None and _same_file(out_path, Path(template)):
+        raise ValueError("输出路径不能与模板文件相同（模板文件只读）")
+    source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+    if plan is None:
+        plan = plan_deck(source_path, template=template, content_mode=content_mode)
+    if plan.schema_version != PLAN_SCHEMA_VERSION:
+        raise ValueError(f"不支持的 plan schema_version：{plan.schema_version}")
+    if plan.content_mode != content_mode:
+        raise ValueError(
+            f"plan.content_mode={plan.content_mode!r} 与 transform 模式 {content_mode!r} 不一致"
+        )
+    if plan.source_sha256 != source_sha:
+        raise ValueError("计划与源文件不一致（sha256 不匹配），请重新生成计划")
+    blocking = [item for page in plan.pages for item in page.needs_user]
+    if blocking:
+        raise ValueError("计划含需人工确认项，不能自动 transform：" + "；".join(blocking))
+
+    ir = extract_deck(source_path)
+    if ir.source_sha256 != source_sha:
+        raise ValueError("源文件在计划后发生变化，请重新生成计划")
+    if len(plan.pages) != len(ir.slides):
+        raise ValueError("计划页数与源页数不一致")
+
+    base = load_template_base(source_path, template)
+    prs = base.presentation
+    strip_slides(prs)
+    slide_width = prs.slide_width
+    slide_height = prs.slide_height
+    if slide_width is None or slide_height is None:
+        raise ValueError("模板基底缺少画布尺寸")
+    target_w = float(slide_width) / _EMU_PER_INCH
+    target_h = float(slide_height) / _EMU_PER_INCH
+    source_w = ir.slide_width_in or _DEFAULT_SOURCE_W
+    source_h = ir.slide_height_in or _DEFAULT_SOURCE_H
+
+    media_by_sha = {asset.sha256: asset.part_name for asset in ir.media}
+    element_by_id, source_page_by_id = _source_element_maps(ir)
+    needed_media: set[str] = set()
+    for picture_element in element_by_id.values():
+        if picture_element.kind != "picture":
+            continue
+        if picture_element.media_part:
+            needed_media.add(picture_element.media_part)
+        if picture_element.media_sha256:
+            part = media_by_sha.get(picture_element.media_sha256)
+            if part:
+                needed_media.add(part)
+    media = _load_media(source_path, needed_media)
+    slides_by_index = {slide.index: slide for slide in ir.slides}
+
+    fallbacks: list[dict[str, str]] = [dict(note) for note in plan.fallbacks]
+    mappings_by_id: dict[str, ElementMapping] = {}
+    notes_migrated = 0
+    media_reused = 0
+    slides_written = 0
+
+    for page in plan.pages:
+        source_slide = slides_by_index.get(page.source_page)
+        if source_slide is None:
+            raise ValueError(f"计划引用了不存在的源页：P{page.source_page}")
+        layout: LayoutInfo | None = None
+        if page.layout_name:
+            try:
+                layout = find_layout(prs, name=page.layout_name)
+            except KeyError:
+                layout = None
+        if layout is None:
+            layout = _fallback_layout(prs)
+            fallbacks.append(
+                {
+                    "code": "RD006",
+                    "message": (
+                        f"P{page.source_page} 版式 {page.layout_name!r} 不可用，"
+                        f"回退基础版式 {layout.name!r}"
+                    ),
+                    "detail": page.layout_reason,
+                }
+            )
+        for target_page in page.target_pages:
+            assigned = [
+                item
+                for item in page.elements
+                if item.target_page == target_page and item.action != "unsupported"
+            ]
+            slide = add_slide_with_layout(prs, layout)
+            _remove_placeholders(slide)
+            slides_written += 1
+            for item in assigned:
+                element = element_by_id.get(item.source_id)
+                if element is None:
+                    raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
+                box = _scaled_box(element, source_w, source_h, target_w, target_h)
+                try:
+                    status, note = _place_element(
+                        slide, element, box, media, media_by_sha
+                    )
+                except Exception as exc:
+                    status, note = "needs_user", f"重建失败：{exc}"
+                mappings_by_id[item.source_id] = ElementMapping(
+                    source_id=item.source_id,
+                    kind=element.kind,
+                    status=status,
+                    source_page=page.source_page,
+                    target_page=target_page,
+                    note=note,
+                )
+                if status == "preserved" and element.kind == "picture":
+                    media_reused += 1
+            if target_page == page.target_pages[0] and source_slide.notes.strip():
+                notes_frame = slide.notes_slide.notes_text_frame
+                if notes_frame is not None:
+                    notes_frame.text = source_slide.notes
+                    notes_migrated += 1
+        for item in page.elements:
+            if item.source_id in mappings_by_id:
+                continue
+            element = element_by_id.get(item.source_id)
+            if element is None:
+                raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
+            if item.action == "unsupported":
+                mappings_by_id[item.source_id] = ElementMapping(
+                    source_id=item.source_id,
+                    kind=element.kind,
+                    status="unsupported",
+                    source_page=page.source_page,
+                    target_page=None,
+                    note=item.reason,
+                )
+            else:
+                mappings_by_id[item.source_id] = ElementMapping(
+                    source_id=item.source_id,
+                    kind=element.kind,
+                    status="needs_user",
+                    source_page=page.source_page,
+                    target_page=None,
+                    note="未放置",
+                )
+
+    group_items: dict[str, tuple[PlanPage, PlanElement]] = {}
+    for page in plan.pages:
+        for item in page.elements:
+            element = element_by_id.get(item.source_id)
+            if element is not None and element.kind == "group":
+                group_items[item.source_id] = (page, item)
+    for group_id in sorted(
+        group_items, key=lambda value: (value.count("."), len(value)), reverse=True
+    ):
+        page, item = group_items[group_id]
+        child_ids = [
+            child_id
+            for child_id in mappings_by_id
+            if child_id.startswith(group_id + ".")
+        ]
+        statuses = [mappings_by_id[child_id].status for child_id in child_ids]
+        if statuses and all(status == "preserved" for status in statuses):
+            status = "preserved"
+            note = "group 容器展开；子元素全部保留"
+        elif statuses and all(status == "unsupported" for status in statuses):
+            status = "unsupported"
+            note = "group 容器展开；子元素均不支持"
+        elif statuses:
+            status = "needs_user"
+            note = f"group 子元素部分未保留：{statuses}"
+        else:
+            status = "needs_user"
+            note = "group 容器无可追踪子元素，未重建"
+        mappings_by_id[group_id] = ElementMapping(
+            source_id=group_id,
+            kind="group",
+            status=status,
+            source_page=source_page_by_id.get(group_id, page.source_page),
+            target_page=item.target_page,
+            note=note,
+        )
+
+    ordered_ids = [item.source_id for page in plan.pages for item in page.elements]
+    mappings = [mappings_by_id[source_id] for source_id in ordered_ids]
+    coverage = {
+        "total": len(mappings),
+        "preserved": 0,
+        "unsupported": 0,
+        "needs_user": 0,
+    }
+    for mapping in mappings:
+        coverage[mapping.status] = coverage.get(mapping.status, 0) + 1
+    unsupported = [m.source_id for m in mappings if m.status == "unsupported"]
+    saved = save_presentation(prs, out_path)
+    return TransformReport(
+        source_path=str(source_path.resolve()),
+        source_sha256=source_sha,
+        output_path=str(saved.resolve()),
+        template_origin=base.origin,
+        template_path=str(base.path) if base.origin == "template" else None,
+        content_mode=content_mode,
+        slides_written=slides_written,
+        mappings=mappings,
+        coverage=coverage,
+        unsupported=unsupported,
+        fallbacks=fallbacks,
+        notes_migrated=notes_migrated,
+        media_reused=media_reused,
+    )
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.exists():
+            os.chmod(tmp_name, stat.S_IMODE(path.stat().st_mode))
+        else:
+            os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_transform_report(report: TransformReport, path: str | Path) -> Path:
+    """原子写入 transform 覆盖报告 JSON；拒绝覆盖源/模板/输出 PPTX 或非 .json 路径。"""
+    target = Path(path)
+    protected = [
+        value
+        for value in (report.source_path, report.output_path, report.template_path)
+        if value
+    ]
+    for value in protected:
+        if _same_file(target, Path(value)):
+            raise ValueError("transform 报告路径不能与源/模板/输出文件相同")
+    if target.suffix.lower() != ".json":
+        raise ValueError("transform 报告路径必须以 .json 结尾")
+    _atomic_write_text(target, report.to_json() + "\n")
+    return target

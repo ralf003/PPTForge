@@ -49,6 +49,13 @@ from pptforge.refine.template import (
     load_template_profile,
     match_layout,
 )
+from pptforge.refine.transform import (
+    TRANSFORM_SCHEMA_VERSION,
+    ElementMapping,
+    TransformReport,
+    transform_deck,
+    write_transform_report,
+)
 
 __all__ = [
     "CONTENT_MODES",
@@ -90,4 +97,9 @@ __all__ = [
     "save_presentation",
     "strip_slides",
     "write_plan_json",
+    "TRANSFORM_SCHEMA_VERSION",
+    "ElementMapping",
+    "TransformReport",
+    "transform_deck",
+    "write_transform_report",
 ]

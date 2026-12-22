@@ -1,4 +1,4 @@
-"""Refine CLI 入口：RF-003 `diagnose`、RF-005 `plan`（主 CLI 接入在 RF-007）。
+"""Refine CLI 入口：`diagnose` / `plan` / `transform`（主 CLI 接入在 RF-007）。
 
 用法：
     python -m pptforge.refine.cli diagnose <source.pptx>
@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from pptforge.refine.diagnose import diagnose_file
 from pptforge.refine.plan import CONTENT_MODES, plan_deck, write_plan_json
 from pptforge.refine.report import write_json_report, write_markdown_report
+from pptforge.refine.transform import transform_deck, write_transform_report
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -58,6 +60,33 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="plan_out",
         default=None,
         help="写入计划 JSON 的路径（省略则打印到 stdout）",
+    )
+    transform = sub.add_parser(
+        "transform", help="按计划把源 PPTX 重建为新的原生可编辑 PPTX（verbatim 核心）"
+    )
+    transform.add_argument("source", help="源 PPTX 路径（只读）")
+    transform.add_argument("--out", dest="transform_out", required=True, help="输出 PPTX 路径")
+    transform.add_argument("--template", help="目标模板 PPTX 路径（可选，优先于源主题）")
+    transform.add_argument(
+        "--content-mode",
+        choices=CONTENT_MODES,
+        default="verbatim",
+        help="内容模式（transform v1 仅支持 verbatim）",
+    )
+    transform.add_argument(
+        "--page-limit",
+        type=int,
+        default=None,
+        help=(
+            "页数目标上限（软提示：超限仅写入计划 needs_user 提示，"
+            "不阻断 transform；硬阻断项为单元素超容量拆页）"
+        ),
+    )
+    transform.add_argument(
+        "--report",
+        dest="transform_report",
+        default=None,
+        help="写入 transform 覆盖报告 JSON 的路径（可选）",
     )
     return parser
 
@@ -117,6 +146,61 @@ def _run_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _same_path(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
+def _run_transform(args: argparse.Namespace) -> int:
+    if args.transform_report:
+        report_path = Path(args.transform_report)
+        if report_path.suffix.lower() != ".json":
+            print("错误：--report 路径必须以 .json 结尾", file=sys.stderr)
+            return 2
+        protected_paths = [Path(args.source), Path(args.transform_out)]
+        if args.template:
+            protected_paths.append(Path(args.template))
+        if any(_same_path(report_path, protected) for protected in protected_paths):
+            print(
+                "错误：--report 路径不能与源/模板/输出文件相同",
+                file=sys.stderr,
+            )
+            return 2
+    try:
+        plan = plan_deck(
+            args.source,
+            template=args.template,
+            content_mode=args.content_mode,
+            page_limit=args.page_limit,
+        )
+        report = transform_deck(
+            args.source,
+            args.transform_out,
+            template=args.template,
+            plan=plan,
+            content_mode=args.content_mode,
+        )
+    except Exception as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if args.transform_report:
+        try:
+            write_transform_report(report, args.transform_report)
+        except (OSError, ValueError) as exc:
+            print(f"错误：写入 transform 报告失败：{exc}", file=sys.stderr)
+            return 2
+    print(
+        f"transform 完成：{report.slides_written} 页，"
+        f"preserved {report.coverage.get('preserved', 0)}/{report.coverage.get('total', 0)}，"
+        f"unsupported {len(report.unsupported)}，output {report.output_path}"
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     try:
@@ -127,6 +211,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_diagnose(args)
     if args.command == "plan":
         return _run_plan(args)
+    if args.command == "transform":
+        return _run_transform(args)
     parser.error(f"不支持的命令：{args.command}")
     return 2
 
