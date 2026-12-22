@@ -54,6 +54,15 @@ pdftoppm -png -r 110 /tmp/out.pdf /tmp/slide
 pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 ```
 
+## 评审委员会（review）
+
+不渲染也能先跑评审委员会（结构/契约规则检查），逐条列出 findings：
+
+```bash
+pptforge review examples/sample_spec.yaml          # 文本 findings
+pptforge review examples/sample_spec.yaml --json   # JSON 输出
+```
+
 ## 现有 PPT 优化（Refine v1）
 
 除了从 YAML 生成，PPTForge 也能只读地分析并重建**已有的** `.pptx`：
