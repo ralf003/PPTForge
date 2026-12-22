@@ -199,41 +199,6 @@ def test_e2e_template_priority_and_uniform_scaling(tmp_path: Path) -> None:
     assert pytest.approx(160 / 100, rel=0.02) == picture.width / picture.height
 
 
-def test_e2e_split_page_covers_all_source_text(tmp_path: Path) -> None:
-    prs = Presentation()
-    prs.slide_width = Inches(13.333)
-    prs.slide_height = Inches(7.5)
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    long_text = "这是一段明显超出文本框容量的长文本内容" * 3
-    _text(slide, 1, 1, 2.0, 0.4, long_text, size=20)
-    _text(slide, 1, 2.2, 4, 0.8, "第二页内容", size=18)
-    slide.notes_slide.notes_text_frame.text = "拆分页备注"
-    src = tmp_path / "split.pptx"
-    prs.save(str(src))
-    before = _sha(src)
-
-    plan = plan_deck(src)
-    assert plan.pages[0].action == "split"
-    assert plan.pages[0].target_pages == [1, 2]
-    out = tmp_path / "out" / "split_out.pptx"
-    report = transform_deck(src, out, plan=plan)
-    assert report.slides_written == 2
-    assert report.coverage["preserved"] == 2
-    assert _sha(src) == before
-    prs_out = Presentation(str(out))
-    assert len(prs_out.slides) == 2
-    first_text = "\n".join(
-        shape.text_frame.text for shape in prs_out.slides[0].shapes if shape.has_text_frame
-    )
-    second_text = "\n".join(
-        shape.text_frame.text for shape in prs_out.slides[1].shapes if shape.has_text_frame
-    )
-    assert long_text in first_text
-    assert "第二页内容" in second_text
-    assert prs_out.slides[0].notes_slide.notes_text_frame.text == "拆分页备注"
-    assert not prs_out.slides[1].has_notes_slide
-
-
 def test_e2e_normalize_needs_confirmation_and_protects(tmp_path: Path) -> None:
     prs = Presentation()
     prs.slide_width = Inches(13.333)

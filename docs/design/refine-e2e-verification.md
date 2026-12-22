@@ -4,7 +4,7 @@
 - 覆盖的黄金场景：
   1. **verbatim CLI 交付包**：`pptforge refine transform --out-dir` 产出 `optimized.pptx` / `report.json` / `content-map.json`；静态门（`run_gates`）与 OOXML 包门（`validate_pptx_package`）通过；theme/master/layout 继承；notes 迁移；unsupported 对象显式登记；源 sha256 不变。
   2. **模板优先与等比缩放**：16:9 源 → 4:3 模板，统一缩放 0.75 + 垂直居中偏移 0.9375in，theme 来自模板，图片宽高比保持。
-  3. **溢出页拆页**：`plan_deck` 生成 split（目标页 [1,2]）→ `transform_deck` 输出 2 页且源文本全覆盖、notes 仅首页、无静默截断。
+  3. (**已知缺口，不在本测试中断言**) 文本元素级超容量（ST005）的自动拆页：当前 `plan_deck` 对多元素溢出页会做元素级 split，`transform_deck` 会把元素分到两页，但**不拆分单个超长文本元素本身**，溢出仍在；本 e2e 不把该场景断言为"成功"，留待后续卡实现段/句级文本拆分（见 `docs/overnight/BLOCKED-refine.md` 已知缺口）。纯单元素超容量的 `needs_user` 契约由 `test_e2e_failure_paths_leave_no_partial_delivery` 覆盖。
   4. **normalize 确认与保护**：`normalize_ir` 未确认时 `needs_confirmation`、确认后 `confirmed`；before/after 精确；IR 不被修改；数字 `12.5%`、中文引号片段、`protected_terms`（`AI  Agent`）原样保留。
   5. **真实渲染与视觉门**：`--preview` 用 soffice + pdftoppm 渲染 before/after PNG；after 页按 content 阈值（墨迹 ≥15%、最大空白块 ≤28%）通过 `run_visual_gates`；渲染器缺失时断言返回 2 且不写产物。
   6. **失败路径**：缺模板 / 单元素超容量（`needs_user`）返回 2，不产生半成品，源不变。
