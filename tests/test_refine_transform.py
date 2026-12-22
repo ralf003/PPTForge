@@ -351,3 +351,114 @@ def test_refine_cli_transform_and_error_paths(tmp_path: Path, capsys) -> None:
     assert "错误" in capsys.readouterr().err
     assert _sha(src) == before
 
+
+def test_transform_keeps_unsupported_only_page_and_notes(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(2), Inches(2), Inches(1), Inches(1))
+    slide.notes_slide.notes_text_frame.text = "只有装饰与备注"
+    src = tmp_path / "oval_only.pptx"
+    prs.save(str(src))
+    out = tmp_path / "out" / "oval_only_out.pptx"
+    report = transform_deck(src, out)
+    assert report.slides_written == 1
+    assert report.coverage == {"total": 1, "preserved": 0, "unsupported": 1, "needs_user": 0}
+    assert report.notes_migrated == 1
+    out_prs = Presentation(str(out))
+    assert len(out_prs.slides) == 1
+    assert out_prs.slides[0].has_notes_slide
+    assert out_prs.slides[0].notes_slide.notes_text_frame.text == "只有装饰与备注"
+
+
+def test_transform_path_collision_guards(tmp_path: Path, capsys) -> None:
+    from pptforge.refine import cli as refine_cli
+
+    src = _rich_source(tmp_path)
+    tpl = _template(tmp_path)
+    tpl_sha = _sha(tpl)
+    with pytest.raises(ValueError, match="模板"):
+        transform_deck(src, tpl, template=tpl)
+    assert _sha(tpl) == tpl_sha
+    out = tmp_path / "out" / "x.pptx"
+    rc = refine_cli.main(
+        ["transform", str(src), "--out", str(out), "--report", str(out)]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_transform_cli_corrupt_source_returns_2(tmp_path: Path, capsys) -> None:
+    from pptforge.refine import cli as refine_cli
+
+    bad = tmp_path / "bad.pptx"
+    bad.write_text("not a pptx", encoding="utf-8")
+    rc = refine_cli.main(["transform", str(bad), "--out", str(tmp_path / "out.pptx")])
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+
+
+def test_unknown_chart_type_is_explicit_needs_user() -> None:
+    from pptforge.refine.ir import ChartSeriesData, SourceElement
+    from pptforge.refine.transform import _place_element, _xl_chart_type
+
+    assert _xl_chart_type("PIE (5)") == XL_CHART_TYPE.PIE
+    assert _xl_chart_type("BOGUS_CHART_TYPE (999)") is None
+    assert _xl_chart_type(None) is None
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    element = SourceElement(
+        id="p1:s1",
+        kind="chart",
+        name="3d",
+        chart_type="BOGUS_CHART_TYPE (999)",
+        chart_categories=["Q1"],
+        chart_series=[ChartSeriesData(label="A", values=[1.0])],
+    )
+    status, note = _place_element(slide, element, (1.0, 1.0, 4.0, 3.0), {}, {})
+    assert status == "needs_user"
+    assert "不支持的图表类型" in note
+
+
+def test_group_status_derived_from_children(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    group = slide.shapes.add_group_shape()
+    box = group.shapes.add_textbox(Inches(2), Inches(2), Inches(4), Inches(1))
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "组内文本"
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(20)
+    src = tmp_path / "group_text.pptx"
+    prs.save(str(src))
+    out = tmp_path / "out" / "group_text_out.pptx"
+    report = transform_deck(src, out)
+    by_id = {mapping.source_id: mapping for mapping in report.mappings}
+    assert by_id["p1:s1"].kind == "group"
+    assert by_id["p1:s1"].status == "preserved"
+    assert "子元素全部保留" in by_id["p1:s1"].note
+    assert by_id["p1:s1.s1"].status == "preserved"
+    texts = [
+        shape.text_frame.text
+        for shape in Presentation(str(out)).slides[0].shapes
+        if shape.has_text_frame
+    ]
+    assert "组内文本" in texts
+
+    prs2 = Presentation()
+    prs2.slide_width = Inches(13.333)
+    prs2.slide_height = Inches(7.5)
+    slide2 = prs2.slides.add_slide(prs2.slide_layouts[6])
+    group2 = slide2.shapes.add_group_shape()
+    group2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(2), Inches(2), Inches(1), Inches(1))
+    src2 = tmp_path / "group_oval.pptx"
+    prs2.save(str(src2))
+    report2 = transform_deck(src2, tmp_path / "out" / "group_oval_out.pptx")
+    by_id2 = {mapping.source_id: mapping for mapping in report2.mappings}
+    assert by_id2["p1:s1"].status == "unsupported"
+    assert "子元素均不支持" in by_id2["p1:s1"].note
+

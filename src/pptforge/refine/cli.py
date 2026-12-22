@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from pptforge.refine.diagnose import diagnose_file
 from pptforge.refine.plan import CONTENT_MODES, plan_deck, write_plan_json
@@ -143,6 +144,20 @@ def _run_plan(args: argparse.Namespace) -> int:
 
 
 def _run_transform(args: argparse.Namespace) -> int:
+    if args.transform_report:
+        report_res = Path(args.transform_report).resolve()
+        protected = {
+            Path(args.source).resolve(),
+            Path(args.transform_out).resolve(),
+        }
+        if args.template:
+            protected.add(Path(args.template).resolve())
+        if report_res in protected:
+            print(
+                "错误：--report 路径不能与源/模板/输出文件相同",
+                file=sys.stderr,
+            )
+            return 2
     try:
         plan = plan_deck(
             args.source,
@@ -157,7 +172,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             plan=plan,
             content_mode=args.content_mode,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     if args.transform_report:

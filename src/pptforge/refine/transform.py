@@ -150,13 +150,11 @@ def _scaled_box(
     return left, top, width, height
 
 
-def _xl_chart_type(chart_type: str | None) -> Any:
-    if chart_type:
-        name = chart_type.split(" ")[0].split("(")[0].strip().upper()
-        candidate = getattr(XL_CHART_TYPE, name, None)
-        if candidate is not None:
-            return candidate
-    return XL_CHART_TYPE.COLUMN_CLUSTERED
+def _xl_chart_type(chart_type: str | None) -> Any | None:
+    if not chart_type:
+        return None
+    name = chart_type.split(" ")[0].split("(")[0].strip().upper()
+    return getattr(XL_CHART_TYPE, name, None)
 
 
 def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
@@ -209,14 +207,19 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
                         run.font.bold = True
 
 
-def _add_chart(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+def _add_chart(
+    slide,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    chart_kind: Any,
+) -> None:
     left, top, width, height = box
     data = CategoryChartData()
     data.categories = list(element.chart_categories)
     for series in element.chart_series:
         data.add_series(series.label, list(series.values))
     frame = slide.shapes.add_chart(
-        _xl_chart_type(element.chart_type),
+        chart_kind,
         Inches(left),
         Inches(top),
         Inches(width),
@@ -269,14 +272,17 @@ def _place_element(
     if element.kind == "chart":
         if not element.chart_series:
             return "needs_user", "图表缺少系列数据"
-        _add_chart(slide, element, box)
+        chart_kind = _xl_chart_type(element.chart_type)
+        if chart_kind is None:
+            return "needs_user", f"不支持的图表类型：{element.chart_type!r}"
+        _add_chart(slide, element, box, chart_kind)
         return "preserved", ""
     if element.kind == "picture":
         if _add_picture(slide, element, box, media, media_by_sha):
             return "preserved", ""
         return "needs_user", "图片媒体缺失"
     if element.kind == "group":
-        return "preserved", "group container flattened; children placed separately"
+        return "needs_user", "group 容器待按子元素结果判定"
     return "needs_user", f"未支持的 kind={element.kind}"
 
 
@@ -311,6 +317,8 @@ def transform_deck(
     out_path = Path(output)
     if out_path.resolve() == source_path.resolve():
         raise ValueError("输出路径不能与源文件相同（源文件只读）")
+    if template is not None and out_path.resolve() == Path(template).resolve():
+        raise ValueError("输出路径不能与模板文件相同（模板文件只读）")
     source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
 
     if plan is None:
@@ -347,7 +355,7 @@ def transform_deck(
 
     media = _load_media(source_path)
     media_by_sha = {asset.sha256: asset.part_name for asset in ir.media}
-    element_by_id, _ = _source_element_maps(ir)
+    element_by_id, source_page_by_id = _source_element_maps(ir)
     slides_by_index = {slide.index: slide for slide in ir.slides}
 
     fallbacks: list[dict[str, str]] = [dict(note) for note in plan.fallbacks]
@@ -384,8 +392,6 @@ def transform_deck(
                 for item in page.elements
                 if item.target_page == target_page and item.action != "unsupported"
             ]
-            if not assigned:
-                continue
             slide = add_slide_with_layout(prs, layout)
             _remove_placeholders(slide)
             slides_written += 1
@@ -434,6 +440,38 @@ def transform_deck(
                     target_page=None,
                     note="未放置",
                 )
+
+    for page in plan.pages:
+        for item in page.elements:
+            element = element_by_id.get(item.source_id)
+            if element is None or element.kind != "group":
+                continue
+            child_ids = [
+                child_id
+                for child_id in mappings_by_id
+                if child_id.startswith(item.source_id + ".")
+            ]
+            statuses = [mappings_by_id[child_id].status for child_id in child_ids]
+            if statuses and all(status == "preserved" for status in statuses):
+                status = "preserved"
+                note = "group 容器展开；子元素全部保留"
+            elif statuses and all(status == "unsupported" for status in statuses):
+                status = "unsupported"
+                note = "group 容器展开；子元素均不支持"
+            elif statuses:
+                status = "needs_user"
+                note = f"group 子元素部分未保留：{statuses}"
+            else:
+                status = "needs_user"
+                note = "group 容器无可追踪子元素，未重建"
+            mappings_by_id[item.source_id] = ElementMapping(
+                source_id=item.source_id,
+                kind="group",
+                status=status,
+                source_page=source_page_by_id.get(item.source_id, page.source_page),
+                target_page=item.target_page,
+                note=note,
+            )
 
     ordered_ids = [item.source_id for page in plan.pages for item in page.elements]
     mappings = [mappings_by_id[source_id] for source_id in ordered_ids]
