@@ -220,3 +220,33 @@ jobs:
           path: ${{ runner.temp }}/reviewer-attestations.json
           if-no-files-found: error
           retention-days: 7
+
+      - name: Surface reviewer verdicts and findings
+        if: always()
+        run: |
+          set -euo pipefail
+          for seat in primary_reviewer adversarial_reviewer; do
+            FINDINGS="$RUNNER_TEMP/reviewer-output/$seat/findings.json"
+            if [ ! -f "$FINDINGS" ]; then
+              echo "::warning title=Reviewer produced no findings::${seat} did not produce findings.json; reviewer evidence is incomplete"
+              continue
+            fi
+            VERDICT=$(jq -r '.verdict // "?"' "$FINDINGS")
+            {
+              echo "### Reviewer ${seat}: ${VERDICT}"
+              echo ""
+              jq -r '.findings[]? | "- [${.severity // "info"}] ${.rule_id // "finding"} ${.path // ""}: ${.message // ""}"' "$FINDINGS" || true
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$VERDICT" = "REJECT" ]; then
+              echo "::warning title=Reviewer ${seat} rejected this change::Signed reviewer verdict is REJECT; see summary/findings artifact."
+            fi
+          done
+
+      - name: Upload reviewer findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reviewer-findings
+          path: ${{ runner.temp }}/reviewer-output/*/findings.json
+          if-no-files-found: warn
+          retention-days: 7
