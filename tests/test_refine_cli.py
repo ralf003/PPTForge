@@ -326,3 +326,73 @@ def test_refine_transform_preview_error_path_is_caught(
     assert "错误" in capsys.readouterr().err
     assert not (out_dir / "optimized.pptx").exists()
 
+
+def test_refine_diagnose_report_write_failure_rolls_back(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    import os
+
+    src = _source(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    report_path = out_dir / "d.json"
+    markdown_path = out_dir / "d.md"
+    report_path.write_text("OLD", encoding="utf-8")
+    real_replace = os.replace
+
+    def flaky(src_path, dst_path):
+        if Path(dst_path) == markdown_path:
+            raise OSError("disk full")
+        return real_replace(src_path, dst_path)
+
+    monkeypatch.setattr("pptforge.cli.os.replace", flaky)
+    rc = cli.main(
+        [
+            "refine",
+            "diagnose",
+            str(src),
+            "--report",
+            str(report_path),
+            "--markdown",
+            str(markdown_path),
+        ]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert report_path.read_text(encoding="utf-8") == "OLD"
+    assert not markdown_path.exists()
+
+
+def test_refine_transform_prunes_stale_preview_when_not_requested(
+    tmp_path: Path,
+) -> None:
+    src = _source(tmp_path)
+    out_dir = tmp_path / "deliver"
+    stale = out_dir / "preview-before"
+    stale.mkdir(parents=True)
+    (stale / "old.png").write_bytes(b"x")
+    rc = cli.main(["refine", "transform", str(src), "--out-dir", str(out_dir)])
+    assert rc == 0
+    assert not (out_dir / "preview-before").exists()
+    assert not (out_dir / "preview-after").exists()
+
+
+def test_refine_transform_preview_runtime_error_returns_2(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    import pptforge.engine.preview as preview_module
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("render failed")
+
+    src = _source(tmp_path)
+    out_dir = tmp_path / "deliver"
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/true")
+    monkeypatch.setattr(preview_module, "preview_pptx", boom)
+    rc = cli.main(
+        ["refine", "transform", str(src), "--out-dir", str(out_dir), "--preview"]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert not (out_dir / "optimized.pptx").exists()
+

@@ -241,9 +241,60 @@ def cmd_check_visual(
 
 
 
+def _write_outputs_atomically(outputs: Sequence[tuple[Path, str]]) -> None:
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for target, content in outputs:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o644)
+            staged.append((target, Path(tmp_name)))
+        backups: list[tuple[Path, Path]] = []
+        placed: list[Path] = []
+        try:
+            for target, tmp_path in staged:
+                if target.exists():
+                    bak = target.with_name(f".{target.name}.bak-{os.getpid()}")
+                    os.replace(target, bak)
+                    backups.append((target, bak))
+                os.replace(tmp_path, target)
+                placed.append(target)
+        except OSError:
+            for target in reversed(placed):
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            for target, bak in reversed(backups):
+                try:
+                    os.replace(bak, target)
+                except OSError:
+                    pass
+            raise
+        else:
+            for _target, bak in backups:
+                try:
+                    bak.unlink()
+                except OSError:
+                    pass
+    finally:
+        for _target, tmp_path in staged:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _refine_diagnose(args: argparse.Namespace) -> int:
     from pptforge.refine.diagnose import diagnose_file
-    from pptforge.refine.report import write_json_report, write_markdown_report
+    from pptforge.refine.report import render_markdown
 
     try:
         report = diagnose_file(args.source, page_limit=args.page_limit)
@@ -252,11 +303,13 @@ def _refine_diagnose(args: argparse.Namespace) -> int:
         return 2
     wrote = False
     try:
+        outputs: list[tuple[Path, str]] = []
         if args.report:
-            write_json_report(report, args.report)
-            wrote = True
+            outputs.append((Path(args.report), report.to_json() + "\n"))
         if args.markdown:
-            write_markdown_report(report, args.markdown)
+            outputs.append((Path(args.markdown), render_markdown(report)))
+        if outputs:
+            _write_outputs_atomically(outputs)
             wrote = True
     except OSError as exc:
         print(f"错误：写入报告失败：{exc}", file=sys.stderr)
@@ -298,12 +351,14 @@ def _commit_delivery(
     out_dir: Path,
     files: Sequence[str],
     dirs: Sequence[str],
+    prune: Sequence[str] = (),
 ) -> None:
     backup = Path(tempfile.mkdtemp(prefix=".refine-backup-", dir=str(out_dir)))
     backed: list[tuple[Path, Path]] = []
     placed: list[Path] = []
+    keep_backup = False
     try:
-        for name in files:
+        for name in tuple(files) + tuple(dirs):
             target = out_dir / name
             if target.exists():
                 bak = backup / name
@@ -311,26 +366,37 @@ def _commit_delivery(
                 backed.append((target, bak))
             os.replace(staging / name, target)
             placed.append(target)
-        for name in dirs:
+        for name in prune:
             target = out_dir / name
             if target.exists():
                 bak = backup / name
                 os.replace(target, bak)
                 backed.append((target, bak))
-            os.replace(staging / name, target)
-            placed.append(target)
-    except OSError:
+    except OSError as commit_exc:
+        problems: list[str] = []
         for target in reversed(placed):
-            if target.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
-            elif target.exists():
-                target.unlink()
+            try:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+            except OSError as exc:
+                problems.append(f"清理 {target} 失败：{exc}")
         for target, bak in reversed(backed):
-            if bak.exists() and not target.exists():
+            try:
                 os.replace(bak, target)
+            except OSError as exc:
+                problems.append(f"恢复 {target} 失败：{exc}")
+        if problems:
+            keep_backup = True
+            raise OSError(
+                f"交付提交失败（{commit_exc}）且回滚不完整，备份保留在 {backup}："
+                + "；".join(problems)
+            ) from commit_exc
         raise
     finally:
-        shutil.rmtree(backup, ignore_errors=True)
+        if not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _refine_transform(args: argparse.Namespace) -> int:
@@ -390,23 +456,22 @@ def _refine_transform(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         if args.preview:
-            from pptforge.engine.preview import (
-                PreviewUnavailableError,
-                preview_pptx,
-            )
+            from pptforge.engine.preview import preview_pptx
 
             try:
                 preview_pptx(args.source, staging / "preview-before")
                 preview_pptx(optimized, staging / "preview-after")
-            except PreviewUnavailableError as exc:
-                print(f"错误：{exc}", file=sys.stderr)
+            except Exception as exc:
+                print(f"错误：预览渲染失败：{exc}", file=sys.stderr)
                 return 2
         delivery_dirs = ("preview-before", "preview-after") if args.preview else ()
+        prune_dirs = () if args.preview else ("preview-before", "preview-after")
         _commit_delivery(
             staging,
             out_dir,
             ("optimized.pptx", "report.json", "content-map.json"),
             delivery_dirs,
+            prune_dirs,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
