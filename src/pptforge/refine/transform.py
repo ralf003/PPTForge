@@ -38,7 +38,7 @@ from pptforge.refine.ooxml import (
     save_presentation,
     strip_slides,
 )
-from pptforge.refine.plan import PLAN_SCHEMA_VERSION, RefinePlan, plan_deck
+from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, plan_deck
 
 TRANSFORM_SCHEMA_VERSION = 1
 _DEFAULT_SOURCE_W = 13.333
@@ -154,7 +154,7 @@ def _xl_chart_type(chart_type: str | None) -> Any | None:
     if not chart_type:
         return None
     name = chart_type.split(" ")[0].split("(")[0].strip().upper()
-    return getattr(XL_CHART_TYPE, name, None)
+    return XL_CHART_TYPE.__members__.get(name)
 
 
 def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
@@ -187,7 +187,8 @@ def _add_text(slide, element: SourceElement, box: tuple[float, float, float, flo
 def _add_table(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
     rows = element.table_rows
     left, top, width, height = box
-    nrows, ncols = len(rows), len(rows[0])
+    nrows = len(rows)
+    ncols = max((len(row) for row in rows), default=0)
     shape = slide.shapes.add_table(
         nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
     )
@@ -197,14 +198,11 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
     for ri in range(nrows):
         table.rows[ri].height = Inches(height / nrows)
     for ri, row in enumerate(rows):
-        for ci, text in enumerate(row):
+        for ci in range(ncols):
+            text = row[ci] if ci < len(row) else ""
             cell = table.cell(ri, ci)
             cell.text = str(text)
             cell.text_frame.word_wrap = True
-            for para in cell.text_frame.paragraphs:
-                for run in para.runs:
-                    if ri == 0:
-                        run.font.bold = True
 
 
 def _add_chart(
@@ -248,9 +246,12 @@ def _add_picture(
     if data is None:
         return False
     left, top, width, height = box
-    slide.shapes.add_picture(
-        io.BytesIO(data), Inches(left), Inches(top), Inches(width), Inches(height)
-    )
+    try:
+        slide.shapes.add_picture(
+            io.BytesIO(data), Inches(left), Inches(top), Inches(width), Inches(height)
+        )
+    except Exception:
+        return False
     return True
 
 
@@ -265,10 +266,13 @@ def _place_element(
         _add_text(slide, element, box)
         return "preserved", ""
     if element.kind == "table":
-        if not element.table_rows or not element.table_rows[0]:
+        if (
+            not element.table_rows
+            or max((len(row) for row in element.table_rows), default=0) == 0
+        ):
             return "needs_user", "表格无数据"
         _add_table(slide, element, box)
-        return "preserved", ""
+        return "preserved", "表格样式/列宽为近似重建"
     if element.kind == "chart":
         if not element.chart_series:
             return "needs_user", "图表缺少系列数据"
@@ -280,10 +284,19 @@ def _place_element(
     if element.kind == "picture":
         if _add_picture(slide, element, box, media, media_by_sha):
             return "preserved", ""
-        return "needs_user", "图片媒体缺失"
+        return "needs_user", "图片媒体缺失或无法解码"
     if element.kind == "group":
         return "needs_user", "group 容器待按子元素结果判定"
     return "needs_user", f"未支持的 kind={element.kind}"
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
 
 
 def _source_element_maps(
@@ -315,9 +328,9 @@ def transform_deck(
     if not source_path.is_file():
         raise FileNotFoundError(f"源 PPTX 不存在：{source_path}")
     out_path = Path(output)
-    if out_path.resolve() == source_path.resolve():
+    if _same_file(out_path, source_path):
         raise ValueError("输出路径不能与源文件相同（源文件只读）")
-    if template is not None and out_path.resolve() == Path(template).resolve():
+    if template is not None and _same_file(out_path, Path(template)):
         raise ValueError("输出路径不能与模板文件相同（模板文件只读）")
     source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
 
@@ -400,7 +413,12 @@ def transform_deck(
                 if element is None:
                     raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
                 box = _scaled_box(element, source_w, source_h, target_w, target_h)
-                status, note = _place_element(slide, element, box, media, media_by_sha)
+                try:
+                    status, note = _place_element(
+                        slide, element, box, media, media_by_sha
+                    )
+                except Exception as exc:
+                    status, note = "needs_user", f"重建失败：{exc}"
                 mappings_by_id[item.source_id] = ElementMapping(
                     source_id=item.source_id,
                     kind=element.kind,
@@ -441,37 +459,42 @@ def transform_deck(
                     note="未放置",
                 )
 
+    group_items: dict[str, tuple[PlanPage, PlanElement]] = {}
     for page in plan.pages:
         for item in page.elements:
             element = element_by_id.get(item.source_id)
-            if element is None or element.kind != "group":
-                continue
-            child_ids = [
-                child_id
-                for child_id in mappings_by_id
-                if child_id.startswith(item.source_id + ".")
-            ]
-            statuses = [mappings_by_id[child_id].status for child_id in child_ids]
-            if statuses and all(status == "preserved" for status in statuses):
-                status = "preserved"
-                note = "group 容器展开；子元素全部保留"
-            elif statuses and all(status == "unsupported" for status in statuses):
-                status = "unsupported"
-                note = "group 容器展开；子元素均不支持"
-            elif statuses:
-                status = "needs_user"
-                note = f"group 子元素部分未保留：{statuses}"
-            else:
-                status = "needs_user"
-                note = "group 容器无可追踪子元素，未重建"
-            mappings_by_id[item.source_id] = ElementMapping(
-                source_id=item.source_id,
-                kind="group",
-                status=status,
-                source_page=source_page_by_id.get(item.source_id, page.source_page),
-                target_page=item.target_page,
-                note=note,
-            )
+            if element is not None and element.kind == "group":
+                group_items[item.source_id] = (page, item)
+    for group_id in sorted(
+        group_items, key=lambda value: (value.count("."), len(value)), reverse=True
+    ):
+        page, item = group_items[group_id]
+        child_ids = [
+            child_id
+            for child_id in mappings_by_id
+            if child_id.startswith(group_id + ".")
+        ]
+        statuses = [mappings_by_id[child_id].status for child_id in child_ids]
+        if statuses and all(status == "preserved" for status in statuses):
+            status = "preserved"
+            note = "group 容器展开；子元素全部保留"
+        elif statuses and all(status == "unsupported" for status in statuses):
+            status = "unsupported"
+            note = "group 容器展开；子元素均不支持"
+        elif statuses:
+            status = "needs_user"
+            note = f"group 子元素部分未保留：{statuses}"
+        else:
+            status = "needs_user"
+            note = "group 容器无可追踪子元素，未重建"
+        mappings_by_id[group_id] = ElementMapping(
+            source_id=group_id,
+            kind="group",
+            status=status,
+            source_page=source_page_by_id.get(group_id, page.source_page),
+            target_page=item.target_page,
+            note=note,
+        )
 
     ordered_ids = [item.source_id for page in plan.pages for item in page.elements]
     mappings = [mappings_by_id[source_id] for source_id in ordered_ids]
@@ -512,6 +535,9 @@ def _atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        current_umask = os.umask(0)
+        os.umask(current_umask)
+        os.chmod(tmp_name, 0o666 & ~current_umask)
         os.replace(tmp_name, path)
     except BaseException:
         try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -461,4 +462,180 @@ def test_group_status_derived_from_children(tmp_path: Path) -> None:
     by_id2 = {mapping.source_id: mapping for mapping in report2.mappings}
     assert by_id2["p1:s1"].status == "unsupported"
     assert "子元素均不支持" in by_id2["p1:s1"].note
+
+
+def test_place_picture_with_undecodable_media_is_needs_user() -> None:
+    from pptforge.refine.ir import SourceElement
+    from pptforge.refine.transform import _place_element
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    element = SourceElement(
+        id="p1:s1",
+        kind="picture",
+        name="bad",
+        left_in=1.0,
+        top_in=1.0,
+        width_in=2.0,
+        height_in=1.0,
+        media_part="ppt/media/bad.png",
+    )
+    status, note = _place_element(
+        slide,
+        element,
+        (1.0, 1.0, 2.0, 1.0),
+        {"ppt/media/bad.png": b"not an image"},
+        {},
+    )
+    assert status == "needs_user"
+    assert "无法解码" in note or "缺失" in note
+
+
+def test_transform_contains_element_placement_errors(tmp_path: Path, monkeypatch) -> None:
+    import pptforge.refine.transform as tf
+
+    src = _rich_source(tmp_path)
+    original = tf._place_element
+
+    def boom(slide, element, box, media, media_by_sha):
+        if element.kind == "table":
+            raise RuntimeError("boom")
+        return original(slide, element, box, media, media_by_sha)
+
+    monkeypatch.setattr(tf, "_place_element", boom)
+    report = transform_deck(src, tmp_path / "out" / "err.pptx")
+    table_mapping = next(m for m in report.mappings if m.kind == "table")
+    assert table_mapping.status == "needs_user"
+    assert "重建失败" in table_mapping.note
+    assert report.coverage["needs_user"] == 1
+
+
+def test_transform_hardlink_guards(tmp_path: Path, capsys) -> None:
+    from pptforge.refine import cli as refine_cli
+
+    src = _rich_source(tmp_path)
+    before = _sha(src)
+    link_out = tmp_path / "link_out.pptx"
+    os.link(src, link_out)
+    with pytest.raises(ValueError, match="源文件"):
+        transform_deck(src, link_out)
+    assert _sha(src) == before
+
+    tpl = _template(tmp_path)
+    tpl_sha = _sha(tpl)
+    link_tpl = tmp_path / "link_tpl.pptx"
+    os.link(tpl, link_tpl)
+    with pytest.raises(ValueError, match="模板"):
+        transform_deck(src, link_tpl, template=tpl)
+    assert _sha(tpl) == tpl_sha
+
+    link_report = tmp_path / "link_report.json"
+    os.link(src, link_report)
+    rc = refine_cli.main(
+        [
+            "transform",
+            str(src),
+            "--out",
+            str(tmp_path / "out" / "o.pptx"),
+            "--report",
+            str(link_report),
+        ]
+    )
+    assert rc == 2
+    assert "错误" in capsys.readouterr().err
+    assert _sha(src) == before
+
+
+def test_group_nested_geometry_and_status(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    outer = slide.shapes.add_group_shape()
+    inner = outer.shapes.add_group_shape()
+    box = inner.shapes.add_textbox(Inches(2), Inches(2), Inches(4), Inches(1))
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "嵌套组文本"
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(20)
+    xfrm = outer._element.grpSpPr.xfrm
+    xfrm.off.x = Inches(1)
+    xfrm.off.y = Inches(1)
+    xfrm.ext.cx = Inches(8)
+    xfrm.ext.cy = Inches(4)
+    xfrm.chOff.x = Inches(0)
+    xfrm.chOff.y = Inches(0)
+    xfrm.chExt.cx = Inches(4)
+    xfrm.chExt.cy = Inches(2)
+    src = tmp_path / "nested_group.pptx"
+    prs.save(str(src))
+    ir = extract_deck(src)
+    all_elements = {element.id: element for element in ir.all_elements()}
+    leaf = next(e for e in all_elements.values() if e.kind == "text")
+    assert leaf.left_in == pytest.approx(5.0, abs=0.02)
+    assert leaf.top_in == pytest.approx(5.0, abs=0.02)
+    assert leaf.width_in == pytest.approx(8.0, abs=0.02)
+    assert leaf.height_in == pytest.approx(2.0, abs=0.02)
+
+    out = tmp_path / "out" / "nested_group_out.pptx"
+    report = transform_deck(src, out)
+    by_id = {mapping.source_id: mapping for mapping in report.mappings}
+    outer_id = next(i for i, e in all_elements.items() if e.kind == "group" and i.count(".") == 0)
+    inner_id = next(i for i, e in all_elements.items() if e.kind == "group" and i.count(".") == 1)
+    assert by_id[outer_id].status == "preserved"
+    assert by_id[inner_id].status == "preserved"
+    out_prs = Presentation(str(out))
+    text_shape = next(
+        shape
+        for shape in out_prs.slides[0].shapes
+        if shape.has_text_frame and shape.text_frame.text == "嵌套组文本"
+    )
+    assert text_shape.left == pytest.approx(Inches(5.0), abs=Inches(0.05))
+    assert text_shape.top == pytest.approx(Inches(5.0), abs=Inches(0.05))
+    assert text_shape.width == pytest.approx(Inches(8.0), abs=Inches(0.05))
+    assert text_shape.height == pytest.approx(Inches(2.0), abs=Inches(0.05))
+
+
+def test_place_ragged_table_is_preserved_with_note() -> None:
+    from pptforge.refine.ir import SourceElement
+    from pptforge.refine.transform import _place_element
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    element = SourceElement(
+        id="p1:s1",
+        kind="table",
+        name="ragged",
+        left_in=1.0,
+        top_in=1.0,
+        width_in=4.0,
+        height_in=2.0,
+        table_rows=[["a", "b"], ["c"]],
+    )
+    status, note = _place_element(slide, element, (1.0, 1.0, 4.0, 2.0), {}, {})
+    assert status == "preserved"
+    assert "近似重建" in note
+    shape = next(s for s in slide.shapes if s.has_table)
+    assert len(shape.table.rows) == 2
+    assert len(shape.table.columns) == 2
+    assert shape.table.cell(1, 1).text == ""
+
+
+def test_xl_chart_type_rejects_dunder_names() -> None:
+    from pptforge.refine.transform import _xl_chart_type
+
+    assert _xl_chart_type("__class__ (0)") is None
+    assert _xl_chart_type("__members__ (0)") is None
+
+
+def test_write_transform_report_respects_umask(tmp_path: Path) -> None:
+    import stat as stat_module
+
+    src = _rich_source(tmp_path)
+    report = transform_deck(src, tmp_path / "out" / "x.pptx")
+    target = tmp_path / "out" / "r.json"
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    write_transform_report(report, target)
+    assert stat_module.S_IMODE(target.stat().st_mode) == 0o666 & ~current_umask
 

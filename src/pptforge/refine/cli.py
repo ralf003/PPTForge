@@ -143,16 +143,22 @@ def _run_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _same_path(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
 def _run_transform(args: argparse.Namespace) -> int:
     if args.transform_report:
-        report_res = Path(args.transform_report).resolve()
-        protected = {
-            Path(args.source).resolve(),
-            Path(args.transform_out).resolve(),
-        }
+        report_path = Path(args.transform_report)
+        protected_paths = [Path(args.source), Path(args.transform_out)]
         if args.template:
-            protected.add(Path(args.template).resolve())
-        if report_res in protected:
+            protected_paths.append(Path(args.template))
+        if any(_same_path(report_path, protected) for protected in protected_paths):
             print(
                 "错误：--report 路径不能与源/模板/输出文件相同",
                 file=sys.stderr,

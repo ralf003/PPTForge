@@ -34,13 +34,61 @@ def _inches(value) -> float | None:
     return round(float(value) / _EMU_PER_INCH, 4)
 
 
-def _bbox(shape) -> dict[str, Any]:
+_Transform = tuple[float, float, float, float]
+
+
+def _bbox(shape, transform: _Transform | None = None) -> dict[str, Any]:
+    left = getattr(shape, "left", None)
+    top = getattr(shape, "top", None)
+    width = getattr(shape, "width", None)
+    height = getattr(shape, "height", None)
+    if (
+        transform is not None
+        and left is not None
+        and top is not None
+        and width is not None
+        and height is not None
+    ):
+        sx, tx, sy, ty = transform
+        left = sx * float(left) + tx
+        top = sy * float(top) + ty
+        width = sx * float(width)
+        height = sy * float(height)
     return {
-        "left_in": _inches(getattr(shape, "left", None)),
-        "top_in": _inches(getattr(shape, "top", None)),
-        "width_in": _inches(getattr(shape, "width", None)),
-        "height_in": _inches(getattr(shape, "height", None)),
+        "left_in": _inches(left),
+        "top_in": _inches(top),
+        "width_in": _inches(width),
+        "height_in": _inches(height),
     }
+
+
+def _group_child_transform(
+    shape, parent: _Transform | None
+) -> _Transform:
+    base = parent or (1.0, 0.0, 1.0, 0.0)
+    try:
+        xfrm = shape._element.grpSpPr.xfrm
+        off_x = float(xfrm.off.x)
+        off_y = float(xfrm.off.y)
+        ext_cx = float(xfrm.ext.cx)
+        ext_cy = float(xfrm.ext.cy)
+        ch_x = float(xfrm.chOff.x)
+        ch_y = float(xfrm.chOff.y)
+        ch_cx = float(xfrm.chExt.cx)
+        ch_cy = float(xfrm.chExt.cy)
+    except Exception:
+        return base
+    if ch_cx <= 0 or ch_cy <= 0:
+        return base
+    scale_x = ext_cx / ch_cx
+    scale_y = ext_cy / ch_cy
+    psx, ptx, psy, pty = base
+    return (
+        psx * scale_x,
+        psx * (off_x - ch_x * scale_x) + ptx,
+        psy * scale_y,
+        psy * (off_y - ch_y * scale_y) + pty,
+    )
 
 
 def _extract_paragraphs(text_frame) -> list[TextParagraph]:
@@ -162,18 +210,25 @@ def _extract_shape(
     shape,
     element_id: str,
     media_by_hash: dict[str, MediaAsset],
+    transform: _Transform | None = None,
 ) -> SourceElement:
     base: dict[str, Any] = {
         "id": element_id,
         "name": str(getattr(shape, "name", "")),
-        **_bbox(shape),
+        **_bbox(shape, transform),
     }
     shape_type = getattr(shape, "shape_type", None)
     if shape_type == MSO_SHAPE_TYPE.GROUP:
         children: list[SourceElement] = []
+        child_transform = _group_child_transform(shape, transform)
         for idx, child in enumerate(shape.shapes):
             children.append(
-                _extract_shape(child, f"{element_id}.s{idx + 1}", media_by_hash)
+                _extract_shape(
+                    child,
+                    f"{element_id}.s{idx + 1}",
+                    media_by_hash,
+                    child_transform,
+                )
             )
         return SourceElement(kind="group", children=children, **base)
     if getattr(shape, "has_table", False):
