@@ -54,6 +54,23 @@ pdftoppm -png -r 110 /tmp/out.pdf /tmp/slide
 pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 ```
 
+## 现有 PPT 优化（Refine v1）
+
+除了从 YAML 生成，PPTForge 也能只读地分析并重建**已有的** `.pptx`：
+
+```bash
+pip install -e .
+pptforge refine diagnose deck.pptx --report diagnose.json --markdown diagnose.md
+pptforge refine plan deck.pptx --template template.pptx --out plan.json
+pptforge refine transform deck.pptx --template template.pptx --out-dir out/
+```
+
+- `transform` 的交付包 `out/` 包含 `optimized.pptx`、`report.json`（逐元素映射/覆盖/回退）、`content-map.json`；加 `--preview` 会输出 `preview-before/` 与 `preview-after/` 渲染图。
+- 主题/母版/版式优先级：用户模板 > 源稿 > PPTForge 默认主题；不支持的对象、`needs_user` 项在报告里显式列出，不静默丢弃；源文件只读。
+- 内容模式 v1：`verbatim`（保真重建，默认）；`normalize` 仅产出带 before/after 的规范化建议（数字/引号/受保护术语原样保留，确认前不改原文）；`rewrite`（LLM 改写）待依赖授权。
+- 已知边界：单个文本元素超容量需要人工确认（不做段/句级自动拆页）；`normalize` 建议尚未接入 `transform` 自动应用。
+- 设计文档：`docs/design/refine-v1-architecture.md`、`docs/design/refine-r3-plan.md`、`docs/design/refine-e2e-verification.md`。
+
 ## 视觉语法：七个骨架
 
 | 骨架 | 承载的语义 | 图面形态 |
@@ -106,8 +123,8 @@ pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 
 当前是 **P0**，接口在 0.x 不承诺稳定。
 
-- 已实现：七骨架（含原生 table/chart）、静态质量门、视觉门、CLI（build / validate / check-visual / doctor）、单页与多页五角色端到端出 PPTX，以及 Deck 级大纲冻结（cover/section/content/summary 自动生产），静态门兜底。
-- 未实现：真实 LLM 后端产出验证、现有 PPT 的反向解析与优化、MCP 入口。
+- 已实现：七骨架（含原生 table/chart）、静态质量门、视觉门、CLI（build / validate / check-visual / doctor / review / refine）、单页与多页五角色端到端出 PPTX，以及 Deck 级大纲冻结（cover/section/content/summary 自动生产），静态门兜底；现有 PPT 优化（Refine v1：只读诊断 `diagnose`、可审阅计划 `plan`、模板继承重建 `transform`（verbatim）与规范化建议 `normalize`）。
+- 未实现：真实 LLM 后端产出验证（含 Refine `rewrite` 模式）、MCP 入口；Refine 的文本元素级自动拆页与 normalize 自动应用。
 
 未实现的能力不会写进“已实现”清单。
 
