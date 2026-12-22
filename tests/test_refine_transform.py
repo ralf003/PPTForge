@@ -707,3 +707,83 @@ def test_refine_cli_transform_rejects_non_json_report_before_writing(
     assert "错误" in capsys.readouterr().err
     assert not out.exists()
 
+
+def test_chart_allowlist_is_category_only_and_validates_lengths() -> None:
+    from pptforge.refine.ir import ChartSeriesData, SourceElement
+    from pptforge.refine.transform import _place_element, _xl_chart_type
+
+    assert _xl_chart_type("COLUMN_CLUSTERED (51)") == XL_CHART_TYPE.COLUMN_CLUSTERED
+    assert _xl_chart_type("XY_SCATTER (-4169)") is None
+    assert _xl_chart_type("BUBBLE (15)") is None
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    mismatch = SourceElement(
+        id="p1:s1",
+        kind="chart",
+        name="mismatch",
+        chart_type="COLUMN_CLUSTERED (51)",
+        chart_categories=["Q1", "Q2"],
+        chart_series=[ChartSeriesData(label="A", values=[1.0])],
+    )
+    status, note = _place_element(slide, mismatch, (1.0, 1.0, 4.0, 3.0), {}, {})
+    assert status == "needs_user"
+    assert "不一致" in note
+
+
+def test_picture_sha_fallback_uses_sha_mapped_media() -> None:
+    import io
+
+    from PIL import Image
+
+    from pptforge.refine.ir import SourceElement
+    from pptforge.refine.transform import _place_element
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (20, 10), (10, 20, 30)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    element = SourceElement(
+        id="p1:s1",
+        kind="picture",
+        name="pic",
+        left_in=1.0,
+        top_in=1.0,
+        width_in=2.0,
+        height_in=1.0,
+        media_part="ppt/media/missing.png",
+        media_sha256="sha1",
+    )
+    status, _note = _place_element(
+        slide,
+        element,
+        (1.0, 1.0, 2.0, 1.0),
+        {"ppt/media/real.png": png},
+        {"sha1": "ppt/media/real.png"},
+    )
+    assert status == "preserved"
+
+
+def test_refine_cli_transform_page_limit_is_soft(
+    tmp_path: Path, capsys
+) -> None:
+    from pptforge.refine import cli as refine_cli
+
+    src = _rich_source(tmp_path)
+    out = tmp_path / "out" / "soft_limit.pptx"
+    rc = refine_cli.main(
+        [
+            "transform",
+            str(src),
+            "--out",
+            str(out),
+            "--page-limit",
+            "1",
+            "--report",
+            str(tmp_path / "out" / "soft_limit.json"),
+        ]
+    )
+    assert rc == 0
+    assert out.is_file()
+    assert "transform 完成" in capsys.readouterr().out
+

@@ -182,37 +182,11 @@ _CHART_TYPE_NAMES = (
     "RADAR",
     "RADAR_FILLED",
     "RADAR_MARKERS",
-    "XY_SCATTER",
-    "XY_SCATTER_LINES",
-    "XY_SCATTER_LINES_NO_MARKERS",
-    "XY_SCATTER_SMOOTH",
-    "XY_SCATTER_SMOOTH_NO_MARKERS",
-    "BUBBLE",
-    "BUBBLE_THREE_D_EFFECT",
-    "THREE_D_AREA",
-    "THREE_D_AREA_STACKED",
-    "THREE_D_AREA_STACKED_100",
-    "THREE_D_BAR_CLUSTERED",
-    "THREE_D_BAR_STACKED",
-    "THREE_D_BAR_STACKED_100",
-    "THREE_D_COLUMN",
-    "THREE_D_COLUMN_CLUSTERED",
-    "THREE_D_COLUMN_STACKED",
-    "THREE_D_COLUMN_STACKED_100",
-    "THREE_D_LINE",
-    "THREE_D_PIE",
-    "THREE_D_PIE_EXPLODED",
-    "STOCK_HLC",
-    "STOCK_OHLC",
-    "STOCK_VHLC",
-    "STOCK_VOHLC",
-    "SURFACE",
-    "SURFACE_TOP_VIEW",
-    "SURFACE_TOP_VIEW_WIREFRAME",
-    "SURFACE_WIREFRAME",
 )
 _CHART_TYPES: dict[str, Any] = {
-    name: getattr(XL_CHART_TYPE, name) for name in _CHART_TYPE_NAMES
+    name: getattr(XL_CHART_TYPE, name)
+    for name in _CHART_TYPE_NAMES
+    if hasattr(XL_CHART_TYPE, name)
 }
 
 
@@ -342,9 +316,14 @@ def _place_element(
     if element.kind == "chart":
         if not element.chart_series:
             return "needs_user", "图表缺少系列数据"
+        if not element.chart_categories:
+            return "needs_user", "图表缺少分类数据"
         chart_kind = _xl_chart_type(element.chart_type)
         if chart_kind is None:
             return "needs_user", f"不支持的图表类型：{element.chart_type!r}"
+        expected = len(element.chart_categories)
+        if any(len(series.values) != expected for series in element.chart_series):
+            return "needs_user", "图表系列数值数量与分类数量不一致"
         _add_chart(slide, element, box, chart_kind)
         return "preserved", ""
     if element.kind == "picture":
@@ -440,7 +419,7 @@ def transform_deck(
             continue
         if picture_element.media_part:
             needed_media.add(picture_element.media_part)
-        elif picture_element.media_sha256:
+        if picture_element.media_sha256:
             part = media_by_sha.get(picture_element.media_sha256)
             if part:
                 needed_media.add(part)

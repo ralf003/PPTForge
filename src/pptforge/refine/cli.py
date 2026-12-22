@@ -77,7 +77,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--page-limit",
         type=int,
         default=None,
-        help="页数目标上限（写入计划 needs_user 提示）",
+        help=(
+            "页数目标上限（软提示：超限仅写入计划 needs_user 提示，"
+            "不阻断 transform；硬阻断项为单元素超容量拆页）"
+        ),
     )
     transform.add_argument(
         "--report",
