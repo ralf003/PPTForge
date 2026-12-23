@@ -83,6 +83,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="写入计划 JSON 的路径（省略则打印到 stdout）",
     )
+    plan.add_argument(
+        "--split-overflow-text",
+        dest="split_overflow_text",
+        action="store_true",
+        help="单元素超容量文本按段/句自动拆页（opt-in；默认走 needs_user 人工确认）",
+    )
     transform = sub.add_parser(
         "transform",
         help="按计划把源 PPTX 重建为新的原生可编辑 PPTX（verbatim / 已确认 normalize）",
@@ -123,6 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="transform_report",
         default=None,
         help="写入 transform 覆盖报告 JSON 的路径（可选）",
+    )
+    transform.add_argument(
+        "--split-overflow-text",
+        dest="split_overflow_text",
+        action="store_true",
+        help="单元素超容量文本按段/句自动拆页（opt-in；默认走 needs_user 人工确认）",
     )
     normalize = sub.add_parser(
         "normalize", help="只读生成确定性规范化建议报告（未确认不落地）"
@@ -223,6 +235,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             page_limit=args.page_limit,
+            split_text=args.split_overflow_text,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -518,6 +531,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             page_limit=args.page_limit,
+            split_text=args.split_overflow_text,
         )
         report = transform_deck(
             args.source,
@@ -527,6 +541,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             content_mode=args.content_mode,
             normalize_report=normalize_report,
             required_protected_terms=args.protected_terms,
+            split_text=args.split_overflow_text,
         )
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)
