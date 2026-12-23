@@ -103,6 +103,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="已确认的 normalize 报告 JSON（仅配合 --content-mode normalize）",
     )
     transform.add_argument(
+        "--protected-term",
+        dest="protected_terms",
+        action="append",
+        default=[],
+        help="normalize 报告必须包含的受保护术语（可重复；仅 --content-mode normalize）",
+    )
+    transform.add_argument(
         "--page-limit",
         type=int,
         default=None,
@@ -519,6 +526,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             plan=plan,
             content_mode=args.content_mode,
             normalize_report=normalize_report,
+            required_protected_terms=args.protected_terms,
         )
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)

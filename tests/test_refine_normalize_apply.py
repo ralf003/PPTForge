@@ -361,3 +361,203 @@ def test_transform_cli_rejects_bad_normalize_report(tmp_path: Path, capsys) -> N
 
     assert not out.exists()
     assert _sha(src) == before
+
+
+def _multi_run_source(path: Path, *, heterogeneous: bool) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+    para = box.text_frame.paragraphs[0]
+    first = para.add_run()
+    first.text = "  季度复盘"
+    first.font.name = "Microsoft YaHei"
+    first.font.size = Pt(20)
+    first.font.bold = True
+    second = para.add_run()
+    second.text = "。  "
+    second.font.name = "Microsoft YaHei"
+    second.font.size = Pt(20)
+    second.font.bold = None if heterogeneous else True
+    prs.save(str(path))
+    return path
+
+
+def test_apply_paragraph_runs_formatting(tmp_path: Path) -> None:
+    uniform_src = _multi_run_source(tmp_path / "uniform.pptx", heterogeneous=False)
+    uniform_ir = extract_deck(uniform_src)
+    applied = apply_normalize_report(uniform_ir, normalize_ir(uniform_ir, confirm=True))
+    para = applied.slides[0].flat_elements()[0].paragraphs[0]
+    assert para.text == "季度复盘"
+    assert len(para.runs) == 1
+    assert para.runs[0].text == "季度复盘"
+    assert para.runs[0].bold is True
+    assert para.runs[0].font_name == "Microsoft YaHei"
+    assert para.runs[0].size_pt == 20
+
+    mixed_src = _multi_run_source(tmp_path / "mixed.pptx", heterogeneous=True)
+    mixed_ir = extract_deck(mixed_src)
+    mixed_report = normalize_ir(mixed_ir, confirm=True)
+    with pytest.raises(ValueError, match="run 格式"):
+        apply_normalize_report(mixed_ir, mixed_report)
+
+
+def test_apply_rejects_noncanonical_targets_and_kind_mismatch(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    ir = extract_deck(src)
+    confirmed = normalize_ir(ir, confirm=True)
+    first = confirmed.changes[0]
+    table_change = next(
+        change for change in confirmed.changes if change.target == "table[0][0]"
+    )
+
+    with pytest.raises(ValueError, match="非规范"):
+        apply_normalize_report(
+            ir,
+            replace(confirmed, changes=[replace(first, target="paragraph[00]")]),
+        )
+    with pytest.raises(ValueError, match="非规范"):
+        apply_normalize_report(
+            ir,
+            replace(
+                confirmed,
+                changes=[replace(table_change, target="table[00][0]")],
+            ),
+        )
+    with pytest.raises(ValueError, match="元素类型不匹配"):
+        apply_normalize_report(
+            ir,
+            replace(
+                confirmed,
+                changes=[replace(first, target="chart.title", before="")],
+            ),
+        )
+    with pytest.raises(ValueError, match="元素类型不匹配"):
+        apply_normalize_report(
+            ir,
+            replace(confirmed, changes=[replace(table_change, element_id="p1:s1")]),
+        )
+
+
+def _protected_term_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(7), Inches(1))
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "  服务 AI  Agent 平台  "
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(20)
+    path = tmp_path / "terms.pptx"
+    prs.save(str(path))
+    return path
+
+
+def test_apply_requires_caller_protected_terms(tmp_path: Path) -> None:
+    src = _protected_term_source(tmp_path)
+    ir = extract_deck(src)
+    plain = normalize_ir(ir, confirm=True)
+    assert plain.protected_terms == []
+    with pytest.raises(ValueError, match="缺少必需受保护术语"):
+        apply_normalize_report(ir, plain, required_protected_terms=["AI  Agent"])
+
+    protected = normalize_ir(ir, confirm=True, protected_terms=["AI  Agent"])
+    applied = apply_normalize_report(
+        ir, protected, required_protected_terms=["AI  Agent"]
+    )
+    para = applied.slides[0].flat_elements()[0].paragraphs[0]
+    assert para.text == "服务 AI  Agent 平台"
+
+
+def test_transform_cli_protected_term_binding(tmp_path: Path, capsys) -> None:
+    src = _protected_term_source(tmp_path)
+    report_path = tmp_path / "terms.json"
+    rc = refine_cli.main(
+        [
+            "normalize",
+            str(src),
+            "--protected-term",
+            "AI  Agent",
+            "--confirm",
+            "--out",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    out = tmp_path / "bound.pptx"
+    rc = refine_cli.main(
+        [
+            "transform",
+            str(src),
+            "--content-mode",
+            "normalize",
+            "--normalize-report",
+            str(report_path),
+            "--protected-term",
+            "AI  Agent",
+            "--out",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert out.is_file()
+
+    missing = tmp_path / "unbound.pptx"
+    rc = refine_cli.main(
+        [
+            "transform",
+            str(src),
+            "--content-mode",
+            "normalize",
+            "--normalize-report",
+            str(report_path),
+            "--protected-term",
+            "另一个术语",
+            "--out",
+            str(missing),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "缺少必需受保护术语" in err
+    assert not missing.exists()
+
+
+def test_transform_replans_from_post_apply_ir(tmp_path: Path, monkeypatch) -> None:
+    import pptforge.refine.transform as transform_module
+    from pptforge.refine.plan import plan_deck
+
+    src = _source(tmp_path)
+    report = _confirmed_report(src)
+    source_plan = plan_deck(src, content_mode="normalize")
+    seen: list[list[str]] = []
+    real_build_plan = transform_module.build_plan
+
+    def spy(ir, diag_report, profile, **kwargs):
+        seen.append(
+            [
+                para.text
+                for slide in ir.slides
+                for element in slide.flat_elements()
+                if element.kind == "text"
+                for para in element.paragraphs
+            ]
+        )
+        return real_build_plan(ir, diag_report, profile, **kwargs)
+
+    monkeypatch.setattr(transform_module, "build_plan", spy)
+    out = tmp_path / "out" / "replanned.pptx"
+    result = transform_deck(
+        src,
+        out,
+        plan=source_plan,
+        content_mode="normalize",
+        normalize_report=report,
+    )
+    assert seen == [["季度复盘", "结论，要点"]]
+    assert result.slides_written == 1

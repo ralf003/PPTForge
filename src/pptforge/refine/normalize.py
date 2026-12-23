@@ -19,7 +19,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from pptforge.refine.ir import ContentIR, SourceElement, SourceSlide, TextRun
@@ -336,6 +336,22 @@ def _find_element(slide: SourceSlide, element_id: str, page: int) -> SourceEleme
     raise ValueError(f"normalize 变更引用了不存在的源元素：P{page}/{element_id}")
 
 
+def _check_kind(element: SourceElement, expected: str, where: str) -> None:
+    if element.kind != expected:
+        raise ValueError(
+            f"normalize 变更目标与元素类型不匹配：{where}（kind={element.kind}）"
+        )
+
+
+def _check_canonical(target: str, canonical: str, where: str) -> None:
+    if target != canonical:
+        raise ValueError(f"normalize 变更目标非规范：{where}（应为 {canonical}）")
+
+
+def _run_style(run: TextRun) -> tuple[object, ...]:
+    return (run.bold, run.italic, run.font_name, run.size_pt, run.color_hex)
+
+
 def _apply_change(
     ir: ContentIR,
     change: TextChangeRecord,
@@ -362,29 +378,30 @@ def _apply_change(
     para_match = _PARAGRAPH_TARGET_RE.match(target)
     if para_match:
         idx = int(para_match.group(1))
+        _check_kind(element, "text", where)
+        _check_canonical(target, f"paragraph[{idx}]", where)
         if idx >= len(element.paragraphs):
             raise ValueError(f"normalize 变更段落越界：{where}")
         para = element.paragraphs[idx]
         if para.text != change.before:
             raise ValueError(f"normalize 变更与源内容不一致：{where}")
         _ensure_protected_preserved(change.before, change.after, protected_terms, where)
-        first = para.runs[0] if para.runs else None
+        if para.runs and len({_run_style(run) for run in para.runs}) > 1:
+            raise ValueError(f"段落含多种 run 格式，无法无损应用 normalize 变更：{where}")
+        replacement = (
+            replace(para.runs[0], text=change.after)
+            if para.runs
+            else TextRun(text=change.after)
+        )
         para.text = change.after
-        para.runs = [
-            TextRun(
-                text=change.after,
-                bold=first.bold if first is not None else None,
-                italic=first.italic if first is not None else None,
-                font_name=first.font_name if first is not None else None,
-                size_pt=first.size_pt if first is not None else None,
-                color_hex=first.color_hex if first is not None else None,
-            )
-        ]
+        para.runs = [replacement]
         return
     table_match = _TABLE_TARGET_RE.match(target)
     if table_match:
         row_idx = int(table_match.group(1))
         col_idx = int(table_match.group(2))
+        _check_kind(element, "table", where)
+        _check_canonical(target, f"table[{row_idx}][{col_idx}]", where)
         if row_idx >= len(element.table_rows) or col_idx >= len(
             element.table_rows[row_idx]
         ):
@@ -395,6 +412,7 @@ def _apply_change(
         element.table_rows[row_idx][col_idx] = change.after
         return
     if target == "chart.title":
+        _check_kind(element, "chart", where)
         if element.chart_title != change.before:
             raise ValueError(f"normalize 变更与源内容不一致：{where}")
         _ensure_protected_preserved(change.before, change.after, protected_terms, where)
@@ -403,6 +421,8 @@ def _apply_change(
     category_match = _CATEGORY_TARGET_RE.match(target)
     if category_match:
         idx = int(category_match.group(1))
+        _check_kind(element, "chart", where)
+        _check_canonical(target, f"chart.categories[{idx}]", where)
         if idx >= len(element.chart_categories):
             raise ValueError(f"normalize 变更图表分类越界：{where}")
         if element.chart_categories[idx] != change.before:
@@ -413,6 +433,8 @@ def _apply_change(
     series_match = _SERIES_LABEL_TARGET_RE.match(target)
     if series_match:
         idx = int(series_match.group(1))
+        _check_kind(element, "chart", where)
+        _check_canonical(target, f"chart.series[{idx}].label", where)
         if idx >= len(element.chart_series):
             raise ValueError(f"normalize 变更图表系列越界：{where}")
         if element.chart_series[idx].label != change.before:
@@ -423,7 +445,12 @@ def _apply_change(
     raise ValueError(f"normalize 变更目标不支持：{where}")
 
 
-def apply_normalize_report(ir: ContentIR, report: NormalizeReport) -> ContentIR:
+def apply_normalize_report(
+    ir: ContentIR,
+    report: NormalizeReport,
+    *,
+    required_protected_terms: Sequence[str] = (),
+) -> ContentIR:
     """把已确认的 NormalizeReport 应用到 IR 深拷贝；校验失败抛 ValueError，原 IR 不变。"""
     if report.schema_version != NORMALIZE_SCHEMA_VERSION:
         raise ValueError(f"不支持的 normalize 报告 schema_version：{report.schema_version}")
@@ -433,6 +460,13 @@ def apply_normalize_report(ir: ContentIR, report: NormalizeReport) -> ContentIR:
         )
     if report.source_sha256 != ir.source_sha256:
         raise ValueError("normalize 报告与源文件不一致（sha256 不匹配），请重新生成")
+    required = [term for term in required_protected_terms if term]
+    missing_terms = [term for term in required if term not in report.protected_terms]
+    if missing_terms:
+        raise ValueError(
+            "normalize 报告缺少必需受保护术语：" + "、".join(missing_terms)
+        )
+    protected_terms = tuple(dict.fromkeys([*report.protected_terms, *required]))
     problems = ir.validate()
     if problems:
         raise ValueError("ContentIR 校验失败：" + "；".join(problems))
@@ -449,7 +483,7 @@ def apply_normalize_report(ir: ContentIR, report: NormalizeReport) -> ContentIR:
                 f"normalize 报告含重复变更：P{change.page}/{change.element_id}/{change.target}"
             )
         seen.add(key)
-        _apply_change(result, change, report.protected_terms)
+        _apply_change(result, change, protected_terms)
     result_problems = result.validate()
     if result_problems:
         raise ValueError(
