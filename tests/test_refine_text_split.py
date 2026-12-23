@@ -14,7 +14,7 @@ from pptx.util import Inches, Pt
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.refine import cli as refine_cli
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.ir import SourceElement, TextParagraph
+from pptforge.refine.ir import SourceElement, TextParagraph, TextRun
 from pptforge.refine.plan import plan_deck
 from pptforge.refine.text_split import split_text_element
 from pptforge.refine.transform import transform_deck
@@ -153,6 +153,18 @@ def test_split_text_element_rejects_unsafe_cases(tmp_path: Path) -> None:
     )
     assert "缺少文本框几何信息" in split_text_element(no_geometry).reason
 
+    unmeasured = SourceElement(
+        id="p1:s1",
+        kind="text",
+        name="textbox",
+        left_in=1.0,
+        top_in=1.0,
+        width_in=2.0,
+        height_in=0.4,
+        paragraphs=[TextParagraph(text="有内容。", runs=[TextRun(text="有内容。")])],
+    )
+    assert "缺少字号信息" in split_text_element(unmeasured).reason
+
 
 def test_plan_split_text_opt_in_and_default_compat(tmp_path: Path) -> None:
     src = _single_text_source(tmp_path)
@@ -231,6 +243,10 @@ def test_transform_splits_single_overflow_text(tmp_path: Path) -> None:
 
     prs = Presentation(str(out))
     assert len(prs.slides) == expected_pages
+    for slide in prs.slides:
+        frames = [shape.text_frame for shape in slide.shapes if shape.has_text_frame]
+        assert len(frames) == 1
+        assert len(frames[0].paragraphs) == 1
     rendered = "".join(
         shape.text_frame.text.replace("\n", "")
         for slide in prs.slides
@@ -316,3 +332,56 @@ def test_refine_cli_split_overflow_text_flag(tmp_path: Path, capsys) -> None:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["mappings"][0]["fragment_index"] == 0
     assert report["mappings"][0]["status"] == "preserved"
+
+
+def test_transform_rejects_conflicting_fragment_plans(tmp_path: Path) -> None:
+    from pptforge.refine.plan import PlanElement
+
+    src = _single_text_source(tmp_path)
+    plan = plan_deck(src, split_text=True)
+    out = tmp_path / "out" / "conflict.pptx"
+
+    conflict = deepcopy(plan)
+    conflict.pages[0].elements.append(
+        PlanElement(
+            source_id="p1:s1",
+            kind="text",
+            action="preserve",
+            target_page=1,
+        )
+    )
+    with pytest.raises(ValueError, match="同时包含完整元素与文本片段"):
+        transform_deck(src, out, plan=conflict)
+    assert not out.exists()
+
+    duplicate_pages = deepcopy(plan)
+    duplicate_pages.pages[0].elements[1].target_page = (
+        duplicate_pages.pages[0].elements[0].target_page
+    )
+    with pytest.raises(ValueError, match="目标页不连续或重复"):
+        transform_deck(src, out, plan=duplicate_pages)
+    assert not out.exists()
+
+
+def test_transform_rejects_partial_fragment_on_heterogeneous_runs(
+    tmp_path: Path,
+) -> None:
+    uniform_src = _single_text_source(tmp_path)
+    hetero_src = _heterogeneous_source(tmp_path)
+    plan = plan_deck(uniform_src, split_text=True)
+    plan.source_path = str(hetero_src.resolve())
+    plan.source_sha256 = _sha(hetero_src)
+    hetero_text = "这是一段明显超出文本框容量的长文本内容内容内容。"
+    first = plan.pages[0].elements[0]
+    second = plan.pages[0].elements[1]
+    first.fragment_parts = [{"paragraph": 0, "text": hetero_text[:10]}]
+    second.fragment_parts = [{"paragraph": 0, "text": hetero_text[10:]}]
+    plan.pages[0].elements = [first, second]
+    first.fragment_count = second.fragment_count = 2
+    first.fragment_index, second.fragment_index = 0, 1
+    first.target_page, second.target_page = 1, 2
+    plan.pages[0].target_pages = [1, 2]
+    out = tmp_path / "out" / "hetero.pptx"
+    with pytest.raises(ValueError, match="run 格式"):
+        transform_deck(hetero_src, out, plan=plan)
+    assert not out.exists()

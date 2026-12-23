@@ -373,7 +373,7 @@ def _fragment_paragraphs(
         raise ValueError(f"文本片段引用了非文本元素：{item.source_id}")
     if not item.fragment_parts:
         raise ValueError(f"文本片段缺少内容：{item.source_id}")
-    paragraphs: list[TextParagraph] = []
+    coalesced: list[tuple[int, str]] = []
     for part in item.fragment_parts:
         idx = part.get("paragraph")
         text = part.get("text")
@@ -381,6 +381,12 @@ def _fragment_paragraphs(
             raise ValueError(f"文本片段格式非法：{item.source_id}")
         if idx < 0 or idx >= len(element.paragraphs):
             raise ValueError(f"文本片段段落越界：{item.source_id}")
+        if coalesced and coalesced[-1][0] == idx:
+            coalesced[-1] = (idx, coalesced[-1][1] + text)
+        else:
+            coalesced.append((idx, text))
+    paragraphs: list[TextParagraph] = []
+    for idx, text in coalesced:
         original = element.paragraphs[idx]
         if text == original.text:
             paragraphs.append(deepcopy(original))
@@ -394,9 +400,7 @@ def _fragment_paragraphs(
             if original.runs
             else TextRun(text=text)
         )
-        paragraphs.append(
-            TextParagraph(text=text, runs=[replacement], level=original.level)
-        )
+        paragraphs.append(replace(original, text=text, runs=[replacement]))
     return paragraphs
 
 
@@ -411,6 +415,7 @@ def _validate_fragment_plan(
 ) -> None:
     placement_keys: set[tuple[str, int | None]] = set()
     groups: dict[str, list[PlanElement]] = {}
+    whole_ids: set[str] = set()
     for page in plan.pages:
         for item in page.elements:
             key = (item.source_id, item.fragment_index)
@@ -425,6 +430,7 @@ def _validate_fragment_plan(
             if item.fragment_index is None:
                 if item.fragment_parts is not None:
                     raise ValueError(f"计划元素缺少 fragment_index：{item.source_id}")
+                whole_ids.add(item.source_id)
                 continue
             if item.fragment_count is None or item.fragment_count < 2:
                 raise ValueError(f"文本片段 fragment_count 非法：{item.source_id}")
@@ -432,6 +438,8 @@ def _validate_fragment_plan(
                 raise ValueError(f"文本片段缺少目标页：{item.source_id}")
             groups.setdefault(item.source_id, []).append(item)
     for source_id, items in groups.items():
+        if source_id in whole_ids:
+            raise ValueError(f"计划同时包含完整元素与文本片段：{source_id}")
         element = element_by_id.get(source_id)
         if element is None:
             raise ValueError(f"计划引用了不存在的源元素：{source_id}")
@@ -443,6 +451,12 @@ def _validate_fragment_plan(
         ordered = sorted(items, key=lambda item: item.fragment_index or 0)
         if [item.fragment_index for item in ordered] != list(range(expected_count or 0)):
             raise ValueError(f"文本片段序号不连续：{source_id}")
+        target_pages = [item.target_page for item in ordered]
+        if any(page is None for page in target_pages):
+            raise ValueError(f"文本片段缺少目标页：{source_id}")
+        sorted_pages = sorted(int(page) for page in target_pages if page is not None)
+        if sorted_pages != list(range(sorted_pages[0], sorted_pages[0] + len(ordered))):
+            raise ValueError(f"文本片段目标页不连续或重复：{source_id}")
         pieces_by_paragraph: dict[int, list[str]] = {}
         seen_paragraphs: set[int] = set()
         for item in ordered:
@@ -453,6 +467,15 @@ def _validate_fragment_plan(
                     raise ValueError(f"文本片段格式非法：{source_id}")
                 if idx < 0 or idx >= len(element.paragraphs):
                     raise ValueError(f"文本片段段落越界：{source_id}")
+                paragraph = element.paragraphs[idx]
+                if (
+                    text != paragraph.text
+                    and paragraph.runs
+                    and len({_run_style(run) for run in paragraph.runs}) > 1
+                ):
+                    raise ValueError(
+                        f"文本片段拆分含多种 run 格式，无法无损重建：{source_id}"
+                    )
                 seen_paragraphs.add(idx)
                 pieces_by_paragraph.setdefault(idx, []).append(text)
         for idx, paragraph in enumerate(element.paragraphs):

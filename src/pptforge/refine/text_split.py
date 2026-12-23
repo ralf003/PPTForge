@@ -73,8 +73,7 @@ def split_text_element(element: SourceElement) -> TextSplitResult:
             continue
         need = paragraph_need_in(para, box_w)
         if need is None:
-            atoms.append((para_idx, para.text, 0.0))
-            continue
+            return TextSplitResult(reason="段落缺少字号信息，无法估算容量，需人工确认")
         if need <= box_h:
             atoms.append((para_idx, para.text, need))
             continue
