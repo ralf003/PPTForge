@@ -7,6 +7,9 @@
     python -m pptforge.refine.cli plan <source.pptx>
         [--template template.pptx] [--content-mode verbatim|normalize|rewrite]
         [--page-limit N] [--out plan.json]
+    python -m pptforge.refine.cli transform <source.pptx> --out out.pptx
+        [--template template.pptx] [--content-mode verbatim|normalize]
+        [--normalize-report report.json] [--page-limit N] [--report report.json]
     python -m pptforge.refine.cli normalize <source.pptx>
         [--rules r1,r2] [--protected-term TERM ...] [--confirm] [--out report.json]
     python -m pptforge.refine.cli rewrite <source.pptx>
@@ -30,7 +33,12 @@ from pathlib import Path
 
 from pptforge.refine.diagnose import diagnose_file
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.normalize import DEFAULT_RULES, normalize_ir
+from pptforge.refine.normalize import (
+    DEFAULT_RULES,
+    NormalizeReport,
+    TextChangeRecord,
+    normalize_ir,
+)
 from pptforge.refine.plan import CONTENT_MODES, plan_deck, write_plan_json
 from pptforge.refine.report import write_json_report, write_markdown_report
 from pptforge.refine.rewrite import rewrite_ir
@@ -76,7 +84,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="写入计划 JSON 的路径（省略则打印到 stdout）",
     )
     transform = sub.add_parser(
-        "transform", help="按计划把源 PPTX 重建为新的原生可编辑 PPTX（verbatim 核心）"
+        "transform",
+        help="按计划把源 PPTX 重建为新的原生可编辑 PPTX（verbatim / 已确认 normalize）",
     )
     transform.add_argument("source", help="源 PPTX 路径（只读）")
     transform.add_argument("--out", dest="transform_out", required=True, help="输出 PPTX 路径")
@@ -85,7 +94,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--content-mode",
         choices=CONTENT_MODES,
         default="verbatim",
-        help="内容模式（transform v1 仅支持 verbatim）",
+        help="内容模式（verbatim；normalize 需配合 --normalize-report）",
+    )
+    transform.add_argument(
+        "--normalize-report",
+        dest="normalize_report",
+        default=None,
+        help="已确认的 normalize 报告 JSON（仅配合 --content-mode normalize）",
     )
     transform.add_argument(
         "--page-limit",
@@ -291,6 +306,116 @@ def _load_replay(raw_path: str) -> ReplayBackend:
     return ReplayBackend(responses=dict(responses), default=default)
 
 
+def _normalize_report_from_json(raw_path: str) -> NormalizeReport:
+    path = Path(raw_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"normalize 报告不存在：{path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"normalize 报告不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("normalize 报告必须是 JSON 对象")
+    expected = {
+        "schema_version",
+        "source_path",
+        "source_sha256",
+        "confirmed",
+        "status",
+        "protected_terms",
+        "changes",
+    }
+    unknown = sorted(set(data) - expected)
+    if unknown:
+        raise ValueError(f"normalize 报告含未知字段：{', '.join(unknown)}")
+    missing = sorted((expected - {"source_path"}) - set(data))
+    if missing:
+        raise ValueError(f"normalize 报告缺少字段：{', '.join(missing)}")
+    schema_version = data["schema_version"]
+    if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+        raise ValueError("normalize 报告字段 schema_version 必须是整数")
+    source_path = data.get("source_path", "")
+    if not isinstance(source_path, str):
+        raise ValueError("normalize 报告字段 source_path 必须是字符串")
+    source_sha256 = data["source_sha256"]
+    if not isinstance(source_sha256, str):
+        raise ValueError("normalize 报告字段 source_sha256 必须是字符串")
+    confirmed = data["confirmed"]
+    if not isinstance(confirmed, bool):
+        raise ValueError("normalize 报告字段 confirmed 必须是布尔值")
+    status = data["status"]
+    if not isinstance(status, str):
+        raise ValueError("normalize 报告字段 status 必须是字符串")
+    protected_terms = data["protected_terms"]
+    if not isinstance(protected_terms, list) or not all(
+        isinstance(term, str) for term in protected_terms
+    ):
+        raise ValueError("normalize 报告字段 protected_terms 必须是字符串数组")
+    raw_changes = data["changes"]
+    if not isinstance(raw_changes, list):
+        raise ValueError("normalize 报告字段 changes 必须是数组")
+    changes: list[TextChangeRecord] = []
+    change_keys = {"page", "element_id", "target", "before", "after", "rules", "confirmed"}
+    for idx, item in enumerate(raw_changes):
+        if not isinstance(item, dict):
+            raise ValueError(f"normalize 报告 changes[{idx}] 必须是对象")
+        unknown_change = sorted(set(item) - change_keys)
+        if unknown_change:
+            raise ValueError(
+                f"normalize 报告 changes[{idx}] 含未知字段：{', '.join(unknown_change)}"
+            )
+        missing_change = sorted(change_keys - set(item))
+        if missing_change:
+            raise ValueError(
+                f"normalize 报告 changes[{idx}] 缺少字段：{', '.join(missing_change)}"
+            )
+        page = item["page"]
+        if page is not None and (not isinstance(page, int) or isinstance(page, bool)):
+            raise ValueError(f"normalize 报告 changes[{idx}].page 必须是整数或 null")
+        element_id = item["element_id"]
+        if element_id is not None and not isinstance(element_id, str):
+            raise ValueError(
+                f"normalize 报告 changes[{idx}].element_id 必须是字符串或 null"
+            )
+        target = item["target"]
+        before = item["before"]
+        after = item["after"]
+        if (
+            not isinstance(target, str)
+            or not isinstance(before, str)
+            or not isinstance(after, str)
+        ):
+            raise ValueError(
+                f"normalize 报告 changes[{idx}] 的 target/before/after 必须是字符串"
+            )
+        rules = item["rules"]
+        if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+            raise ValueError(f"normalize 报告 changes[{idx}].rules 必须是字符串数组")
+        change_confirmed = item["confirmed"]
+        if not isinstance(change_confirmed, bool):
+            raise ValueError(f"normalize 报告 changes[{idx}].confirmed 必须是布尔值")
+        changes.append(
+            TextChangeRecord(
+                page=page,
+                element_id=element_id,
+                target=target,
+                before=before,
+                after=after,
+                rules=list(rules),
+                confirmed=change_confirmed,
+            )
+        )
+    return NormalizeReport(
+        schema_version=schema_version,
+        source_path=source_path,
+        source_sha256=source_sha256,
+        confirmed=confirmed,
+        status=status,
+        protected_terms=list(protected_terms),
+        changes=changes,
+    )
+
+
 def _run_normalize(args: argparse.Namespace) -> int:
     try:
         rules = _parse_rules(args.rules)
@@ -355,6 +480,12 @@ def _run_rewrite(args: argparse.Namespace) -> int:
 
 
 def _run_transform(args: argparse.Namespace) -> int:
+    if args.normalize_report and args.content_mode != "normalize":
+        print(
+            "错误：--normalize-report 仅用于 --content-mode normalize",
+            file=sys.stderr,
+        )
+        return 2
     if args.transform_report:
         report_path = Path(args.transform_report)
         if report_path.suffix.lower() != ".json":
@@ -370,6 +501,11 @@ def _run_transform(args: argparse.Namespace) -> int:
             )
             return 2
     try:
+        normalize_report = (
+            _normalize_report_from_json(args.normalize_report)
+            if args.normalize_report
+            else None
+        )
         plan = plan_deck(
             args.source,
             template=args.template,
@@ -382,6 +518,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             template=args.template,
             plan=plan,
             content_mode=args.content_mode,
+            normalize_report=normalize_report,
         )
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)

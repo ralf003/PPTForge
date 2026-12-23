@@ -7,18 +7,22 @@
 - 受保护项：数字/百分比、引号引用片段、配置的 ``protected_terms`` 以占位符保护、原样保留；
   若占位符在规则处理中丢失则整体放弃本次改动（返回原文），保证不破坏受保护内容；
 - 规则（确定性、可回滚）：whitespace / linebreak / duplicate_empty / punctuation / title_style；
-- 可退回 verbatim：normalize 结果只是建议 + 确认清单，不确认不落地。
+- 可退回 verbatim：normalize 结果只是建议 + 确认清单，不确认不落地；
+- 确认后应用（RF-012）：``apply_normalize_report`` 只接受 confirmed 且 sha256 匹配的报告，
+  逐项校验 before 与受保护字段后应用到 IR 深拷贝并返回新 IR（原 IR 不变）。
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from pptforge.refine.ir import ContentIR, SourceElement, SourceSlide
+from pptforge.refine.ir import ContentIR, SourceElement, SourceSlide, TextRun
 
 NORMALIZE_SCHEMA_VERSION = 1
 DEFAULT_RULES: tuple[str, ...] = (
@@ -295,3 +299,160 @@ def normalize_ir(
         protected_terms=list(protected_terms),
         changes=changes,
     )
+
+
+_PARAGRAPH_TARGET_RE = re.compile(r"^paragraph\[(\d+)\]$")
+_TABLE_TARGET_RE = re.compile(r"^table\[(\d+)\]\[(\d+)\]$")
+_CATEGORY_TARGET_RE = re.compile(r"^chart\.categories\[(\d+)\]$")
+_SERIES_LABEL_TARGET_RE = re.compile(r"^chart\.series\[(\d+)\]\.label$")
+
+
+def _protected_tokens(text: str, protected_terms: Sequence[str]) -> list[str]:
+    tokens = [match.group(0) for match in _NUMBER_RE.finditer(text)]
+    for regex in _QUOTE_RES:
+        tokens.extend(match.group(0) for match in regex.finditer(text))
+    for term in protected_terms:
+        if term:
+            tokens.extend([term] * text.count(term))
+    return tokens
+
+
+def _ensure_protected_preserved(
+    before: str,
+    after: str,
+    protected_terms: Sequence[str],
+    where: str,
+) -> None:
+    expected = Counter(_protected_tokens(before, protected_terms))
+    actual = Counter(_protected_tokens(after, protected_terms))
+    if expected != actual:
+        raise ValueError(f"normalize 变更改写了受保护字段/数字/引用：{where}")
+
+
+def _find_element(slide: SourceSlide, element_id: str, page: int) -> SourceElement:
+    for element in slide.flat_elements():
+        if element.id == element_id:
+            return element
+    raise ValueError(f"normalize 变更引用了不存在的源元素：P{page}/{element_id}")
+
+
+def _apply_change(
+    ir: ContentIR,
+    change: TextChangeRecord,
+    protected_terms: Sequence[str],
+) -> None:
+    if change.page is None:
+        raise ValueError(f"normalize 变更缺少源页：{change.target}")
+    slides = {slide.index: slide for slide in ir.slides}
+    slide = slides.get(change.page)
+    if slide is None:
+        raise ValueError(f"normalize 变更引用了不存在的源页：P{change.page}")
+    target = change.target
+    if change.element_id is None:
+        if target != "notes":
+            raise ValueError(f"normalize 变更目标不支持：P{change.page}/{target}")
+        where = f"P{change.page}/notes"
+        if slide.notes != change.before:
+            raise ValueError(f"normalize 变更与源内容不一致：{where}")
+        _ensure_protected_preserved(change.before, change.after, protected_terms, where)
+        slide.notes = change.after
+        return
+    element = _find_element(slide, change.element_id, change.page)
+    where = f"P{change.page}/{change.element_id}/{target}"
+    para_match = _PARAGRAPH_TARGET_RE.match(target)
+    if para_match:
+        idx = int(para_match.group(1))
+        if idx >= len(element.paragraphs):
+            raise ValueError(f"normalize 变更段落越界：{where}")
+        para = element.paragraphs[idx]
+        if para.text != change.before:
+            raise ValueError(f"normalize 变更与源内容不一致：{where}")
+        _ensure_protected_preserved(change.before, change.after, protected_terms, where)
+        first = para.runs[0] if para.runs else None
+        para.text = change.after
+        para.runs = [
+            TextRun(
+                text=change.after,
+                bold=first.bold if first is not None else None,
+                italic=first.italic if first is not None else None,
+                font_name=first.font_name if first is not None else None,
+                size_pt=first.size_pt if first is not None else None,
+                color_hex=first.color_hex if first is not None else None,
+            )
+        ]
+        return
+    table_match = _TABLE_TARGET_RE.match(target)
+    if table_match:
+        row_idx = int(table_match.group(1))
+        col_idx = int(table_match.group(2))
+        if row_idx >= len(element.table_rows) or col_idx >= len(
+            element.table_rows[row_idx]
+        ):
+            raise ValueError(f"normalize 变更表格越界：{where}")
+        if element.table_rows[row_idx][col_idx] != change.before:
+            raise ValueError(f"normalize 变更与源内容不一致：{where}")
+        _ensure_protected_preserved(change.before, change.after, protected_terms, where)
+        element.table_rows[row_idx][col_idx] = change.after
+        return
+    if target == "chart.title":
+        if element.chart_title != change.before:
+            raise ValueError(f"normalize 变更与源内容不一致：{where}")
+        _ensure_protected_preserved(change.before, change.after, protected_terms, where)
+        element.chart_title = change.after
+        return
+    category_match = _CATEGORY_TARGET_RE.match(target)
+    if category_match:
+        idx = int(category_match.group(1))
+        if idx >= len(element.chart_categories):
+            raise ValueError(f"normalize 变更图表分类越界：{where}")
+        if element.chart_categories[idx] != change.before:
+            raise ValueError(f"normalize 变更与源内容不一致：{where}")
+        _ensure_protected_preserved(change.before, change.after, protected_terms, where)
+        element.chart_categories[idx] = change.after
+        return
+    series_match = _SERIES_LABEL_TARGET_RE.match(target)
+    if series_match:
+        idx = int(series_match.group(1))
+        if idx >= len(element.chart_series):
+            raise ValueError(f"normalize 变更图表系列越界：{where}")
+        if element.chart_series[idx].label != change.before:
+            raise ValueError(f"normalize 变更与源内容不一致：{where}")
+        _ensure_protected_preserved(change.before, change.after, protected_terms, where)
+        element.chart_series[idx].label = change.after
+        return
+    raise ValueError(f"normalize 变更目标不支持：{where}")
+
+
+def apply_normalize_report(ir: ContentIR, report: NormalizeReport) -> ContentIR:
+    """把已确认的 NormalizeReport 应用到 IR 深拷贝；校验失败抛 ValueError，原 IR 不变。"""
+    if report.schema_version != NORMALIZE_SCHEMA_VERSION:
+        raise ValueError(f"不支持的 normalize 报告 schema_version：{report.schema_version}")
+    if not report.confirmed or report.status != "confirmed":
+        raise ValueError(
+            f"normalize 报告未确认（status={report.status!r}），需生成确认报告后再应用"
+        )
+    if report.source_sha256 != ir.source_sha256:
+        raise ValueError("normalize 报告与源文件不一致（sha256 不匹配），请重新生成")
+    problems = ir.validate()
+    if problems:
+        raise ValueError("ContentIR 校验失败：" + "；".join(problems))
+    result = deepcopy(ir)
+    seen: set[tuple[int | None, str | None, str]] = set()
+    for change in report.changes:
+        if not change.confirmed:
+            raise ValueError(
+                f"normalize 变更未确认：P{change.page}/{change.element_id}/{change.target}"
+            )
+        key = (change.page, change.element_id, change.target)
+        if key in seen:
+            raise ValueError(
+                f"normalize 报告含重复变更：P{change.page}/{change.element_id}/{change.target}"
+            )
+        seen.add(key)
+        _apply_change(result, change, report.protected_terms)
+    result_problems = result.validate()
+    if result_problems:
+        raise ValueError(
+            "应用 normalize 报告后的 ContentIR 校验失败：" + "；".join(result_problems)
+        )
+    return result

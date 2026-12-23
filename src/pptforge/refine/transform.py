@@ -7,7 +7,9 @@
   text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、notes 迁移；
 - 不支持/缺失项显式进入 report（status=unsupported/needs_user），不静默丢失；
 - 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
-- 仅支持 verbatim 模式（normalize/rewrite 由 RF-008/009 实现）。
+- 支持 verbatim 与 normalize：normalize 必须显式传入已确认的 NormalizeReport
+  （sha256 匹配、before 逐项校验、受保护项校验，见 RF-012 ``apply_normalize_report``）；
+  rewrite 仍不自动应用。
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from pptx.util import Inches, Pt
 
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceElement
+from pptforge.refine.normalize import NormalizeReport, apply_normalize_report
 from pptforge.refine.ooxml import (
     LayoutInfo,
     add_slide_with_layout,
@@ -363,11 +366,21 @@ def transform_deck(
     template: str | Path | None = None,
     plan: RefinePlan | None = None,
     content_mode: str = "verbatim",
+    normalize_report: NormalizeReport | None = None,
 ) -> TransformReport:
     """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
-    if content_mode != "verbatim":
+    if content_mode == "normalize":
+        if normalize_report is None:
+            raise ValueError(
+                "transform v1 仅支持 verbatim 模式（normalize 需显式传入已确认的"
+                " normalize 报告）"
+            )
+    elif content_mode == "verbatim":
+        if normalize_report is not None:
+            raise ValueError("verbatim 模式不接受 normalize 报告")
+    else:
         raise ValueError(
-            "transform v1 仅支持 verbatim 模式（normalize/rewrite 由后续卡片实现）"
+            "transform v1 仅支持 verbatim 模式（rewrite 由后续卡片实现）"
         )
     source_path = Path(source)
     if not source_path.is_file():
@@ -396,6 +409,8 @@ def transform_deck(
     ir = extract_deck(source_path)
     if ir.source_sha256 != source_sha:
         raise ValueError("源文件在计划后发生变化，请重新生成计划")
+    if normalize_report is not None:
+        ir = apply_normalize_report(ir, normalize_report)
     if len(plan.pages) != len(ir.slides):
         raise ValueError("计划页数与源页数不一致")
 
