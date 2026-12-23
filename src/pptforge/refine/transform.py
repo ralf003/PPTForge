@@ -7,7 +7,9 @@
   text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、notes 迁移；
 - 不支持/缺失项显式进入 report（status=unsupported/needs_user），不静默丢失；
 - 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
-- 仅支持 verbatim 模式（normalize/rewrite 由 RF-008/009 实现）。
+- 支持 verbatim 与 normalize：normalize 必须显式传入已确认的 NormalizeReport
+  （sha256 匹配、before 逐项校验、受保护项校验，见 RF-012 ``apply_normalize_report``）；
+  rewrite 仍不自动应用。
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import os
 import stat
 import tempfile
 import zipfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,8 +31,10 @@ from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.util import Inches, Pt
 
+from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceElement
+from pptforge.refine.normalize import NormalizeReport, apply_normalize_report
 from pptforge.refine.ooxml import (
     LayoutInfo,
     add_slide_with_layout,
@@ -39,7 +44,8 @@ from pptforge.refine.ooxml import (
     save_presentation,
     strip_slides,
 )
-from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, plan_deck
+from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
+from pptforge.refine.template import load_template_profile
 
 TRANSFORM_SCHEMA_VERSION = 1
 _DEFAULT_SOURCE_W = 13.333
@@ -363,11 +369,24 @@ def transform_deck(
     template: str | Path | None = None,
     plan: RefinePlan | None = None,
     content_mode: str = "verbatim",
+    normalize_report: NormalizeReport | None = None,
+    required_protected_terms: Sequence[str] = (),
 ) -> TransformReport:
     """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
-    if content_mode != "verbatim":
+    if content_mode == "normalize":
+        if normalize_report is None:
+            raise ValueError(
+                "transform v1 仅支持 verbatim 模式（normalize 需显式传入已确认的"
+                " normalize 报告）"
+            )
+    elif content_mode == "verbatim":
+        if normalize_report is not None:
+            raise ValueError("verbatim 模式不接受 normalize 报告")
+        if required_protected_terms:
+            raise ValueError("仅 normalize 模式接受受保护术语校验")
+    else:
         raise ValueError(
-            "transform v1 仅支持 verbatim 模式（normalize/rewrite 由后续卡片实现）"
+            "transform v1 仅支持 verbatim 模式（rewrite 由后续卡片实现）"
         )
     source_path = Path(source)
     if not source_path.is_file():
@@ -378,24 +397,41 @@ def transform_deck(
     if template is not None and _same_file(out_path, Path(template)):
         raise ValueError("输出路径不能与模板文件相同（模板文件只读）")
     source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
-
-    if plan is None:
-        plan = plan_deck(source_path, template=template, content_mode=content_mode)
-    if plan.schema_version != PLAN_SCHEMA_VERSION:
-        raise ValueError(f"不支持的 plan schema_version：{plan.schema_version}")
-    if plan.content_mode != content_mode:
-        raise ValueError(
-            f"plan.content_mode={plan.content_mode!r} 与 transform 模式 {content_mode!r} 不一致"
-        )
-    if plan.source_sha256 != source_sha:
-        raise ValueError("计划与源文件不一致（sha256 不匹配），请重新生成计划")
-    blocking = [item for page in plan.pages for item in page.needs_user]
-    if blocking:
-        raise ValueError("计划含需人工确认项，不能自动 transform：" + "；".join(blocking))
-
     ir = extract_deck(source_path)
     if ir.source_sha256 != source_sha:
         raise ValueError("源文件在计划后发生变化，请重新生成计划")
+    if normalize_report is not None:
+        ir = apply_normalize_report(
+            ir,
+            normalize_report,
+            required_protected_terms=required_protected_terms,
+        )
+
+    page_limit: int | None = None
+    if plan is not None:
+        if plan.schema_version != PLAN_SCHEMA_VERSION:
+            raise ValueError(f"不支持的 plan schema_version：{plan.schema_version}")
+        if plan.content_mode != content_mode:
+            raise ValueError(
+                f"plan.content_mode={plan.content_mode!r} 与 transform 模式 {content_mode!r} 不一致"
+            )
+        if plan.source_sha256 != source_sha:
+            raise ValueError("计划与源文件不一致（sha256 不匹配），请重新生成计划")
+        page_limit = plan.page_limit
+        if normalize_report is not None:
+            plan = None
+    if plan is None:
+        profile = load_template_profile(source_path, template)
+        plan = build_plan(
+            ir,
+            diagnose_ir(ir, page_limit=page_limit),
+            profile,
+            content_mode=content_mode,
+            page_limit=page_limit,
+        )
+    blocking = [item for page in plan.pages for item in page.needs_user]
+    if blocking:
+        raise ValueError("计划含需人工确认项，不能自动 transform：" + "；".join(blocking))
     if len(plan.pages) != len(ir.slides):
         raise ValueError("计划页数与源页数不一致")
 

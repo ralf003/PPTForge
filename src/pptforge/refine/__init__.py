@@ -25,6 +25,7 @@ from pptforge.refine.normalize import (
     NormalizeResult,
     RuleDiff,
     TextChangeRecord,
+    apply_normalize_report,
     normalize_ir,
     normalize_text,
 )
@@ -126,6 +127,7 @@ __all__ = [
     "NormalizeResult",
     "RuleDiff",
     "TextChangeRecord",
+    "apply_normalize_report",
     "normalize_ir",
     "normalize_text",
     "REWRITE_SCHEMA_VERSION",
