@@ -25,7 +25,7 @@ from typing import Any
 
 from pptforge.gates.checks import MIN_RUN_SIZE, OVERFLOW_TOL_IN, OVERLAP_MIN_AREA
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.ir import ContentIR, SourceElement, SourceSlide
+from pptforge.refine.ir import ContentIR, SourceElement, SourceSlide, TextParagraph
 from pptforge.theme import FONT_FAMILY
 
 _TOL_IN = 0.02
@@ -123,6 +123,39 @@ def _bbox(element: SourceElement) -> tuple[float, float, float, float] | None:
     ):
         return None
     return (element.left_in, element.top_in, element.width_in, element.height_in)
+
+
+def text_box_width_in(element: SourceElement) -> float | None:
+    """Text box usable width for overflow estimation (None if geometry is invalid)."""
+    box = _bbox(element)
+    if box is None:
+        return None
+    box_w = box[2] - 0.10
+    if box_w <= 0.2:
+        return None
+    return box_w
+
+
+def _max_run_size(paragraph: TextParagraph) -> float:
+    size = 0.0
+    for run in paragraph.runs:
+        if run.size_pt is not None and run.size_pt > size:
+            size = run.size_pt
+    return size
+
+
+def text_need_in(text: str, paragraph: TextParagraph, box_w: float) -> float | None:
+    """Estimated rendered height (inches) for a text slice using paragraph run size."""
+    size = _max_run_size(paragraph)
+    if size <= 0:
+        return None
+    em_width = sum(_char_em(ch) * size / 72 for ch in text)
+    lines = max(1, math.ceil(em_width / box_w))
+    return lines * size * 1.28 / 72
+
+
+def paragraph_need_in(paragraph: TextParagraph, box_w: float) -> float | None:
+    return text_need_in(paragraph.text, paragraph, box_w)
 
 
 def _iter_text_runs(slide: SourceSlide):
@@ -224,23 +257,18 @@ def _estimate_text_need(element: SourceElement) -> tuple[float, float] | None:
     box = _bbox(element)
     if box is None:
         return None
-    _, _, width, height = box
-    box_w = width - 0.10
-    if box_w <= 0.2 or height <= 0:
+    _, _, _, height = box
+    box_w = text_box_width_in(element)
+    if box_w is None or height <= 0:
         return None
     need = 0.0
     measured = False
     for para in element.paragraphs:
-        size = 0.0
-        for run in para.runs:
-            if run.size_pt is not None and run.size_pt > size:
-                size = run.size_pt
-        if size <= 0:
+        value = paragraph_need_in(para, box_w)
+        if value is None:
             continue
         measured = True
-        em_width = sum(_char_em(ch) * size / 72 for ch in para.text)
-        lines = max(1, math.ceil(em_width / box_w))
-        need += lines * size * 1.28 / 72
+        need += value
     if not measured:
         return None
     return need, height

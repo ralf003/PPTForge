@@ -68,6 +68,12 @@ from pptforge.refine.template import (
     load_template_profile,
     match_layout,
 )
+from pptforge.refine.text_split import (
+    MAX_SPLIT_FRAGMENTS,
+    TextSplitPart,
+    TextSplitResult,
+    split_text_element,
+)
 from pptforge.refine.transform import (
     TRANSFORM_SCHEMA_VERSION,
     ElementMapping,
@@ -121,6 +127,10 @@ __all__ = [
     "TransformReport",
     "transform_deck",
     "write_transform_report",
+    "MAX_SPLIT_FRAGMENTS",
+    "TextSplitPart",
+    "TextSplitResult",
+    "split_text_element",
     "DEFAULT_RULES",
     "NORMALIZE_SCHEMA_VERSION",
     "NormalizeReport",

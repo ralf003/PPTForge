@@ -16,7 +16,7 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from pptforge.refine.diagnose import DiagnoseReport, diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceSlide
 from pptforge.refine.template import TemplateProfile, load_template_profile, match_layout
+from pptforge.refine.text_split import TextSplitPart, split_text_element
 
 PLAN_SCHEMA_VERSION = 1
 CONTENT_MODES = ("verbatim", "normalize", "rewrite")
@@ -38,9 +39,26 @@ class PlanElement:
     action: str
     target_page: int | None
     reason: str = ""
+    fragment_index: int | None = None
+    fragment_count: int | None = None
+    fragment_parts: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data: dict[str, Any] = {
+            "source_id": self.source_id,
+            "kind": self.kind,
+            "action": self.action,
+            "target_page": self.target_page,
+            "reason": self.reason,
+        }
+        if self.fragment_index is not None:
+            data["fragment_index"] = self.fragment_index
+            data["fragment_count"] = self.fragment_count
+            data["fragment_parts"] = [
+                {"paragraph": int(part["paragraph"]), "text": str(part["text"])}
+                for part in (self.fragment_parts or [])
+            ]
+        return data
 
 
 @dataclass
@@ -126,6 +144,7 @@ def build_plan(
     *,
     content_mode: str = "verbatim",
     page_limit: int | None = None,
+    split_text: bool = False,
 ) -> RefinePlan:
     """由 ContentIR、诊断报告与模板 profile 生成确定性改造计划（只读）。"""
     if content_mode not in CONTENT_MODES:
@@ -194,27 +213,62 @@ def build_plan(
         placeable = [item for item in planned if item.action != "unsupported"]
         page_needs_user: list[str] = []
         split_page = overflow and len(placeable) >= 2
-        if split_page:
+        text_fragments: list[list[TextSplitPart]] | None = None
+        split_reason = ""
+        if overflow and split_text and len(placeable) == 1:
+            candidate = next(
+                (item for item in flat if item.id == placeable[0].source_id), None
+            )
+            if candidate is not None and candidate.kind == "text":
+                split_result = split_text_element(candidate)
+                if split_result.ok:
+                    text_fragments = split_result.fragments
+                else:
+                    split_reason = split_result.reason
+        if text_fragments is not None and placeable:
+            sole = placeable[0]
+            total = len(text_fragments)
+            target_pages = [cursor + i for i in range(total)]
+            action = "split"
+            cursor += len(target_pages)
+            insert_at = planned.index(sole)
+            planned[insert_at : insert_at + 1] = [
+                PlanElement(
+                    source_id=sole.source_id,
+                    kind=sole.kind,
+                    action=sole.action,
+                    target_page=target_pages[i],
+                    reason=f"文本按段/句拆页 {i + 1}/{total}",
+                    fragment_index=i,
+                    fragment_count=total,
+                    fragment_parts=[part.to_dict() for part in fragment],
+                )
+                for i, fragment in enumerate(text_fragments)
+            ]
+        elif split_page:
             target_pages = [cursor, cursor + 1]
             action = "split"
-        else:
-            target_pages = [cursor]
-            action = "layout" if layout_ok else "skeleton"
-        cursor += len(target_pages)
-        if split_page:
+            cursor += len(target_pages)
             split_at = math.ceil(len(placeable) / 2)
             for item in placeable[:split_at]:
                 item.target_page = target_pages[0]
             for item in placeable[split_at:]:
                 item.target_page = target_pages[1]
         else:
+            target_pages = [cursor]
+            action = "layout" if layout_ok else "skeleton"
+            cursor += 1
             for item in placeable:
                 item.target_page = target_pages[0]
             if overflow:
                 if len(placeable) == 1:
+                    suffix = (
+                        f"（{split_reason}；当前计划按单页保留）"
+                        if split_reason
+                        else "（当前计划按单页保留）"
+                    )
                     page_needs_user.append(
-                        f"P{slide.index} 仅单个内容元素超容量，需人工确认拆页方式"
-                        "（当前计划按单页保留）"
+                        f"P{slide.index} 仅单个内容元素超容量，需人工确认拆页方式" + suffix
                     )
                 else:
                     page_needs_user.append(
@@ -274,13 +328,19 @@ def plan_deck(
     template: str | Path | None = None,
     content_mode: str = "verbatim",
     page_limit: int | None = None,
+    split_text: bool = False,
 ) -> RefinePlan:
     """只读抽取源稿 → 诊断 → 模板 profile → 计划；不改源文件。"""
     ir = extract_deck(source)
     report = diagnose_ir(ir, page_limit=page_limit)
     profile = load_template_profile(source, template)
     return build_plan(
-        ir, report, profile, content_mode=content_mode, page_limit=page_limit
+        ir,
+        report,
+        profile,
+        content_mode=content_mode,
+        page_limit=page_limit,
+        split_text=split_text,
     )
 
 

@@ -22,7 +22,8 @@ import stat
 import tempfile
 import zipfile
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ from pptx.util import Inches, Pt
 
 from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.ir import ContentIR, SourceElement
+from pptforge.refine.ir import ContentIR, SourceElement, TextParagraph, TextRun
 from pptforge.refine.normalize import NormalizeReport, apply_normalize_report
 from pptforge.refine.ooxml import (
     LayoutInfo,
@@ -63,9 +64,20 @@ class ElementMapping:
     source_page: int
     target_page: int | None
     note: str = ""
+    fragment_index: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data: dict[str, Any] = {
+            "source_id": self.source_id,
+            "kind": self.kind,
+            "status": self.status,
+            "source_page": self.source_page,
+            "target_page": self.target_page,
+            "note": self.note,
+        }
+        if self.fragment_index is not None:
+            data["fragment_index"] = self.fragment_index
+        return data
 
 
 @dataclass
@@ -350,6 +362,106 @@ def _same_file(first: Path, second: Path) -> bool:
         return False
 
 
+def _run_style(run: TextRun) -> tuple[object, ...]:
+    return (run.bold, run.italic, run.font_name, run.size_pt, run.color_hex)
+
+
+def _fragment_paragraphs(
+    element: SourceElement, item: PlanElement
+) -> list[TextParagraph]:
+    if element.kind != "text":
+        raise ValueError(f"文本片段引用了非文本元素：{item.source_id}")
+    if not item.fragment_parts:
+        raise ValueError(f"文本片段缺少内容：{item.source_id}")
+    paragraphs: list[TextParagraph] = []
+    for part in item.fragment_parts:
+        idx = part.get("paragraph")
+        text = part.get("text")
+        if not isinstance(idx, int) or not isinstance(text, str):
+            raise ValueError(f"文本片段格式非法：{item.source_id}")
+        if idx < 0 or idx >= len(element.paragraphs):
+            raise ValueError(f"文本片段段落越界：{item.source_id}")
+        original = element.paragraphs[idx]
+        if text == original.text:
+            paragraphs.append(deepcopy(original))
+            continue
+        if original.runs and len({_run_style(run) for run in original.runs}) > 1:
+            raise ValueError(
+                f"文本片段拆分含多种 run 格式，无法无损重建：{item.source_id}"
+            )
+        replacement = (
+            replace(original.runs[0], text=text)
+            if original.runs
+            else TextRun(text=text)
+        )
+        paragraphs.append(
+            TextParagraph(text=text, runs=[replacement], level=original.level)
+        )
+    return paragraphs
+
+
+def _fragment_element(element: SourceElement, item: PlanElement) -> SourceElement:
+    fragment = deepcopy(element)
+    fragment.paragraphs = _fragment_paragraphs(element, item)
+    return fragment
+
+
+def _validate_fragment_plan(
+    plan: RefinePlan, element_by_id: dict[str, SourceElement]
+) -> None:
+    placement_keys: set[tuple[str, int | None]] = set()
+    groups: dict[str, list[PlanElement]] = {}
+    for page in plan.pages:
+        for item in page.elements:
+            key = (item.source_id, item.fragment_index)
+            if key in placement_keys:
+                suffix = (
+                    f"#fragment[{item.fragment_index}]"
+                    if item.fragment_index is not None
+                    else ""
+                )
+                raise ValueError(f"计划含重复元素放置：{item.source_id}{suffix}")
+            placement_keys.add(key)
+            if item.fragment_index is None:
+                if item.fragment_parts is not None:
+                    raise ValueError(f"计划元素缺少 fragment_index：{item.source_id}")
+                continue
+            if item.fragment_count is None or item.fragment_count < 2:
+                raise ValueError(f"文本片段 fragment_count 非法：{item.source_id}")
+            if item.target_page is None:
+                raise ValueError(f"文本片段缺少目标页：{item.source_id}")
+            groups.setdefault(item.source_id, []).append(item)
+    for source_id, items in groups.items():
+        element = element_by_id.get(source_id)
+        if element is None:
+            raise ValueError(f"计划引用了不存在的源元素：{source_id}")
+        if element.kind != "text":
+            raise ValueError(f"文本片段引用了非文本元素：{source_id}")
+        expected_count = items[0].fragment_count
+        if any(item.fragment_count != expected_count for item in items):
+            raise ValueError(f"文本片段 fragment_count 不一致：{source_id}")
+        ordered = sorted(items, key=lambda item: item.fragment_index or 0)
+        if [item.fragment_index for item in ordered] != list(range(expected_count or 0)):
+            raise ValueError(f"文本片段序号不连续：{source_id}")
+        pieces_by_paragraph: dict[int, list[str]] = {}
+        seen_paragraphs: set[int] = set()
+        for item in ordered:
+            for part in item.fragment_parts or []:
+                idx = part.get("paragraph")
+                text = part.get("text")
+                if not isinstance(idx, int) or not isinstance(text, str):
+                    raise ValueError(f"文本片段格式非法：{source_id}")
+                if idx < 0 or idx >= len(element.paragraphs):
+                    raise ValueError(f"文本片段段落越界：{source_id}")
+                seen_paragraphs.add(idx)
+                pieces_by_paragraph.setdefault(idx, []).append(text)
+        for idx, paragraph in enumerate(element.paragraphs):
+            if idx not in seen_paragraphs:
+                raise ValueError(f"文本片段缺少段落：{source_id}/paragraph[{idx}]")
+            if "".join(pieces_by_paragraph[idx]) != paragraph.text:
+                raise ValueError(f"文本片段与源文本不一致：{source_id}/paragraph[{idx}]")
+
+
 def _source_element_maps(
     ir: ContentIR,
 ) -> tuple[dict[str, SourceElement], dict[str, int]]:
@@ -371,6 +483,7 @@ def transform_deck(
     content_mode: str = "verbatim",
     normalize_report: NormalizeReport | None = None,
     required_protected_terms: Sequence[str] = (),
+    split_text: bool = False,
 ) -> TransformReport:
     """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
     if content_mode == "normalize":
@@ -428,6 +541,7 @@ def transform_deck(
             profile,
             content_mode=content_mode,
             page_limit=page_limit,
+            split_text=split_text,
         )
     blocking = [item for page in plan.pages for item in page.needs_user]
     if blocking:
@@ -449,6 +563,7 @@ def transform_deck(
 
     media_by_sha = {asset.sha256: asset.part_name for asset in ir.media}
     element_by_id, source_page_by_id = _source_element_maps(ir)
+    _validate_fragment_plan(plan, element_by_id)
     needed_media: set[str] = set()
     for picture_element in element_by_id.values():
         if picture_element.kind != "picture":
@@ -463,7 +578,7 @@ def transform_deck(
     slides_by_index = {slide.index: slide for slide in ir.slides}
 
     fallbacks: list[dict[str, str]] = [dict(note) for note in plan.fallbacks]
-    mappings_by_id: dict[str, ElementMapping] = {}
+    mappings_by_key: dict[tuple[str, int | None], ElementMapping] = {}
     notes_migrated = 0
     media_reused = 0
     slides_written = 0
@@ -504,19 +619,29 @@ def transform_deck(
                 if element is None:
                     raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
                 box = _scaled_box(element, source_w, source_h, target_w, target_h)
+                if item.fragment_index is not None:
+                    place_element = _fragment_element(element, item)
+                else:
+                    place_element = element
                 try:
                     status, note = _place_element(
-                        slide, element, box, media, media_by_sha
+                        slide, place_element, box, media, media_by_sha
                     )
                 except Exception as exc:
                     status, note = "needs_user", f"重建失败：{exc}"
-                mappings_by_id[item.source_id] = ElementMapping(
+                if item.fragment_index is not None and status == "preserved":
+                    prefix = (
+                        f"文本拆页片段 {item.fragment_index + 1}/{item.fragment_count}"
+                    )
+                    note = f"{prefix}；{note}" if note else prefix
+                mappings_by_key[(item.source_id, item.fragment_index)] = ElementMapping(
                     source_id=item.source_id,
                     kind=element.kind,
                     status=status,
                     source_page=page.source_page,
                     target_page=target_page,
                     note=note,
+                    fragment_index=item.fragment_index,
                 )
                 if status == "preserved" and element.kind == "picture":
                     media_reused += 1
@@ -526,33 +651,38 @@ def transform_deck(
                     notes_frame.text = source_slide.notes
                     notes_migrated += 1
         for item in page.elements:
-            if item.source_id in mappings_by_id:
+            key = (item.source_id, item.fragment_index)
+            if key in mappings_by_key:
                 continue
             element = element_by_id.get(item.source_id)
             if element is None:
                 raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
             if item.action == "unsupported":
-                mappings_by_id[item.source_id] = ElementMapping(
+                mappings_by_key[key] = ElementMapping(
                     source_id=item.source_id,
                     kind=element.kind,
                     status="unsupported",
                     source_page=page.source_page,
                     target_page=None,
                     note=item.reason,
+                    fragment_index=item.fragment_index,
                 )
             else:
-                mappings_by_id[item.source_id] = ElementMapping(
+                mappings_by_key[key] = ElementMapping(
                     source_id=item.source_id,
                     kind=element.kind,
                     status="needs_user",
                     source_page=page.source_page,
                     target_page=None,
                     note="未放置",
+                    fragment_index=item.fragment_index,
                 )
 
     group_items: dict[str, tuple[PlanPage, PlanElement]] = {}
     for page in plan.pages:
         for item in page.elements:
+            if item.fragment_index is not None:
+                continue
             element = element_by_id.get(item.source_id)
             if element is not None and element.kind == "group":
                 group_items[item.source_id] = (page, item)
@@ -561,11 +691,11 @@ def transform_deck(
     ):
         page, item = group_items[group_id]
         child_ids = [
-            child_id
-            for child_id in mappings_by_id
-            if child_id.startswith(group_id + ".")
+            source_id
+            for source_id, fragment_index in mappings_by_key
+            if fragment_index is None and source_id.startswith(group_id + ".")
         ]
-        statuses = [mappings_by_id[child_id].status for child_id in child_ids]
+        statuses = [mappings_by_key[(child_id, None)].status for child_id in child_ids]
         if statuses and all(status == "preserved" for status in statuses):
             status = "preserved"
             note = "group 容器展开；子元素全部保留"
@@ -578,7 +708,7 @@ def transform_deck(
         else:
             status = "needs_user"
             note = "group 容器无可追踪子元素，未重建"
-        mappings_by_id[group_id] = ElementMapping(
+        mappings_by_key[(group_id, None)] = ElementMapping(
             source_id=group_id,
             kind="group",
             status=status,
@@ -587,8 +717,12 @@ def transform_deck(
             note=note,
         )
 
-    ordered_ids = [item.source_id for page in plan.pages for item in page.elements]
-    mappings = [mappings_by_id[source_id] for source_id in ordered_ids]
+    ordered_keys = [
+        (item.source_id, item.fragment_index)
+        for page in plan.pages
+        for item in page.elements
+    ]
+    mappings = [mappings_by_key[key] for key in ordered_keys]
     coverage = {
         "total": len(mappings),
         "preserved": 0,
