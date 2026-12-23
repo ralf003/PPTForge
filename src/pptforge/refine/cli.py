@@ -1,4 +1,5 @@
-"""Refine CLI 入口：`diagnose` / `plan` / `transform`（主 CLI 接入在 RF-007）。
+"""Refine CLI 入口：`diagnose` / `plan` / `transform` / `normalize` / `rewrite`
+（主 CLI 接入在 RF-007；normalize/rewrite 报告子命令见 RF-011）。
 
 用法：
     python -m pptforge.refine.cli diagnose <source.pptx>
@@ -6,28 +7,41 @@
     python -m pptforge.refine.cli plan <source.pptx>
         [--template template.pptx] [--content-mode verbatim|normalize|rewrite]
         [--page-limit N] [--out plan.json]
+    python -m pptforge.refine.cli normalize <source.pptx>
+        [--rules r1,r2] [--protected-term TERM ...] [--confirm] [--out report.json]
+    python -m pptforge.refine.cli rewrite <source.pptx>
+        [--replay replay.json] [--max-attempts N] [--protected-term TERM ...]
+        [--confirm] [--out report.json]
 
-退出码：0 成功产出；2 输入或环境不可用（缺文件/坏 PPTX/非法参数）；
-命令只读不改源文件，发现项不作为进程失败（由报告与后续门禁裁决）。
+退出码：0 成功产出；2 输入或环境不可用（缺文件/坏 PPTX/非法参数/rewrite 未完成）；
+命令只读不改源文件，发现项不作为进程失败（由报告与后续门禁裁决）；
+rewrite 的 blocked_external/failed 视为失败闭合（返回 2 且不写 --out 报告）。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 from pptforge.refine.diagnose import diagnose_file
+from pptforge.refine.extract import extract_deck
+from pptforge.refine.normalize import DEFAULT_RULES, normalize_ir
 from pptforge.refine.plan import CONTENT_MODES, plan_deck, write_plan_json
 from pptforge.refine.report import write_json_report, write_markdown_report
+from pptforge.refine.rewrite import rewrite_ir
 from pptforge.refine.transform import transform_deck, write_transform_report
+from pptforge.roles.llm import ReplayBackend
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pptforge-refine",
-        description="PPTForge Refine 子命令（diagnose / plan）",
+        description="PPTForge Refine 子命令（diagnose / plan / transform / normalize / rewrite）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     diag = sub.add_parser("diagnose", help="只读诊断现有 PPTX，输出 JSON/Markdown 报告")
@@ -87,6 +101,66 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="transform_report",
         default=None,
         help="写入 transform 覆盖报告 JSON 的路径（可选）",
+    )
+    normalize = sub.add_parser(
+        "normalize", help="只读生成确定性规范化建议报告（未确认不落地）"
+    )
+    normalize.add_argument("source", help="源 PPTX 路径（只读）")
+    normalize.add_argument(
+        "--rules",
+        default=",".join(DEFAULT_RULES),
+        help="逗号分隔的规范化规则（默认全部：" + ", ".join(DEFAULT_RULES) + "）",
+    )
+    normalize.add_argument(
+        "--protected-term",
+        dest="protected_terms",
+        action="append",
+        default=[],
+        help="受保护术语（可重复；处理时原样保留）",
+    )
+    normalize.add_argument(
+        "--confirm",
+        action="store_true",
+        help="标记建议为已确认（仅影响报告 status，不改源文件）",
+    )
+    normalize.add_argument(
+        "--out",
+        dest="report_out",
+        default=None,
+        help="写入报告 JSON 的路径（省略则打印到 stdout）",
+    )
+    rewrite = sub.add_parser(
+        "rewrite", help="只读生成结构化改写建议报告（需 LLM 后端或 --replay）"
+    )
+    rewrite.add_argument("source", help="源 PPTX 路径（只读）")
+    rewrite.add_argument(
+        "--protected-term",
+        dest="protected_terms",
+        action="append",
+        default=[],
+        help="受保护术语（可重复；数字/引用自动保护）",
+    )
+    rewrite.add_argument(
+        "--confirm",
+        action="store_true",
+        help="标记建议为已确认（仅影响报告 status，不改源文件）",
+    )
+    rewrite.add_argument(
+        "--max-attempts",
+        type=int,
+        default=2,
+        help="输出非法/后端异常时的最大尝试次数（默认 2）",
+    )
+    rewrite.add_argument(
+        "--replay",
+        default=None,
+        help='Replay JSON 文件（离线确定性回放，格式 {"responses": {...}, "default": ""}）',
+    )
+    rewrite.add_argument(
+        "--out",
+        dest="report_out",
+        default=None,
+        help="写入报告 JSON 的路径（省略则打印到 stdout）",
     )
     return parser
 
@@ -155,6 +229,131 @@ def _same_path(first: Path, second: Path) -> bool:
         return False
 
 
+def _parse_rules(raw: str) -> tuple[str, ...]:
+    rules = tuple(item.strip() for item in raw.split(",") if item.strip())
+    if not rules:
+        raise ValueError("--rules 至少要指定一个规范化规则")
+    return rules
+
+
+def _validate_out_path(raw: str | None, source: str) -> Path | None:
+    if not raw:
+        return None
+    path = Path(raw)
+    if path.suffix.lower() != ".json":
+        raise ValueError("--out 路径必须以 .json 结尾")
+    if _same_path(path, Path(source)):
+        raise ValueError("--out 路径不能与源文件相同（源文件只读）")
+    return path
+
+
+def _atomic_write_json(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_replay(raw_path: str) -> ReplayBackend:
+    path = Path(raw_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Replay 文件不存在：{path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Replay 文件不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError('Replay 文件必须是 JSON 对象：{"responses": {...}, "default": ""}')
+    unknown = sorted(set(data) - {"responses", "default"})
+    if unknown:
+        raise ValueError(f"Replay 文件含未知字段：{', '.join(unknown)}")
+    responses = data.get("responses", {})
+    default = data.get("default", "")
+    if not isinstance(responses, dict) or not all(
+        isinstance(key, str) and isinstance(value, str)
+        for key, value in responses.items()
+    ):
+        raise ValueError("Replay 文件 responses 必须是字符串到字符串的对象")
+    if not isinstance(default, str):
+        raise ValueError("Replay 文件 default 必须是字符串")
+    return ReplayBackend(responses=dict(responses), default=default)
+
+
+def _run_normalize(args: argparse.Namespace) -> int:
+    try:
+        rules = _parse_rules(args.rules)
+        out_path = _validate_out_path(args.report_out, args.source)
+        ir = extract_deck(args.source)
+        report = normalize_ir(
+            ir,
+            protected_terms=args.protected_terms,
+            confirm=args.confirm,
+            rules=rules,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if out_path is not None:
+        try:
+            _atomic_write_json(out_path, report.to_json() + "\n")
+        except OSError as exc:
+            print(f"错误：写入 normalize 报告失败：{exc}", file=sys.stderr)
+            return 2
+        print(
+            f"normalize 完成：status={report.status}，changes {len(report.changes)}，"
+            f"output {out_path}"
+        )
+    else:
+        print(report.to_json())
+    return 0
+
+
+def _run_rewrite(args: argparse.Namespace) -> int:
+    try:
+        out_path = _validate_out_path(args.report_out, args.source)
+        backend = _load_replay(args.replay) if args.replay else None
+        ir = extract_deck(args.source)
+        report = rewrite_ir(
+            ir,
+            backend=backend,
+            confirm=args.confirm,
+            protected_terms=args.protected_terms,
+            max_attempts=args.max_attempts,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if report.status in ("blocked_external", "failed"):
+        reason = "；".join(report.errors) or report.status
+        print(f"错误：rewrite 未完成（{report.status}）：{reason}", file=sys.stderr)
+        return 2
+    if out_path is not None:
+        try:
+            _atomic_write_json(out_path, report.to_json() + "\n")
+        except OSError as exc:
+            print(f"错误：写入 rewrite 报告失败：{exc}", file=sys.stderr)
+            return 2
+        print(
+            f"rewrite 完成：status={report.status}，changes {len(report.changes)}，"
+            f"backend={report.backend}，output {out_path}"
+        )
+    else:
+        print(report.to_json())
+    return 0
+
+
 def _run_transform(args: argparse.Namespace) -> int:
     if args.transform_report:
         report_path = Path(args.transform_report)
@@ -213,6 +412,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_plan(args)
     if args.command == "transform":
         return _run_transform(args)
+    if args.command == "normalize":
+        return _run_normalize(args)
+    if args.command == "rewrite":
+        return _run_rewrite(args)
     parser.error(f"不支持的命令：{args.command}")
     return 2
 
