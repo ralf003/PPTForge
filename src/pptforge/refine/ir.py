@@ -277,7 +277,7 @@ class ContentIR:
                         if (
                             not _is_number(value)
                             or not math.isfinite(float(value))
-                            or float(value) < 0
+                            or float(value) < -1
                             or float(value) > 1
                         ):
                             problems.append(

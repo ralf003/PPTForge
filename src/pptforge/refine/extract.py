@@ -150,15 +150,16 @@ def _table_meta(shape) -> dict[str, Any]:
                 )
     tbl_pr = table._tbl.tblPr
     style_id: str | None = None
-    flags: dict[str, bool] = {}
+    flags: dict[str, bool] = {
+        attr: False
+        for attr in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol")
+    }
     if tbl_pr is not None:
         style_el = tbl_pr.find(qn("a:tableStyleId"))
         if style_el is not None and style_el.text and style_el.text.strip():
             style_id = style_el.text.strip()
-        for attr in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol"):
-            value = tbl_pr.get(attr)
-            if value is not None:
-                flags[attr] = value in ("1", "true")
+        for attr in list(flags):
+            flags[attr] = tbl_pr.get(attr) in ("1", "true")
     return {
         "table_col_widths_in": col_widths,
         "table_row_heights_in": row_heights,

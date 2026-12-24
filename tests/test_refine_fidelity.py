@@ -93,6 +93,8 @@ def test_extract_table_and_picture_fidelity_fields(tmp_path: Path) -> None:
         "firstRow": False,
         "bandRow": False,
         "firstCol": True,
+        "lastCol": False,
+        "bandCol": False,
     }
     picture = elements["picture"]
     assert picture.name == "裁切主图"
@@ -133,6 +135,8 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
         "firstRow": False,
         "bandRow": False,
         "firstCol": True,
+        "lastCol": False,
+        "bandCol": False,
     }
     assert sum(table.table_col_widths_in) == pytest.approx(6.0, abs=0.05)
     ratios = [
@@ -168,6 +172,8 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
     assert tbl_pr.get("firstRow") == "0"
     assert tbl_pr.get("bandRow") == "0"
     assert tbl_pr.get("firstCol") == "1"
+    assert tbl_pr.get("lastCol") == "0"
+    assert tbl_pr.get("bandCol") == "0"
     pic_shapes = [
         s for s in prs.slides[0].shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE
     ]
@@ -229,7 +235,13 @@ def test_table_without_tblpr_extracts_and_rebuilds(tmp_path: Path) -> None:
     ir = extract_deck(src)
     element = next(e for e in ir.all_elements() if e.kind == "table")
     assert element.table_style_id is None
-    assert element.table_style_flags == {}
+    assert element.table_style_flags == {
+        "firstRow": False,
+        "bandRow": False,
+        "firstCol": False,
+        "lastCol": False,
+        "bandCol": False,
+    }
     assert element.table_rows == [["A", "B"], ["C", "D"]]
     out = tmp_path / "out" / "no_tblpr.pptx"
     report = transform_deck(src, out)
@@ -237,4 +249,57 @@ def test_table_without_tblpr_extracts_and_rebuilds(tmp_path: Path) -> None:
     rebuilt = Presentation(str(out))
     out_tables = [s for s in rebuilt.slides[0].shapes if getattr(s, "has_table", False)]
     assert len(out_tables) == 1
+    out_tbl_pr = out_tables[0].table._tbl.tblPr
+    assert out_tbl_pr.find(qn("a:tableStyleId")) is None
+    assert out_tbl_pr.get("firstRow") == "0"
+    assert out_tbl_pr.get("bandRow") == "0"
+    assert validate_pptx_package(out).ok
+
+
+def test_table_style_flag_defaults_are_explicit_and_picture_negative_crop(
+    tmp_path: Path,
+) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    table = slide.shapes.add_table(
+        2, 2, Inches(1), Inches(1), Inches(4), Inches(1.4)
+    ).table
+    table.cell(0, 0).text = "A"
+    tbl_pr = table._tbl.tblPr
+    assert tbl_pr is not None
+    tbl_pr.attrib.pop("firstRow", None)
+    tbl_pr.attrib.pop("bandRow", None)
+    image_path = tmp_path / "neg.png"
+    Image.new("RGB", (80, 60), (20, 40, 60)).save(image_path)
+    picture = slide.shapes.add_picture(
+        str(image_path), Inches(6), Inches(1), Inches(2), Inches(1.5)
+    )
+    picture.crop_left = -0.1
+    picture.crop_top = 0.05
+    path = tmp_path / "flags_crop.pptx"
+    prs.save(str(path))
+
+    ir = extract_deck(path)
+    elements = {e.kind: e for e in ir.all_elements()}
+    assert elements["table"].table_style_flags == {
+        "firstRow": False,
+        "bandRow": False,
+        "firstCol": False,
+        "lastCol": False,
+        "bandCol": False,
+    }
+    assert elements["picture"].crop_left == pytest.approx(-0.1, abs=0.001)
+    assert elements["picture"].crop_top == pytest.approx(0.05, abs=0.001)
+    assert ir.validate() == []
+
+    out = tmp_path / "out" / "flags_crop.pptx"
+    report = transform_deck(path, out)
+    assert report.coverage["preserved"] == 2
+    rebuilt = extract_deck(out)
+    re_elements = {e.kind: e for e in rebuilt.all_elements()}
+    assert re_elements["table"].table_style_flags["firstRow"] is False
+    assert re_elements["table"].table_style_flags["bandRow"] is False
+    assert re_elements["picture"].crop_left == pytest.approx(-0.1, abs=0.001)
     assert validate_pptx_package(out).ok

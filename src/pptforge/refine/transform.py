@@ -380,16 +380,20 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
             table.cell(row_idx + span_rows - 1, col_idx + span_cols - 1)
         )
     tbl_pr = table._tbl.tblPr
-    for attr, value in element.table_style_flags.items():
-        if attr not in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol"):
+    allowed_flags = ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol")
+    for attr in element.table_style_flags:
+        if attr not in allowed_flags:
             raise ValueError(f"不支持的表格样式标志：{attr}")
-        tbl_pr.set(attr, "1" if value else "0")
+    for attr in allowed_flags:
+        tbl_pr.set(attr, "1" if element.table_style_flags.get(attr, False) else "0")
+    style_el = tbl_pr.find(qn("a:tableStyleId"))
     if element.table_style_id:
-        style_el = tbl_pr.find(qn("a:tableStyleId"))
         if style_el is None:
             style_el = tbl_pr.makeelement(qn("a:tableStyleId"), {})
             tbl_pr.append(style_el)
         style_el.text = element.table_style_id
+    elif style_el is not None:
+        tbl_pr.remove(style_el)
 
 
 def _add_chart(
