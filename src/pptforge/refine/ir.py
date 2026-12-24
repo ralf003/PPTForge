@@ -3,8 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+_HEX_COLOR_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 @dataclass
@@ -35,7 +43,7 @@ class SourceElement:
     """One source object with a stable source-scoped ID (`p{page}:s{path}`)."""
 
     id: str
-    kind: str  # text|table|chart|picture|group|other
+    kind: str  # text|table|chart|picture|group|autoshape|other
     name: str
     left_in: float | None = None
     top_in: float | None = None
@@ -50,12 +58,19 @@ class SourceElement:
     media_part: str | None = None
     media_sha256: str | None = None
     alt_text: str | None = None
+    auto_shape_type: str | None = None
+    fill_color: str | None = None
+    line_color: str | None = None
+    line_width_pt: float | None = None
+    rotation_deg: float = 0.0
+    adjustments: list[float] = field(default_factory=list)
     children: list[SourceElement] = field(default_factory=list)
     unsupported_reason: str | None = None
+    degradation_note: str | None = None
 
     def all_text(self) -> str:
         """Return plain text of this element (including group children)."""
-        if self.kind == "text":
+        if self.kind in ("text", "autoshape"):
             return "\n".join(paragraph.text for paragraph in self.paragraphs)
         if self.kind == "table":
             return "\n".join("\t".join(row) for row in self.table_rows)
@@ -144,6 +159,7 @@ class ContentIR:
                     "chart",
                     "picture",
                     "group",
+                    "autoshape",
                     "other",
                 ):
                     problems.append(f"element {element.id} kind 非法：{element.kind!r}")
@@ -160,6 +176,49 @@ class ContentIR:
                                 f"element {element.id} chart 系列 {series.label!r} 数值数"
                                 f"与 categories 数不一致"
                             )
+                if element.kind == "autoshape":
+                    shape_type = element.auto_shape_type
+                    if (
+                        not isinstance(shape_type, str)
+                        or not shape_type.isidentifier()
+                        or not shape_type.isupper()
+                    ):
+                        problems.append(
+                            f"element {element.id} autoshape 类型非法：{shape_type!r}"
+                        )
+                    for label, value in (
+                        ("fill_color", element.fill_color),
+                        ("line_color", element.line_color),
+                    ):
+                        if value is not None and (
+                            not isinstance(value, str)
+                            or not _HEX_COLOR_RE.fullmatch(value)
+                        ):
+                            problems.append(
+                                f"element {element.id} {label} 非法：{value!r}"
+                            )
+                    width = element.line_width_pt
+                    if width is not None and (
+                        not _is_number(width)
+                        or not math.isfinite(float(width))
+                        or float(width) <= 0
+                    ):
+                        problems.append(
+                            f"element {element.id} line_width_pt 非法：{width!r}"
+                        )
+                    rotation = element.rotation_deg
+                    if not _is_number(rotation) or not math.isfinite(float(rotation)):
+                        problems.append(
+                            f"element {element.id} rotation_deg 非法：{rotation!r}"
+                        )
+                    adjustments = element.adjustments
+                    if not isinstance(adjustments, list) or any(
+                        not _is_number(value) or not math.isfinite(float(value))
+                        for value in adjustments
+                    ):
+                        problems.append(
+                            f"element {element.id} adjustments 含非法/非有限数"
+                        )
         return problems
 
     def to_dict(self) -> dict[str, Any]:

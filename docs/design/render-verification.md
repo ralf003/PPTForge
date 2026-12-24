@@ -1,4 +1,4 @@
-# 真实渲染验证记录（RF-015，2026-12-24）
+# 真实渲染验证记录（RF-015 / RF-019，2026-12-24）
 
 用本机真实渲染链路（LibreOffice → PDF → PNG）对 PPTForge 的 **Generate** 与 **Refine** 输出做视觉门与逐页人工回看。
 本记录只写实测结果；未在本轮验证的能力不写入结论。
@@ -27,20 +27,41 @@
 逐页回看：P1 深底封面标题/副标题清晰；P2/P4 分隔页留白为设计意图；P3/P5 `track` 骨架三段挑战 + 轨迹线/节点 + 底部深色结论带，无文字溢出、无重叠；P6 结论页两条结论可读。
 **结论：Generate 路径真实渲染与视觉门通过。**
 
-## 2. Refine verbatim：`sample.pptx` → `pptforge refine transform`
+## 2. Refine verbatim：`sample.pptx`（RF-015 发现 → RF-019 修复后复验）
+
+### 2.1 RF-015 原始发现（2026-12-24 上午）
 
 命令：
 `pptforge refine diagnose /tmp/rf015/sample.pptx --report ...` → 6 页，23 条发现（全部 `RD002` 不支持对象）
 → `pptforge refine plan ... --out ...` → 6 页均为 `layout`，`needs_user=[]`
 → `pptforge refine transform ... --out-dir deliver_verbatim --preview`。
 
-实测结果：
+当时实测：
 - 交付 `optimized.pptx` 6 页；覆盖 `preserved 28/51`，`unsupported 23`（全部为 `shape_type=AUTO_SHAPE (1)`，即 PPTForge 自己生成的背景色块、标题竖条、轨迹线/节点、结论带等装饰形状）。
 - `preview-after` 视觉门**未通过**：P1 墨迹 1.4%、P2 1.1%、P3 7.2%/最大空白 41.9%、P4 1.1%、P5 6.5%/41.9%、P6 2.1%/52.5%。
 - 逐页回看：文字全部保留，但装饰形状全部消失——P3/P5 轨迹线、圆点、标题竖条、底部深色结论带丢失；P6 深色背景丢失后青色文字落在白底上（对比度风险）。
 
-**缺陷定性：高优先级（阻断 Refine 对 PPTForge 自产稿及常见装饰形状稿的可用性）**。根因：`refine/extract.py` 将 `AUTO_SHAPE` 归为 `kind="other"`/`unsupported`，`plan/transform` 不重建。
-已登记 **RF-019（P0）**：扩展 IR 与 extract→plan→transform 原生保留 AUTO_SHAPE（几何/填充/线条/旋转/名称，含纯装饰无文本形状；带复杂效果无法无损时显式 needs_user，不静默丢弃），并以本 fixture 真实渲染回归。
+**根因**：`refine/extract.py` 将 `AUTO_SHAPE` 归为 `kind="other"`/`unsupported`，`plan/transform` 不重建。→ 登记 **RF-019（P0）**。
+
+### 2.2 RF-019 修复后复验（2026-12-24 12:45 CST）
+
+实现：IR 新增 `kind="autoshape"`（`auto_shape_type`/`fill_color`/`line_color`/`line_width_pt`/`rotation_deg`/`adjustments`/`name` + 文本），extract→plan→transform 原生重建纯色填充/无填充、实线/无线条、旋转、调整值与名称；依赖主题样式引用（`p:style`）、渐变/图案/图片填充、主题色/透明度、阴影特效、翻转、虚线/箭头等复杂情况**显式归入 unsupported（RD002）**；其中带文字的复杂 autoshape 保留文本（`kind=text`）但标记 `status=degraded` + `coverage.degraded` + RD002，不冒充 preserved。report schema 升至 v2。
+
+同一命令复验（6 页）：
+- 覆盖：**`preserved 51/51`，`unsupported 0`，`needs_user 0`**；`validate_pptx_package` 通过。
+- 真实渲染视觉门**通过**：
+
+| 页 | 类型 | 墨迹 | 最大空白块 |
+| --- | --- | --- | --- |
+| P1 | cover | 8.2% | 45.6% |
+| P2 | section | 3.7% | 48.9% |
+| P3 | content | 32.1% | 17.1% |
+| P4 | section | 2.7% | 62.5% |
+| P5 | content | 31.4% | 18.1% |
+| P6 | summary | 5.3% | 34.4% |
+
+- 与源稿渲染逐像素对比（110dpi，mean abs RGB 差 / 像素差>8 占比）：P1 0.154/0.13%、P2 5.841/3.69%、P3 7.083/5.29%、P4 3.472/2.43%、P5 6.683/4.90%、P6 0.557/2.28%；差异来自文本对齐/行距近似重建，装饰形状几何/颜色/层级与源稿一致。
+- 逐页回看：P3/P5 标题竖条、轨迹线、三色节点、底部深色结论带全部恢复；P6 深底与青色文字恢复且对比正常；无溢出/重叠。
 
 ## 3. Refine normalize 应用（含噪声触发元素级拆页）
 
@@ -50,11 +71,10 @@
 `pptforge refine normalize noisy.pptx --confirm --out noisy_norm.json`（status=confirmed，17 changes）
 → `pptforge refine transform noisy.pptx --content-mode normalize --normalize-report noisy_norm.json --out-dir deliver_norm --preview`。
 
-实测结果：
-- 计划把第 3 页拆为 2 页（噪声文本使估算超容量）：`pages = [(1,layout), (2,layout), (3,split→3,4), (4,layout→5), (5,layout→6), (6,layout→7)]`，`needs_user=[]`。
-- 输出 7 页；覆盖 `preserved 28/51`、`unsupported 23`（同 §2 的 AUTO_SHAPE 缺失，RF-019 覆盖）。
-- 逐页回看：规范化变更已应用（重复逗号折叠、首尾空白移除），拆页后的两页文本无裁剪/溢出。
-- **结论**：normalize 确认报告应用 + 拆页链路在真实渲染下工作正常；视觉门失败仍由同一 AUTO_SHAPE 缺失引起。
+- RF-019 前（RF-015 记录）：输出 7 页；覆盖 `preserved 28/51`、`unsupported 23`（AUTO_SHAPE 丢失）；规范化变更已生效、拆页文本无裁剪。
+- **RF-019 后复验（2026-12-24 12:45 CST）**：覆盖 **`preserved 51/51`，`unsupported 0`**；输出 7 页；规范化变更（重复逗号折叠、首尾空白移除）已应用。
+  - 视觉门（roles: `cover,section,content,content,section,content,summary`）：P1 8.2%/45.6%、P2 3.7%/48.9%、P3 **7.6%/35.6%**、P4 **25.0%/31.1%**、P5 2.7%/62.5%、P6 31.4%/18.1%、P7 5.3%/34.4% → **未通过**，失败集中在拆页产生的 P3/P4（元素半拆后一页内容偏少）。
+  - 结论：AUTO_SHAPE 丢失已修复；剩余失败是**元素级拆页的版面均衡能力不足**（噪声触发第 3 页→2 页后留白超阈值），由后续优化/拆页策略卡（RF-021/优化模式）解决，不是静默丢失。
 
 ## 4. Refine split-overflow-text（RF-013 opt-in 拆页）
 
@@ -70,6 +90,8 @@
 
 ## 5. 结论与后续
 
-- Generate 路径：真实渲染 6 页通过视觉门与逐页回看，可直接作为当前可用基线。
-- Refine 路径：normalize 应用与 opt-in 拆页在真实渲染下可用（交付包生成与模板继承本轮未单独验证，不列入结论）；**存在阻断级缺陷：AUTO_SHAPE 装饰形状在重建中丢失**（对 PPTForge 自产稿 28/51 preserved，视觉门失败）。
-- 下一步：优先实现并验证 **RF-019**；修复后重跑本记录 §2/§3 同一命令，要求 `optimized.pptx` 渲染视觉门通过（或仅剩与源稿一致的合理分档差异），并更新本文。
+- Generate 路径：真实渲染 6 页通过视觉门与逐页回看，可作为当前可用基线。
+- Refine verbatim：RF-019 修复后对 PPTForge 自产 `sample.pptx` **51/51 preserved、unsupported 0**，真实渲染视觉门通过；纯装饰 AUTO_SHAPE（显式属性）已可原生保留，复杂样式引用/特效形状显式 unsupported。
+- Refine normalize 应用：确认报告应用、文本规范化与 AUTOSHAPE 保真在真实渲染下可用；元素级拆页后的视觉均衡仍是已知缺口（P3/P4 留白超阈值），归入优化策略卡。
+- Refine split-overflow-text：opt-in 拆页渲染无裁剪/溢出（裸文本框白底视觉门失败属输入无设计元素，预期）。
+- 下一步：按 `docs/design/product/delivery-plan.md` 推进 RF-020（保真补全）/ RF-021（optimize 重设计，含拆页均衡）/ RF-022（交付级验证）。

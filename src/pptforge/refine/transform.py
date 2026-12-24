@@ -4,8 +4,11 @@
 - 只读：源文件永不修改；输出必须是独立路径（不得等于源路径）；
 - 基底：``load_template_base`` + ``strip_slides`` → 继承 template/source 的 theme/master/layout；
 - 每页按计划版式新建 slide，清除克隆占位符后按源元素几何等比映射放置内容：
-  text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、notes 迁移；
-- 不支持/缺失项显式进入 report（status=unsupported/needs_user），不静默丢失；
+  text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、
+  autoshape（原生几何/纯色填充/线条/旋转/调整值；主题样式引用/特效/渐变等显式
+  unsupported）、notes 迁移；
+- 不支持/缺失项显式进入 report（status=unsupported/needs_user/degraded），不静默丢失/降级；
+  degraded=内容/主体保留但装饰或几何近似（计入 coverage.degraded，不冒充 preserved）；
 - 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
 - 支持 verbatim 与 normalize：normalize 必须显式传入已确认的 NormalizeReport
   （sha256 匹配、before 逐项校验、受保护项校验，见 RF-012 ``apply_normalize_report``）；
@@ -17,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import stat
 import tempfile
@@ -30,8 +34,10 @@ from typing import Any
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
 
+from pptforge.engine.shapes import strip_theme_style
 from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceElement, TextParagraph, TextRun
@@ -48,10 +54,20 @@ from pptforge.refine.ooxml import (
 from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
 from pptforge.refine.template import load_template_profile
 
-TRANSFORM_SCHEMA_VERSION = 1
+TRANSFORM_SCHEMA_VERSION = 2
 _DEFAULT_SOURCE_W = 13.333
 _DEFAULT_SOURCE_H = 7.5
 _EMU_PER_INCH = 914400
+_AUTO_SHAPES: dict[str, Any] = {member.name: member for member in MSO_SHAPE}
+
+
+def _parse_rgb(value: str | None) -> RGBColor | None:
+    if value is None or len(value) != 6:
+        return None
+    try:
+        return RGBColor.from_string(value)
+    except Exception:
+        return None
 
 
 @dataclass
@@ -215,12 +231,7 @@ def _xl_chart_type(chart_type: str | None) -> Any | None:
     return _CHART_TYPES.get(name)
 
 
-def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
-    left, top, width, height = box
-    shape = slide.shapes.add_textbox(
-        Inches(left), Inches(top), Inches(width), Inches(height)
-    )
-    frame = shape.text_frame
+def _fill_text_frame(frame, element: SourceElement) -> None:
     frame.word_wrap = True
     first = True
     for para in element.paragraphs:
@@ -240,6 +251,84 @@ def _add_text(slide, element: SourceElement, box: tuple[float, float, float, flo
                 out_run.font.name = run.font_name
             if run.color_hex:
                 out_run.font.color.rgb = RGBColor.from_string(run.color_hex)
+
+
+def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+    left, top, width, height = box
+    shape = slide.shapes.add_textbox(
+        Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    if element.name:
+        shape.name = element.name
+    _fill_text_frame(shape.text_frame, element)
+
+
+def _add_autoshape(
+    slide, element: SourceElement, box: tuple[float, float, float, float]
+) -> tuple[str, str]:
+    if not element.auto_shape_type:
+        return "needs_user", "AUTO_SHAPE 缺少形状类型"
+    shape_type = _AUTO_SHAPES.get(element.auto_shape_type)
+    if shape_type is None:
+        return "needs_user", f"不支持的 AUTO_SHAPE 类型：{element.auto_shape_type!r}"
+    fill_rgb: RGBColor | None = None
+    if element.fill_color is not None:
+        fill_rgb = _parse_rgb(element.fill_color)
+        if fill_rgb is None:
+            return "needs_user", f"AUTO_SHAPE 填充色非法：{element.fill_color!r}"
+    line_rgb: RGBColor | None = None
+    if element.line_color is not None:
+        line_rgb = _parse_rgb(element.line_color)
+        if line_rgb is None:
+            return "needs_user", f"AUTO_SHAPE 线条颜色非法：{element.line_color!r}"
+    if element.line_width_pt is not None and (
+        not math.isfinite(element.line_width_pt) or element.line_width_pt <= 0
+    ):
+        return "needs_user", f"AUTO_SHAPE 线宽非法：{element.line_width_pt!r}"
+    if not math.isfinite(element.rotation_deg):
+        return "needs_user", f"AUTO_SHAPE 旋转角度非法：{element.rotation_deg!r}"
+    if any(not math.isfinite(value) for value in element.adjustments):
+        return "needs_user", "AUTO_SHAPE 调整值非法"
+    left, top, width, height = box
+    shape = slide.shapes.add_shape(
+        shape_type, Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    strip_theme_style(shape)
+    if fill_rgb is not None:
+        shape.fill.solid()
+        shape.fill.fore_color.rgb = fill_rgb
+    else:
+        shape.fill.background()
+    if line_rgb is not None:
+        shape.line.color.rgb = line_rgb
+        width_pt = element.line_width_pt if element.line_width_pt is not None else 0.75
+        shape.line.width = Pt(width_pt)
+    else:
+        shape.line.fill.background()
+    if element.rotation_deg:
+        shape.rotation = element.rotation_deg
+    if element.name:
+        shape.name = element.name
+    adjustment_note = ""
+    if element.adjustments:
+        try:
+            if len(shape.adjustments) == len(element.adjustments):
+                for idx, value in enumerate(element.adjustments):
+                    shape.adjustments[idx] = value
+            else:
+                adjustment_note = "AUTO_SHAPE 调整值数量不匹配未应用（几何近似）"
+        except Exception as exc:
+            adjustment_note = f"AUTO_SHAPE 调整值应用失败：{exc}"
+    if element.paragraphs:
+        _fill_text_frame(shape.text_frame, element)
+        note = "AUTO_SHAPE 文本版式为近似重建"
+        if adjustment_note:
+            note = f"{note}；{adjustment_note}"
+            return "degraded", note
+        return "preserved", note
+    if adjustment_note:
+        return "degraded", adjustment_note
+    return "preserved", ""
 
 
 def _add_table(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
@@ -320,6 +409,8 @@ def _place_element(
     media: dict[str, bytes],
     media_by_sha: dict[str, str],
 ) -> tuple[str, str]:
+    if element.kind == "autoshape":
+        return _add_autoshape(slide, element, box)
     if element.kind == "text":
         _add_text(slide, element, box)
         return "preserved", "文本版式（对齐/行距/边距等）为近似重建"
@@ -652,6 +743,14 @@ def transform_deck(
                     )
                 except Exception as exc:
                     status, note = "needs_user", f"重建失败：{exc}"
+                if element.degradation_note:
+                    note = (
+                        f"{note}；{element.degradation_note}"
+                        if note
+                        else element.degradation_note
+                    )
+                    if status == "preserved":
+                        status = "degraded"
                 if item.fragment_index is not None and status == "preserved":
                     prefix = (
                         f"文本拆页片段 {item.fragment_index + 1}/{item.fragment_count}"
@@ -752,8 +851,14 @@ def transform_deck(
         "unsupported": 0,
         "needs_user": 0,
     }
+    degraded_count = 0
     for mapping in mappings:
+        if mapping.status == "degraded":
+            degraded_count += 1
+            continue
         coverage[mapping.status] = coverage.get(mapping.status, 0) + 1
+    if degraded_count:
+        coverage["degraded"] = degraded_count
     unsupported = [m.source_id for m in mappings if m.status == "unsupported"]
     saved = save_presentation(prs, out_path)
     return TransformReport(

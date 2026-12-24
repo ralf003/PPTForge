@@ -4,7 +4,7 @@
 
 规则码（稳定、不复用；与 R3 计划 §3.3 对齐）：
 - RD001 模板/主题继承失败或回退（本卡不接收模板；报告标记 not_evaluated）
-- RD002 不支持的源对象（kind=other 或 unsupported_reason 非空）
+- RD002 不支持的源对象（kind=other、unsupported_reason 非空或 degradation_note 非空）
 - RD003 内容超容量 / 拆页需求（页面内多个文本溢出，或单个文本需求远超框高）
 - RD004 重复/冗余内容（跨元素重复的长文本）
 - RD005 页数/时长目标偏差（提供 page_limit 且页数超过目标）
@@ -278,7 +278,9 @@ def _overflow_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     overflowing: list[tuple[SourceElement, float, float]] = []
     for element in slide.elements:
-        if element.kind != "text":
+        if element.kind not in ("text", "autoshape"):
+            continue
+        if element.kind == "autoshape" and not element.all_text().strip():
             continue
         estimate = _estimate_text_need(element)
         if estimate is None:
@@ -337,7 +339,7 @@ def _overlap_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     boxes: list[tuple[SourceElement, float, float, float, float]] = []
     for element in slide.elements:
-        if element.kind != "text" or not element.all_text().strip():
+        if element.kind not in ("text", "autoshape") or not element.all_text().strip():
             continue
         box = _bbox(element)
         if box is None:
@@ -377,8 +379,8 @@ def _overlap_findings(slide: SourceSlide) -> list[RefineFinding]:
 def _unsupported_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     for element in slide.flat_elements():
-        if element.kind == "other" or element.unsupported_reason:
-            reason = element.unsupported_reason or element.kind
+        if element.kind == "other" or element.unsupported_reason or element.degradation_note:
+            reason = element.unsupported_reason or element.degradation_note or element.kind
             findings.append(
                 RefineFinding(
                     code="RD002",
@@ -399,7 +401,7 @@ def _unsupported_findings(slide: SourceSlide) -> list[RefineFinding]:
 
 def _text_fragments(slide: SourceSlide):
     for element in slide.flat_elements():
-        if element.kind == "text":
+        if element.kind in ("text", "autoshape"):
             for para in element.paragraphs:
                 yield element, para.text
         elif element.kind == "table":

@@ -230,7 +230,7 @@ class NormalizeReport:
 
 def _element_units(element: SourceElement) -> list[tuple[str, str]]:
     units: list[tuple[str, str]] = []
-    if element.kind == "text":
+    if element.kind in ("text", "autoshape"):
         for idx, para in enumerate(element.paragraphs):
             units.append((f"paragraph[{idx}]", para.text))
     elif element.kind == "table":
@@ -336,8 +336,11 @@ def _find_element(slide: SourceSlide, element_id: str, page: int) -> SourceEleme
     raise ValueError(f"normalize 变更引用了不存在的源元素：P{page}/{element_id}")
 
 
-def _check_kind(element: SourceElement, expected: str, where: str) -> None:
-    if element.kind != expected:
+def _check_kind(
+    element: SourceElement, expected: str | tuple[str, ...], where: str
+) -> None:
+    allowed = (expected,) if isinstance(expected, str) else expected
+    if element.kind not in allowed:
         raise ValueError(
             f"normalize 变更目标与元素类型不匹配：{where}（kind={element.kind}）"
         )
@@ -378,7 +381,7 @@ def _apply_change(
     para_match = _PARAGRAPH_TARGET_RE.match(target)
     if para_match:
         idx = int(para_match.group(1))
-        _check_kind(element, "text", where)
+        _check_kind(element, ("text", "autoshape"), where)
         _check_canonical(target, f"paragraph[{idx}]", where)
         if idx >= len(element.paragraphs):
             raise ValueError(f"normalize 变更段落越界：{where}")

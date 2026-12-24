@@ -552,10 +552,13 @@ def _run_transform(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"错误：写入 transform 报告失败：{exc}", file=sys.stderr)
             return 2
+    coverage = report.coverage
+    degraded = coverage.get("degraded", 0)
+    degraded_part = f"degraded {degraded}，" if degraded else ""
     print(
         f"transform 完成：{report.slides_written} 页，"
-        f"preserved {report.coverage.get('preserved', 0)}/{report.coverage.get('total', 0)}，"
-        f"unsupported {len(report.unsupported)}，output {report.output_path}"
+        f"preserved {coverage.get('preserved', 0)}/{coverage.get('total', 0)}，"
+        f"{degraded_part}unsupported {len(report.unsupported)}，output {report.output_path}"
     )
     return 0
 
