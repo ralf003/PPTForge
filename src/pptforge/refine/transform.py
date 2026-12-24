@@ -332,41 +332,47 @@ def _add_autoshape(
     return "preserved", ""
 
 
+def _fit_lengths(values: list[float], total: float, count: int) -> list[float]:
+    if count <= 0:
+        return []
+    if not values or len(values) != count or sum(values) <= 0:
+        return [total / count] * count
+    scale = total / sum(values)
+    scaled = [max(0.0, value * scale) for value in values]
+    minimum = 0.05
+    if total >= minimum * count:
+        scaled = [max(minimum, value) for value in scaled]
+    current = sum(scaled)
+    if current <= 0:
+        return [total / count] * count
+    factor = total / current
+    return [value * factor for value in scaled]
+
+
 def _add_table(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
     rows = element.table_rows
     left, top, width, height = box
     nrows = len(rows)
     ncols = max((len(row) for row in rows), default=0)
-    shape = slide.shapes.add_table(
-        nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
+    allowed_flags = (
+        "firstRow",
+        "bandRow",
+        "firstCol",
+        "lastCol",
+        "bandCol",
+        "lastRow",
+        "rtl",
     )
-    table = shape.table
-    col_widths = element.table_col_widths_in
-    if col_widths and len(col_widths) == ncols and sum(col_widths) > 0:
-        scale_w = width / sum(col_widths)
-        for ci in range(ncols):
-            table.columns[ci].width = Inches(max(0.05, col_widths[ci] * scale_w))
-    else:
-        for ci in range(ncols):
-            table.columns[ci].width = Inches(width / ncols)
-    row_heights = element.table_row_heights_in
-    if row_heights and len(row_heights) == nrows and sum(row_heights) > 0:
-        scale_h = height / sum(row_heights)
-        for ri in range(nrows):
-            table.rows[ri].height = Inches(max(0.05, row_heights[ri] * scale_h))
-    else:
-        for ri in range(nrows):
-            table.rows[ri].height = Inches(height / nrows)
-    for ri, row in enumerate(rows):
-        for ci in range(ncols):
-            text = row[ci] if ci < len(row) else ""
-            cell = table.cell(ri, ci)
-            cell.text = str(text)
-            cell.text_frame.word_wrap = True
+    for attr in element.table_style_flags:
+        if attr not in allowed_flags:
+            raise ValueError(f"不支持的表格样式标志：{attr}")
+    merges: list[tuple[int, int, int, int]] = []
     for merge in element.table_merged_cells:
         if len(merge) != 4:
             raise ValueError(f"表格合并单元格格式非法：{merge}")
         row_idx, col_idx, span_rows, span_cols = merge
+        if span_rows == 1 and span_cols == 1:
+            raise ValueError(f"表格合并单元格退化：{merge}")
         if (
             row_idx < 0
             or col_idx < 0
@@ -376,21 +382,42 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
             or col_idx + span_cols > ncols
         ):
             raise ValueError(f"表格合并单元格越界：{merge}")
+        merges.append((row_idx, col_idx, span_rows, span_cols))
+
+    shape = slide.shapes.add_table(
+        nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    table = shape.table
+    widths = _fit_lengths(element.table_col_widths_in, width, ncols)
+    heights = _fit_lengths(element.table_row_heights_in, height, nrows)
+    for ci, value in enumerate(widths):
+        table.columns[ci].width = Inches(value)
+    for ri, value in enumerate(heights):
+        table.rows[ri].height = Inches(value)
+    shape.width = sum(column.width for column in table.columns)
+    shape.height = sum(row.height for row in table.rows)
+    for ri, row in enumerate(rows):
+        for ci in range(ncols):
+            text = row[ci] if ci < len(row) else ""
+            cell = table.cell(ri, ci)
+            cell.text = str(text)
+            cell.text_frame.word_wrap = True
+    for row_idx, col_idx, span_rows, span_cols in merges:
         table.cell(row_idx, col_idx).merge(
             table.cell(row_idx + span_rows - 1, col_idx + span_cols - 1)
         )
     tbl_pr = table._tbl.tblPr
-    allowed_flags = ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol")
-    for attr in element.table_style_flags:
-        if attr not in allowed_flags:
-            raise ValueError(f"不支持的表格样式标志：{attr}")
     for attr in allowed_flags:
         tbl_pr.set(attr, "1" if element.table_style_flags.get(attr, False) else "0")
     style_el = tbl_pr.find(qn("a:tableStyleId"))
     if element.table_style_id:
         if style_el is None:
             style_el = tbl_pr.makeelement(qn("a:tableStyleId"), {})
-            tbl_pr.append(style_el)
+            ext = tbl_pr.find(qn("a:extLst"))
+            if ext is not None:
+                tbl_pr.insert(list(tbl_pr).index(ext), style_el)
+            else:
+                tbl_pr.append(style_el)
         style_el.text = element.table_style_id
     elif style_el is not None:
         tbl_pr.remove(style_el)
@@ -481,7 +508,10 @@ def _place_element(
             or max((len(row) for row in element.table_rows), default=0) == 0
         ):
             return "needs_user", "表格无数据"
-        _add_table(slide, element, box)
+        try:
+            _add_table(slide, element, box)
+        except Exception as exc:
+            return "needs_user", f"表格重建失败：{exc}"
         return (
             "preserved",
             "表格样式为近似重建；列宽/行高比例/合并单元格/样式引用已保留",

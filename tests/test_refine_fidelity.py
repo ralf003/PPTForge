@@ -95,6 +95,8 @@ def test_extract_table_and_picture_fidelity_fields(tmp_path: Path) -> None:
         "firstCol": True,
         "lastCol": False,
         "bandCol": False,
+        "lastRow": False,
+        "rtl": False,
     }
     picture = elements["picture"]
     assert picture.name == "裁切主图"
@@ -137,6 +139,8 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
         "firstCol": True,
         "lastCol": False,
         "bandCol": False,
+        "lastRow": False,
+        "rtl": False,
     }
     assert sum(table.table_col_widths_in) == pytest.approx(6.0, abs=0.05)
     ratios = [
@@ -165,6 +169,9 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
     assert out_table.cell(1, 1).span_height == 2
     assert out_table.cell(1, 1).span_width == 2
     assert out_table.cell(2, 2).is_spanned
+    out_table_shape = table_shapes[0]
+    assert sum(col.width for col in out_table.columns) == out_table_shape.width
+    assert sum(row.height for row in out_table.rows) == out_table_shape.height
     tbl_pr = out_table._tbl.tblPr
     style_el = tbl_pr.find(qn("a:tableStyleId"))
     assert style_el is not None
@@ -174,6 +181,8 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
     assert tbl_pr.get("firstCol") == "1"
     assert tbl_pr.get("lastCol") == "0"
     assert tbl_pr.get("bandCol") == "0"
+    assert tbl_pr.get("lastRow") == "0"
+    assert tbl_pr.get("rtl") == "0"
     pic_shapes = [
         s for s in prs.slides[0].shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE
     ]
@@ -195,16 +204,17 @@ def test_invalid_table_picture_ir_fields_return_problems(tmp_path: Path) -> None
     table = elements["table"]
     table.table_col_widths_in = [2.0, -1.0]
     table.table_row_heights_in = ["bad"]
-    table.table_merged_cells = [[1, 1, 5, 2], [0, 0, 1, 1], [0, 0, 1, 1]]
+    table.table_merged_cells = [[1, 1, 5, 2], [0, 0, 1, 1], [0, 0, 2, 2], [1, 1, 2, 2]]
     table.table_style_flags = {"firstRow": "yes"}  # type: ignore[dict-item]
     picture = elements["picture"]
-    picture.crop_left = 2.0
+    picture.crop_left = float("nan")
     picture.crop_right = "0.2"  # type: ignore[assignment]
     picture.rotation_deg = float("nan")
     problems = bad.validate()
     assert any("table_col_widths_in" in problem for problem in problems)
     assert any("table_row_heights_in" in problem for problem in problems)
     assert any("table 合并区域越界" in problem for problem in problems)
+    assert any("table 合并区域退化" in problem for problem in problems)
     assert any("table 合并区域重叠" in problem for problem in problems)
     assert any("table_style_flags" in problem for problem in problems)
     assert any("crop_left" in problem for problem in problems)
@@ -241,6 +251,8 @@ def test_table_without_tblpr_extracts_and_rebuilds(tmp_path: Path) -> None:
         "firstCol": False,
         "lastCol": False,
         "bandCol": False,
+        "lastRow": False,
+        "rtl": False,
     }
     assert element.table_rows == [["A", "B"], ["C", "D"]]
     out = tmp_path / "out" / "no_tblpr.pptx"
@@ -289,6 +301,8 @@ def test_table_style_flag_defaults_are_explicit_and_picture_negative_crop(
         "firstCol": False,
         "lastCol": False,
         "bandCol": False,
+        "lastRow": False,
+        "rtl": False,
     }
     assert elements["picture"].crop_left == pytest.approx(-0.1, abs=0.001)
     assert elements["picture"].crop_top == pytest.approx(0.05, abs=0.001)
@@ -303,3 +317,31 @@ def test_table_style_flag_defaults_are_explicit_and_picture_negative_crop(
     assert re_elements["table"].table_style_flags["bandRow"] is False
     assert re_elements["picture"].crop_left == pytest.approx(-0.1, abs=0.001)
     assert validate_pptx_package(out).ok
+
+
+def test_relaxed_crop_range_and_degenerate_merge_transform(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from pptforge.refine.transform import _place_element
+
+    src = _fidelity_source(tmp_path)
+    ir = extract_deck(src)
+    relaxed = deepcopy(ir)
+    picture = next(e for e in relaxed.all_elements() if e.kind == "picture")
+    picture.crop_left = -1.5
+    picture.crop_right = 2.0
+    assert relaxed.validate() == []
+
+    table = next(e for e in ir.all_elements() if e.kind == "table")
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    status, note = _place_element(
+        slide,
+        replace(table, table_merged_cells=[[0, 0, 1, 1]]),
+        (1.0, 1.0, 4.0, 2.0),
+        {},
+        {},
+    )
+    assert status == "needs_user"
+    assert "表格重建失败" in note
+    assert len(slide.shapes) == 0

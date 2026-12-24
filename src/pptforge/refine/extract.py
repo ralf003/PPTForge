@@ -152,7 +152,15 @@ def _table_meta(shape) -> dict[str, Any]:
     style_id: str | None = None
     flags: dict[str, bool] = {
         attr: False
-        for attr in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol")
+        for attr in (
+            "firstRow",
+            "bandRow",
+            "firstCol",
+            "lastCol",
+            "bandCol",
+            "lastRow",
+            "rtl",
+        )
     }
     if tbl_pr is not None:
         style_el = tbl_pr.find(qn("a:tableStyleId"))

@@ -239,6 +239,11 @@ class ContentIR:
                                     f"element {element.id} table 合并区域越界：{merge}"
                                 )
                                 continue
+                            if span_rows == 1 and span_cols == 1:
+                                problems.append(
+                                    f"element {element.id} table 合并区域退化：{merge}"
+                                )
+                                continue
                             region = {
                                 (r, c)
                                 for r in range(row_idx, row_idx + span_rows)
@@ -261,6 +266,8 @@ class ContentIR:
                         "firstCol",
                         "lastCol",
                         "bandCol",
+                        "lastRow",
+                        "rtl",
                     }
                     if not isinstance(flags, dict) or any(
                         key not in allowed_flag_keys or not isinstance(value, bool)
@@ -274,12 +281,7 @@ class ContentIR:
                         ("crop_top", element.crop_top),
                         ("crop_bottom", element.crop_bottom),
                     ):
-                        if (
-                            not _is_number(value)
-                            or not math.isfinite(float(value))
-                            or float(value) < -1
-                            or float(value) > 1
-                        ):
+                        if not _is_number(value) or not math.isfinite(float(value)):
                             problems.append(
                                 f"element {element.id} {label} 非法：{value!r}"
                             )
