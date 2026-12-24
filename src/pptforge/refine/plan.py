@@ -24,14 +24,46 @@ from typing import Any
 from pptforge.refine.diagnose import DiagnoseReport, diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceSlide
-from pptforge.refine.optimize import OPTIMIZE_STRATEGIES, build_optimized_page
+from pptforge.refine.optimize import (
+    LAYOUT_OPTIMIZE_SKELETON,
+    OPTIMIZE_STRATEGIES,
+    build_optimized_page,
+)
 from pptforge.refine.template import TemplateProfile, load_template_profile, match_layout
 from pptforge.refine.text_split import TextSplitPart, split_text_element
 
 # v1 contract is additive: strategy/optimized_page/action=redesign only appear
-# when strategy=optimize; default preserve output remains byte-compatible with v1.
+# when strategy=optimize; preserve_theme_shapes only appears when enabled;
+# default preserve output remains byte-compatible with v1.
 PLAN_SCHEMA_VERSION = 1
 CONTENT_MODES = ("verbatim", "normalize", "rewrite")
+
+
+def _layout_mapping_reason(entry: dict[str, Any]) -> str:
+    role_labels = {
+        "container": "卡片容器文本拆分并保留布局",
+        "card": "卡片/色块形状保留布局",
+        "text": "文本框保留布局",
+        "decoration": "装饰/背景形状保留",
+    }
+    parts = [role_labels.get(str(entry.get("role")), str(entry.get("role")))]
+    actions = entry.get("actions")
+    action_set = set(actions) if isinstance(actions, list) else set()
+    if "detach_text" in action_set:
+        parts.append("卡片文本移至安全区域避免重叠")
+    if "font_normalize" in action_set:
+        parts.append("字体统一 Microsoft YaHei")
+    if "size_projection" in action_set:
+        before = entry.get("sizes_before_pt")
+        after = entry.get("sizes_after_pt")
+        parts.append(f"投影级字号调整 {before}→{after}pt")
+    if "spacing_normalize" in action_set:
+        parts.append("行距/段距规范化")
+    if "contrast_fix" in action_set:
+        parts.append("对比度修复")
+    if "detach_text" not in action_set:
+        parts.append("保留原几何/填充/线条")
+    return "；".join(parts)
 _ELEMENT_ACTION = {"verbatim": "preserve", "normalize": "normalize", "rewrite": "rewrite"}
 _OVERFLOW_CODES = ("RD003", "ST005")
 
@@ -106,6 +138,7 @@ class RefinePlan:
     template_path: str | None = None
     content_mode: str = "verbatim"
     strategy: str = "preserve"
+    preserve_theme_shapes: bool = False
     page_limit: int | None = None
     findings: dict[str, int] = field(default_factory=dict)
     fallbacks: list[dict[str, str]] = field(default_factory=list)
@@ -122,6 +155,11 @@ class RefinePlan:
             "template_path": self.template_path,
             "content_mode": self.content_mode,
             **({"strategy": self.strategy} if self.strategy != "preserve" else {}),
+            **(
+                {"preserve_theme_shapes": True}
+                if self.preserve_theme_shapes
+                else {}
+            ),
             "page_limit": self.page_limit,
             "findings": dict(self.findings),
             "fallbacks": [dict(note) for note in self.fallbacks],
@@ -154,6 +192,7 @@ def build_plan(
     *,
     content_mode: str = "verbatim",
     strategy: str = "preserve",
+    preserve_theme_shapes: bool = False,
     page_limit: int | None = None,
     split_text: bool = False,
 ) -> RefinePlan:
@@ -231,7 +270,13 @@ def build_plan(
         placeable = [item for item in planned if item.action != "unsupported"]
         page_needs_user: list[str] = []
         optimization_spec: dict[str, Any] | None = None
-        optimize_content = strategy == "optimize" and slide.role_hint == "content"
+        optimize_content = strategy == "optimize" and (
+            slide.role_hint == "content"
+            or (
+                preserve_theme_shapes
+                and slide.role_hint in ("cover", "summary")
+            )
+        )
         if optimize_content:
             has_unsupported = any(item.action == "unsupported" for item in planned)
             spec: dict[str, Any] | None = None
@@ -241,7 +286,12 @@ def build_plan(
             else:
                 canvas_w = profile.slide_width_in or ir.slide_width_in
                 canvas_h = profile.slide_height_in or ir.slide_height_in
-                spec, opt_reason = build_optimized_page(slide, canvas_w, canvas_h)
+                spec, opt_reason = build_optimized_page(
+                    slide,
+                    canvas_w,
+                    canvas_h,
+                    preserve_theme_shapes=preserve_theme_shapes,
+                )
             if spec is not None:
                 optimization_spec = spec
             else:
@@ -279,13 +329,26 @@ def build_plan(
             }
             raw_roles = optimization_spec.get("roles", {})
             roles: dict[str, str] = raw_roles if isinstance(raw_roles, dict) else {}
+            raw_entries = optimization_spec.get("elements")
+            layout_entries: dict[str, dict[str, Any]] = {}
+            if skeleton == LAYOUT_OPTIMIZE_SKELETON and isinstance(raw_entries, list):
+                for entry in raw_entries:
+                    if isinstance(entry, dict) and isinstance(
+                        entry.get("source_id"), str
+                    ):
+                        layout_entries[entry["source_id"]] = entry
             for item in placeable:
                 role = str(roles.get(item.source_id, "track"))
                 item.action = "redesign"
                 item.target_page = target_pages[0]
-                item.reason = (
-                    f"骨架重排：{role_labels.get(role, role)}（optimize→{skeleton}）"
-                )
+                if skeleton == LAYOUT_OPTIMIZE_SKELETON:
+                    entry = layout_entries.get(item.source_id, {"role": role})
+                    item.reason = _layout_mapping_reason(entry)
+                else:
+                    item.reason = (
+                        f"骨架重排：{role_labels.get(role, role)}"
+                        f"（optimize→{skeleton}）"
+                    )
         elif text_fragments is not None and placeable:
             sole = placeable[0]
             total = len(text_fragments)
@@ -376,6 +439,7 @@ def build_plan(
         template_path=template_path,
         content_mode=content_mode,
         strategy=strategy,
+        preserve_theme_shapes=preserve_theme_shapes,
         page_limit=page_limit,
         findings=report.counts(),
         fallbacks=fallbacks,
@@ -391,11 +455,12 @@ def plan_deck(
     template: str | Path | None = None,
     content_mode: str = "verbatim",
     strategy: str = "preserve",
+    preserve_theme_shapes: bool = False,
     page_limit: int | None = None,
     split_text: bool = False,
 ) -> RefinePlan:
     """只读抽取源稿 → 诊断 → 模板 profile → 计划；不改源文件。"""
-    ir = extract_deck(source)
+    ir = extract_deck(source, preserve_theme_shapes=preserve_theme_shapes)
     report = diagnose_ir(ir, page_limit=page_limit)
     profile = load_template_profile(source, template)
     return build_plan(
@@ -404,6 +469,7 @@ def plan_deck(
         profile,
         content_mode=content_mode,
         strategy=strategy,
+        preserve_theme_shapes=preserve_theme_shapes,
         page_limit=page_limit,
         split_text=split_text,
     )
@@ -545,6 +611,9 @@ def plan_from_dict(data: dict[str, Any]) -> RefinePlan:
     strategy = data.get("strategy", "preserve")
     if strategy not in OPTIMIZE_STRATEGIES:
         raise ValueError(f"不支持的优化策略：{strategy!r}")
+    preserve_theme_shapes = data.get("preserve_theme_shapes", False)
+    if not isinstance(preserve_theme_shapes, bool):
+        raise ValueError("preserve_theme_shapes 必须是布尔值")
     page_limit = data.get("page_limit")
     if page_limit is not None and (
         not isinstance(page_limit, int) or isinstance(page_limit, bool)
@@ -596,6 +665,7 @@ def plan_from_dict(data: dict[str, Any]) -> RefinePlan:
         template_path=template_path,
         content_mode=content_mode,
         strategy=strategy,
+        preserve_theme_shapes=preserve_theme_shapes,
         page_limit=page_limit,
         findings={str(k): int(v) for k, v in raw_findings.items()},
         fallbacks=[dict(note) for note in raw_fallbacks],

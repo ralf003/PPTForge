@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import colorsys
 import hashlib
 import math
 import zipfile
@@ -11,10 +12,13 @@ from typing import Any
 from pptx import Presentation
 from pptx.enum.dml import MSO_FILL_TYPE
 from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
+from pptx.oxml import etree as oxml_etree
 from pptx.oxml.ns import qn
 from pptx.presentation import Presentation as PptxPresentation
 
 from pptforge.refine.ir import (
+    _ALIGNMENTS,
+    _TEXT_ANCHORS,
     ChartSeriesData,
     ContentIR,
     MediaAsset,
@@ -22,9 +26,110 @@ from pptforge.refine.ir import (
     SourceSlide,
     TextParagraph,
     TextRun,
+    _theme_style_problem,
 )
 
 _EMU_PER_INCH = 914400
+_ALLOWED_COLOR_TRANSFORMS = {"tint", "shade", "lumMod", "lumOff", "satMod"}
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _rgb_tuple(hex_color: str) -> tuple[float, float, float]:
+    return (
+        int(hex_color[0:2], 16) / 255.0,
+        int(hex_color[2:4], 16) / 255.0,
+        int(hex_color[4:6], 16) / 255.0,
+    )
+
+
+def _rgb_hex(rgb: tuple[float, ...]) -> str:
+    return "".join(f"{max(0, min(255, round(channel * 255))):02X}" for channel in rgb)
+
+
+def _apply_color_transform(
+    hex_color: str, tag: str, value: float
+) -> str:
+    rgb = _rgb_tuple(hex_color)
+    if tag == "tint":
+        factor = max(0.0, value / 100000.0)
+        return _rgb_hex(tuple(channel * factor + (1.0 - factor) for channel in rgb))
+    if tag == "shade":
+        factor = max(0.0, value / 100000.0)
+        return _rgb_hex(tuple(channel * factor for channel in rgb))
+    hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
+    if tag == "lumMod":
+        lightness = max(0.0, min(1.0, lightness * value / 100000.0))
+    elif tag == "lumOff":
+        lightness = max(0.0, min(1.0, lightness + value / 100000.0))
+    elif tag == "satMod":
+        saturation = max(0.0, min(1.0, saturation * value / 100000.0))
+    return _rgb_hex(colorsys.hls_to_rgb(hue, lightness, saturation))
+
+
+def _parse_color_xml(
+    color_el, theme_colors: dict[str, str]
+) -> tuple[str | None, str | None]:
+    """Resolve an explicit DrawingML color element to sRGB hex.
+
+    Supports srgbClr/schemeClr/sysClr plus a deterministic subset of color
+    transforms. Alpha transparency and unknown color models remain explicitly
+    unsupported instead of being silently dropped.
+    """
+    tag = _local_name(color_el.tag)
+    if tag == "srgbClr":
+        raw = (color_el.get("val") or "").strip()
+        base: str | None = raw.upper() if len(raw) == 6 else None
+        if base is None:
+            return None, "颜色缺少合法 sRGB 值"
+    elif tag == "schemeClr":
+        key = (color_el.get("val") or "").strip()
+        base = theme_colors.get(key)
+        if base is None:
+            return None, f"主题色无法解析：{key!r}"
+    elif tag == "sysClr":
+        raw = (color_el.get("lastClr") or "").strip()
+        base = raw.upper() if len(raw) == 6 else None
+        if base is None:
+            return None, "系统色缺少 lastClr，暂不支持无损重建"
+    else:
+        return None, f"颜色类型暂不支持无损重建：{tag}"
+    color = base
+    for child in color_el:
+        child_name = _local_name(child.tag)
+        if child_name == "alpha":
+            return None, "透明度等颜色效果暂不支持无损重建"
+        if child_name not in _ALLOWED_COLOR_TRANSFORMS:
+            return None, f"颜色变换暂不支持无损重建：{child_name}"
+        raw_value = child.get("val")
+        try:
+            value = float(raw_value) if raw_value is not None else None
+        except ValueError:
+            value = None
+        if value is None or not math.isfinite(value):
+            return None, f"颜色变换 {child_name} 缺少合法数值"
+        color = _apply_color_transform(color, child_name, value)
+    return color, None
+
+
+def _run_color_hex(run, theme_colors: dict[str, str]) -> str | None:
+    rPr = run._r.find(qn("a:rPr"))
+    if rPr is not None:
+        solid = rPr.find(qn("a:solidFill"))
+        if solid is not None and len(solid) == 1:
+            value, reason = _parse_color_xml(solid[0], theme_colors)
+            if reason is None:
+                return value
+            return None
+    try:
+        rgb = run.font.color.rgb
+        if rgb is not None:
+            return str(rgb).upper()
+    except Exception:
+        return None
+    return None
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -94,18 +199,90 @@ def _group_child_transform(
     )
 
 
-def _extract_paragraphs(text_frame) -> list[TextParagraph]:
+def _paragraph_meta(
+    para, theme_colors: dict[str, str] | None = None
+) -> dict[str, Any]:
+    pPr = para._p.pPr
+    if pPr is None:
+        return {}
+    colors = theme_colors or {}
+    meta: dict[str, Any] = {}
+    alignment = pPr.get("algn")
+    if alignment in _ALIGNMENTS:
+        meta["alignment"] = alignment
+    for attr, field_name in (
+        ("marL", "left_indent_in"),
+        ("indent", "hanging_indent_in"),
+    ):
+        raw = pPr.get(attr)
+        if raw is None:
+            continue
+        try:
+            value = float(raw) / _EMU_PER_INCH
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            meta[field_name] = round(value, 4)
+    bullet_char = pPr.find(qn("a:buChar"))
+    if bullet_char is not None and bullet_char.get("char"):
+        meta["bullet_char"] = bullet_char.get("char")
+    bullet_font = pPr.find(qn("a:buFont"))
+    if bullet_font is not None and bullet_font.get("typeface"):
+        meta["bullet_font"] = bullet_font.get("typeface")
+    bullet_size = pPr.find(qn("a:buSzPct"))
+    if bullet_size is not None and bullet_size.get("val"):
+        try:
+            bullet_pct = float(bullet_size.get("val") or "") / 1000.0
+        except ValueError:
+            bullet_pct = 0.0
+        if math.isfinite(bullet_pct) and bullet_pct > 0:
+            meta["bullet_size_pct"] = round(bullet_pct, 2)
+    bullet_color = pPr.find(qn("a:buClr"))
+    if bullet_color is not None and len(bullet_color) == 1:
+        color_hex, reason = _parse_color_xml(bullet_color[0], colors)
+        if reason is None and color_hex:
+            meta["bullet_color_hex"] = color_hex
+    ln_spc = pPr.find(qn("a:lnSpc"))
+    if ln_spc is not None:
+        pct = ln_spc.find(qn("a:spcPct"))
+        if pct is not None:
+            raw = pct.get("val")
+            try:
+                spacing_pct = float(raw) / 1000.0 if raw is not None else None
+            except ValueError:
+                spacing_pct = None
+            if (
+                spacing_pct is not None
+                and math.isfinite(spacing_pct)
+                and spacing_pct > 0
+            ):
+                meta["line_spacing_pct"] = round(spacing_pct, 2)
+    for field_name, tag in (("space_before_pt", "a:spcBef"), ("space_after_pt", "a:spcAft")):
+        spacing = pPr.find(qn(tag))
+        if spacing is None:
+            continue
+        pts = spacing.find(qn("a:spcPts"))
+        if pts is None:
+            continue
+        raw = pts.get("val")
+        try:
+            spacing_pt = float(raw) / 100.0 if raw is not None else None
+        except ValueError:
+            spacing_pt = None
+        if spacing_pt is not None and math.isfinite(spacing_pt) and spacing_pt >= 0:
+            meta[field_name] = round(spacing_pt, 2)
+    return meta
+
+
+def _extract_paragraphs(
+    text_frame, theme_colors: dict[str, str] | None = None
+) -> list[TextParagraph]:
     paragraphs: list[TextParagraph] = []
+    colors = theme_colors or {}
     for para in text_frame.paragraphs:
         runs: list[TextRun] = []
         for run in para.runs:
-            color_hex: str | None = None
-            try:
-                rgb = run.font.color.rgb
-                if rgb is not None:
-                    color_hex = str(rgb)
-            except Exception:
-                color_hex = None
+            color_hex = _run_color_hex(run, colors)
             size_pt: float | None = None
             if run.font.size is not None:
                 size_pt = round(float(run.font.size.pt), 2)
@@ -120,9 +297,44 @@ def _extract_paragraphs(text_frame) -> list[TextParagraph]:
                 )
             )
         paragraphs.append(
-            TextParagraph(text=para.text, runs=runs, level=int(para.level))
+            TextParagraph(
+                text=para.text,
+                runs=runs,
+                level=int(para.level),
+                **_paragraph_meta(para, colors),
+            )
         )
     return paragraphs
+
+
+def _text_body_meta(shape) -> dict[str, Any]:
+    try:
+        tx_body = shape._element.txBody
+    except Exception:
+        return {}
+    if tx_body is None:
+        return {}
+    body_pr = tx_body.bodyPr
+    meta: dict[str, Any] = {}
+    anchor = body_pr.get("anchor")
+    if anchor in _TEXT_ANCHORS:
+        meta["text_anchor"] = anchor
+    for field_name, attr in (
+        ("text_margin_left_in", "lIns"),
+        ("text_margin_right_in", "rIns"),
+        ("text_margin_top_in", "tIns"),
+        ("text_margin_bottom_in", "bIns"),
+    ):
+        raw = body_pr.get(attr)
+        if raw is None:
+            continue
+        try:
+            value = float(raw) / _EMU_PER_INCH
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            meta[field_name] = round(value, 4)
+    return meta
 
 
 def _extract_table(shape) -> list[list[str]]:
@@ -361,8 +573,85 @@ def _autoshape_line(shape) -> tuple[str | None, float | None, str | None]:
     return value.upper(), width_pt, None
 
 
+def _autoshape_fill_theme(
+    shape, theme_colors: dict[str, str], has_style: bool
+) -> tuple[str | None, bool, str | None]:
+    spPr = shape._element.spPr
+    solid = spPr.find(qn("a:solidFill"))
+    nofill = spPr.find(qn("a:noFill"))
+    if solid is not None and nofill is not None:
+        return None, False, "AUTO_SHAPE 填充结构冲突"
+    if solid is not None:
+        if len(solid) != 1:
+            return None, False, "AUTO_SHAPE 实色填充结构无法无损重建"
+        color, reason = _parse_color_xml(solid[0], theme_colors)
+        if reason:
+            return None, False, f"AUTO_SHAPE 填充{reason}"
+        return color, False, None
+    if nofill is not None:
+        return None, False, None
+    if has_style:
+        return None, True, None
+    return None, False, None
+
+
+def _autoshape_line_theme(
+    shape, theme_colors: dict[str, str], has_style: bool
+) -> tuple[str | None, float | None, bool, str | None]:
+    spPr = shape._element.spPr
+    ln = spPr.find(qn("a:ln"))
+    if ln is None:
+        if has_style:
+            return None, None, True, None
+        return None, None, False, None
+    for attr in ln.attrib:
+        if attr != "w":
+            return None, None, False, f"AUTO_SHAPE 线条属性暂不支持无损重建：{attr}"
+    solid_count = 0
+    nofill_count = 0
+    for child in ln:
+        if child.tag == qn("a:solidFill"):
+            solid_count += 1
+        elif child.tag == qn("a:noFill"):
+            nofill_count += 1
+        elif child.tag in (qn("a:headEnd"), qn("a:tailEnd")):
+            if child.get("type") not in (None, "none"):
+                return None, None, False, "AUTO_SHAPE 线条箭头暂不支持无损重建"
+        elif child.tag == qn("a:prstDash"):
+            if child.get("val") not in (None, "solid"):
+                return None, None, False, "AUTO_SHAPE 线条虚线暂不支持无损重建"
+        else:
+            return None, None, False, "AUTO_SHAPE 线条属性暂不支持无损重建"
+    if solid_count > 1 or (solid_count and nofill_count):
+        return None, None, False, "AUTO_SHAPE 线条结构无法无损重建"
+    if nofill_count:
+        return None, None, False, None
+    if solid_count == 0:
+        return None, None, False, "AUTO_SHAPE 线条结构缺失"
+    solid = ln.find(qn("a:solidFill"))
+    if solid is None or len(solid) != 1:
+        return None, None, False, "AUTO_SHAPE 线条实色结构无法无损重建"
+    color, reason = _parse_color_xml(solid[0], theme_colors)
+    if reason:
+        return None, None, False, f"AUTO_SHAPE 线条{reason}"
+    width_pt: float | None = None
+    try:
+        if shape.line.width is not None:
+            candidate = round(float(shape.line.width.pt), 2)
+            if candidate > 0:
+                width_pt = candidate
+    except Exception as exc:
+        return None, None, False, f"AUTO_SHAPE 线条宽度无法读取：{exc}"
+    if width_pt is None:
+        return None, None, False, "AUTO_SHAPE 线条宽度缺失或为 0，暂不支持无损重建"
+    return color, width_pt, False, None
+
+
 def _autoshape_fallback(
-    shape, base: dict[str, Any], reason: str
+    shape,
+    base: dict[str, Any],
+    reason: str,
+    theme_colors: dict[str, str] | None = None,
 ) -> SourceElement:
     """Unsupported decoration: keep shape text (old text fallback) + explicit note."""
     try:
@@ -373,7 +662,7 @@ def _autoshape_fallback(
         has_text = False
     if has_text:
         try:
-            paragraphs = _extract_paragraphs(shape.text_frame)
+            paragraphs = _extract_paragraphs(shape.text_frame, theme_colors)
         except Exception:
             paragraphs = []
         if paragraphs:
@@ -386,20 +675,46 @@ def _autoshape_fallback(
     return SourceElement(kind="other", unsupported_reason=reason, **base)
 
 
-def _extract_autoshape(shape, base: dict[str, Any]) -> SourceElement:
+def _extract_autoshape(
+    shape,
+    base: dict[str, Any],
+    *,
+    preserve_theme_shapes: bool = False,
+    theme_colors: dict[str, str] | None = None,
+) -> SourceElement:
     element = shape._element
-    if element.find(qn("p:style")) is not None:
+    style_el = element.find(qn("p:style"))
+    has_style = style_el is not None
+    colors = theme_colors or {}
+    if has_style and not preserve_theme_shapes:
         return _autoshape_fallback(
             shape,
             base,
             "AUTO_SHAPE 依赖主题样式引用（p:style），暂不支持无损重建",
+            colors,
         )
+    style_xml: str | None = None
+    if style_el is not None:
+        candidate_xml = oxml_etree.tostring(style_el, encoding="unicode")
+        style_problem = _theme_style_problem(candidate_xml)
+        if style_problem:
+            return _autoshape_fallback(
+                shape,
+                base,
+                f"AUTO_SHAPE 主题样式引用无法安全保留：{style_problem}",
+                colors,
+            )
+        style_xml = candidate_xml
     try:
         auto_name = shape.auto_shape_type.name
     except Exception as exc:
-        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 类型无法识别：{exc}")
+        return _autoshape_fallback(
+            shape, base, f"AUTO_SHAPE 类型无法识别：{exc}", colors
+        )
     if not hasattr(MSO_SHAPE, auto_name):
-        return _autoshape_fallback(shape, base, f"不支持的 AUTO_SHAPE 类型：{auto_name}")
+        return _autoshape_fallback(
+            shape, base, f"不支持的 AUTO_SHAPE 类型：{auto_name}", colors
+        )
     spPr = element.spPr
     allowed_sppr = {
         qn("a:xfrm"),
@@ -413,46 +728,72 @@ def _extract_autoshape(shape, base: dict[str, Any]) -> SourceElement:
         if child.tag not in allowed_sppr:
             local = str(child.tag).split("}")[-1]
             return _autoshape_fallback(
-                shape, base, f"AUTO_SHAPE 含暂不支持的几何/样式元素：{local}"
+                shape,
+                base,
+                f"AUTO_SHAPE 含暂不支持的几何/样式元素：{local}",
+                colors,
             )
     effect = spPr.find(qn("a:effectLst"))
     if (effect is not None and len(effect) > 0) or spPr.find(qn("a:effectDag")) is not None:
         return _autoshape_fallback(
-            shape, base, "AUTO_SHAPE 含阴影/特效，暂不支持无损重建"
+            shape, base, "AUTO_SHAPE 含阴影/特效，暂不支持无损重建", colors
         )
+    effect_none = effect is not None and len(effect) == 0
     xfrm = spPr.find(qn("a:xfrm"))
     if xfrm is not None and (
         xfrm.get("flipH") in ("1", "true") or xfrm.get("flipV") in ("1", "true")
     ):
         return _autoshape_fallback(
-            shape, base, "AUTO_SHAPE 含翻转，暂不支持无损重建"
+            shape, base, "AUTO_SHAPE 含翻转，暂不支持无损重建", colors
         )
-    fill_color, reason = _autoshape_fill(shape)
-    if reason:
-        return _autoshape_fallback(shape, base, reason)
-    line_color, line_width_pt, reason = _autoshape_line(shape)
-    if reason:
-        return _autoshape_fallback(shape, base, reason)
+    fill_in_style = False
+    line_in_style = False
+    if preserve_theme_shapes:
+        fill_color, fill_in_style, reason = _autoshape_fill_theme(
+            shape, colors, has_style
+        )
+        if reason:
+            return _autoshape_fallback(shape, base, reason, colors)
+        line_color, line_width_pt, line_in_style, reason = _autoshape_line_theme(
+            shape, colors, has_style
+        )
+        if reason:
+            return _autoshape_fallback(shape, base, reason, colors)
+    else:
+        fill_color, reason = _autoshape_fill(shape)
+        if reason:
+            return _autoshape_fallback(shape, base, reason, colors)
+        line_color, line_width_pt, reason = _autoshape_line(shape)
+        if reason:
+            return _autoshape_fallback(shape, base, reason, colors)
     try:
         rotation_deg = round(float(shape.rotation or 0.0), 2)
     except Exception as exc:
-        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 旋转无法读取：{exc}")
+        return _autoshape_fallback(
+            shape, base, f"AUTO_SHAPE 旋转无法读取：{exc}", colors
+        )
     try:
         adjustments = [round(float(value), 6) for value in shape.adjustments]
     except Exception as exc:
-        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 调整值无法读取：{exc}")
+        return _autoshape_fallback(
+            shape, base, f"AUTO_SHAPE 调整值无法读取：{exc}", colors
+        )
     paragraphs: list[TextParagraph] = []
     try:
         has_text = bool(
             getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip()
         )
     except Exception as exc:
-        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 文本无法读取：{exc}")
+        return _autoshape_fallback(
+            shape, base, f"AUTO_SHAPE 文本无法读取：{exc}", colors
+        )
     if has_text:
         try:
-            paragraphs = _extract_paragraphs(shape.text_frame)
+            paragraphs = _extract_paragraphs(shape.text_frame, colors)
         except Exception as exc:
-            return _autoshape_fallback(shape, base, f"AUTO_SHAPE 文本无法读取：{exc}")
+            return _autoshape_fallback(
+                shape, base, f"AUTO_SHAPE 文本无法读取：{exc}", colors
+            )
     return SourceElement(
         kind="autoshape",
         auto_shape_type=auto_name,
@@ -461,6 +802,10 @@ def _extract_autoshape(shape, base: dict[str, Any]) -> SourceElement:
         line_width_pt=line_width_pt,
         rotation_deg=rotation_deg,
         adjustments=adjustments,
+        theme_style_xml=style_xml,
+        fill_in_style=fill_in_style,
+        line_in_style=line_in_style,
+        effect_none=effect_none,
         paragraphs=paragraphs,
         **base,
     )
@@ -471,12 +816,17 @@ def _extract_shape(
     element_id: str,
     media_by_hash: dict[str, MediaAsset],
     transform: _Transform | None = None,
+    *,
+    preserve_theme_shapes: bool = False,
+    theme_colors: dict[str, str] | None = None,
 ) -> SourceElement:
     base: dict[str, Any] = {
         "id": element_id,
         "name": str(getattr(shape, "name", "")),
         **_bbox(shape, transform),
     }
+    if getattr(shape, "has_text_frame", False):
+        base.update(_text_body_meta(shape))
     shape_type = getattr(shape, "shape_type", None)
     if shape_type == MSO_SHAPE_TYPE.GROUP:
         children: list[SourceElement] = []
@@ -488,6 +838,8 @@ def _extract_shape(
                     f"{element_id}.s{idx + 1}",
                     media_by_hash,
                     child_transform,
+                    preserve_theme_shapes=preserve_theme_shapes,
+                    theme_colors=theme_colors,
                 )
             )
         return SourceElement(kind="group", children=children, **base)
@@ -504,10 +856,17 @@ def _extract_shape(
         media = _picture_media(shape, media_by_hash)
         return SourceElement(kind="picture", **media, **base)
     if shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
-        return _extract_autoshape(shape, base)
+        return _extract_autoshape(
+            shape,
+            base,
+            preserve_theme_shapes=preserve_theme_shapes,
+            theme_colors=theme_colors,
+        )
     if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
         return SourceElement(
-            kind="text", paragraphs=_extract_paragraphs(shape.text_frame), **base
+            kind="text",
+            paragraphs=_extract_paragraphs(shape.text_frame, theme_colors),
+            **base,
         )
     reason = f"shape_type={shape_type}"
     return SourceElement(kind="other", unsupported_reason=reason, **base)
@@ -531,10 +890,19 @@ def _extract_slide(
     index: int,
     total: int,
     media_by_hash: dict[str, MediaAsset],
+    *,
+    preserve_theme_shapes: bool = False,
+    theme_colors: dict[str, str] | None = None,
 ) -> SourceSlide:
     layout_name = str(slide.slide_layout.name)
     elements = [
-        _extract_shape(shape, f"p{index}:s{shape_idx}", media_by_hash)
+        _extract_shape(
+            shape,
+            f"p{index}:s{shape_idx}",
+            media_by_hash,
+            preserve_theme_shapes=preserve_theme_shapes,
+            theme_colors=theme_colors,
+        )
         for shape_idx, shape in enumerate(slide.shapes, start=1)
     ]
     notes = ""
@@ -549,8 +917,16 @@ def _extract_slide(
     )
 
 
-def extract_deck(source: str | Path) -> ContentIR:
-    """Read source PPTX and return ContentIR; source file is opened read-only."""
+def extract_deck(
+    source: str | Path, *, preserve_theme_shapes: bool = False
+) -> ContentIR:
+    """Read source PPTX and return ContentIR; source file is opened read-only.
+
+    ``preserve_theme_shapes=True`` opts into native reconstruction of
+    ``p:style`` theme-referenced AUTO_SHAPE objects (style refs/fills/lines/
+    effects/fonts + text). Default remains ``False`` for backward-compatible
+    legacy classification (p:style shapes reported unsupported/degraded).
+    """
     src = Path(source)
     if not src.is_file():
         raise FileNotFoundError(f"源 PPTX 不存在：{src}")
@@ -562,9 +938,22 @@ def extract_deck(source: str | Path) -> ContentIR:
         raise ValueError(f"无法打开 PPTX（{src}）：{exc}") from exc
     media = _media_index(src)
     media_by_hash = {asset.sha256: asset for asset in media}
+    theme_colors: dict[str, str] = {}
+    if preserve_theme_shapes:
+        from pptforge.refine.template import extract_theme
+
+        theme_profile, _ = extract_theme(prs, "source")
+        theme_colors = dict(theme_profile.colors)
     slides = list(prs.slides)
     source_slides = [
-        _extract_slide(slide, index, len(slides), media_by_hash)
+        _extract_slide(
+            slide,
+            index,
+            len(slides),
+            media_by_hash,
+            preserve_theme_shapes=preserve_theme_shapes,
+            theme_colors=theme_colors,
+        )
         for index, slide in enumerate(slides, start=1)
     ]
     ir = ContentIR(
