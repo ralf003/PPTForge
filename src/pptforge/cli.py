@@ -329,6 +329,7 @@ def _refine_plan(args: argparse.Namespace) -> int:
             args.source,
             template=args.template,
             content_mode=args.content_mode,
+            strategy=args.strategy,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -457,6 +458,7 @@ def _refine_transform(args: argparse.Namespace) -> int:
             args.source,
             template=args.template,
             content_mode=args.content_mode,
+            strategy=args.strategy,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -485,6 +487,7 @@ def _refine_transform(args: argparse.Namespace) -> int:
             normalize_report=normalize_report,
             required_protected_terms=args.protected_terms,
             split_text=args.split_overflow_text,
+            strategy=args.strategy,
         )
         write_transform_report(report, staging / "report.json")
         content_map = {
@@ -619,6 +622,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="单元素超容量文本按段/句自动拆页（opt-in；默认 needs_user 人工确认）",
     )
+    r_plan.add_argument(
+        "--strategy",
+        choices=("preserve", "optimize"),
+        default="preserve",
+        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
+    )
 
     r_tr = refine_sub.add_parser("transform", help="按计划重建新 PPTX 并写交付包")
     r_tr.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
@@ -647,6 +656,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--split-overflow-text",
         action="store_true",
         help="单元素超容量文本按段/句自动拆页（opt-in）",
+    )
+    r_tr.add_argument(
+        "--strategy",
+        choices=("preserve", "optimize"),
+        default="preserve",
+        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
     )
     r_tr.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
     r_tr.add_argument(

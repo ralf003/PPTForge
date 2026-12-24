@@ -10,10 +10,12 @@ agent 不写坐标；本模块按页型与内容量计算位置，保证投影�
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.presentation import Presentation as PptxPresentation
 from pptx.util import Inches, Pt
 
 from pptforge.engine.fonts import apply_paragraph_font
@@ -238,6 +240,19 @@ class Renderer:
             "content": self._content,
             "summary": self._summary,
         }[page.role](page)
+
+    def append_page(self, prs: PptxPresentation, layout: Any, page: Page) -> Any:
+        """Render one Page into an existing Presentation using an explicit layout."""
+        old_prs = self.prs
+        old_layout = self._blank_layout
+        self.prs = prs
+        self._blank_layout = layout
+        try:
+            self._dispatch(page)
+        finally:
+            self.prs = old_prs
+            self._blank_layout = old_layout
+        return prs.slides[-1]
 
     def render(self, deck: Deck) -> None:
         problems = deck.validate()

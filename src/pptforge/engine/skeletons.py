@@ -33,6 +33,35 @@ SKELETON_CAPACITY: dict[str, int] = {
     "split": 4,
 }
 
+# track 骨架几何与容量参数：refine.optimize 的容量门禁直接复用同一组常量，
+# 避免在两处重复硬编码导致渲染与校验脱节。
+TRACK_LAYOUT: dict[str, float] = {
+    "title_w": 11.4,
+    "title_h": 0.95,
+    "title_font_offset": -2.0,
+    "claim_w": 11.6,
+    "claim_main_h": 0.62,
+    "claim_main_h_no_sub": 0.70,
+    "claim_sub_h": 0.48,
+    "claim_short_len": 26.0,
+    "claim_font_offset": 4.0,
+    "claim_sub_font_offset": 1.0,
+    "single_block_w": 7.6,
+    "single_name_h": 0.60,
+    "single_name_font_offset": 6.0,
+    "single_desc_h": 0.62,
+    "multi_span0": 2.1,
+    "multi_span1": 11.0,
+    "multi_card_min_w": 2.4,
+    "multi_card_max_w": 3.8,
+    "multi_card_gap": 0.35,
+    "multi_name_h": 0.56,
+    "multi_desc_h": 0.86,
+    "multi_desc_font_offset": -2.0,
+    "min_body_items": 4.0,
+    "max_body_items": 5.0,
+}
+
 if TYPE_CHECKING:  # 仅类型引用，避免循环导入
     from pptforge.engine.renderer import Renderer
 
@@ -78,24 +107,31 @@ def _circle(slide, cx: float, cy: float, d: float, color: str):
     return s
 
 
-def _fit_font_size(
+TEXT_BOX_INSET_W_IN = 0.10
+TEXT_LINE_HEIGHT_FACTOR = 1.28
+
+
+def text_fits_box(text: str, size: float, box_w: float, box_h: float) -> bool:
+    """Shared fit check: CJK-aware width estimate + line height must fit box."""
+    usable_w = max(0.2, box_w - TEXT_BOX_INSET_W_IN)
+    measured = measure_text_width_in(text, size)
+    heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
+    width = max(heuristic, measured or 0.0)
+    lines = max(1, math.ceil(width / usable_w))
+    return lines * size * TEXT_LINE_HEIGHT_FACTOR / 72 <= box_h + 0.05
+
+
+def fit_font_size(
     text: str,
-    base: int,
+    base: float,
     box_w: float,
     box_h: float,
     *,
     min_size: int = 18,
 ) -> int:
     """在给定基准文本框内选能容纳的最大字号（按全角 1.0/半角 0.55 em 估算）。"""
-    usable_w = max(0.2, box_w - 0.10)
-    for size in range(base, min_size - 1, -1):
-        measured = measure_text_width_in(text, size)
-        # 保守取字符宽度估算与字体度量的较大值：本机可能回退到缺 CJK 字形的
-        # 字体而低估中文宽度，静态门/CI 环境则按宽松估算，必须两边都成立。
-        heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
-        width = max(heuristic, measured or 0.0)
-        lines = max(1, math.ceil(width / usable_w))
-        if lines * size * 1.28 / 72 <= box_h + 0.05:
+    for size in range(int(base), min_size - 1, -1):
+        if text_fits_box(text, size, box_w, box_h):
             return size
     return min_size
 
@@ -105,7 +141,7 @@ def _header(r: Renderer, slide, page: Page, theme: Theme) -> float:
     p, s = theme.palette, theme.scale
     min_fs = theme.layout.min_font_pt
     _rect(slide, 0.75, 0.55, 0.12, 0.72, p.blue)
-    title_size = _fit_font_size(
+    title_size = fit_font_size(
         page.title, s.page_title - 2, 11.4, 0.95, min_size=min_fs
     )
     r._add_text(slide, 1.0, 0.45, 11.4, 0.95, [(page.title, title_size, p.dark, True)])
@@ -129,20 +165,27 @@ def _claim_band(r: Renderer, slide, page: Page, theme: Theme) -> None:
     lines = (page.claim or "").split("\n")
     main = lines[0].strip()
     sub = lines[1].strip() if len(lines) > 1 and lines[1].strip() else None
-    base_size = s.item_name + 4 if len(main) <= 26 else s.item_name
+    claim_w = TRACK_LAYOUT["claim_w"]
+    base_size = (
+        s.item_name + int(TRACK_LAYOUT["claim_font_offset"])
+        if len(main) <= int(TRACK_LAYOUT["claim_short_len"])
+        else s.item_name
+    )
     if sub:
-        size = _fit_font_size(main, base_size, 11.6, 0.62, min_size=min_fs)
+        main_h = TRACK_LAYOUT["claim_main_h"]
+        size = fit_font_size(main, base_size, claim_w, main_h, min_size=min_fs)
         r._add_text(
-            slide, 0.95, band_top + 0.26, 11.6, 0.62, [(main, size, p.white, True)]
+            slide, 0.95, band_top + 0.26, claim_w, main_h, [(main, size, p.white, True)]
         )
         r._add_text(
-            slide, 0.95, band_top + 0.92, 11.6, 0.48,
-            [(sub, s.section_label + 1, p.cyan, False)],
+            slide, 0.95, band_top + 0.92, claim_w, TRACK_LAYOUT["claim_sub_h"],
+            [(sub, s.section_label + int(TRACK_LAYOUT["claim_sub_font_offset"]), p.cyan, False)],
         )
     else:
-        size = _fit_font_size(main, base_size, 11.6, 0.70, min_size=min_fs)
+        main_h = TRACK_LAYOUT["claim_main_h_no_sub"]
+        size = fit_font_size(main, base_size, claim_w, main_h, min_size=min_fs)
         r._add_text(
-            slide, 0.95, band_top + 0.45, 11.6, 0.70, [(main, size, p.white, True)]
+            slide, 0.95, band_top + 0.45, claim_w, main_h, [(main, size, p.white, True)]
         )
 
 
@@ -184,11 +227,16 @@ def _track(r: Renderer, page: Page) -> None:
         item = nodes[0]
         color = _node_color(p, 0, 1)
         cx = SLIDE_WIDTH_IN / 2
-        block_w = 7.6
+        block_w = TRACK_LAYOUT["single_block_w"]
         d = 0.70
-        desc_h = 0.62 if item.desc else 0.0
+        desc_h = TRACK_LAYOUT["single_desc_h"] if item.desc else 0.0
         value_h = 0.50 if item.value else 0.0
-        block_h = d + 0.16 + 0.60 + (0.16 + desc_h if item.desc else 0.0)
+        block_h = (
+            d
+            + 0.16
+            + TRACK_LAYOUT["single_name_h"]
+            + (0.16 + desc_h if item.desc else 0.0)
+        )
         block_h += 0.16 + value_h if item.value else 0.0
         top = y0 + max(0.10, (limit - y0 - block_h) / 2)
 
@@ -197,21 +245,28 @@ def _track(r: Renderer, page: Page) -> None:
         _rect(slide, cx - 5.17, cy - 0.02, 10.33, 0.04, p.mute)
         _circle(slide, cx, cy, d, color)
         ty = top + d + 0.16
-        name_size = _fit_font_size(item.name, s.item_name + 6, block_w, 0.60, min_size=min_fs)
+        name_h = TRACK_LAYOUT["single_name_h"]
+        name_size = fit_font_size(
+            item.name,
+            s.item_name + int(TRACK_LAYOUT["single_name_font_offset"]),
+            block_w,
+            name_h,
+            min_size=min_fs,
+        )
         r._add_text(
-            slide, cx - block_w / 2, ty, block_w, 0.60,
+            slide, cx - block_w / 2, ty, block_w, name_h,
             [(item.name, name_size, p.dark, True)], align=CENTER,
         )
-        ty += 0.60 + (0.16 if item.desc else 0.0)
+        ty += name_h + (0.16 if item.desc else 0.0)
         if item.desc:
-            desc_size = _fit_font_size(item.desc, s.body, block_w, desc_h, min_size=min_fs)
+            desc_size = fit_font_size(item.desc, s.body, block_w, desc_h, min_size=min_fs)
             r._add_text(
                 slide, cx - block_w / 2, ty, block_w, desc_h,
                 [(item.desc, desc_size, p.mute, False)], align=CENTER,
             )
             ty += desc_h + 0.16
         if item.value:
-            value_size = _fit_font_size(
+            value_size = fit_font_size(
                 item.value, s.caption + 4, block_w, value_h, min_size=min_fs
             )
             r._add_text(
@@ -226,9 +281,12 @@ def _track(r: Renderer, page: Page) -> None:
 
     y_track = y0 + (limit - y0) * 0.66
     # 节点横向等距铺满，卡宽随节点数自适应
-    span0, span1 = 2.1, 11.0
+    span0, span1 = TRACK_LAYOUT["multi_span0"], TRACK_LAYOUT["multi_span1"]
     step = (span1 - span0) / (n - 1) if n > 1 else 0.0
-    card_w = min(3.8, max(2.4, step - 0.35))
+    card_w = min(
+        TRACK_LAYOUT["multi_card_max_w"],
+        max(TRACK_LAYOUT["multi_card_min_w"], step - TRACK_LAYOUT["multi_card_gap"]),
+    )
 
     # 轨迹线覆盖节点范围，两端标注方向
     _rect(slide, 1.35, y_track - 0.02, 10.4, 0.04, p.mute)
@@ -241,20 +299,30 @@ def _track(r: Renderer, page: Page) -> None:
         d = 0.30 + (0.28 * i / (n - 1) if n > 1 else 0.0)
         color = _node_color(p, i, n)
         _circle(slide, cx, y_track, d, color)
-        name_size = _fit_font_size(item.name, s.item_name, card_w, 0.56, min_size=min_fs)
+        name_h = TRACK_LAYOUT["multi_name_h"]
+        name_size = fit_font_size(
+            item.name, s.item_name, card_w, name_h, min_size=min_fs
+        )
         r._add_text(
-            slide, cx - card_w / 2, y_track - 2.13, card_w, 0.56,
+            slide, cx - card_w / 2, y_track - 2.13, card_w, name_h,
             [(item.name, name_size, p.dark, True)], align=CENTER,
         )
         if item.desc:
-            desc_size = _fit_font_size(item.desc, s.body - 2, card_w, 0.86, min_size=min_fs)
+            desc_h = TRACK_LAYOUT["multi_desc_h"]
+            desc_size = fit_font_size(
+                item.desc,
+                s.body + int(TRACK_LAYOUT["multi_desc_font_offset"]),
+                card_w,
+                desc_h,
+                min_size=min_fs,
+            )
             r._add_text(
-                slide, cx - card_w / 2, y_track - 1.57, card_w, 0.86,
+                slide, cx - card_w / 2, y_track - 1.57, card_w, desc_h,
                 [(item.desc, desc_size, p.mute, False)], align=CENTER,
             )
         if item.value:
             # 量化值用正文深色，避免琥珀等警示色在浅底上对比度不足（ST004）
-            value_size = _fit_font_size(item.value, s.caption, card_w, 0.34, min_size=min_fs)
+            value_size = fit_font_size(item.value, s.caption, card_w, 0.34, min_size=min_fs)
             r._add_text(
                 slide, cx - card_w / 2, y_track - 0.68, card_w, 0.34,
                 [(item.value, value_size, p.dark, True)], align=CENTER,
@@ -309,20 +377,20 @@ def _stat(r: Renderer, page: Page) -> None:
             block_h = 1.50 + 0.16 + 0.50 + 0.85
             top = y0 + max(0.10, (limit - y0 - block_h) / 2)
             value_base = min(s.value_xl, _value_size(value, s) + s.value_boost)
-            value_fit = _fit_font_size(value, value_base, inner, 1.50, min_size=min_fs)
+            value_fit = fit_font_size(value, value_base, inner, 1.50, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top, inner, 1.50,
                 [(value, value_fit, p.blue, True)],
                 align=CENTER, anchor=MIDDLE,
             )
             _rect(slide, cx - rule_w / 2, top + 1.62, rule_w, 0.06, p.blue)
-            name_size = _fit_font_size(item.name, s.item_name + 2, inner, 0.50, min_size=min_fs)
+            name_size = fit_font_size(item.name, s.item_name + 2, inner, 0.50, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top + 1.78, inner, 0.50,
                 [(item.name, name_size, p.dark, True)], align=CENTER,
             )
             if item.desc:
-                desc_size = _fit_font_size(item.desc, s.body, inner, 0.85, min_size=min_fs)
+                desc_size = fit_font_size(item.desc, s.body, inner, 0.85, min_size=min_fs)
                 r._add_text(
                     slide, cx - inner / 2, top + 2.34, inner, 0.85,
                     [(item.desc, desc_size, p.mute, False)], align=CENTER,
@@ -337,7 +405,7 @@ def _stat(r: Renderer, page: Page) -> None:
             _rect(slide, x0, top, x1 - x0, bar_h, p.tint, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
             _rect(slide, x0 + 0.04, top + 0.08, 0.10, bar_h - 0.16, p.dark)
             bar_name_base = min(36, s.item_name + 12)
-            bar_name_size = _fit_font_size(item.name, bar_name_base, inner, bar_h, min_size=min_fs)
+            bar_name_size = fit_font_size(item.name, bar_name_base, inner, bar_h, min_size=min_fs)
             r._add_text(
                 slide, x0 + 0.36, top, inner, bar_h,
                 [(item.name, bar_name_size, p.dark, True)],
@@ -345,7 +413,7 @@ def _stat(r: Renderer, page: Page) -> None:
             )
             _rect(slide, cx - 1.20, top + bar_h + 0.12, 2.40, 0.06, p.blue)
             if item.desc:
-                desc_size = _fit_font_size(item.desc, s.body, inner, 0.85, min_size=min_fs)
+                desc_size = fit_font_size(item.desc, s.body, inner, 0.85, min_size=min_fs)
                 r._add_text(
                     slide, cx - inner / 2, top + bar_h + 0.28, inner, 0.85,
                     [(item.desc, desc_size, p.mute, False)], align=CENTER,
@@ -365,13 +433,13 @@ def _stat(r: Renderer, page: Page) -> None:
         metric = item.value.strip() if item.value and item.value.strip() else None
         if metric:
             metric_base = _value_size(metric, s)
-            metric_size = _fit_font_size(metric, metric_base, inner, 1.30, min_size=min_fs)
+            metric_size = fit_font_size(metric, metric_base, inner, 1.30, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top, inner, 1.30,
                 [(metric, metric_size, p.blue, True)], align=CENTER, anchor=MIDDLE,
             )
             _rect(slide, cx - 0.60, top + 1.42, 1.20, 0.06, p.blue)
-            name_size = _fit_font_size(item.name, s.item_name, inner, 0.62, min_size=min_fs)
+            name_size = fit_font_size(item.name, s.item_name, inner, 0.62, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top + 1.58, inner, 0.62,
                 [(item.name, name_size, p.dark, True)], align=CENTER,
@@ -379,7 +447,7 @@ def _stat(r: Renderer, page: Page) -> None:
             desc_top = top + 2.26
         else:
             # 无量化值时不渲染大号占位符：名称作为主元素落在指标位
-            name_size = _fit_font_size(item.name, s.item_name + 4, inner, 1.30, min_size=min_fs)
+            name_size = fit_font_size(item.name, s.item_name + 4, inner, 1.30, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, top, inner, 1.30,
                 [(item.name, name_size, p.dark, True)], align=CENTER, anchor=MIDDLE,
@@ -387,7 +455,7 @@ def _stat(r: Renderer, page: Page) -> None:
             _rect(slide, cx - 0.60, top + 1.42, 1.20, 0.06, p.blue)
             desc_top = top + 1.58
         if item.desc:
-            desc_size = _fit_font_size(item.desc, s.body - 3, inner, 0.85, min_size=min_fs)
+            desc_size = fit_font_size(item.desc, s.body - 3, inner, 0.85, min_size=min_fs)
             r._add_text(
                 slide, cx - inner / 2, desc_top, inner, 0.85,
                 [(item.desc, desc_size, p.mute, False)], align=CENTER,
@@ -425,13 +493,13 @@ def _topology(r: Renderer, page: Page) -> None:
         fill = p.tint
         _rect(slide, x, top, w, box_h, fill, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
         _rect(slide, x + 0.04, top + 0.08, 0.10, box_h - 0.16, p.dark)
-        name_size = _fit_font_size(item.name, s.item_name + 2, label_w, box_h, min_size=min_fs)
+        name_size = fit_font_size(item.name, s.item_name + 2, label_w, box_h, min_size=min_fs)
         r._add_text(
             slide, x + 0.36, top, label_w, box_h,
             [(item.name, name_size, p.dark, True)], anchor=MIDDLE,
         )
         if item.desc:
-            desc_size = _fit_font_size(
+            desc_size = fit_font_size(
                 item.desc, s.body, w - label_w - 0.90, box_h, min_size=min_fs
             )
             r._add_text(
@@ -457,13 +525,13 @@ def _topology(r: Renderer, page: Page) -> None:
             slide, x + 0.04, y + 0.08, 0.10, box_h - 0.16,
             p.dark if i == n - 1 else p.blue,
         )
-        name_size = _fit_font_size(item.name, s.item_name, label_w, box_h, min_size=min_fs)
+        name_size = fit_font_size(item.name, s.item_name, label_w, box_h, min_size=min_fs)
         r._add_text(
             slide, x + 0.36, y, label_w, box_h,
             [(item.name, name_size, p.dark, True)], anchor=MIDDLE,
         )
         if item.desc:
-            desc_size = _fit_font_size(
+            desc_size = fit_font_size(
                 item.desc, s.body - 2, w - label_w - 0.90, box_h, min_size=min_fs
             )
             r._add_text(
@@ -513,20 +581,20 @@ def _hero(r: Renderer, page: Page) -> None:
     band_y = SLIDE_HEIGHT_IN - band_h
     _rect(slide, 0, band_y, SLIDE_WIDTH_IN, band_h, p.dark)
     _rect(slide, 0.92, band_y + 0.40, 0.12, 0.66, p.cyan)
-    _add_title_size = _fit_font_size(page.title, s.cover_title - 10, 11.2, 0.92)
+    _add_title_size = fit_font_size(page.title, s.cover_title - 10, 11.2, 0.92)
     r._add_text(
         slide, 1.18, band_y + 0.30, 11.2, 0.92,
         [(page.title, _add_title_size, p.white, True)],
     )
     if page.subtitle:
-        subtitle_size = _fit_font_size(page.subtitle, s.cover_sub - 6, 11.2, 0.52, min_size=min_fs)
+        subtitle_size = fit_font_size(page.subtitle, s.cover_sub - 6, 11.2, 0.52, min_size=min_fs)
         r._add_text(
             slide, 1.18, band_y + 1.24, 11.2, 0.52,
             [(page.subtitle, subtitle_size, p.cyan, False)],
         )
     if page.claim:
         main = (page.claim or "").split("\n")[0]
-        claim_size = _fit_font_size(main, s.body - 4, 11.2, 0.52, min_size=min_fs)
+        claim_size = fit_font_size(main, s.body - 4, 11.2, 0.52, min_size=min_fs)
         r._add_text(
             slide, 1.18, band_y + 1.82, 11.2, 0.52, [(main, claim_size, p.white, False)]
         )
@@ -548,13 +616,13 @@ def _split(r: Renderer, page: Page) -> None:
         )
     _rect(slide, 0, 0, col_w, SLIDE_HEIGHT_IN, p.panel)
     _rect(slide, 0.62, 0.60, 0.10, 0.60, p.cyan)
-    split_title_size = _fit_font_size(page.title, s.page_title - 8, col_w - 1.3, 0.95)
+    split_title_size = fit_font_size(page.title, s.page_title - 8, col_w - 1.3, 0.95)
     r._add_text(
         slide, 0.88, 0.50, col_w - 1.3, 0.95,
         [(page.title, split_title_size, p.white, True)],
     )
     if page.subtitle:
-        sub_size = _fit_font_size(
+        sub_size = fit_font_size(
             page.subtitle, s.section_label + 1, col_w - 1.3, 0.45, min_size=min_fs
         )
         r._add_text(
@@ -567,7 +635,7 @@ def _split(r: Renderer, page: Page) -> None:
     bottom = theme.layout.claim_band_top - 0.10 if page.claim else 7.02
     row = (bottom - top) / max(1, len(items))
     for item in items:
-        item_name_size = _fit_font_size(
+        item_name_size = fit_font_size(
             item.name, s.item_name - 2, col_w - 1.2, 0.46, min_size=min_fs
         )
         r._add_text(
@@ -576,7 +644,7 @@ def _split(r: Renderer, page: Page) -> None:
         )
         if item.desc:
             desc_h = max(0.38, row - 0.58)
-            desc_size = _fit_font_size(item.desc, s.body - 4, col_w - 1.2, desc_h, min_size=min_fs)
+            desc_size = fit_font_size(item.desc, s.body - 4, col_w - 1.2, desc_h, min_size=min_fs)
             r._add_text(
                 slide, 0.88, top + 0.52, col_w - 1.2, desc_h,
                 [(item.desc, desc_size, p.cyan, False)],
