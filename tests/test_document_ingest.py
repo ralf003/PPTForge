@@ -106,16 +106,19 @@ def _write_docx(
         entries["word/styles.xml"] = styles
     if relationships is not None:
         entries["word/_rels/document.xml.rels"] = relationships
-    for name, data in (media or {}).items():
-        entries[name] = data
+    for media_name, media_data in (media or {}).items():
+        entries[media_name] = media_data
     if core is not None:
         entries["docProps/core.xml"] = core
-    for name, data in (extra or {}).items():
-        entries[name] = data
+    for extra_name, extra_data in (extra or {}).items():
+        entries[extra_name] = extra_data
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, data in entries.items():
-            payload = data.encode("utf-8") if isinstance(data, str) else data
-            archive.writestr(name, payload)
+        for entry_name, entry_data in entries.items():
+            if isinstance(entry_data, str):
+                payload = entry_data.encode("utf-8")
+            else:
+                payload = entry_data
+            archive.writestr(entry_name, payload)
     return path
 
 
@@ -629,13 +632,14 @@ def _minimal_pdf(pages: list[str]) -> bytes:
     return b"".join(chunks)
 
 
-@pytest.mark.skipif(
-    shutil.which("pdftotext") is None, reason="pdftotext (poppler-utils) not installed"
-)
 def test_ingest_pdf_real_pdftotext_integration(tmp_path: Path) -> None:
     pdf_bytes = _minimal_pdf(["Hello PPTForge", "Second Page"])
     path = tmp_path / "sample.pdf"
     path.write_bytes(pdf_bytes)
+    if shutil.which("pdftotext") is None:
+        with pytest.raises(FileNotFoundError, match="poppler-utils"):
+            ingest_document(path)
+        return
 
     content = ingest_document(path)
     assert content.format == "pdf"
@@ -743,8 +747,9 @@ def test_pdf_errors_are_explicit(
     def raise_timeout(
         command: list[str], **kwargs: object
     ) -> subprocess.CompletedProcess[bytes]:
+        timeout = kwargs.get("timeout", 1.0)
         raise subprocess.TimeoutExpired(
-            command, float(kwargs.get("timeout", 1.0))
+            command, timeout if isinstance(timeout, float) else 1.0
         )
 
     monkeypatch.setattr(ingest_module.subprocess, "run", raise_timeout)
