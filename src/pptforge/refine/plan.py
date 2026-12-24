@@ -63,6 +63,7 @@ def _layout_mapping_reason(entry: dict[str, Any]) -> str:
         parts.append("对比度修复")
     if "detach_text" not in action_set:
         parts.append("保留原几何/填充/线条")
+    parts.append("内容保留")
     return "；".join(parts)
 _ELEMENT_ACTION = {"verbatim": "preserve", "normalize": "normalize", "rewrite": "rewrite"}
 _OVERFLOW_CODES = ("RD003", "ST005")

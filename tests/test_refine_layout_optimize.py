@@ -15,6 +15,7 @@ from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 from pptforge import cli
+from pptforge.engine.shapes import strip_theme_style
 from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.refine import cli as refine_cli
@@ -556,6 +557,55 @@ def _overlap_source(tmp_path: Path) -> Path:
     return path
 
 
+def _explicit_autoshape_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _textbox(
+        cover,
+        "封面",
+        1.0,
+        2.0,
+        8.0,
+        1.0,
+        "显式形状测试",
+        font="Microsoft YaHei",
+        size=30,
+        color="1B2B3A",
+        bold=True,
+    )
+    content = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = content.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1), Inches(1.5), Inches(4), Inches(1.5)
+    )
+    shape.name = "显式卡片"
+    strip_theme_style(shape)
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = RGBColor.from_string("EFF4FA")
+    shape.line.color.rgb = RGBColor.from_string("AE3535")
+    shape.line.width = Pt(1)
+    shape.shadow.inherit = False
+    _set_para(
+        shape.text_frame.paragraphs[0],
+        [("显式卡片文字 42%", "Microsoft YaHei", 24, "1B2B3A", True)],
+        alignment=PP_ALIGN.CENTER,
+    )
+    path = tmp_path / "explicit_autoshape.pptx"
+    prs.save(str(path))
+    return path
+
+
+def _template_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(10)
+    prs.slide_height = Inches(7.5)
+    prs.slides.add_slide(prs.slide_layouts[6])
+    path = tmp_path / "template_10x75.pptx"
+    prs.save(str(path))
+    return path
+
+
 def _all_texts(path: Path) -> list[str]:
     ir = extract_deck(path, preserve_theme_shapes=True)
     return [
@@ -933,3 +983,93 @@ def test_cli_optimize_preserve_theme_shapes_flag(tmp_path: Path, capsys) -> None
     capsys.readouterr()
     assert validate_pptx_package(refine_out).ok
     assert run_gates(Presentation(str(refine_out))).ok
+
+
+def test_default_optimize_explicit_autoshape_stays_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    src = _explicit_autoshape_source(tmp_path)
+    default_plan = plan_deck(src, strategy="optimize")
+    assert default_plan.preserve_theme_shapes is False
+    default_page = default_plan.pages[1]
+    assert default_page.action == "layout"
+    assert default_page.optimized_page is None
+    assert default_page.needs_user == []
+    assert any(
+        "未应用 optimize 重排" in note["message"]
+        and "非文本对象（autoshape）" in note["message"]
+        for note in default_plan.fallbacks
+    )
+    out_default = tmp_path / "out" / "explicit_default.pptx"
+    report_default = transform_deck(src, out_default, strategy="optimize")
+    assert report_default.coverage["preserved"] == 2
+    assert report_default.coverage["unsupported"] == 0
+
+    opt_plan = plan_deck(
+        src, strategy="optimize", preserve_theme_shapes=True
+    )
+    opt_page = opt_plan.pages[1]
+    assert opt_page.action == "redesign"
+    assert opt_page.optimized_page is not None
+    assert opt_page.optimized_page["skeleton"] == LAYOUT_OPTIMIZE_SKELETON
+    assert opt_plan.fallbacks == []
+    out_opt = tmp_path / "out" / "explicit_opt.pptx"
+    report_opt = transform_deck(
+        src,
+        out_opt,
+        plan=opt_plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report_opt.coverage["preserved"] == 2
+    assert run_gates(Presentation(str(out_opt))).ok
+
+
+def test_layout_optimize_smaller_template_falls_back_gracefully(
+    tmp_path: Path,
+) -> None:
+    src = _cards_source(tmp_path)
+    template = _template_source(tmp_path)
+    plan = plan_deck(
+        src,
+        template=template,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert plan.fallbacks == []
+    out = tmp_path / "out" / "small_template.pptx"
+    report = transform_deck(
+        src,
+        out,
+        template=template,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert validate_pptx_package(out).ok
+    assert report.coverage["total"] == 24
+    assert report.coverage["needs_user"] == 0
+    assert (
+        report.coverage["preserved"] + report.coverage.get("degraded", 0) == 24
+    )
+    source_texts = _all_texts(src)
+    output_texts = _all_texts(out)
+    for text in source_texts:
+        assert text in output_texts
+    dynamic_fallbacks = [
+        note
+        for note in report.fallbacks
+        if note.get("code") == "OPT-001" and "目标画布" in note.get("message", "")
+    ]
+    if dynamic_fallbacks:
+        assert any(
+            "回退保留原版式" in mapping.note
+            for mapping in report.mappings
+            if mapping.source_page == 2
+        )
+    else:
+        assert all(
+            "内容保留" in mapping.note
+            for mapping in report.mappings
+            if mapping.status == "preserved"
+        )

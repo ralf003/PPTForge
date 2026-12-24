@@ -51,6 +51,14 @@ _COLOR_TRANSFORM_TAGS = {
     "shade",
     "tint",
 }
+_COLOR_ATTRS = {
+    "schemeClr": {"val"},
+    "srgbClr": {"val"},
+    "prstClr": {"val"},
+    "sysClr": {"val", "lastClr"},
+    "hslClr": {"hue", "sat", "lum"},
+    "scrgbClr": {"r", "g", "b"},
+}
 _TEXT_ANCHORS = {"t", "ctr", "b", "just", "dist"}
 _ALIGNMENTS = {"l", "ctr", "r", "just", "dist", "thaiDist", "justLow"}
 
@@ -202,6 +210,11 @@ def _theme_style_problem(xml: str) -> str | None:
         if name in seen_refs:
             return f"theme_style_xml 引用重复：{name}"
         seen_refs.add(name)
+        ref_attrs = set(ref.attrib)
+        if ref_attrs != {"idx"}:
+            return f"theme_style_xml {name} 属性非法：{sorted(ref_attrs)!r}"
+        if not (ref.get("idx") or "").strip():
+            return f"theme_style_xml {name} 缺少 idx"
         ref_children = list(ref)
         if len(ref_children) > 1:
             return f"theme_style_xml {name} 只能含一个颜色节点"
@@ -209,6 +222,12 @@ def _theme_style_problem(xml: str) -> str | None:
             color_name = _local_name(color.tag)
             if color.tag != f"{{{_A_NS}}}{color_name}" or color_name not in _COLOR_TAGS:
                 return f"theme_style_xml {name} 颜色节点非法：{color_name!r}"
+            allowed_attrs = _COLOR_ATTRS[color_name]
+            if not set(color.attrib) <= allowed_attrs or not color.attrib:
+                return (
+                    f"theme_style_xml 颜色节点属性非法："
+                    f"{color_name!r} {sorted(color.attrib)!r}"
+                )
             for transform in color:
                 transform_name = _local_name(transform.tag)
                 if (
@@ -217,6 +236,14 @@ def _theme_style_problem(xml: str) -> str | None:
                 ):
                     return (
                         f"theme_style_xml 含不支持的颜色变换：{transform_name!r}"
+                    )
+                if set(transform.attrib) != {"val"} or len(transform):
+                    return (
+                        f"theme_style_xml 颜色变换结构非法：{transform_name!r}"
+                    )
+                if not (transform.get("val") or "").strip():
+                    return (
+                        f"theme_style_xml 颜色变换缺少 val：{transform_name!r}"
                     )
     return None
 
@@ -352,6 +379,13 @@ class ContentIR:
                         problems.append(
                             f"element {element.id} {flag_label} 必须是布尔值"
                         )
+                if (
+                    element.fill_in_style or element.line_in_style
+                ) and not element.theme_style_xml:
+                    problems.append(
+                        f"element {element.id} fill_in_style/line_in_style "
+                        "需要非空 theme_style_xml"
+                    )
                 if element.text_anchor is not None and (
                     not isinstance(element.text_anchor, str)
                     or element.text_anchor not in _TEXT_ANCHORS

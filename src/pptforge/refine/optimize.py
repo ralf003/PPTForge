@@ -536,8 +536,10 @@ def _compute_layout_optimization(
     ]
     if not text_elements:
         return None, [], "无有效文本"
-    if not any(element.kind == "autoshape" for element in elements) and not (
-        _is_multicolumn_text_layout(elements)
+    if (
+        not any(element.kind == "autoshape" for element in elements)
+        and not _is_multicolumn_text_layout(elements)
+        and slide.role_hint not in ("cover", "summary")
     ):
         return None, [], "非卡片/多栏布局，交由 track 骨架处理"
 
@@ -854,6 +856,101 @@ def build_layout_optimized_placements(
     return placements, reason
 
 
+def _round_box(box: Box) -> Box:
+    return (
+        round(float(box[0]), 4),
+        round(float(box[1]), 4),
+        round(float(box[2]), 4),
+        round(float(box[3]), 4),
+    )
+
+
+def map_layout_placements(
+    placements: list[LayoutPlacement], box_mapper: Any
+) -> list[LayoutPlacement]:
+    """Map source-canvas placements to target canvas without re-fitting fonts."""
+    mapped: list[LayoutPlacement] = []
+    for placement in placements:
+        mapped.append(
+            LayoutPlacement(
+                source_id=placement.source_id,
+                kind=placement.kind,
+                shape=placement.shape,
+                text=placement.text,
+                detach_text=placement.detach_text,
+                box=_round_box(box_mapper(placement.box)),
+                text_box=(
+                    _round_box(box_mapper(placement.text_box))
+                    if placement.text_box is not None
+                    else None
+                ),
+            )
+        )
+    return mapped
+
+
+def _optimized_sizes(element: SourceElement) -> list[list[float]]:
+    return [
+        [
+            float(run.size_pt) if run.size_pt is not None else _BODY_PT
+            for run in para.runs
+        ]
+        for para in element.paragraphs
+    ]
+
+
+def _check_optimized_fit(
+    element: SourceElement,
+    box: Box,
+    margins: tuple[float, float, float, float],
+) -> bool:
+    _, _, width, height = box
+    left, right, top, bottom = margins
+    usable_w = max(0.01, width - left - right)
+    usable_h = max(0.01, height - top - bottom)
+    gate_w = max(0.01, width - 0.10)
+    need = 0.0
+    gate_need = 0.0
+    for para, para_sizes in zip(
+        element.paragraphs, _optimized_sizes(element), strict=True
+    ):
+        if not para.runs:
+            continue
+        indent = max(0.0, float(para.left_indent_in or 0.0))
+        need += _paragraph_height_need(
+            para,
+            para_sizes,
+            max(0.02, usable_w - indent),
+            include_spacing=True,
+            space_after_pt=float(para.space_after_pt or 0.0),
+        )
+        gate_need += _paragraph_height_need(
+            para,
+            para_sizes,
+            gate_w,
+            include_spacing=False,
+            space_after_pt=0.0,
+        )
+    return need <= usable_h + 0.05 and gate_need <= height + 0.10
+
+
+def layout_placements_fit(placements: list[LayoutPlacement]) -> tuple[bool, str]:
+    """Validate that optimized font sizes still fit mapped target-canvas boxes."""
+    for placement in placements:
+        if placement.text is None:
+            continue
+        box = (
+            placement.text_box
+            if placement.detach_text and placement.text_box is not None
+            else placement.box
+        )
+        if not _check_optimized_fit(
+            placement.text, box, _element_margins(placement.text)
+        ):
+            return False, f"{placement.source_id} 文本在目标画布安全区域溢出"
+    return True, ""
+
+
 def build_optimized_page(
     slide: SourceSlide,
     slide_width_in: float | None = None,
@@ -885,15 +982,15 @@ def build_optimized_page(
     for element in elements:
         if element.kind not in ("text", "autoshape"):
             return None, f"含非文本对象（{element.kind}）"
+        if not preserve_theme_shapes and element.kind != "text":
+            return None, f"含非文本对象（{element.kind}）"
         if element.unsupported_reason or element.degradation_note:
             return None, "含不支持/降级对象"
     has_autoshape = any(element.kind == "autoshape" for element in elements)
-    if has_autoshape or (
-        preserve_theme_shapes
-        and (
-            _is_multicolumn_text_layout(elements)
-            or slide.role_hint in ("cover", "summary")
-        )
+    if preserve_theme_shapes and (
+        has_autoshape
+        or _is_multicolumn_text_layout(elements)
+        or slide.role_hint in ("cover", "summary")
     ):
         layout_spec, layout_reason = build_layout_optimized_page(slide)
         if layout_spec is not None:

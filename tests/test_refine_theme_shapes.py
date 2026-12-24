@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,10 +19,11 @@ from pptx.util import Inches, Pt
 from pptforge import cli
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.refine import cli as refine_cli
-from pptforge.refine.extract import extract_deck
+from pptforge.refine.extract import _text_body_meta, extract_deck
+from pptforge.refine.ir import _theme_style_problem
 from pptforge.refine.plan import plan_deck, plan_from_dict
 from pptforge.refine.template import extract_theme
-from pptforge.refine.transform import transform_deck
+from pptforge.refine.transform import _add_autoshape, transform_deck
 
 
 def _sha(path: Path) -> str:
@@ -485,3 +487,231 @@ def test_cli_opt_in_flags_for_plan_transform_and_diagnose(
     )
     capsys.readouterr()
     assert validate_pptx_package(refine_out).ok
+
+
+def _rich_text_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1.2))
+    box.name = "富文本样例"
+    frame = box.text_frame
+    frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+    frame.margin_left = Inches(0.2)
+    frame.margin_right = Inches(0.12)
+    frame.margin_top = Inches(0.08)
+    frame.margin_bottom = Inches(0.06)
+    para = frame.paragraphs[0]
+    para.alignment = PP_ALIGN.CENTER
+    para.line_spacing = 1.25
+    para.space_before = Pt(2)
+    para.space_after = Pt(4)
+    pPr = para._p.get_or_add_pPr()
+    pPr.set("marL", "200025")
+    pPr.set("indent", "-200025")
+    pPr.append(pPr.makeelement(qn("a:buFont"), {"typeface": "Arial"}))
+    pPr.append(pPr.makeelement(qn("a:buChar"), {"char": "▪"}))
+    run = para.add_run()
+    run.text = "富文本内容 42%"
+    run.font.name = "微软雅黑"
+    run.font.size = Pt(18)
+    run.font.bold = True
+    run.font.color.rgb = RGBColor.from_string("1B2B3A")
+    path = tmp_path / "rich_text.pptx"
+    prs.save(str(path))
+    return path
+
+
+def test_default_preserve_path_keeps_legacy_text_xml(tmp_path: Path) -> None:
+    src = _rich_text_source(tmp_path)
+    default_out = tmp_path / "out" / "legacy.pptx"
+    default_report = transform_deck(src, default_out)
+    assert default_report.coverage["preserved"] == 1
+    legacy_shape = Presentation(str(default_out)).slides[0].shapes[0]
+    legacy_xml = legacy_shape._element
+    body_pr = legacy_xml.txBody.bodyPr
+    assert body_pr.get("anchor") is None
+    assert body_pr.get("lIns") is None
+    para_xml = legacy_xml.txBody.find(qn("a:p"))
+    assert para_xml is not None
+    pPr = para_xml.find(qn("a:pPr"))
+    if pPr is not None:
+        assert pPr.get("algn") is None
+        assert pPr.find(qn("a:buChar")) is None
+    run_rPr = para_xml.find(qn("a:r")).find(qn("a:rPr"))
+    assert run_rPr.find(qn("a:latin")).get("typeface") == "微软雅黑"
+    assert run_rPr.find(qn("a:ea")) is None
+    assert run_rPr.find(qn("a:cs")) is None
+
+    opt_out = tmp_path / "out" / "opt.pptx"
+    opt_report = transform_deck(src, opt_out, preserve_theme_shapes=True)
+    assert opt_report.coverage["preserved"] == 1
+    rich_shape = Presentation(str(opt_out)).slides[0].shapes[0]
+    rich_xml = rich_shape._element
+    body_pr = rich_xml.txBody.bodyPr
+    assert body_pr.get("anchor") == "ctr"
+    assert int(body_pr.get("lIns")) == round(0.2 * 914400)
+    assert int(body_pr.get("rIns")) == round(0.12 * 914400)
+    assert int(body_pr.get("tIns")) == round(0.08 * 914400)
+    assert int(body_pr.get("bIns")) == round(0.06 * 914400)
+    rich_para = rich_xml.txBody.find(qn("a:p"))
+    rich_pPr = rich_para.find(qn("a:pPr"))
+    assert rich_pPr.get("algn") == "ctr"
+    assert rich_pPr.get("marL") == "200025"
+    assert rich_pPr.get("indent") == "-200025"
+    assert rich_pPr.find(qn("a:buChar")).get("char") == "▪"
+    assert rich_pPr.find(qn("a:buFont")).get("typeface") == "Arial"
+    assert rich_pPr.find(qn("a:lnSpc")) is not None
+    assert rich_pPr.find(qn("a:spcBef")) is not None
+    assert rich_pPr.find(qn("a:spcAft")) is not None
+    rich_rPr = rich_para.find(qn("a:r")).find(qn("a:rPr"))
+    for tag in ("a:latin", "a:ea", "a:cs"):
+        assert rich_rPr.find(qn(tag)).get("typeface") == "微软雅黑"
+
+    rebuilt = extract_deck(opt_out, preserve_theme_shapes=True).all_elements()[0]
+    assert rebuilt.text_anchor == "ctr"
+    assert rebuilt.paragraphs[0].alignment == "ctr"
+    assert rebuilt.paragraphs[0].bullet_char == "▪"
+    assert rebuilt.paragraphs[0].line_spacing_pct == pytest.approx(125.0)
+    assert rebuilt.paragraphs[0].space_before_pt == pytest.approx(2.0)
+    assert rebuilt.paragraphs[0].space_after_pt == pytest.approx(4.0)
+
+
+def _theme_alias_and_bad_color_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    alias = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, Inches(1), Inches(1), Inches(2), Inches(1)
+    )
+    alias.name = "别名主题色块"
+    alias.fill.solid()
+    alias.fill.fore_color.theme_color = MSO_THEME_COLOR.BACKGROUND_1
+    alias.line.color.theme_color = MSO_THEME_COLOR.TEXT_1
+    alias.line.width = Pt(1)
+    alias.shadow.inherit = False
+
+    bad = slide.shapes.add_shape(
+        MSO_SHAPE.OVAL, Inches(4), Inches(1), Inches(1), Inches(1)
+    )
+    bad.name = "坏颜色"
+    bad.fill.solid()
+    bad.fill.fore_color.rgb = RGBColor.from_string("FF0000")
+    solid = bad._element.spPr.find(qn("a:solidFill"))
+    solid[0].set("val", "ZZZZZZ")
+
+    box = slide.shapes.add_textbox(Inches(1), Inches(3), Inches(6), Inches(1))
+    box.name = "文字颜色"
+    para = box.text_frame.paragraphs[0]
+    first = para.add_run()
+    first.text = "透明色回退"
+    first.font.name = "Microsoft YaHei"
+    first.font.size = Pt(18)
+    first.font.color.rgb = RGBColor.from_string("1B2B3A")
+    first_rPr = first._r.find(qn("a:rPr"))
+    first_solid = first_rPr.find(qn("a:solidFill"))
+    first_solid[0].append(
+        first_solid[0].makeelement(qn("a:alpha"), {"val": "50000"})
+    )
+    second = para.add_run()
+    second.text = "主题文字"
+    second.font.name = "Microsoft YaHei"
+    second.font.size = Pt(18)
+    second.font.color.theme_color = MSO_THEME_COLOR.TEXT_1
+
+    path = tmp_path / "theme_alias_bad.pptx"
+    prs.save(str(path))
+    return path
+
+
+def test_scheme_aliases_color_validation_and_text_color_fallback(
+    tmp_path: Path,
+) -> None:
+    src = _theme_alias_and_bad_color_source(tmp_path)
+    profile, _ = extract_theme(Presentation(str(src)), "source")
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    assert ir.validate() == []
+    elements = {e.name: e for e in ir.all_elements()}
+
+    alias = elements["别名主题色块"]
+    assert alias.kind == "autoshape"
+    assert alias.fill_color == profile.colors["lt1"].upper()
+    assert alias.line_color == profile.colors["dk1"].upper()
+    assert alias.theme_style_xml is not None
+
+    bad = elements["坏颜色"]
+    assert bad.kind == "other"
+    assert "sRGB" in (bad.unsupported_reason or "")
+
+    text = elements["文字颜色"]
+    runs = text.paragraphs[0].runs
+    assert runs[0].color_hex == "1B2B3A"
+    assert runs[1].color_hex == profile.colors["dk1"].upper()
+
+
+def test_style_xml_and_flag_invariants(tmp_path: Path) -> None:
+    src = _pstyle_only_source(tmp_path)
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    theme_element = ir.slides[0].elements[0]
+    assert theme_element.theme_style_xml is not None
+    assert _theme_style_problem(theme_element.theme_style_xml) is None
+
+    nested = (
+        '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<a:fillRef idx="1"><a:schemeClr val="accent1">'
+        '<a:lumMod val="50000"><a:alpha val="50000"/></a:lumMod>'
+        "</a:schemeClr></a:fillRef></p:style>"
+    )
+    assert "颜色变换结构非法" in (_theme_style_problem(nested) or "")
+    bad_attr = (
+        '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<a:fillRef idx="1" foo="x"><a:schemeClr val="accent1"/></a:fillRef>'
+        "</p:style>"
+    )
+    assert "属性非法" in (_theme_style_problem(bad_attr) or "")
+    bad_color_attr = (
+        '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<a:fillRef idx="1"><a:schemeClr val="accent1" foo="x"/></a:fillRef>'
+        "</p:style>"
+    )
+    assert "颜色节点属性非法" in (_theme_style_problem(bad_color_attr) or "")
+
+    broken = replace(theme_element, theme_style_xml=None, fill_in_style=True)
+    broken_ir = extract_deck(src, preserve_theme_shapes=True)
+    broken_ir.slides[0].elements[0] = broken
+    problems = broken_ir.validate()
+    assert any("theme_style_xml" in problem for problem in problems)
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    status, note = _add_autoshape(slide, broken, (1.0, 1.0, 2.0, 1.0), rich_text=True)
+    assert status == "needs_user"
+    assert "p:style" in note
+
+    anchor_element = replace(theme_element, text_anchor="dist")
+    status, note = _add_autoshape(
+        slide, anchor_element, (1.0, 1.0, 2.0, 1.0), rich_text=True
+    )
+    assert status == "preserved"
+    anchored = slide.shapes[-1]._element.txBody.bodyPr
+    assert anchored.get("anchor") == "dist"
+
+    class _BrokenBodyPr:
+        @property
+        def bodyPr(self):
+            raise ValueError("missing bodyPr")
+
+    class _BrokenShape:
+        class _Element:
+            txBody = _BrokenBodyPr()
+
+        _element = _Element()
+
+    assert _text_body_meta(_BrokenShape()) == {}

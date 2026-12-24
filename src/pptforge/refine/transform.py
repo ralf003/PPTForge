@@ -40,7 +40,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.enum.text import PP_ALIGN
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
@@ -66,6 +66,8 @@ from pptforge.refine.optimize import (
     OPTIMIZE_STRATEGIES,
     build_layout_optimized_placements,
     build_optimized_page,
+    layout_placements_fit,
+    map_layout_placements,
     optimized_page_model,
     theme_from_profile,
 )
@@ -290,16 +292,9 @@ _ALIGNMENTS_MAP = {
     "thaiDist": PP_ALIGN.THAI_DISTRIBUTE,
     "justLow": PP_ALIGN.JUSTIFY_LOW,
 }
-_ANCHORS_MAP = {
-    "t": MSO_ANCHOR.TOP,
-    "ctr": MSO_ANCHOR.MIDDLE,
-    "b": MSO_ANCHOR.BOTTOM,
-}
-
-
 def _apply_text_frame_props(frame, element: SourceElement) -> None:
-    if element.text_anchor in _ANCHORS_MAP:
-        frame.vertical_anchor = _ANCHORS_MAP[element.text_anchor]
+    if element.text_anchor:
+        frame._txBody.bodyPr.set("anchor", element.text_anchor)
     for attr_name, value in (
         ("margin_left", element.text_margin_left_in),
         ("margin_right", element.text_margin_right_in),
@@ -369,23 +364,27 @@ def _apply_paragraph_bullet(out_para, para) -> None:
     _insert_ppr_child(pPr, bu_char)
 
 
-def _fill_text_frame(frame, element: SourceElement) -> None:
+def _fill_text_frame(
+    frame, element: SourceElement, *, rich_text: bool = False
+) -> None:
     frame.word_wrap = True
-    _apply_text_frame_props(frame, element)
+    if rich_text:
+        _apply_text_frame_props(frame, element)
     first = True
     for para in element.paragraphs:
         out_para = frame.paragraphs[0] if first else frame.add_paragraph()
         first = False
         out_para.level = max(0, min(8, para.level))
-        if para.alignment in _ALIGNMENTS_MAP:
-            out_para.alignment = _ALIGNMENTS_MAP[para.alignment]
-        if para.line_spacing_pct is not None:
-            out_para.line_spacing = para.line_spacing_pct / 100.0
-        if para.space_before_pt is not None:
-            out_para.space_before = Pt(para.space_before_pt)
-        if para.space_after_pt is not None:
-            out_para.space_after = Pt(para.space_after_pt)
-        _apply_paragraph_bullet(out_para, para)
+        if rich_text:
+            if para.alignment in _ALIGNMENTS_MAP:
+                out_para.alignment = _ALIGNMENTS_MAP[para.alignment]
+            if para.line_spacing_pct is not None:
+                out_para.line_spacing = para.line_spacing_pct / 100.0
+            if para.space_before_pt is not None:
+                out_para.space_before = Pt(para.space_before_pt)
+            if para.space_after_pt is not None:
+                out_para.space_after = Pt(para.space_after_pt)
+            _apply_paragraph_bullet(out_para, para)
         for run in para.runs:
             out_run = out_para.add_run()
             out_run.text = run.text
@@ -396,19 +395,28 @@ def _fill_text_frame(frame, element: SourceElement) -> None:
             if run.size_pt is not None:
                 out_run.font.size = Pt(run.size_pt)
             if run.font_name:
-                set_run_font(out_run, run.font_name)
+                if rich_text:
+                    set_run_font(out_run, run.font_name)
+                else:
+                    out_run.font.name = run.font_name
             if run.color_hex:
                 out_run.font.color.rgb = RGBColor.from_string(run.color_hex)
 
 
-def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+def _add_text(
+    slide,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    *,
+    rich_text: bool = False,
+) -> None:
     left, top, width, height = box
     shape = slide.shapes.add_textbox(
         Inches(left), Inches(top), Inches(width), Inches(height)
     )
     if element.name:
         shape.name = element.name
-    _fill_text_frame(shape.text_frame, element)
+    _fill_text_frame(shape.text_frame, element, rich_text=rich_text)
 
 
 def _add_autoshape(
@@ -417,9 +425,15 @@ def _add_autoshape(
     box: tuple[float, float, float, float],
     *,
     include_text: bool = True,
+    rich_text: bool = False,
 ) -> tuple[str, str]:
     if not element.auto_shape_type:
         return "needs_user", "AUTO_SHAPE 缺少形状类型"
+    if (element.fill_in_style or element.line_in_style) and not element.theme_style_xml:
+        return (
+            "needs_user",
+            "AUTO_SHAPE fill_in_style/line_in_style 需要 p:style 主题样式引用",
+        )
     shape_type = _AUTO_SHAPES.get(element.auto_shape_type)
     if shape_type is None:
         return "needs_user", f"不支持的 AUTO_SHAPE 类型：{element.auto_shape_type!r}"
@@ -494,8 +508,16 @@ def _add_autoshape(
     if style_node is not None:
         note_parts.append("保留主题样式引用（p:style）")
     if include_text and element.paragraphs:
-        _fill_text_frame(shape.text_frame, element)
+        _fill_text_frame(shape.text_frame, element, rich_text=rich_text)
         note_parts.append("AUTO_SHAPE 文本版式为近似重建")
+    elif include_text and rich_text and (
+        element.text_anchor is not None
+        or element.text_margin_left_in is not None
+        or element.text_margin_right_in is not None
+        or element.text_margin_top_in is not None
+        or element.text_margin_bottom_in is not None
+    ):
+        _apply_text_frame_props(shape.text_frame, element)
     if adjustment_note:
         note_parts.append(adjustment_note)
         return "degraded", "；".join(note_parts)
@@ -710,11 +732,13 @@ def _place_element(
     box: tuple[float, float, float, float],
     media: dict[str, bytes],
     media_by_sha: dict[str, str],
+    *,
+    rich_text: bool = False,
 ) -> tuple[str, str]:
     if element.kind == "autoshape":
-        return _add_autoshape(slide, element, box)
+        return _add_autoshape(slide, element, box, rich_text=rich_text)
     if element.kind == "text":
-        _add_text(slide, element, box)
+        _add_text(slide, element, box, rich_text=rich_text)
         return "preserved", "文本版式（对齐/行距/边距等）为近似重建"
     if element.kind == "table":
         if (
@@ -788,6 +812,42 @@ def _render_redesign_page(
     _remove_placeholders(slide)
 
 
+def _render_preserve_fallback_page(
+    slide,
+    source_slide,
+    source_w: float,
+    source_h: float,
+    target_w: float,
+    target_h: float,
+    media: dict[str, bytes],
+    media_by_sha: dict[str, str],
+) -> dict[str, tuple[str, str]]:
+    statuses: dict[str, tuple[str, str]] = {}
+    for element in source_slide.flat_elements():
+        if element.unsupported_reason or element.kind == "other":
+            continue
+        box = _scaled_box(element, source_w, source_h, target_w, target_h)
+        try:
+            status, note = _place_element(
+                slide,
+                element,
+                box,
+                media,
+                media_by_sha,
+                rich_text=True,
+            )
+        except Exception as exc:
+            status, note = "needs_user", f"重建失败：{exc}"
+        if element.degradation_note:
+            note = (
+                f"{note}；{element.degradation_note}"
+                if note
+                else element.degradation_note
+            )
+        statuses[element.id] = (status, note)
+    return statuses
+
+
 def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str]]:
     """Place optimized card/multi-column elements preserving original z-order."""
     statuses: dict[str, tuple[str, str]] = {}
@@ -800,6 +860,7 @@ def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str
                 placement.shape,
                 placement.box,
                 include_text=not placement.detach_text,
+                rich_text=True,
             )
             if place_status == "needs_user":
                 raise ValueError(
@@ -815,7 +876,7 @@ def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str
                 if placement.detach_text and placement.text_box is not None
                 else placement.box
             )
-            _add_text(slide, placement.text, text_box)
+            _add_text(slide, placement.text, text_box, rich_text=True)
         statuses[placement.source_id] = (status, "；".join(notes))
     return statuses
 
@@ -1217,33 +1278,54 @@ def transform_deck(
                         f"{target_reason or '布局容量不一致'}"
                     )
                 placement_statuses: dict[str, tuple[str, str]] = {}
+                layout_fallback_error: str | None = None
                 if page.optimized_page.get("skeleton") == LAYOUT_OPTIMIZE_SKELETON:
-                    canvas_scale = (
-                        min(target_w / source_w, target_h / source_h)
-                        if source_w > 0 and source_h > 0
-                        else 1.0
-                    )
-
                     def _mapper(box: tuple[float, float, float, float]):
                         return _map_box_values(
                             box, source_w, source_h, target_w, target_h
                         )
 
                     placements, layout_error = build_layout_optimized_placements(
-                        source_slide,
-                        box_mapper=_mapper,
-                        margin_scale=canvas_scale,
+                        source_slide
                     )
                     if layout_error:
-                        raise ValueError(
-                            f"P{page.source_page} 布局优化在目标画布 "
-                            f"{target_w:.3f}x{target_h:.3f} 下不可用：{layout_error}"
+                        mapped_placements = []
+                        layout_fallback_error = layout_error
+                    else:
+                        mapped_placements = map_layout_placements(
+                            placements, _mapper
                         )
+                        fits, fit_error = layout_placements_fit(mapped_placements)
+                        if not fits:
+                            layout_fallback_error = fit_error
                     slide = add_slide_with_layout(prs, layout)
                     _remove_placeholders(slide)
-                    placement_statuses = _render_layout_optimized_page(
-                        slide, placements
-                    )
+                    if layout_fallback_error is None:
+                        placement_statuses = _render_layout_optimized_page(
+                            slide, mapped_placements
+                        )
+                    else:
+                        placement_statuses = _render_preserve_fallback_page(
+                            slide,
+                            source_slide,
+                            source_w,
+                            source_h,
+                            target_w,
+                            target_h,
+                            media,
+                            media_by_sha,
+                        )
+                        fallbacks.append(
+                            {
+                                "code": "OPT-001",
+                                "message": (
+                                    f"P{page.source_page} 目标画布 "
+                                    f"{target_w:.3f}x{target_h:.3f} 布局优化不可用，"
+                                    f"回退保留原版式：{layout_fallback_error}"
+                                ),
+                                "detail": "preserve-layout fallback",
+                            }
+                        )
                 else:
                     page_model = optimized_page_model(
                         page.optimized_page,
@@ -1277,10 +1359,21 @@ def transform_deck(
                         mapping_status, placement_note = placement_statuses.get(
                             item.source_id, ("preserved", "")
                         )
-                    if role == "empty":
+                    if layout_fallback_error is not None:
+                        base_reason = item.reason or "保留原版式"
+                        suffix = "" if "内容保留" in base_reason else "；内容保留"
+                        mapping_note = (
+                            "目标画布优化不可用，回退保留原版式："
+                            f"{base_reason}{suffix}"
+                        )
+                    elif role == "empty":
                         mapping_note = "骨架重排：空文本框（无文本）移除，无内容损失"
                     elif item.reason:
-                        mapping_note = f"{item.reason}；内容保留"
+                        mapping_note = (
+                            item.reason
+                            if "内容保留" in item.reason
+                            else f"{item.reason}；内容保留"
+                        )
                     else:
                         mapping_note = (
                             f"骨架重排→{page.optimized_page['skeleton']}"
@@ -1316,9 +1409,19 @@ def transform_deck(
                 else:
                     place_element = element
                 try:
-                    status, note = _place_element(
-                        slide, place_element, box, media, media_by_sha
-                    )
+                    if preserve_theme_shapes:
+                        status, note = _place_element(
+                            slide,
+                            place_element,
+                            box,
+                            media,
+                            media_by_sha,
+                            rich_text=True,
+                        )
+                    else:
+                        status, note = _place_element(
+                            slide, place_element, box, media, media_by_sha
+                        )
                 except Exception as exc:
                     status, note = "needs_user", f"重建失败：{exc}"
                 if element.degradation_note:
