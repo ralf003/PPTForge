@@ -139,13 +139,13 @@ class RefinePlan:
     template_path: str | None = None
     content_mode: str = "verbatim"
     strategy: str = "preserve"
-    preserve_theme_shapes: bool = False
     page_limit: int | None = None
     findings: dict[str, int] = field(default_factory=dict)
     fallbacks: list[dict[str, str]] = field(default_factory=list)
     unsupported: list[str] = field(default_factory=list)
     needs_user: list[str] = field(default_factory=list)
     pages: list[PlanPage] = field(default_factory=list)
+    preserve_theme_shapes: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
