@@ -326,24 +326,31 @@ def _contrast_safe_color(
     return target, True
 
 
-def _background_map(elements: list[SourceElement]) -> dict[str, str]:
-    filled: list[tuple[int, Box, str]] = []
+def _background_map(elements: list[SourceElement]) -> dict[str, str | None]:
+    filled: list[tuple[int, Box, str | None]] = []
     for idx, element in enumerate(elements):
         box = _element_box(element)
-        if box is None or not element.fill_color:
+        if box is None:
             continue
-        color = element.fill_color.upper()
-        if len(color) != 6:
+        color: str | None
+        if element.fill_color:
+            candidate = element.fill_color.upper()
+            if len(candidate) != 6:
+                continue
+            color = candidate
+        elif element.fill_in_style:
+            color = None
+        else:
             continue
         filled.append((idx, box, color))
-    backgrounds: dict[str, str] = {}
+    backgrounds: dict[str, str | None] = {}
     for idx, element in enumerate(elements):
         box = _element_box(element)
         if box is None or not element.all_text().strip():
             continue
         cx = box[0] + box[2] / 2.0
         cy = box[1] + box[3] / 2.0
-        background = "FFFFFF"
+        background: str | None = "FFFFFF"
         for filled_idx, filled_box, color in reversed(filled):
             if filled_idx > idx:
                 continue
@@ -423,8 +430,10 @@ def _optimize_text_copy(
 
 
 def _apply_contrast_fix(
-    optimized: SourceElement, background: str
+    optimized: SourceElement, background: str | None
 ) -> bool:
+    if background is None:
+        return False
     fixed = False
     for para in optimized.paragraphs:
         for run in para.runs:
@@ -635,7 +644,7 @@ def _compute_layout_optimization(
                 last_reason = reason
             if optimized_text is None or chosen_source_box is None:
                 return None, [], last_reason or f"容器文本无法容纳：{element.id}"
-            background = backgrounds.get(element.id, "FFFFFF")
+            background = backgrounds.get(element.id)
             contrast_fixed = _apply_contrast_fix(optimized_text, background)
             meta["contrast_fixed"] = contrast_fixed
             shape_copy = deepcopy(element)
@@ -754,9 +763,7 @@ def _compute_layout_optimization(
         )
         if optimized is None:
             return None, [], reason
-        fixed = _apply_contrast_fix(
-            optimized, backgrounds.get(element.id, "FFFFFF")
-        )
+        fixed = _apply_contrast_fix(optimized, backgrounds.get(element.id))
         meta["contrast_fixed"] = fixed
         text_boxes_for_overlap.append((element.id, target_box))
         role = "card" if element.kind == "autoshape" else "text"
@@ -937,6 +944,17 @@ def _check_optimized_fit(
 def layout_placements_fit(placements: list[LayoutPlacement]) -> tuple[bool, str]:
     """Validate that optimized font sizes still fit mapped target-canvas boxes."""
     for placement in placements:
+        if (
+            placement.shape is not None
+            and placement.shape.paragraphs
+            and not placement.detach_text
+            and not _check_optimized_fit(
+                placement.shape,
+                placement.box,
+                _element_margins(placement.shape),
+            )
+        ):
+            return False, f"{placement.source_id} 形状内文本在目标画布安全区域溢出"
         if placement.text is None:
             continue
         box = (

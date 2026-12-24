@@ -20,9 +20,17 @@ from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.refine import cli as refine_cli
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.optimize import LAYOUT_OPTIMIZE_MODE, LAYOUT_OPTIMIZE_SKELETON
+from pptforge.refine.ir import SourceElement, TextParagraph, TextRun
+from pptforge.refine.optimize import (
+    LAYOUT_OPTIMIZE_MODE,
+    LAYOUT_OPTIMIZE_SKELETON,
+    LayoutPlacement,
+)
 from pptforge.refine.plan import plan_deck, plan_from_dict
-from pptforge.refine.transform import transform_deck
+from pptforge.refine.transform import (
+    _render_layout_optimized_page,
+    transform_deck,
+)
 
 
 def _sha(path: Path) -> str:
@@ -1073,3 +1081,87 @@ def test_layout_optimize_smaller_template_falls_back_gracefully(
             for mapping in report.mappings
             if mapping.status == "preserved"
         )
+
+
+def test_optimize_skips_contrast_fix_when_theme_fill_unknown(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _textbox(
+        cover,
+        "封面",
+        1.0,
+        2.0,
+        8.0,
+        1.0,
+        "主题填充测试",
+        font="Microsoft YaHei",
+        size=30,
+        color="1B2B3A",
+        bold=True,
+    )
+    content = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = content.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1), Inches(1.5), Inches(4), Inches(1.5)
+    )
+    shape.name = "纯主题填充卡片"
+    _set_para(
+        shape.text_frame.paragraphs[0],
+        [("白色主题字", "Microsoft YaHei", 18, "FFFFFF", True)],
+    )
+    src = tmp_path / "theme_fill_contrast.pptx"
+    prs.save(str(src))
+
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    spec = plan.pages[1].optimized_page
+    assert spec is not None
+    assert spec["stats"]["contrast_fixed"] == 0
+    entry = next(
+        entry for entry in spec["elements"] if entry["kind"] == "autoshape"
+    )
+    assert entry["contrast_fixed"] is False
+    out = tmp_path / "out" / "theme_fill_contrast.pptx"
+    report = transform_deck(
+        src,
+        out,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 2
+    rebuilt = extract_deck(out, preserve_theme_shapes=True)
+    card = next(e for e in rebuilt.all_elements() if e.name == "纯主题填充卡片")
+    assert card.fill_in_style is True
+    assert card.fill_color is None
+    assert card.paragraphs[0].runs[0].color_hex == "FFFFFF"
+
+
+def test_layout_render_records_needs_user_without_aborting() -> None:
+    bad_shape = SourceElement(
+        id="p1:s1",
+        kind="autoshape",
+        name="坏形状",
+        auto_shape_type="NOT_A_REAL_SHAPE",
+        paragraphs=[
+            TextParagraph(
+                text="保留文本",
+                runs=[TextRun(text="保留文本", size_pt=18.0)],
+            )
+        ],
+    )
+    placement = LayoutPlacement(
+        source_id="p1:s1",
+        kind="autoshape",
+        shape=bad_shape,
+        text=None,
+        detach_text=False,
+        box=(1.0, 1.0, 2.0, 1.0),
+    )
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    statuses = _render_layout_optimized_page(slide, [placement])
+    assert statuses["p1:s1"][0] == "needs_user"
+    assert "不支持的 AUTO_SHAPE 类型" in statuses["p1:s1"][1]

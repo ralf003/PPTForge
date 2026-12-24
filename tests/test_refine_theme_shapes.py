@@ -472,6 +472,27 @@ def test_cli_opt_in_flags_for_plan_transform_and_diagnose(
         json.loads(refine_cli_plan.read_text(encoding="utf-8"))["preserve_theme_shapes"]
         is True
     )
+    refine_diag = tmp_path / "out" / "refine_cli_diag.json"
+    assert (
+        refine_cli.main(
+            [
+                "diagnose",
+                str(src),
+                "--preserve-theme-shapes",
+                "--report",
+                str(refine_diag),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    refine_diag_codes = {
+        finding["code"]
+        for finding in json.loads(refine_diag.read_text(encoding="utf-8"))[
+            "findings"
+        ]
+    }
+    assert "RD002" not in refine_diag_codes
     refine_out = tmp_path / "out" / "refine_cli_out.pptx"
     assert (
         refine_cli.main(
@@ -715,3 +736,68 @@ def test_style_xml_and_flag_invariants(tmp_path: Path) -> None:
         _element = _Element()
 
     assert _text_body_meta(_BrokenShape()) == {}
+
+
+def _bullet_modes_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(2.4))
+    box.name = "项目符号样例"
+    frame = box.text_frame
+    frame.paragraphs[0].text = "显式无符号"
+    for _ in range(2):
+        frame.add_paragraph().text = "后续段落"
+    first, second, third = frame.paragraphs
+    first_pPr = first._p.get_or_add_pPr()
+    first_pPr.append(first_pPr.makeelement(qn("a:buNone"), {}))
+    second_pPr = second._p.get_or_add_pPr()
+    second_pPr.append(
+        second_pPr.makeelement(
+            qn("a:buAutoNum"), {"type": "arabicPeriod", "start": "3"}
+        )
+    )
+    third_pPr = third._p.get_or_add_pPr()
+    third_pPr.append(
+        third_pPr.makeelement(qn("a:buFont"), {"typeface": "Arial"})
+    )
+    third_pPr.append(
+        third_pPr.makeelement(qn("a:buChar"), {"char": "▪"})
+    )
+    path = tmp_path / "bullet_modes.pptx"
+    prs.save(str(path))
+    return path
+
+
+def test_bullet_none_and_auto_num_roundtrip(tmp_path: Path) -> None:
+    src = _bullet_modes_source(tmp_path)
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    assert ir.validate() == []
+    paras = ir.slides[0].elements[0].paragraphs
+    assert paras[0].bullet_none is True
+    assert paras[0].bullet_char is None
+    assert paras[1].bullet_auto_num_type == "arabicPeriod"
+    assert paras[1].bullet_auto_num_start == 3
+    assert paras[2].bullet_char == "▪"
+
+    out = tmp_path / "out" / "bullets.pptx"
+    report = transform_deck(src, out, preserve_theme_shapes=True)
+    assert report.coverage["preserved"] == 1
+    rebuilt = extract_deck(out, preserve_theme_shapes=True).slides[0].elements[0]
+    rebuilt_paras = rebuilt.paragraphs
+    assert rebuilt_paras[0].bullet_none is True
+    assert rebuilt_paras[0].bullet_char is None
+    assert rebuilt_paras[1].bullet_auto_num_type == "arabicPeriod"
+    assert rebuilt_paras[1].bullet_auto_num_start == 3
+    assert rebuilt_paras[2].bullet_char == "▪"
+    assert rebuilt_paras[2].bullet_font == "Arial"
+    shape_xml = Presentation(str(out)).slides[0].shapes[0]._element
+    p_prs = shape_xml.txBody.findall(qn("a:p"))
+    assert p_prs[0].find(qn("a:pPr")).find(qn("a:buNone")) is not None
+    assert p_prs[1].find(qn("a:pPr")).find(qn("a:buAutoNum")) is not None
+    assert p_prs[2].find(qn("a:pPr")).find(qn("a:buChar")) is not None
+
+    legacy = extract_deck(src)
+    assert legacy.slides[0].elements[0].paragraphs[0].bullet_none is False
+    assert legacy.slides[0].elements[0].paragraphs[1].bullet_auto_num_type is None

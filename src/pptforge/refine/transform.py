@@ -340,7 +340,10 @@ def _apply_paragraph_bullet(out_para, para) -> None:
     for tag in _PPR_BULLET_TAGS:
         for existing in pPr.findall(qn(tag)):
             pPr.remove(existing)
-    if not para.bullet_char:
+    if para.bullet_none:
+        _insert_ppr_child(pPr, pPr.makeelement(qn("a:buNone"), {}))
+        return
+    if para.bullet_char is None and para.bullet_auto_num_type is None:
         return
     if para.bullet_color_hex:
         bu_clr = pPr.makeelement(qn("a:buClr"), {})
@@ -360,6 +363,15 @@ def _apply_paragraph_bullet(out_para, para) -> None:
             qn("a:buFont"), {"typeface": para.bullet_font}
         )
         _insert_ppr_child(pPr, bu_font)
+    if para.bullet_auto_num_type is not None:
+        attrs = {"type": para.bullet_auto_num_type}
+        if para.bullet_auto_num_start is not None:
+            attrs["start"] = str(para.bullet_auto_num_start)
+        _insert_ppr_child(
+            pPr, pPr.makeelement(qn("a:buAutoNum"), attrs)
+        )
+        return
+    assert para.bullet_char is not None
     bu_char = pPr.makeelement(qn("a:buChar"), {"char": para.bullet_char})
     _insert_ppr_child(pPr, bu_char)
 
@@ -862,10 +874,6 @@ def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str
                 include_text=not placement.detach_text,
                 rich_text=True,
             )
-            if place_status == "needs_user":
-                raise ValueError(
-                    f"布局优化元素重建失败：{placement.source_id}：{place_note}"
-                )
             if place_status != "preserved":
                 status = place_status
             if place_note:
@@ -1101,8 +1109,8 @@ def transform_deck(
     required_protected_terms: Sequence[str] = (),
     split_text: bool = False,
     strategy: str = "preserve",
-    preserve_theme_shapes: bool = False,
     verify_quality: bool = False,
+    preserve_theme_shapes: bool = False,
 ) -> TransformReport:
     """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
     if strategy not in OPTIMIZE_STRATEGIES:

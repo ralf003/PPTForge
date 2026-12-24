@@ -252,6 +252,20 @@ def _paragraph_meta(
             continue
         if math.isfinite(value):
             meta[field_name] = round(value, 6)
+    bullet_none = pPr.find(qn("a:buNone"))
+    if bullet_none is not None:
+        meta["bullet_none"] = True
+    bullet_auto = pPr.find(qn("a:buAutoNum"))
+    if bullet_auto is not None:
+        meta["bullet_auto_num_type"] = bullet_auto.get("type") or "arabicPeriod"
+        start_raw = bullet_auto.get("start")
+        if start_raw is not None:
+            try:
+                start_value = int(start_raw)
+            except ValueError:
+                start_value = 0
+            if start_value >= 1:
+                meta["bullet_auto_num_start"] = start_value
     bullet_char = pPr.find(qn("a:buChar"))
     if bullet_char is not None and bullet_char.get("char"):
         meta["bullet_char"] = bullet_char.get("char")

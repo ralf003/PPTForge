@@ -193,9 +193,9 @@ def build_plan(
     *,
     content_mode: str = "verbatim",
     strategy: str = "preserve",
-    preserve_theme_shapes: bool = False,
     page_limit: int | None = None,
     split_text: bool = False,
+    preserve_theme_shapes: bool = False,
 ) -> RefinePlan:
     """由 ContentIR、诊断报告与模板 profile 生成确定性改造计划（只读）。"""
     if strategy not in OPTIMIZE_STRATEGIES:
@@ -456,9 +456,9 @@ def plan_deck(
     template: str | Path | None = None,
     content_mode: str = "verbatim",
     strategy: str = "preserve",
-    preserve_theme_shapes: bool = False,
     page_limit: int | None = None,
     split_text: bool = False,
+    preserve_theme_shapes: bool = False,
 ) -> RefinePlan:
     """只读抽取源稿 → 诊断 → 模板 profile → 计划；不改源文件。"""
     ir = extract_deck(source, preserve_theme_shapes=preserve_theme_shapes)

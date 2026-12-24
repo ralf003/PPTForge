@@ -90,6 +90,9 @@ class TextParagraph:
     bullet_font: str | None = None
     bullet_color_hex: str | None = None
     bullet_size_pct: float | None = None
+    bullet_none: bool = False
+    bullet_auto_num_type: str | None = None
+    bullet_auto_num_start: int | None = None
     left_indent_in: float | None = None
     hanging_indent_in: float | None = None
 
@@ -291,9 +294,41 @@ def _paragraph_problem(paragraph: TextParagraph) -> str | None:
             return f"段落 {label} 非法：{bullet_value!r}"
     if paragraph.bullet_color_hex is not None and (
         not isinstance(paragraph.bullet_color_hex, str)
-        or not _HEX_COLOR_RE.match(paragraph.bullet_color_hex)
+        or not _HEX_COLOR_RE.fullmatch(paragraph.bullet_color_hex)
     ):
         return f"段落 bullet_color_hex 非法：{paragraph.bullet_color_hex!r}"
+    if not isinstance(paragraph.bullet_none, bool):
+        return f"段落 bullet_none 非法：{paragraph.bullet_none!r}"
+    if paragraph.bullet_auto_num_type is not None and (
+        not isinstance(paragraph.bullet_auto_num_type, str)
+        or not paragraph.bullet_auto_num_type
+    ):
+        return f"段落 bullet_auto_num_type 非法：{paragraph.bullet_auto_num_type!r}"
+    if paragraph.bullet_auto_num_start is not None and (
+        not isinstance(paragraph.bullet_auto_num_start, int)
+        or isinstance(paragraph.bullet_auto_num_start, bool)
+        or paragraph.bullet_auto_num_start < 1
+    ):
+        return (
+            "段落 bullet_auto_num_start 非法："
+            f"{paragraph.bullet_auto_num_start!r}"
+        )
+    if (
+        paragraph.bullet_auto_num_start is not None
+        and paragraph.bullet_auto_num_type is None
+    ):
+        return "段落 bullet_auto_num_start 需要 bullet_auto_num_type"
+    bullet_modes = sum(
+        1
+        for enabled in (
+            paragraph.bullet_char is not None,
+            paragraph.bullet_none,
+            paragraph.bullet_auto_num_type is not None,
+        )
+        if enabled
+    )
+    if bullet_modes > 1:
+        return "段落 bullet 模式冲突（char/none/autoNum 只能选一）"
     return None
 
 

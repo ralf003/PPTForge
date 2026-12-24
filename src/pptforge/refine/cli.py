@@ -244,9 +244,12 @@ def _run_diagnose(args: argparse.Namespace) -> int:
     try:
         if getattr(args, "preserve_theme_shapes", False):
             from pptforge.refine.diagnose import diagnose_ir
+            from pptforge.refine.extract import (
+                extract_deck as extract_deck_opt_in,
+            )
 
             report = diagnose_ir(
-                extract_deck(args.source, preserve_theme_shapes=True),
+                extract_deck_opt_in(args.source, preserve_theme_shapes=True),
                 page_limit=args.page_limit,
             )
         else:
