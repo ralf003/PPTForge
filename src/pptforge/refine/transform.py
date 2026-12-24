@@ -49,7 +49,13 @@ from pptforge.engine.fonts import set_run_font
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.ir import ContentIR, SourceElement, TextParagraph, TextRun
+from pptforge.refine.ir import (
+    ContentIR,
+    SourceElement,
+    TextParagraph,
+    TextRun,
+    _theme_style_problem,
+)
 from pptforge.refine.normalize import NormalizeReport, apply_normalize_report
 from pptforge.refine.ooxml import (
     LayoutInfo,
@@ -526,6 +532,12 @@ def _add_autoshape(
         return "needs_user", "AUTO_SHAPE 调整值非法"
     style_node = None
     if element.theme_style_xml:
+        style_problem = _theme_style_problem(element.theme_style_xml)
+        if style_problem:
+            return (
+                "needs_user",
+                f"AUTO_SHAPE 主题样式引用校验失败：{style_problem}",
+            )
         try:
             style_node = parse_xml(element.theme_style_xml.encode("utf-8"))
         except Exception as exc:
@@ -932,30 +944,39 @@ def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str
         status = "preserved"
         notes: list[str] = []
         if placement.shape is not None:
-            place_status, place_note = _add_autoshape(
-                slide,
-                placement.shape,
-                placement.box,
-                include_text=not placement.detach_text,
-                rich_text=True,
-            )
+            try:
+                place_status, place_note = _add_autoshape(
+                    slide,
+                    placement.shape,
+                    placement.box,
+                    include_text=not placement.detach_text,
+                    rich_text=True,
+                )
+            except Exception as exc:
+                place_status, place_note = (
+                    "needs_user",
+                    f"重建失败：{exc}",
+                )
             if place_status != "preserved":
                 status = place_status
             if place_status == "needs_user" and placement.shape.paragraphs:
-                text_fallback = deepcopy(placement.shape)
-                text_fallback.name = (
-                    f"{placement.shape.name} 文本"
-                    if placement.shape.name
-                    else "形状文本"
-                )
-                _add_text(
-                    slide, text_fallback, placement.box, rich_text=True
-                )
-                place_note = (
-                    f"{place_note}；形状未重建，文本已以文本框保留"
-                    if place_note
-                    else "形状未重建，文本已以文本框保留"
-                )
+                try:
+                    text_fallback = deepcopy(placement.shape)
+                    text_fallback.name = (
+                        f"{placement.shape.name} 文本"
+                        if placement.shape.name
+                        else "形状文本"
+                    )
+                    _add_text(
+                        slide, text_fallback, placement.box, rich_text=True
+                    )
+                    place_note = (
+                        f"{place_note}；形状未重建，文本已以文本框保留"
+                        if place_note
+                        else "形状未重建，文本已以文本框保留"
+                    )
+                except Exception as exc:
+                    place_note = f"{place_note}；文本兜底失败：{exc}"
             if place_note:
                 notes.append(place_note)
         if placement.text is not None:
@@ -964,7 +985,11 @@ def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str
                 if placement.detach_text and placement.text_box is not None
                 else placement.box
             )
-            _add_text(slide, placement.text, text_box, rich_text=True)
+            try:
+                _add_text(slide, placement.text, text_box, rich_text=True)
+            except Exception as exc:
+                status = "needs_user"
+                notes.append(f"文本重建失败：{exc}")
         statuses[placement.source_id] = (status, "；".join(notes))
     return statuses
 

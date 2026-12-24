@@ -765,6 +765,23 @@ def test_style_xml_and_flag_invariants(tmp_path: Path) -> None:
     anchored = slide.shapes[-1]._element.txBody.bodyPr
     assert anchored.get("anchor") == "dist"
 
+    unsafe_xml = (
+        prefix
+        + valid_ln
+        + '<a:fillRef idx="1"><a:schemeClr val="accent1">'
+        '<a:lumMod val="1"><a:alpha val="2"/></a:lumMod>'
+        "</a:schemeClr></a:fillRef>"
+        + effect_ref
+        + font_ref
+        + "</p:style>"
+    )
+    unsafe = replace(theme_element, theme_style_xml=unsafe_xml)
+    unsafe_status, unsafe_note = _add_autoshape(
+        slide, unsafe, (4.0, 1.0, 2.0, 1.0), rich_text=True
+    )
+    assert unsafe_status == "needs_user"
+    assert "校验失败" in unsafe_note
+
     class _BrokenBodyPr:
         @property
         def bodyPr(self):
@@ -897,6 +914,11 @@ def test_malformed_bullet_styles_record_explicit_degradation(
     pPr.append(bu_clr)
     pPr.append(pPr.makeelement(qn("a:buSzPct"), {"val": "0"}))
     pPr.append(pPr.makeelement(qn("a:buChar"), {"char": ""}))
+    second = box.text_frame.add_paragraph()
+    second.text = "冲突项目符号"
+    second_pPr = second._p.get_or_add_pPr()
+    second_pPr.append(second_pPr.makeelement(qn("a:buNone"), {}))
+    second_pPr.append(second_pPr.makeelement(qn("a:buChar"), {"char": "▪"}))
     src = tmp_path / "malformed_bullets.pptx"
     prs.save(str(src))
 
@@ -912,3 +934,8 @@ def test_malformed_bullet_styles_record_explicit_degradation(
     assert "颜色" in element.degradation_note
     assert "大小" in element.degradation_note
     assert "字符" in element.degradation_note
+    assert "模式冲突" in element.degradation_note
+    assert ir.validate() == []
+    conflict = element.paragraphs[1]
+    assert conflict.bullet_none is True
+    assert conflict.bullet_char is None

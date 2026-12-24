@@ -271,10 +271,22 @@ def _paragraph_meta(
         if math.isfinite(value):
             meta[field_name] = round(value, 6)
     bullet_none = pPr.find(qn("a:buNone"))
+    bullet_auto = pPr.find(qn("a:buAutoNum"))
+    bullet_char = pPr.find(qn("a:buChar"))
+    bullet_mode_count = sum(
+        1
+        for present in (
+            bullet_none is not None,
+            bullet_auto is not None,
+            bullet_char is not None,
+        )
+        if present
+    )
+    if bullet_mode_count > 1:
+        note_issue("项目符号模式冲突，按 buNone/buAutoNum/buChar 优先级保留")
     if bullet_none is not None:
         meta["bullet_none"] = True
-    bullet_auto = pPr.find(qn("a:buAutoNum"))
-    if bullet_auto is not None:
+    elif bullet_auto is not None:
         auto_type = bullet_auto.get("type")
         if auto_type:
             meta["bullet_auto_num_type"] = auto_type
@@ -291,21 +303,22 @@ def _paragraph_meta(
                 meta["bullet_auto_num_start"] = start_value
             else:
                 note_issue("项目符号起始编号非法，未保留")
-    bullet_char = pPr.find(qn("a:buChar"))
-    if bullet_char is not None:
+    elif bullet_char is not None:
         char_value = bullet_char.get("char")
         if char_value:
             meta["bullet_char"] = char_value
         else:
             note_issue("项目符号字符缺失，未保留")
-    bullet_font = pPr.find(qn("a:buFont"))
+    bullet_font = None if bullet_none is not None else pPr.find(qn("a:buFont"))
     if bullet_font is not None:
         font_value = bullet_font.get("typeface")
         if font_value:
             meta["bullet_font"] = font_value
         else:
             note_issue("项目符号字体缺失，未保留")
-    bullet_size = pPr.find(qn("a:buSzPct"))
+    bullet_size = (
+        None if bullet_none is not None else pPr.find(qn("a:buSzPct"))
+    )
     if bullet_size is not None:
         raw = bullet_size.get("val")
         try:
@@ -316,7 +329,9 @@ def _paragraph_meta(
             meta["bullet_size_pct"] = round(bullet_pct, 2)
         else:
             note_issue("项目符号大小非法，未保留")
-    bullet_color = pPr.find(qn("a:buClr"))
+    bullet_color = (
+        None if bullet_none is not None else pPr.find(qn("a:buClr"))
+    )
     if bullet_color is not None:
         if len(bullet_color) == 1:
             color_hex, reason = _parse_color_xml(bullet_color[0], colors)
@@ -1075,7 +1090,7 @@ def _resolve_slide_background(
             if reason is None and color:
                 return color
         return None
-    return "FFFFFF"
+    return None
 
 
 def _extract_slide(

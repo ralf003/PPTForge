@@ -1412,3 +1412,41 @@ def test_needs_user_autoshape_text_fallback_is_opt_in_only() -> None:
     assert "文本已以文本框保留" in note
     assert len(slide.shapes) == 1
     assert slide.shapes[0].text_frame.text == "保留文本"
+
+
+def test_layout_render_catches_placement_exceptions(monkeypatch) -> None:
+    import pptforge.refine.transform as tf
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(tf, "_add_autoshape", boom)
+    bad_shape = SourceElement(
+        id="p1:s1",
+        kind="autoshape",
+        name="异常形状",
+        auto_shape_type="ROUNDED_RECTANGLE",
+        paragraphs=[
+            TextParagraph(
+                text="保留文本",
+                runs=[TextRun(text="保留文本", size_pt=18.0)],
+            )
+        ],
+    )
+    placement = LayoutPlacement(
+        source_id="p1:s1",
+        kind="autoshape",
+        shape=bad_shape,
+        text=None,
+        detach_text=False,
+        box=(1.0, 1.0, 3.0, 1.0),
+    )
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    statuses = _render_layout_optimized_page(slide, [placement])
+    assert statuses["p1:s1"][0] == "needs_user"
+    assert "重建失败" in statuses["p1:s1"][1]
+    assert "文本已以文本框保留" in statuses["p1:s1"][1]
+    assert slide.shapes[-1].text_frame.text == "保留文本"
