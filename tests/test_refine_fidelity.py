@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import zipfile
 from copy import deepcopy
 from pathlib import Path
@@ -62,10 +63,12 @@ def _fidelity_source(tmp_path: Path) -> Path:
         ["行1", "合并区", "值1"],
         ["行2", "值2", "值3"],
     ]
+    table.cell(1, 1).merge(table.cell(2, 2))
     for ri, row in enumerate(values):
         for ci, text in enumerate(row):
+            if (ri, ci) in {(1, 2), (2, 1), (2, 2)}:
+                continue
             table.cell(ri, ci).text = text
-    table.cell(1, 1).merge(table.cell(2, 2))
     for ci, width in enumerate((2.0, 1.0, 3.0)):
         table.columns[ci].width = Inches(width)
     for ri, height in enumerate((0.5, 0.8, 1.1)):
@@ -102,6 +105,11 @@ def test_extract_table_and_picture_fidelity_fields(tmp_path: Path) -> None:
     ir = extract_deck(src)
     elements = {e.kind: e for e in ir.all_elements()}
     table = elements["table"]
+    assert table.table_rows == [
+        ["列A", "列B", "列C"],
+        ["行1", "合并区", ""],
+        ["行2", "", ""],
+    ]
     assert table.table_col_widths_in == pytest.approx([2.0, 1.0, 3.0], abs=0.01)
     assert table.table_row_heights_in == pytest.approx([0.5, 0.8, 1.1], abs=0.01)
     assert table.table_merged_cells == [[1, 1, 2, 2]]
@@ -154,6 +162,11 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
     rebuilt = extract_deck(out)
     re_elements = {e.kind: e for e in rebuilt.all_elements()}
     table = re_elements["table"]
+    assert table.table_rows == [
+        ["列A", "列B", "列C"],
+        ["行1", "合并区", ""],
+        ["行2", "", ""],
+    ]
     assert table.table_merged_cells == [[1, 1, 2, 2]]
     assert table.table_style_id == "{11111111-2222-3333-4444-555555555555}"
     assert table.table_style_flags == {
@@ -191,6 +204,7 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
     assert out_table.cell(1, 1).is_merge_origin
     assert out_table.cell(1, 1).span_height == 2
     assert out_table.cell(1, 1).span_width == 2
+    assert out_table.cell(1, 1).text == "合并区"
     assert out_table.cell(2, 2).is_spanned
     out_table_shape = table_shapes[0]
     assert sum(col.width for col in out_table.columns) == out_table_shape.width
@@ -416,4 +430,75 @@ def test_template_transform_inherits_source_table_styles(tmp_path: Path) -> None
         src, "ppt/tableStyles.xml"
     )
     assert _zip_bytes(out, "ppt/tableStyles.xml") != template_styles
+    assert validate_pptx_package(out).ok
+
+
+def test_onoff_lexical_table_flags_and_missing_tablestyles_part(
+    tmp_path: Path,
+) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    table = slide.shapes.add_table(
+        2, 2, Inches(1), Inches(1), Inches(4), Inches(1.4)
+    ).table
+    table.cell(0, 0).text = "H"
+    tbl_pr = table._tbl.tblPr
+    assert tbl_pr is not None
+    tbl_pr.set("firstRow", "on")
+    tbl_pr.set("bandRow", "TRUE")
+    tbl_pr.set("firstCol", "Off")
+    src = tmp_path / "onoff.pptx"
+    prs.save(str(src))
+    ir = extract_deck(src)
+    table_element = next(e for e in ir.all_elements() if e.kind == "table")
+    assert table_element.table_style_flags["firstRow"] is True
+    assert table_element.table_style_flags["bandRow"] is True
+    assert table_element.table_style_flags["firstCol"] is False
+
+    template = Presentation()
+    template_path = tmp_path / "template_no_styles.pptx"
+    template.save(str(template_path))
+    with zipfile.ZipFile(template_path) as zf:
+        template_infos = zf.infolist()
+        template_payloads = {
+            info.filename: zf.read(info.filename) for info in template_infos
+        }
+    del template_payloads["ppt/tableStyles.xml"]
+    content_types = template_payloads["[Content_Types].xml"].decode("utf-8")
+    content_types = content_types.replace(
+        '<Override PartName="/ppt/tableStyles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.'
+        'presentationml.tableStyles+xml"/>',
+        "",
+    )
+    template_payloads["[Content_Types].xml"] = content_types.encode("utf-8")
+    rels_name = "ppt/_rels/presentation.xml.rels"
+    rels = template_payloads[rels_name].decode("utf-8")
+    rels = re.sub(
+        r'<Relationship Id="[^"]+" '
+        r'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        r'relationships/tableStyles" Target="tableStyles.xml"/>',
+        "",
+        rels,
+    )
+    template_payloads[rels_name] = rels.encode("utf-8")
+    with zipfile.ZipFile(template_path, "w", zipfile.ZIP_DEFLATED) as out_zip:
+        for info in template_infos:
+            if info.filename == "ppt/tableStyles.xml":
+                continue
+            out_zip.writestr(info, template_payloads[info.filename])
+
+    out = tmp_path / "out" / "injected.pptx"
+    report = transform_deck(src, out, template=template_path)
+    assert report.template_origin == "template"
+    assert report.coverage["preserved"] == 1
+    assert _zip_bytes(out, "ppt/tableStyles.xml") == _zip_bytes(
+        src, "ppt/tableStyles.xml"
+    )
+    out_content_types = _zip_bytes(out, "[Content_Types].xml").decode("utf-8")
+    assert "/ppt/tableStyles.xml" in out_content_types
+    out_rels = _zip_bytes(out, rels_name).decode("utf-8")
+    assert "relationships/tableStyles" in out_rels
     assert validate_pptx_package(out).ok

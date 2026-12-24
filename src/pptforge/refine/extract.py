@@ -127,10 +127,14 @@ def _extract_paragraphs(text_frame) -> list[TextParagraph]:
 
 def _extract_table(shape) -> list[list[str]]:
     table = shape.table
-    return [
-        [table.cell(row_idx, col_idx).text for col_idx in range(len(table.columns))]
-        for row_idx in range(len(table.rows))
-    ]
+    rows: list[list[str]] = []
+    for row_idx in range(len(table.rows)):
+        row: list[str] = []
+        for col_idx in range(len(table.columns)):
+            cell = table.cell(row_idx, col_idx)
+            row.append("" if cell.is_spanned else cell.text)
+        rows.append(row)
+    return rows
 
 
 def _table_meta(shape) -> dict[str, Any]:
@@ -168,7 +172,8 @@ def _table_meta(shape) -> dict[str, Any]:
         if style_el is not None and style_el.text and style_el.text.strip():
             style_id = style_el.text.strip()
         for attr in list(flags):
-            flags[attr] = tbl_pr.get(attr) in ("1", "true")
+            raw = (tbl_pr.get(attr) or "").strip().lower()
+            flags[attr] = raw in ("1", "true", "on")
     return {
         "table_col_widths_in": col_widths,
         "table_row_heights_in": row_heights,

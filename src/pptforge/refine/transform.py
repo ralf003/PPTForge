@@ -22,6 +22,7 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import tempfile
 import zipfile
@@ -392,6 +393,12 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
             raise ValueError(f"表格合并单元格重叠：{merge}")
         occupied |= region
         merges.append((row_idx, col_idx, span_rows, span_cols))
+    spanned: set[tuple[int, int]] = set()
+    for row_idx, col_idx, span_rows, span_cols in merges:
+        for r in range(row_idx, row_idx + span_rows):
+            for c in range(col_idx, col_idx + span_cols):
+                if (r, c) != (row_idx, col_idx):
+                    spanned.add((r, c))
 
     shape = slide.shapes.add_table(
         nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
@@ -408,6 +415,8 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
         shape.height = sum(row.height for row in table.rows)
         for ri, row in enumerate(rows):
             for ci in range(ncols):
+                if (ri, ci) in spanned:
+                    continue
                 text = row[ci] if ci < len(row) else ""
                 cell = table.cell(ri, ci)
                 cell.text = str(text)
@@ -603,27 +612,58 @@ def _inherit_table_styles(source_path: Path, output_path: Path) -> None:
         if "ppt/tableStyles.xml" not in source_zip.namelist():
             return
         table_styles = source_zip.read("ppt/tableStyles.xml")
+    with zipfile.ZipFile(output_path) as in_zip:
+        infos = in_zip.infolist()
+        payloads = {info.filename: in_zip.read(info.filename) for info in infos}
+    changed = False
+    if "ppt/tableStyles.xml" in payloads:
+        if payloads["ppt/tableStyles.xml"] != table_styles:
+            payloads["ppt/tableStyles.xml"] = table_styles
+            changed = True
+    else:
+        changed = True
+        if "[Content_Types].xml" in payloads:
+            content_types = payloads["[Content_Types].xml"].decode("utf-8")
+            if "/ppt/tableStyles.xml" not in content_types:
+                override = (
+                    '<Override PartName="/ppt/tableStyles.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.'
+                    'presentationml.tableStyles+xml"/>'
+                )
+                content_types = content_types.replace(
+                    "</Types>", override + "</Types>"
+                )
+                payloads["[Content_Types].xml"] = content_types.encode("utf-8")
+        rels_name = "ppt/_rels/presentation.xml.rels"
+        if rels_name in payloads:
+            rels = payloads[rels_name].decode("utf-8")
+            if "relationships/tableStyles" not in rels:
+                ids = [int(match) for match in re.findall(r'Id="rId(\d+)"', rels)]
+                new_id = f"rId{max(ids, default=0) + 1}"
+                relation = (
+                    f'<Relationship Id="{new_id}" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                    'relationships/tableStyles" Target="tableStyles.xml"/>'
+                )
+                rels = rels.replace("</Relationships>", relation + "</Relationships>")
+                payloads[rels_name] = rels.encode("utf-8")
+    if not changed:
+        return
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent)
     )
     os.close(fd)
-    replaced = False
     try:
-        with zipfile.ZipFile(output_path) as in_zip, zipfile.ZipFile(
-            tmp_name, "w", zipfile.ZIP_DEFLATED
-        ) as out_zip:
-            for info in in_zip.infolist():
-                data = in_zip.read(info.filename)
-                if info.filename == "ppt/tableStyles.xml":
-                    data = table_styles
-                    replaced = True
-                out_zip.writestr(info, data)
-        if replaced:
-            try:
-                os.chmod(tmp_name, stat.S_IMODE(output_path.stat().st_mode))
-            except OSError:
-                pass
-            os.replace(tmp_name, output_path)
+        with zipfile.ZipFile(tmp_name, "w", zipfile.ZIP_DEFLATED) as out_zip:
+            for info in infos:
+                out_zip.writestr(info, payloads[info.filename])
+            if "ppt/tableStyles.xml" not in payloads:
+                out_zip.writestr("ppt/tableStyles.xml", table_styles)
+        try:
+            os.chmod(tmp_name, stat.S_IMODE(output_path.stat().st_mode))
+        except OSError:
+            pass
+        os.replace(tmp_name, output_path)
     finally:
         if os.path.exists(tmp_name):
             try:
