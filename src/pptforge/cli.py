@@ -488,6 +488,7 @@ def _refine_transform(args: argparse.Namespace) -> int:
             required_protected_terms=args.protected_terms,
             split_text=args.split_overflow_text,
             strategy=args.strategy,
+            verify_quality=args.verify_quality,
         )
         write_transform_report(report, staging / "report.json")
         content_map = {
@@ -530,6 +531,11 @@ def _refine_transform(args: argparse.Namespace) -> int:
         f"preserved {report.coverage.get('preserved', 0)}/{report.coverage.get('total', 0)}"
         f"{degraded_part} -> {out_dir}"
     )
+    if args.verify_quality and report.quality is not None:
+        if report.quality.get("render") == "unavailable":
+            print("提示：渲染环境不可用，视觉门未执行（待渲染验证）")
+        else:
+            print("交付质量门通过：静态门/OOXML/视觉门")
     return 0
 
 
@@ -668,6 +674,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--preview",
         action="store_true",
         help="渲染 before/after 预览 PNG（需要 soffice/pdftoppm）",
+    )
+    r_tr.add_argument(
+        "--verify-quality",
+        action="store_true",
+        help=(
+            "交付级质量门：静态门/OOXML/真实渲染视觉门写入 report.json.quality；"
+            "硬门失败阻断交付（退出码 2），渲染工具缺失显式标注 unavailable"
+        ),
     )
 
     from pptforge.refine.normalize import DEFAULT_RULES

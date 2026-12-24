@@ -148,6 +148,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default="preserve",
         help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
     )
+    transform.add_argument(
+        "--verify-quality",
+        action="store_true",
+        help=(
+            "交付级质量门：静态门/OOXML/真实渲染视觉门写入报告 quality 段；"
+            "硬门失败阻断交付（退出码 2），渲染工具缺失显式标注 unavailable"
+        ),
+    )
     normalize = sub.add_parser(
         "normalize", help="只读生成确定性规范化建议报告（未确认不落地）"
     )
@@ -557,6 +565,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             required_protected_terms=args.protected_terms,
             split_text=args.split_overflow_text,
             strategy=args.strategy,
+            verify_quality=args.verify_quality,
         )
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -575,6 +584,11 @@ def _run_transform(args: argparse.Namespace) -> int:
         f"preserved {coverage.get('preserved', 0)}/{coverage.get('total', 0)}，"
         f"{degraded_part}unsupported {len(report.unsupported)}，output {report.output_path}"
     )
+    if args.verify_quality and report.quality is not None:
+        if report.quality.get("render") == "unavailable":
+            print("提示：渲染环境不可用，视觉门未执行（待渲染验证）")
+        else:
+            print("交付质量门通过：静态门/OOXML/视觉门")
     return 0
 
 

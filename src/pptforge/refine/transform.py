@@ -12,7 +12,10 @@
 - 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
 - 支持 verbatim 与 normalize：normalize 必须显式传入已确认的 NormalizeReport
   （sha256 匹配、before 逐项校验、受保护项校验，见 RF-012 ``apply_normalize_report``）；
-  rewrite 仍不自动应用。
+  rewrite 仍不自动应用；
+- ``verify_quality=True`` 为 opt-in 交付级质量验证（RF-022）：在 staging 中对输出跑
+  静态门 / OOXML 包校验 / 真实渲染视觉门，结果写入 report ``quality`` 段；硬门失败
+  抛 ``ValueError`` 且不产出目标文件，渲染工具缺失显式 ``render=unavailable`` 不阻断。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import tempfile
 import zipfile
@@ -61,6 +65,7 @@ from pptforge.refine.optimize import (
     theme_from_profile,
 )
 from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
+from pptforge.refine.quality import verify_delivery_quality
 from pptforge.refine.template import load_template_profile
 
 TRANSFORM_SCHEMA_VERSION = 2
@@ -121,9 +126,10 @@ class TransformReport:
     fallbacks: list[dict[str, str]] = field(default_factory=list)
     notes_migrated: int = 0
     media_reused: int = 0
+    quality: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "schema_version": self.schema_version,
             "source_path": self.source_path,
             "source_sha256": self.source_sha256,
@@ -139,6 +145,9 @@ class TransformReport:
             "media_reused": self.media_reused,
             "mappings": [mapping.to_dict() for mapping in self.mappings],
         }
+        if self.quality is not None:
+            data["quality"] = deepcopy(self.quality)
+        return data
 
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
@@ -846,6 +855,7 @@ def transform_deck(
     required_protected_terms: Sequence[str] = (),
     split_text: bool = False,
     strategy: str = "preserve",
+    verify_quality: bool = False,
 ) -> TransformReport:
     """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
     if strategy not in OPTIMIZE_STRATEGIES:
@@ -1186,8 +1196,46 @@ def transform_deck(
     if degraded_count:
         coverage["degraded"] = degraded_count
     unsupported = [m.source_id for m in mappings if m.status == "unsupported"]
-    saved = save_presentation(prs, out_path)
-    _inherit_table_styles(source_path, Path(saved))
+    roles_by_target_page: dict[int, str] = {}
+    for page in plan.pages:
+        for target_page in page.target_pages:
+            roles_by_target_page[target_page] = page.role_hint
+    quality_roles = [
+        roles_by_target_page.get(index, "content")
+        for index in range(1, slides_written + 1)
+    ]
+    quality: dict[str, Any] | None = None
+    if verify_quality:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(
+            tempfile.mkdtemp(prefix=".refine-quality-", dir=str(out_path.parent))
+        )
+        staged_path = staging_dir / "optimized.pptx"
+        try:
+            saved = save_presentation(prs, staged_path)
+            _inherit_table_styles(source_path, Path(saved))
+            quality = verify_delivery_quality(Path(saved), roles=quality_roles)
+            if not quality["ok"]:
+                reasons = "；".join(str(item) for item in quality.get("blocking", []))
+                raise ValueError(
+                    f"交付质量门未通过：{reasons or '质量门返回失败'}"
+                )
+            try:
+                mode = (
+                    stat.S_IMODE(out_path.stat().st_mode)
+                    if out_path.exists()
+                    else 0o644
+                )
+                os.chmod(staged_path, mode)
+            except OSError:
+                pass
+            os.replace(staged_path, out_path)
+            saved = out_path
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    else:
+        saved = save_presentation(prs, out_path)
+        _inherit_table_styles(source_path, Path(saved))
     return TransformReport(
         source_path=str(source_path.resolve()),
         source_sha256=source_sha,
@@ -1202,6 +1250,7 @@ def transform_deck(
         fallbacks=fallbacks,
         notes_migrated=notes_migrated,
         media_reused=media_reused,
+        quality=quality,
     )
 
 

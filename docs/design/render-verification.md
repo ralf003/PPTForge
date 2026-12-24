@@ -123,3 +123,45 @@ fixture：3 页（封面/内容/结论）——内容页为典型“丑稿”：
 - **after（optimize）**：墨迹 **26.1%** / 最大空白块 **24.3%** → 视觉门**通过**（content 阈值 ≥15% / ≤28%）。
 - 逐页回看：标题区强调竖条+统一微软雅黑；3 条指标沿轨迹线/蓝→琥珀→红节点排布；末条以深底结论带呈现；数字 12.5%/8%/30%/96% 与文字全部保留；备注迁移；无溢出/重叠。
 - 兼容：默认 `strategy=preserve` 行为与旧断言不变；optimize 为 opt-in（`--strategy optimize`）；语义规则：标题取最上方且字号比正文高 ≥1.2 倍，末条须有明显更低的位置线索才作结论带，且把角色映射（title/track/claim/empty）写入计划元素与 mapping note；不满足的 content 页记录非阻塞 `OPT-001` fallback 并保留原版式（不阻塞整稿）；容量门与 track 骨架复用 `TRACK_LAYOUT`/`fit_font_size` 同一组参数与缩放，模板深底/低对比色板回退到默认安全色板。
+
+## 8. RF-022 Refine 交付级质量验证（`--verify-quality`，2026-12-24 18:03 CST）
+
+实现：`refine transform` 新增 opt-in `verify_quality`（库）/`--verify-quality`（两个 CLI），
+在 staging 目录中对输出依次跑静态门 `run_gates`、OOXML `validate_pptx_package`、本机
+`soffice`/`pdftoppm` 真实渲染后的视觉门 `run_visual_gates`（按计划页 `role_hint` 分档），
+结果写入 `report.json.quality`；硬门失败抛 `ValueError` 且不产出目标文件/交付包（CLI 退出码 2
+且 `错误：...` 前缀）；渲染工具缺失显式 `quality.render=unavailable`、不阻断静态/OOXML 检查，
+CLI 打印“待渲染验证”。默认 `verify_quality=False` 行为、report 字段与 `TRANSFORM_SCHEMA_VERSION=2`
+保持不变（`quality` 段仅在显式启用时出现）。
+
+真实渲染复验（本机 LibreOffice 7.3.3.2 + poppler，本地字体 Microsoft YaHei）：
+
+```bash
+/tmp/civenv-refine/bin/pptforge build examples/sample_spec.yaml -o /tmp/rf022/sample.pptx
+/tmp/civenv-refine/bin/pptforge refine transform /tmp/rf022/sample.pptx \
+  --out-dir /tmp/rf022/deliver --preview --verify-quality
+```
+
+实测结果：
+- 退出码 0；交付包 `optimized.pptx`、`report.json`、`content-map.json`、`preview-before/after` 齐全；覆盖 `preserved 51/51`、`unsupported 0`、`needs_user 0`。
+- `report.json.quality`：`ok=true`，`static.status=passed`（issues 0）、`ooxml.status=passed`（issues 0）、`render=passed`、`visual.status=passed`（issues 0）。
+- 视觉门指标（110dpi；roles 取自计划页 `role_hint`：`cover,content,content,content,content,content`）：
+
+| 页 | role | 墨迹 | 最大空白块 | 结果 |
+| --- | --- | --- | --- | --- |
+| P1 | cover | 8.2% | 45.6% | 通过 |
+| P2 | content | 3.7% | 48.9% | 通过（深底满版防假红规则） |
+| P3 | content | 32.1% | 17.1% | 通过 |
+| P4 | content | 2.7% | 62.5% | 通过（深底满版防假红规则） |
+| P5 | content | 31.4% | 18.1% | 通过 |
+| P6 | content | 5.3% | 34.4% | 通过（深底满版防假红规则） |
+
+- 逐页回看：6 页渲染 PNG 文字/装饰形状完整，无溢出/重叠/空页；P2/P4 分隔页与 P6 结论页留白为设计意图。
+- 环境说明：LibreOffice→PDF→PNG 排版不等同 Microsoft PowerPoint（已记录在 `quality.render_detail` 与 `quality.notes`）；最终审美仍需人工确认位。
+
+自动化覆盖（`tests/test_refine_quality.py`，clean venv 全绿）：
+- 静态门失败阻断且无产物（库 `ValueError` + staging 清理）；默认/旧行为无 `quality` 段且不触发验证。
+- OOXML 失败阻断；渲染工具缺失 `render=unavailable` 不阻断且报告序列化完整。
+- 模拟渲染：视觉门通过（含每页指标/roles）、空页视觉门失败阻断、渲染失败阻断、渲染页数不一致阻断。
+- 两套 CLI（`pptforge refine transform --verify-quality` 与 `refine.cli transform --verify-quality`）：成功写 `quality` 报告并提示“待渲染验证”；硬门失败 rc=2、`错误：` 前缀、无交付产物/暂存残留。
+- 真实渲染用例 `test_verify_quality_real_render_or_explicit_unavailable`：本机 soffice/pdftoppm 可用时实际渲染 2 页小样并断言静态/OOXML/视觉门全通过；无工具环境不 skip，断言 `render/visual=unavailable` 且静态/OOXML 通过（避免 trusted-tests 跳过计数）。

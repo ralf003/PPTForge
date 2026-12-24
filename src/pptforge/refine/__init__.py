@@ -51,6 +51,10 @@ from pptforge.refine.plan import (
     plan_deck,
     write_plan_json,
 )
+from pptforge.refine.quality import (
+    QUALITY_SCHEMA_VERSION,
+    verify_delivery_quality,
+)
 from pptforge.refine.rewrite import (
     REWRITE_SCHEMA_VERSION,
     RewriteChange,
@@ -122,6 +126,8 @@ __all__ = [
     "save_presentation",
     "strip_slides",
     "write_plan_json",
+    "QUALITY_SCHEMA_VERSION",
+    "verify_delivery_quality",
     "TRANSFORM_SCHEMA_VERSION",
     "ElementMapping",
     "TransformReport",
