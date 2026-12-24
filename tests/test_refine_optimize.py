@@ -396,15 +396,42 @@ def test_theme_from_profile_and_4x3_optimize(tmp_path: Path) -> None:
         master_count=1,
         theme=ThemeProfile(
             source="template",
-            colors={"dk1": "112233", "accent1": "AABBCC", "lt2": "FAFAFA"},
+            colors={
+                "dk1": "112233",
+                "dk2": "132C4F",
+                "lt1": "FFFFFF",
+                "lt2": "FAFAFA",
+                "accent1": "1450B4",
+                "accent2": "22D3EE",
+                "accent3": "F59E0B",
+                "accent4": "B91C1C",
+                "accent5": "DCE6F5",
+                "accent6": "D6E4F7",
+            },
         ),
     )
     theme = theme_from_profile(profile, 10.0, 7.5)
     assert theme.palette.dark == "112233"
-    assert theme.palette.blue == "AABBCC"
+    assert theme.palette.blue == "1450B4"
     assert theme.palette.bg == "FAFAFA"
     assert theme.slide_width_in == 10.0
     assert theme.font_family == "Microsoft YaHei"
+
+    low_contrast = TemplateProfile(
+        origin="template",
+        path=None,
+        sha256=None,
+        slide_width_in=10.0,
+        slide_height_in=7.5,
+        aspect="4:3",
+        master_count=1,
+        theme=ThemeProfile(
+            source="template",
+            colors={"lt2": "FAFAFA", "accent1": "AABBCC"},
+        ),
+    )
+    fallback_theme = theme_from_profile(low_contrast, 10.0, 7.5)
+    assert fallback_theme.palette.blue == Palette().blue
 
     dark_profile = TemplateProfile(
         origin="template",
@@ -575,14 +602,12 @@ def test_optimize_five_six_body_boundary_and_overflow_fallback(tmp_path: Path) -
     plan_overflow = plan_deck(overflow_path, strategy="optimize")
     overflow_page = plan_overflow.pages[1]
     assert overflow_page.action == "layout"
-    assert overflow_page.needs_user == []
-    assert plan_overflow.needs_user == []
+    assert any("仅单个内容元素超容量" in item for item in overflow_page.needs_user)
     assert any("未应用 optimize 重排" in note["message"] for note in plan_overflow.fallbacks)
-    out_overflow = tmp_path / "out" / "overflow_content.pptx"
-    report_overflow = transform_deck(
-        overflow_path, out_overflow, strategy="optimize"
-    )
-    assert report_overflow.coverage["preserved"] == 3
+    with pytest.raises(ValueError, match="需人工确认"):
+        transform_deck(
+            overflow_path, tmp_path / "out" / "overflow_content.pptx", strategy="optimize"
+        )
 
 
 def test_plan_loader_roundtrip_and_empty_role_mapping(tmp_path: Path) -> None:

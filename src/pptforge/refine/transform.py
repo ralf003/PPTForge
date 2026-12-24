@@ -1023,26 +1023,14 @@ def transform_deck(
                         roles.get(item.source_id) if isinstance(roles, dict) else None
                     )
                     if role == "empty":
-                        mappings_by_key[(item.source_id, item.fragment_index)] = (
-                            ElementMapping(
-                                source_id=item.source_id,
-                                kind=element.kind,
-                                status="degraded",
-                                source_page=page.source_page,
-                                target_page=None,
-                                note="骨架重排：空文本框（无文本）移除，无内容损失",
-                                fragment_index=item.fragment_index,
-                            )
-                        )
-                        continue
-                    mapping_note = (
-                        f"{item.reason}；内容保留"
-                        if item.reason
-                        else (
+                        mapping_note = "骨架重排：空文本框（无文本）移除，无内容损失"
+                    elif item.reason:
+                        mapping_note = f"{item.reason}；内容保留"
+                    else:
+                        mapping_note = (
                             f"骨架重排→{page.optimized_page['skeleton']}"
                             "（optimize：版式/主题统一；内容保留）"
                         )
-                    )
                     mappings_by_key[(item.source_id, item.fragment_index)] = ElementMapping(
                         source_id=item.source_id,
                         kind=element.kind,

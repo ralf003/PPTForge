@@ -252,7 +252,7 @@ def build_plan(
                         "detail": "保留原版式（preserve 路径）",
                     }
                 )
-        effective_overflow = overflow and not optimize_content
+        effective_overflow = overflow and optimization_spec is None
         split_page = effective_overflow and len(placeable) >= 2
         text_fragments: list[list[TextSplitPart]] | None = None
         split_reason = ""

@@ -303,8 +303,15 @@ def theme_from_profile(
     text_pairs = (
         (palette.bg, palette.dark),
         (palette.bg, palette.mute),
+        (palette.bg, palette.blue),
+        (palette.bg, palette.red),
+        (palette.bg, palette.ink),
         (palette.dark, palette.white),
         (palette.dark, palette.cyan),
+        (palette.tint, palette.dark),
+        (palette.tint_alt, palette.dark),
+        (palette.panel, palette.white),
+        (palette.panel, palette.cyan),
     )
     if any(_contrast_ratio(first, second) < _MIN_CONTRAST for first, second in text_pairs):
         palette = base
