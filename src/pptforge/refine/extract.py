@@ -149,15 +149,16 @@ def _table_meta(shape) -> dict[str, Any]:
                     [row_idx, col_idx, int(cell.span_height), int(cell.span_width)]
                 )
     tbl_pr = table._tbl.tblPr
-    style_el = tbl_pr.find(qn("a:tableStyleId"))
     style_id: str | None = None
-    if style_el is not None and style_el.text and style_el.text.strip():
-        style_id = style_el.text.strip()
     flags: dict[str, bool] = {}
-    for attr in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol"):
-        value = tbl_pr.get(attr)
-        if value is not None:
-            flags[attr] = value in ("1", "true")
+    if tbl_pr is not None:
+        style_el = tbl_pr.find(qn("a:tableStyleId"))
+        if style_el is not None and style_el.text and style_el.text.strip():
+            style_id = style_el.text.strip()
+        for attr in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol"):
+            value = tbl_pr.get(attr)
+            if value is not None:
+                flags[attr] = value in ("1", "true")
     return {
         "table_col_widths_in": col_widths,
         "table_row_heights_in": row_heights,

@@ -205,3 +205,36 @@ def test_invalid_table_picture_ir_fields_return_problems(tmp_path: Path) -> None
     assert any("crop_right" in problem for problem in problems)
     assert any("rotation_deg" in problem for problem in problems)
     assert extract_deck(src).validate() == []
+
+
+def test_table_without_tblpr_extracts_and_rebuilds(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    table = slide.shapes.add_table(
+        2, 2, Inches(1), Inches(1), Inches(4), Inches(1.4)
+    ).table
+    table.cell(0, 0).text = "A"
+    table.cell(0, 1).text = "B"
+    table.cell(1, 0).text = "C"
+    table.cell(1, 1).text = "D"
+    tbl = table._tbl
+    tbl_pr = tbl.tblPr
+    assert tbl_pr is not None
+    tbl.remove(tbl_pr)
+    src = tmp_path / "no_tblpr.pptx"
+    prs.save(str(src))
+
+    ir = extract_deck(src)
+    element = next(e for e in ir.all_elements() if e.kind == "table")
+    assert element.table_style_id is None
+    assert element.table_style_flags == {}
+    assert element.table_rows == [["A", "B"], ["C", "D"]]
+    out = tmp_path / "out" / "no_tblpr.pptx"
+    report = transform_deck(src, out)
+    assert report.coverage["preserved"] == 1
+    rebuilt = Presentation(str(out))
+    out_tables = [s for s in rebuilt.slides[0].shapes if getattr(s, "has_table", False)]
+    assert len(out_tables) == 1
+    assert validate_pptx_package(out).ok
