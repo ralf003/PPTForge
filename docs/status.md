@@ -23,6 +23,7 @@
 补充验证边界：
 
 - `pptforge build` 只负责渲染（含轴 ID 修复）；静态门与 OOXML 包预检在 `pptforge verify` / `bridge` 闭环中执行，或按 `docs/verification.md` 单独调用；完整交付仍以 `verify` + 真实渲染逐个 PNG 回看为准。
+- `pptforge verify <spec> -o <out.pptx> [--report <json>]`：`--report` 写出含 `ok/static_issues/visual_issues/pages[]/schema_status/schema_issues/notes` 的 JSON 验证报告（见 `src/pptforge/cli.py` 的 `--report` 选项与 `engine/verify.py` 的 `VerifyResult.summary`）；`--schema` 在校验器可用时运行 Open XML SDK，`--require-schema` 不可用时返回 2。
 - Open XML SDK schema 校验需要外部校验器（`ooxml-validate` / `OOXMLValidatorCLI` / `PPTFORGE_OOXML_VALIDATOR`）；不可用时 `verify --schema` 显式记 `unavailable`，`--require-schema` 退出码 2，不冒充通过。
 
 ## 2. 未实现 / 未验证 / 已知缺口
@@ -71,7 +72,7 @@
 
 ## 4. 下一步队列
 
-顺序队列（主线）：**RF-022 → RF-023 → GEN-001 → GEN-002 → GEN-003**。当前并行在途：RF-022（Refine 交付级验证与报告）、GEN-001（文档素材摄取）、DOC-001（本文与 README/交付计划真实性收口）；RF-023 待 RF-022 后启动。
+主线：**RF-022 → RF-023 → GEN-002 → GEN-003**；并行在途：**RF-022、GEN-001、DOC-001**（GEN-001 已提前启动，不等待 RF-023；GEN-002/003 依赖 GEN-001）。RF-023 待 RF-022 完成后启动；GEN-001 结果接入 GEN-002/003。
 
 - **RF-022**：`transform` 交付前自动跑静态/OOXML/渲染/视觉门，结果入 `report.json.quality`，硬门失败阻断且不产出假成功，渲染不可用显式标注，CLI 退出码明确。
 - **RF-023**：Refine optimize 扩展到表格/图表/图片/不规则文本页，并评估默认策略从 `preserve` 迁移到 `optimize` 的兼容性与回滚方案。

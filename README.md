@@ -167,7 +167,7 @@ pptforge refine rewrite deck.pptx --replay replay.json --out rewrite.json
   - `rewrite` 仅产出建议报告、暂未接入 `transform` 审批应用；离线 Replay 回归已覆盖，live LLM 评测需配置 `PPTFORGE_LLM_BASE_URL/API_KEY/MODEL` 凭据，目前尚无 live 端点评测记录。
   - Refine optimize 默认仍为 `preserve`，仅覆盖 4–5 条正文的纯文本 content 页，尚无表格/图表/图片/不规则文本页重设计（RF-023 计划中）；`transform` 尚未自动跑交付级硬门并写入 `report.json.quality`（RF-022 在途）。
   - CI `render-preview` 为非阻断 job，未安装 fonts-noto-cjk；CI 未接线 Open XML SDK schema 校验（PR #121 的 `close-ticket` 修复已合并，C0 字体/schema 仍待 root 授权核实后写实）。
-  - 场景 A（3 份真实丑 PPT→optimize）与场景 B（3 份真实 md/docx/pdf→摄取→出片）的 Golden 验收尚未完成；下一步队列：RF-022 → RF-023 → GEN-001..003（详见 `docs/status.md`）。
+  - 场景 A（3 份真实丑 PPT→optimize）与场景 B（3 份真实 md/docx/pdf→摄取→出片）的 Golden 验收尚未完成；下一步主线 RF-022 → RF-023 → GEN-002 → GEN-003，并行在途 RF-022、GEN-001、DOC-001（详见 `docs/status.md`）。
 
 未实现的能力不会写进“已实现”清单。
 
