@@ -39,7 +39,7 @@
 | 卡片 | 优先级 | 状态 | 依赖 | 范围（路径） | 内容与验收 |
 | --- | --- | --- | --- | --- | --- |
 | **DOC-001** docs/status + README 真实性收口（RF-016） | P0 | in_progress（本 PR） | 无 | `README.md` + `docs/**` + `tests/**` | 新建 `docs/status.md`（真实已验证/未验证/边界/下一步）；删除/修正 README 对 `plan/generate/inspect/mcp` 等未实现能力的超前声明；产品文档索引 |
-| **WIP-001** 本地 stale main WIP 只读审计 | P1 | pending | 无 | 只读；不修改本地 WIP | 审计 67 项 WIP（含 `cmd_plan/cmd_generate/cmd_inspect/cmd_mcp`、`io/inspect.py`、`connectors/mcp.py`、`io/edit.py`、roles/engine 改动），输出可移植清单与新卡；**不丢不改不 commit WIP** |
+| **WIP-001** 本地 stale main WIP 只读审计 | P1 | done（本 PR） | 无 | 只读；不修改本地 WIP | 审计 67 项 WIP（含 `cmd_plan/cmd_generate/cmd_inspect/cmd_mcp`、`io/inspect.py`、`connectors/mcp.py`、`io/edit.py`、roles/engine 改动），输出可移植清单与新卡；**不丢不改不 commit WIP** |
 | **C0-BATCH** CI fonts-noto-cjk + OOXML schema + workflow 修复 | P0 | PR #121 已合并；fonts-noto-cjk / OOXML schema 仍待 root 授权核实后写实 | 用户 root approval | `.github/**` 等 C0 | CI `close-ticket` 按当前分支限定已由 PR #121 合并；CI 当前只装 `libreoffice-impress poppler-utils`、未安装 fonts-noto-cjk、未接线 Open XML SDK schema 校验步骤；字体与 schema 两项待 root 授权核实后写实并在 `docs/status.md` 同步。验收：CI 干净环境字体/schema 检查生效且不冒充通过 |
 | **RF-018** 非 PPT 独立图片格式能力设计 | P2 | pending | 无 | `docs/design/image-formats.md` | 独立图片→页面/骨架、PPT→PNG/PDF 导出、图表截图反向重建、格式矩阵与依赖评估（设计卡） |
 
