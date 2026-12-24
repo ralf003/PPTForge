@@ -1,0 +1,82 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 1042 >>
+stream
+BT
+/F1 11 Tf
+15 TL
+64 740 Td
+(Data Governance Policy Note) Tj
+T*
+(Version 1.0 - Internal Discussion Draft) Tj
+T*
+() Tj
+T*
+(1. Purpose) Tj
+T*
+(This note defines baseline data governance rules for analytics) Tj
+T*
+(and AI assistant projects. It covers classification, retention,) Tj
+T*
+(access review, and incident escalation.) Tj
+T*
+() Tj
+T*
+(2. Key Targets) Tj
+T*
+(- Data classification coverage: 100% of production tables) Tj
+T*
+(- Access review completion: 98% per quarter) Tj
+T*
+(- Sensitive data incidents: reduce by 40% year over year) Tj
+T*
+(- Mean time to report an incident: under 30 minutes) Tj
+T*
+() Tj
+T*
+(3. Operating Model) Tj
+T*
+(Each business domain owns a data steward. The platform team) Tj
+T*
+(provides catalog, lineage, and masking services. Audits run) Tj
+T*
+(monthly and findings must close within 14 days.) Tj
+T*
+() Tj
+T*
+(4. Open Gaps) Tj
+T*
+(Legacy warehouse labels are incomplete; vendor contracts for) Tj
+T*
+(cross-border transfer still need legal review; training for) Tj
+T*
+(new hires is not yet mandatory.) Tj
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000000317 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1410
+%%EOF
