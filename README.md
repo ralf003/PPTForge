@@ -72,12 +72,26 @@ pip install -e .
 pptforge refine diagnose deck.pptx --report diagnose.json --markdown diagnose.md
 pptforge refine plan deck.pptx --template template.pptx --out plan.json
 pptforge refine transform deck.pptx --template template.pptx --out-dir out/
+
+# 规范化：先生成 before/after 建议；--confirm 才标记确认（不改源文件）
+pptforge refine normalize deck.pptx --protected-term "AI Agent" --out normalize.json
+pptforge refine normalize deck.pptx --protected-term "AI Agent" --confirm --out normalize.json
+# 应用已确认报告（必须显式传入并绑定受保护术语）
+pptforge refine transform deck.pptx --content-mode normalize \
+  --normalize-report normalize.json --protected-term "AI Agent" --out-dir out/
+
+# 单元素超容量文本按段/句自动拆页（opt-in；默认仍 needs_user 人工确认）
+pptforge refine plan deck.pptx --split-overflow-text --out plan.json
+pptforge refine transform deck.pptx --split-overflow-text --out-dir out/
+
+# 结构化改写建议：离线 Replay 或环境变量 LLM（默认不自动应用）
+pptforge refine rewrite deck.pptx --replay replay.json --out rewrite.json
 ```
 
 - `transform` 的交付包 `out/` 包含 `optimized.pptx`、`report.json`（逐元素映射/覆盖/回退）、`content-map.json`；加 `--preview` 会输出 `preview-before/` 与 `preview-after/` 渲染图。
 - 主题/母版/版式优先级：用户模板 > 源稿 > PPTForge 默认主题；不支持的对象、`needs_user` 项在报告里显式列出，不静默丢弃；源文件只读。
-- 内容模式 v1：`verbatim`（保真重建，默认）；`normalize` 仅产出带 before/after 的规范化建议（数字/引号/受保护术语原样保留，确认前不改原文）；`rewrite`（LLM 改写）待依赖授权。
-- 已知边界：单个文本元素超容量需要人工确认（不做段/句级自动拆页）；`normalize` 建议尚未接入 `transform` 自动应用。
+- 内容模式：`verbatim`（保真重建，默认）；`normalize`（确定性规范化 + 数字/引号/受保护术语保护；报告未确认不落地，`transform` 需 `--normalize-report` 显式应用，逐项校验 before/sha/受保护项，多 run 异构格式无法无损时拒绝）；`rewrite`（LLM 结构化改写报告，支持 `ReplayBackend` 离线回放与 OpenAI 兼容后端；数字/引用/术语保留，未确认不落地；暂未接入 `transform` 自动应用）。
+- 超容量页：多元素溢出做元素级拆页；单元素超容量默认 `needs_user`，opt-in `--split-overflow-text` 按段/句拆分（单句超容量、多 run 异构、无句级边界等不安全情况仍回退 `needs_user`）。
 - 设计文档：`docs/design/refine-v1-architecture.md`、`docs/design/refine-r3-plan.md`、`docs/design/refine-e2e-verification.md`。
 
 ## 视觉语法：七个骨架
@@ -132,8 +146,8 @@ pptforge refine transform deck.pptx --template template.pptx --out-dir out/
 
 当前是 **P0**，接口在 0.x 不承诺稳定。
 
-- 已实现：七骨架（含原生 table/chart）、静态质量门、视觉门、CLI（build / validate / check-visual / doctor / review / refine）、单页与多页五角色端到端出 PPTX，以及 Deck 级大纲冻结（cover/section/content/summary 自动生产），静态门兜底；现有 PPT 优化（Refine v1：只读诊断 `diagnose`、可审阅计划 `plan`、模板继承重建 `transform`（verbatim）与规范化建议 `normalize`）。
-- 未实现：真实 LLM 后端产出验证（含 Refine `rewrite` 模式）、MCP 入口；Refine 的文本元素级自动拆页与 normalize 自动应用。
+- 已实现：七骨架（含原生 table/chart）、静态质量门（ST001–ST006）与 OOXML 包校验、视觉门算法与真实渲染编排、五角色端到端出 PPTX 与 Deck 级大纲冻结、CLI（build / validate / verify / review / plan / generate / inspect / check-visual / mcp / doctor / refine）、stdio MCP 最小工具集、现有 PPT 优化 Refine v1（diagnose / plan / transform / normalize / rewrite；verbatim 重建、已确认 normalize 应用、opt-in 段/句级拆页、模板/母版继承与交付包）。
+- 待环境/后续：真实 LLM 端点 live 质量评测（需配置 `PPTFORGE_LLM_*` 凭据；Replay 离线回归已覆盖）、`rewrite` 建议接入 `transform` 审批应用、CI 字体（fonts-noto-cjk）与 Open XML SDK schema 接线（C0 待授权）、更多黄金样例与 live 渲染回归。
 
 未实现的能力不会写进“已实现”清单。
 

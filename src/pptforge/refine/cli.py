@@ -264,7 +264,7 @@ def _same_path(first: Path, second: Path) -> bool:
         return False
 
 
-def _parse_rules(raw: str) -> tuple[str, ...]:
+def parse_rules(raw: str) -> tuple[str, ...]:
     rules = tuple(item.strip() for item in raw.split(",") if item.strip())
     if not rules:
         raise ValueError("--rules 至少要指定一个规范化规则")
@@ -301,7 +301,7 @@ def _atomic_write_json(path: Path, content: str) -> None:
         raise
 
 
-def _load_replay(raw_path: str) -> ReplayBackend:
+def load_replay(raw_path: str | Path) -> ReplayBackend:
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"Replay 文件不存在：{path}")
@@ -326,7 +326,7 @@ def _load_replay(raw_path: str) -> ReplayBackend:
     return ReplayBackend(responses=dict(responses), default=default)
 
 
-def _normalize_report_from_json(raw_path: str) -> NormalizeReport:
+def load_normalize_report(raw_path: str | Path) -> NormalizeReport:
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"normalize 报告不存在：{path}")
@@ -436,9 +436,9 @@ def _normalize_report_from_json(raw_path: str) -> NormalizeReport:
     )
 
 
-def _run_normalize(args: argparse.Namespace) -> int:
+def run_normalize(args: argparse.Namespace) -> int:
     try:
-        rules = _parse_rules(args.rules)
+        rules = parse_rules(args.rules)
         out_path = _validate_out_path(args.report_out, args.source)
         ir = extract_deck(args.source)
         report = normalize_ir(
@@ -465,10 +465,10 @@ def _run_normalize(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_rewrite(args: argparse.Namespace) -> int:
+def run_rewrite(args: argparse.Namespace) -> int:
     try:
         out_path = _validate_out_path(args.report_out, args.source)
-        backend = _load_replay(args.replay) if args.replay else None
+        backend = load_replay(args.replay) if args.replay else None
         ir = extract_deck(args.source)
         report = rewrite_ir(
             ir,
@@ -522,7 +522,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             return 2
     try:
         normalize_report = (
-            _normalize_report_from_json(args.normalize_report)
+            load_normalize_report(args.normalize_report)
             if args.normalize_report
             else None
         )
@@ -573,9 +573,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "transform":
         return _run_transform(args)
     if args.command == "normalize":
-        return _run_normalize(args)
+        return run_normalize(args)
     if args.command == "rewrite":
-        return _run_rewrite(args)
+        return run_rewrite(args)
     parser.error(f"不支持的命令：{args.command}")
     return 2
 
