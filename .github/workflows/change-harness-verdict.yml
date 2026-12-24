@@ -56,7 +56,17 @@ jobs:
       external_tests: ""
       test_mode: profile
       risk_policy: policies/consumer.policy.json
-    secrets: inherit
+    secrets:
+      CHANGE_HARNESS_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+      CHANGE_HARNESS_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_APP_PRIVATE_KEY }}
+      CHANGE_HARNESS_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
+      CHANGE_HARNESS_MERGER_APP_ID: ${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}
+      CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY }}
+      CHANGE_HARNESS_MERGER_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_MERGER_INSTALLATION_ID }}
+      CHANGE_HARNESS_EVIDENCE_KEY: ${{ secrets.CHANGE_HARNESS_EVIDENCE_KEY }}
+      CHANGE_HARNESS_EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
+      CHANGE_HARNESS_PERMIT_KEY: ${{ secrets.CHANGE_HARNESS_PERMIT_KEY }}
+      CHANGE_HARNESS_PERMIT_PASSWORD: ${{ secrets.CHANGE_HARNESS_PERMIT_PASSWORD }}
     # R1/R2/R3 refuse without these six repository variables; the
     # reusable workflow names any that are absent and fails closed.
     # Each is a repository-relative path to a committed file:
@@ -76,4 +86,14 @@ jobs:
       upload_pr: ${{ inputs.pr }}
       root_approval_b64: ${{ inputs.root_approval_b64 }}
       root_approval_bundle_b64: ${{ inputs.root_approval_bundle_b64 }}
-    secrets: inherit
+    secrets:
+      CHANGE_HARNESS_APP_ID: ${{ secrets.CHANGE_HARNESS_APP_ID }}
+      CHANGE_HARNESS_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_APP_PRIVATE_KEY }}
+      CHANGE_HARNESS_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_INSTALLATION_ID }}
+      CHANGE_HARNESS_MERGER_APP_ID: ${{ secrets.CHANGE_HARNESS_MERGER_APP_ID }}
+      CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY: ${{ secrets.CHANGE_HARNESS_MERGER_APP_PRIVATE_KEY }}
+      CHANGE_HARNESS_MERGER_INSTALLATION_ID: ${{ secrets.CHANGE_HARNESS_MERGER_INSTALLATION_ID }}
+      CHANGE_HARNESS_EVIDENCE_KEY: ${{ secrets.CHANGE_HARNESS_EVIDENCE_KEY }}
+      CHANGE_HARNESS_EVIDENCE_PASSWORD: ${{ secrets.CHANGE_HARNESS_EVIDENCE_PASSWORD }}
+      CHANGE_HARNESS_PERMIT_KEY: ${{ secrets.CHANGE_HARNESS_PERMIT_KEY }}
+      CHANGE_HARNESS_PERMIT_PASSWORD: ${{ secrets.CHANGE_HARNESS_PERMIT_PASSWORD }}
