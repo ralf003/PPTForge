@@ -147,8 +147,9 @@ jobs:
             fi
           fi
 
-  # 关闭已修复工单：质量门全绿时，自动评论并关闭所有 open 的 ci-failure 工单。
+  # 关闭已修复工单：质量门全绿时，只自动评论并关闭「当前分支」的 open ci-failure 工单。
   # 与 failure-ticket 互斥（success vs failure），关单动作在 Actions 内完成，不依赖外部表单。
+  # 限定分支是为避免多 PR 并行时，某个分支变绿误关其他分支/PR 的失败工单。
   close-ticket:
     name: 关闭已修复工单
     needs: [quality, render-preview]
@@ -161,16 +162,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          BR: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          nums="$(gh issue list --state open --label ci-failure --json number --jq '.[].number' 2>/dev/null || true)"
+          issues_json="$(gh issue list --state open --label ci-failure --limit 100 --json number,title,body)"
+          nums="$(printf '%s' "$issues_json" | BR="$BR" python3 -c '
+          import json, os, sys
+          branch = os.environ["BR"]
+          for issue in json.load(sys.stdin):
+              title = issue.get("title") or ""
+              body = issue.get("body") or ""
+              if f"（{branch}）" in title or f"- 分支：{branch}\n" in (body + "\n"):
+                  print(issue["number"])
+          ')"
           if [ -z "$nums" ]; then
-            echo "无待关闭工单"
+            echo "无本分支待关闭工单（branch=${BR}）"
             exit 0
           fi
           for n in $nums; do
-            gh issue comment "$n" --body "已修复并验证全绿：${RUN_URL}"
+            gh issue comment "$n" --body "已修复并验证全绿（分支 ${BR}）：${RUN_URL}"
             gh issue close "$n" --reason completed
             echo "已评论并关闭工单 #${n}"
           done
