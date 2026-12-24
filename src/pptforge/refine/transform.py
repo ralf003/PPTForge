@@ -351,30 +351,27 @@ _PPR_AFTER_SPACING = tuple(
 )
 
 
-def _insert_before_spacing_successors(pPr, node, after_tag: str) -> None:
-    start = False
+def _insert_before_spacing_successors(
+    pPr, node, successors: tuple[str, ...]
+) -> None:
     for child in list(pPr):
-        if child.tag == after_tag:
-            start = True
-            continue
-        if start and child.tag in _PPR_AFTER_SPACING:
+        if child.tag in successors:
             child.addprevious(node)
             return
-    if not start:
-        for child in list(pPr):
-            if child.tag in _PPR_AFTER_SPACING:
-                child.addprevious(node)
-                return
     pPr.append(node)
 
 
 def _apply_paragraph_spacing_pct(out_para, para) -> None:
     pPr = out_para._p.get_or_add_pPr()
     specs = (
-        ("space_before_pct", "a:spcBef", qn("a:lnSpc")),
-        ("space_after_pct", "a:spcAft", qn("a:spcBef")),
+        (
+            "space_before_pct",
+            "a:spcBef",
+            (qn("a:spcAft"),) + _PPR_AFTER_SPACING,
+        ),
+        ("space_after_pct", "a:spcAft", _PPR_AFTER_SPACING),
     )
-    for field_name, tag, after_tag in specs:
+    for field_name, tag, successors in specs:
         pct = getattr(para, field_name)
         if pct is None:
             continue
@@ -385,7 +382,7 @@ def _apply_paragraph_spacing_pct(out_para, para) -> None:
             qn("a:spcPct"), {"val": str(round(pct * 1000))}
         )
         node.append(child)
-        _insert_before_spacing_successors(pPr, node, after_tag)
+        _insert_before_spacing_successors(pPr, node, successors)
 
 
 def _apply_paragraph_bullet(out_para, para) -> None:
@@ -809,7 +806,7 @@ def _place_element(
 ) -> tuple[str, str]:
     if element.kind == "autoshape":
         status, note = _add_autoshape(slide, element, box, rich_text=rich_text)
-        if status == "needs_user" and element.paragraphs:
+        if status == "needs_user" and element.paragraphs and rich_text:
             text_fallback = deepcopy(element)
             text_fallback.name = (
                 f"{element.name} 文本" if element.name else "形状文本"

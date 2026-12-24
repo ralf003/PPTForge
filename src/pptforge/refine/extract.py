@@ -240,13 +240,20 @@ def _group_child_transform(
 
 
 def _paragraph_meta(
-    para, theme_colors: dict[str, str] | None = None
+    para,
+    theme_colors: dict[str, str] | None = None,
+    format_issues: list[str] | None = None,
 ) -> dict[str, Any]:
     pPr = para._p.pPr
     if pPr is None:
         return {}
     colors = theme_colors or {}
     meta: dict[str, Any] = {}
+    issues = format_issues if format_issues is not None else []
+
+    def note_issue(message: str) -> None:
+        if format_issues is not None:
+            issues.append(message)
     alignment = pPr.get("algn")
     if alignment in _ALIGNMENTS:
         meta["alignment"] = alignment
@@ -268,7 +275,12 @@ def _paragraph_meta(
         meta["bullet_none"] = True
     bullet_auto = pPr.find(qn("a:buAutoNum"))
     if bullet_auto is not None:
-        meta["bullet_auto_num_type"] = bullet_auto.get("type") or "arabicPeriod"
+        auto_type = bullet_auto.get("type")
+        if auto_type:
+            meta["bullet_auto_num_type"] = auto_type
+        else:
+            meta["bullet_auto_num_type"] = "arabicPeriod"
+            note_issue("项目符号编号类型缺失，按 arabicPeriod 近似")
         start_raw = bullet_auto.get("start")
         if start_raw is not None:
             try:
@@ -277,25 +289,45 @@ def _paragraph_meta(
                 start_value = 0
             if start_value >= 1:
                 meta["bullet_auto_num_start"] = start_value
+            else:
+                note_issue("项目符号起始编号非法，未保留")
     bullet_char = pPr.find(qn("a:buChar"))
-    if bullet_char is not None and bullet_char.get("char"):
-        meta["bullet_char"] = bullet_char.get("char")
+    if bullet_char is not None:
+        char_value = bullet_char.get("char")
+        if char_value:
+            meta["bullet_char"] = char_value
+        else:
+            note_issue("项目符号字符缺失，未保留")
     bullet_font = pPr.find(qn("a:buFont"))
-    if bullet_font is not None and bullet_font.get("typeface"):
-        meta["bullet_font"] = bullet_font.get("typeface")
+    if bullet_font is not None:
+        font_value = bullet_font.get("typeface")
+        if font_value:
+            meta["bullet_font"] = font_value
+        else:
+            note_issue("项目符号字体缺失，未保留")
     bullet_size = pPr.find(qn("a:buSzPct"))
-    if bullet_size is not None and bullet_size.get("val"):
+    if bullet_size is not None:
+        raw = bullet_size.get("val")
         try:
-            bullet_pct = float(bullet_size.get("val") or "") / 1000.0
+            bullet_pct = float(raw) / 1000.0 if raw is not None else 0.0
         except ValueError:
             bullet_pct = 0.0
         if math.isfinite(bullet_pct) and bullet_pct > 0:
             meta["bullet_size_pct"] = round(bullet_pct, 2)
+        else:
+            note_issue("项目符号大小非法，未保留")
     bullet_color = pPr.find(qn("a:buClr"))
-    if bullet_color is not None and len(bullet_color) == 1:
-        color_hex, reason = _parse_color_xml(bullet_color[0], colors)
-        if reason is None and color_hex:
-            meta["bullet_color_hex"] = color_hex
+    if bullet_color is not None:
+        if len(bullet_color) == 1:
+            color_hex, reason = _parse_color_xml(bullet_color[0], colors)
+            if reason is None and color_hex:
+                meta["bullet_color_hex"] = color_hex
+            else:
+                note_issue(
+                    f"项目符号颜色未保留：{reason or '颜色无法解析'}"
+                )
+        else:
+            note_issue("项目符号颜色结构无法重建，未保留")
     ln_spc = pPr.find(qn("a:lnSpc"))
     if ln_spc is not None:
         pct = ln_spc.find(qn("a:spcPct"))
@@ -407,7 +439,7 @@ def _extract_paragraphs(
                     text=para.text,
                     runs=runs,
                     level=int(para.level),
-                    **_paragraph_meta(para, colors),
+                    **_paragraph_meta(para, colors, format_issues),
                 )
             )
         else:
@@ -850,7 +882,9 @@ def _extract_autoshape(
         qn("a:effectDag")
     ) is not None:
         return fallback("AUTO_SHAPE 含阴影/特效，暂不支持无损重建")
-    effect_none = effect is not None and len(effect) == 0
+    effect_none = (
+        effect is not None and len(effect) == 0 and preserve_theme_shapes
+    )
     xfrm = spPr.find(qn("a:xfrm"))
     if xfrm is not None and (
         xfrm.get("flipH") in ("1", "true") or xfrm.get("flipV") in ("1", "true")
@@ -1034,7 +1068,9 @@ def _resolve_slide_background(
                     return color
             return None
         bg_ref = bg.find(qn("p:bgRef"))
-        if bg_ref is not None and len(bg_ref) == 1:
+        if bg_ref is not None:
+            if bg_ref.get("idx") != "1001" or len(bg_ref) != 1:
+                return None
             color, reason = _parse_color_xml(bg_ref[0], theme_colors)
             if reason is None and color:
                 return color

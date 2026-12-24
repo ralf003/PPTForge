@@ -174,7 +174,8 @@ CLI 打印“待渲染验证”。默认 `verify_quality=False` 行为、report 
   （对应库参数 `preserve_theme_shapes=True`）。启用后 `p:style` 主题引用的 AUTO_SHAPE 按原生
   `autoshape` 解析并重建：保留 `lnRef`/`fillRef`/`effectRef`/`fontRef` 原始引用 XML（随基底继承
   主题/模板）、显式 `solidFill`/`noFill`/`ln`（含 `schemeClr` 与允许的颜色变换）、带文本形状的
-  段落/run/对齐/行距/段距/项目符号与缩进/锚点/内边距；无法安全处理的显式渐变/透明度/阴影/翻转等仍显式
+  段落/run/对齐/行距（百分比与固定磅值）/段距（磅值与百分比）/项目符号（char/none/autoNum）
+  与缩进/锚点/内边距；无法安全处理的显式渐变/透明度/阴影/翻转等仍显式
   unsupported/degraded，不静默丢。
 - **兼容红线**：默认 `preserve_theme_shapes=False` 与 `strategy=preserve` 保持旧行为与旧断言
   （默认 extract 仍把 `p:style` 判 unsupported/degraded、不写入富文本/项目符号/背景元数据，

@@ -800,7 +800,13 @@ def _bullet_modes_source(tmp_path: Path) -> Path:
     first_pPr.append(spc_bef)
     first_pPr.append(spc_aft)
     first_pPr.append(first_pPr.makeelement(qn("a:buNone"), {}))
+    second.space_after = Pt(3)
     second_pPr = second._p.get_or_add_pPr()
+    second_spc_bef = second_pPr.makeelement(qn("a:spcBef"), {})
+    second_spc_bef.append(
+        second_pPr.makeelement(qn("a:spcPct"), {"val": "18000"})
+    )
+    second_pPr.insert(0, second_spc_bef)
     second_pPr.append(
         second_pPr.makeelement(
             qn("a:buAutoNum"), {"type": "arabicPeriod", "start": "3"}
@@ -830,6 +836,8 @@ def test_bullet_none_and_auto_num_roundtrip(tmp_path: Path) -> None:
     assert paras[0].space_after_pct == pytest.approx(15.0)
     assert paras[1].bullet_auto_num_type == "arabicPeriod"
     assert paras[1].bullet_auto_num_start == 3
+    assert paras[1].space_before_pct == pytest.approx(18.0)
+    assert paras[1].space_after_pt == pytest.approx(3.0)
     assert paras[2].bullet_char == "▪"
 
     out = tmp_path / "out" / "bullets.pptx"
@@ -844,6 +852,8 @@ def test_bullet_none_and_auto_num_roundtrip(tmp_path: Path) -> None:
     assert rebuilt_paras[0].space_after_pct == pytest.approx(15.0)
     assert rebuilt_paras[1].bullet_auto_num_type == "arabicPeriod"
     assert rebuilt_paras[1].bullet_auto_num_start == 3
+    assert rebuilt_paras[1].space_before_pct == pytest.approx(18.0)
+    assert rebuilt_paras[1].space_after_pt == pytest.approx(3.0)
     assert rebuilt_paras[2].bullet_char == "▪"
     assert rebuilt_paras[2].bullet_font == "Arial"
     shape_xml = Presentation(str(out)).slides[0].shapes[0]._element
@@ -859,9 +869,46 @@ def test_bullet_none_and_auto_num_roundtrip(tmp_path: Path) -> None:
         first_ppr.find(qn("a:spcAft")).find(qn("a:spcPct")).get("val")
         == "15000"
     )
-    assert p_prs[1].find(qn("a:pPr")).find(qn("a:buAutoNum")) is not None
+    second_ppr = p_prs[1].find(qn("a:pPr"))
+    second_tags = [child.tag for child in second_ppr]
+    assert second_tags.index(qn("a:spcBef")) < second_tags.index(qn("a:spcAft"))
+    assert second_ppr.find(qn("a:spcBef")).find(qn("a:spcPct")).get("val") == "18000"
+    assert second_ppr.find(qn("a:spcAft")).find(qn("a:spcPts")).get("val") == "300"
+    assert second_ppr.find(qn("a:buAutoNum")) is not None
     assert p_prs[2].find(qn("a:pPr")).find(qn("a:buChar")) is not None
 
     legacy = extract_deck(src)
     assert legacy.slides[0].elements[0].paragraphs[0].bullet_none is False
     assert legacy.slides[0].elements[0].paragraphs[1].bullet_auto_num_type is None
+
+
+def test_malformed_bullet_styles_record_explicit_degradation(
+    tmp_path: Path,
+) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1))
+    box.text_frame.paragraphs[0].text = "异常项目符号"
+    pPr = box.text_frame.paragraphs[0]._p.get_or_add_pPr()
+    bu_clr = pPr.makeelement(qn("a:buClr"), {})
+    bu_clr.append(pPr.makeelement(qn("a:schemeClr"), {"val": "noSuchScheme"}))
+    pPr.append(bu_clr)
+    pPr.append(pPr.makeelement(qn("a:buSzPct"), {"val": "0"}))
+    pPr.append(pPr.makeelement(qn("a:buChar"), {"char": ""}))
+    src = tmp_path / "malformed_bullets.pptx"
+    prs.save(str(src))
+
+    default_ir = extract_deck(src)
+    default_element = default_ir.slides[0].elements[0]
+    assert default_element.degradation_note is None
+    assert default_element.paragraphs[0].bullet_char is None
+
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    element = ir.slides[0].elements[0]
+    assert element.degradation_note is not None
+    assert "项目符号" in element.degradation_note
+    assert "颜色" in element.degradation_note
+    assert "大小" in element.degradation_note
+    assert "字符" in element.degradation_note

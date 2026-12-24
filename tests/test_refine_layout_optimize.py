@@ -29,6 +29,7 @@ from pptforge.refine.optimize import (
 )
 from pptforge.refine.plan import plan_deck, plan_from_dict
 from pptforge.refine.transform import (
+    _place_element,
     _render_layout_optimized_page,
     transform_deck,
 )
@@ -998,6 +999,20 @@ def test_default_optimize_explicit_autoshape_stays_legacy_fallback(
     tmp_path: Path,
 ) -> None:
     src = _explicit_autoshape_source(tmp_path)
+    default_ir = extract_deck(src)
+    default_shape = next(
+        element
+        for element in default_ir.all_elements()
+        if element.name == "显式卡片"
+    )
+    assert default_shape.effect_none is False
+    opt_ir = extract_deck(src, preserve_theme_shapes=True)
+    opt_shape = next(
+        element
+        for element in opt_ir.all_elements()
+        if element.name == "显式卡片"
+    )
+    assert opt_shape.effect_none is True
     default_plan = plan_deck(src, strategy="optimize")
     assert default_plan.preserve_theme_shapes is False
     default_page = default_plan.pages[1]
@@ -1309,3 +1324,91 @@ def test_detached_container_text_blocked_by_later_decoration_falls_back(
     texts = " ".join(_all_texts(out))
     assert "容器标题文字" in texts
     assert "标签" in texts
+
+
+def test_bgref_non_solid_idx_is_treated_as_unknown_background(
+    tmp_path: Path,
+) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    layout = prs.slide_layouts[6]
+    cSld = layout._element.find(qn("p:cSld"))
+    assert cSld is not None
+    cSld.insert(
+        0,
+        parse_xml(
+            '<p:bg xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef></p:bg>'
+        ),
+    )
+    slide = prs.slides.add_slide(layout)
+    _textbox(
+        slide,
+        "渐变背景白字",
+        1.0,
+        2.0,
+        8.0,
+        1.0,
+        "渐变背景上的白色文字",
+        font="Microsoft YaHei",
+        size=24,
+        color="FFFFFF",
+        bold=True,
+    )
+    src = tmp_path / "bgref_gradient_bg.pptx"
+    prs.save(str(src))
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    assert ir.slides[0].background_hex is None
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    spec = plan.pages[0].optimized_page
+    assert spec is not None
+    assert spec["stats"]["contrast_fixed"] == 0
+    out = tmp_path / "out" / "bgref_gradient_bg.pptx"
+    report = transform_deck(
+        src,
+        out,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 1
+    rebuilt = extract_deck(out, preserve_theme_shapes=True)
+    assert rebuilt.slides[0].elements[0].paragraphs[0].runs[0].color_hex == "FFFFFF"
+
+
+def test_needs_user_autoshape_text_fallback_is_opt_in_only() -> None:
+    bad_shape = SourceElement(
+        id="p1:s1",
+        kind="autoshape",
+        name="坏形状",
+        auto_shape_type="NOT_A_REAL_SHAPE",
+        paragraphs=[
+            TextParagraph(
+                text="保留文本",
+                runs=[TextRun(text="保留文本", size_pt=24.0)],
+            )
+        ],
+    )
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    status, _note = _place_element(
+        slide, bad_shape, (1.0, 1.0, 3.0, 1.0), {}, {}
+    )
+    assert status == "needs_user"
+    assert len(slide.shapes) == 0
+    status, note = _place_element(
+        slide,
+        bad_shape,
+        (1.0, 1.0, 3.0, 1.0),
+        {},
+        {},
+        rich_text=True,
+    )
+    assert status == "needs_user"
+    assert "文本已以文本框保留" in note
+    assert len(slide.shapes) == 1
+    assert slide.shapes[0].text_frame.text == "保留文本"

@@ -141,6 +141,9 @@ class SourceElement:
     line_width_pt: float | None = None
     rotation_deg: float = 0.0
     adjustments: list[float] = field(default_factory=list)
+    children: list[SourceElement] = field(default_factory=list)
+    unsupported_reason: str | None = None
+    degradation_note: str | None = None
     theme_style_xml: str | None = None
     fill_in_style: bool = False
     line_in_style: bool = False
@@ -150,9 +153,6 @@ class SourceElement:
     text_margin_right_in: float | None = None
     text_margin_top_in: float | None = None
     text_margin_bottom_in: float | None = None
-    children: list[SourceElement] = field(default_factory=list)
-    unsupported_reason: str | None = None
-    degradation_note: str | None = None
 
     def all_text(self) -> str:
         """Return plain text of this element (including group children)."""
@@ -178,8 +178,8 @@ class SourceSlide:
     layout_name: str
     role_hint: str  # cover|section|content|summary
     notes: str = ""
-    background_hex: str | None = None
     elements: list[SourceElement] = field(default_factory=list)
+    background_hex: str | None = None
 
     def flat_elements(self) -> list[SourceElement]:
         result: list[SourceElement] = []
