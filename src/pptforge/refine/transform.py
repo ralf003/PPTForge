@@ -48,10 +48,16 @@ from pptforge.refine.ooxml import (
     LayoutInfo,
     add_slide_with_layout,
     find_layout,
+    get_layout,
     list_layouts,
     load_template_base,
     save_presentation,
     strip_slides,
+)
+from pptforge.refine.optimize import (
+    OPTIMIZE_STRATEGIES,
+    build_optimized_page,
+    optimized_page_model,
 )
 from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
 from pptforge.refine.template import load_template_profile
@@ -607,6 +613,18 @@ def _place_element(
     return "needs_user", f"未支持的 kind={element.kind}"
 
 
+def _render_redesign_page(prs, target_w: float, target_h: float, page_model) -> None:
+    from pptforge.engine.renderer import Renderer
+    from pptforge.theme import Theme
+
+    theme = Theme(slide_width_in=target_w, slide_height_in=target_h)
+    renderer = Renderer(theme)
+    renderer.prs = prs
+    blank_info = _fallback_layout(prs)
+    renderer._blank_layout = get_layout(prs, blank_info)
+    renderer._dispatch(page_model)
+
+
 def _inherit_table_styles(source_path: Path, output_path: Path) -> None:
     with zipfile.ZipFile(source_path) as source_zip:
         if "ppt/tableStyles.xml" not in source_zip.namelist():
@@ -826,8 +844,13 @@ def transform_deck(
     normalize_report: NormalizeReport | None = None,
     required_protected_terms: Sequence[str] = (),
     split_text: bool = False,
+    strategy: str = "preserve",
 ) -> TransformReport:
     """按计划把源稿重建为新的原生可编辑 PPTX；源文件只读。"""
+    if strategy not in OPTIMIZE_STRATEGIES:
+        raise ValueError(
+            f"不支持的优化策略：{strategy!r}（可选 {', '.join(OPTIMIZE_STRATEGIES)}）"
+        )
     if content_mode == "normalize":
         if normalize_report is None:
             raise ValueError(
@@ -870,6 +893,10 @@ def transform_deck(
             raise ValueError(
                 f"plan.content_mode={plan.content_mode!r} 与 transform 模式 {content_mode!r} 不一致"
             )
+        if plan.strategy != strategy:
+            raise ValueError(
+                f"plan.strategy={plan.strategy!r} 与 transform 策略 {strategy!r} 不一致"
+            )
         if plan.source_sha256 != source_sha:
             raise ValueError("计划与源文件不一致（sha256 不匹配），请重新生成计划")
         page_limit = plan.page_limit
@@ -882,6 +909,7 @@ def transform_deck(
             diagnose_ir(ir, page_limit=page_limit),
             profile,
             content_mode=content_mode,
+            strategy=strategy,
             page_limit=page_limit,
             split_text=split_text,
         )
@@ -948,6 +976,43 @@ def transform_deck(
                 }
             )
         for target_page in page.target_pages:
+            if page.action == "redesign":
+                if page.optimized_page is None:
+                    raise ValueError(f"P{page.source_page} redesign 缺少优化规格")
+                if len(page.target_pages) != 1:
+                    raise ValueError(f"P{page.source_page} redesign 只能对应一个目标页")
+                expected_spec, _ = build_optimized_page(source_slide)
+                if expected_spec is None or expected_spec != page.optimized_page:
+                    raise ValueError(
+                        f"P{page.source_page} 优化规格与源内容不一致，请重新生成计划"
+                    )
+                page_model = optimized_page_model(
+                    page.optimized_page,
+                    note=source_slide.notes if source_slide.notes.strip() else None,
+                )
+                _render_redesign_page(prs, target_w, target_h, page_model)
+                slides_written += 1
+                if source_slide.notes.strip():
+                    notes_migrated += 1
+                for item in page.elements:
+                    element = element_by_id.get(item.source_id)
+                    if element is None:
+                        raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
+                    if item.action == "unsupported":
+                        continue
+                    mappings_by_key[(item.source_id, item.fragment_index)] = ElementMapping(
+                        source_id=item.source_id,
+                        kind=element.kind,
+                        status="preserved",
+                        source_page=page.source_page,
+                        target_page=target_page,
+                        note=(
+                            f"骨架重排→{page.optimized_page['skeleton']}"
+                            "（optimize：版式/主题统一；内容保留）"
+                        ),
+                        fragment_index=item.fragment_index,
+                    )
+                continue
             assigned = [
                 item
                 for item in page.elements

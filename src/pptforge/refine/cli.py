@@ -89,6 +89,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="单元素超容量文本按段/句自动拆页（opt-in；默认走 needs_user 人工确认）",
     )
+    plan.add_argument(
+        "--strategy",
+        choices=("preserve", "optimize"),
+        default="preserve",
+        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
+    )
     transform = sub.add_parser(
         "transform",
         help="按计划把源 PPTX 重建为新的原生可编辑 PPTX（verbatim / 已确认 normalize）",
@@ -135,6 +141,12 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="split_overflow_text",
         action="store_true",
         help="单元素超容量文本按段/句自动拆页（opt-in；默认走 needs_user 人工确认）",
+    )
+    transform.add_argument(
+        "--strategy",
+        choices=("preserve", "optimize"),
+        default="preserve",
+        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
     )
     normalize = sub.add_parser(
         "normalize", help="只读生成确定性规范化建议报告（未确认不落地）"
@@ -234,6 +246,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             args.source,
             template=args.template,
             content_mode=args.content_mode,
+            strategy=args.strategy,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -530,6 +543,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             args.source,
             template=args.template,
             content_mode=args.content_mode,
+            strategy=args.strategy,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -542,6 +556,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             normalize_report=normalize_report,
             required_protected_terms=args.protected_terms,
             split_text=args.split_overflow_text,
+            strategy=args.strategy,
         )
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)

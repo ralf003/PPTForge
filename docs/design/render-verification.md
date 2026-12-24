@@ -108,3 +108,18 @@ fixture：1 页 13.333×7.5in——清理后的背景 `AUTO_SHAPE`、标题、3�
 - 逐页回看：合并单元格、列宽/行高比例、表格样式引用、图片裁切区域与旋转角度、图表数据/系列颜色/标题、背景与备注均与源稿一致。
 - 保真细节：表格保留列宽/行高比例、合并单元格、`tableStyleId` 与七项样式标志（firstRow/bandRow/firstCol/lastCol/bandCol/lastRow/rtl），输出包继承源 `ppt/tableStyles.xml`（模板场景亦然）；图片保留裁切（ST_Percentage `[-1,1]`）、旋转、alt 与名称。
 - 边界：表格单元格字体/填充与图表详细样式仍为近似重建（已在 mapping note 标注）；主题/母版/版式继承与备注迁移由既有测试回归覆盖。
+
+## 7. RF-021 Refine optimize 策略（文本内容页 → track 骨架，2026-12-24 15:50 CST）
+
+fixture：3 页（封面/内容/结论）——内容页为典型“丑稿”：标题小号 Arial 14pt 居中悬空，4 个 Arial 10pt 文本框散落四角（含 `增长 12.5%`、`成本下降 8%`、`交付周期缩短 30%`、`客户满意度 96%`）；封面/结论保持普通文本框。
+
+命令：
+`pptforge refine plan source.pptx --strategy optimize --out plan.json`
+→ 第 2 页 `action=redesign`、`skeleton=track`，`optimized_page={title:"核心进展", items:[增长/成本/交付 3 条], claim:"客户满意度 96%"}`，`needs_user=[]`；
+`pptforge refine transform source.pptx --strategy optimize --out-dir out --preview` → `preserved 7/7`、`unsupported 0`。
+
+真实渲染对比（内容页 `slide-2.png`，角色 content）：
+- **before（源稿）**：墨迹 **0.9%** / 最大空白块 **44.4%** → 视觉门**未通过**（疑似空页 + 大片留白），与用户“已有 PPT 图和格式不好看”痛点一致。
+- **after（optimize）**：墨迹 **26.1%** / 最大空白块 **24.3%** → 视觉门**通过**（content 阈值 ≥15% / ≤28%）。
+- 逐页回看：标题区强调竖条+统一微软雅黑；3 条指标沿轨迹线/蓝→琥珀→红节点排布；末条以深底结论带呈现；数字 12.5%/8%/30%/96% 与文字全部保留；备注迁移；无溢出/重叠。
+- 兼容：默认 `strategy=preserve` 行为与旧断言不变；optimize 为 opt-in（`--strategy optimize`）；非 content 页、非文本对象页、正文不足 4 条或超过 5 条等不安全情况显式 needs_user（不静默改写/丢弃）。

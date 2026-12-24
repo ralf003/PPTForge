@@ -23,6 +23,7 @@ from typing import Any
 from pptforge.refine.diagnose import DiagnoseReport, diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceSlide
+from pptforge.refine.optimize import OPTIMIZE_STRATEGIES, build_optimized_page
 from pptforge.refine.template import TemplateProfile, load_template_profile, match_layout
 from pptforge.refine.text_split import TextSplitPart, split_text_element
 
@@ -30,6 +31,18 @@ PLAN_SCHEMA_VERSION = 1
 CONTENT_MODES = ("verbatim", "normalize", "rewrite")
 _ELEMENT_ACTION = {"verbatim": "preserve", "normalize": "normalize", "rewrite": "rewrite"}
 _OVERFLOW_CODES = ("RD003", "ST005")
+_OPTIMIZE_ISSUE_CODES = {
+    "RD001",
+    "RD003",
+    "RD004",
+    "RD006",
+    "ST001",
+    "ST002",
+    "ST003",
+    "ST004",
+    "ST005",
+    "ST006",
+}
 
 
 @dataclass
@@ -73,9 +86,10 @@ class PlanPage:
     skeleton: str | None
     elements: list[PlanElement] = field(default_factory=list)
     needs_user: list[str] = field(default_factory=list)
+    optimized_page: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "source_page": self.source_page,
             "target_pages": list(self.target_pages),
             "role_hint": self.role_hint,
@@ -87,6 +101,9 @@ class PlanPage:
             "elements": [element.to_dict() for element in self.elements],
             "needs_user": list(self.needs_user),
         }
+        if self.optimized_page is not None:
+            data["optimized_page"] = dict(self.optimized_page)
+        return data
 
 
 @dataclass
@@ -97,6 +114,7 @@ class RefinePlan:
     template_origin: str = "source"
     template_path: str | None = None
     content_mode: str = "verbatim"
+    strategy: str = "preserve"
     page_limit: int | None = None
     findings: dict[str, int] = field(default_factory=dict)
     fallbacks: list[dict[str, str]] = field(default_factory=list)
@@ -112,6 +130,7 @@ class RefinePlan:
             "template_origin": self.template_origin,
             "template_path": self.template_path,
             "content_mode": self.content_mode,
+            **({"strategy": self.strategy} if self.strategy != "preserve" else {}),
             "page_limit": self.page_limit,
             "findings": dict(self.findings),
             "fallbacks": [dict(note) for note in self.fallbacks],
@@ -143,10 +162,15 @@ def build_plan(
     profile: TemplateProfile,
     *,
     content_mode: str = "verbatim",
+    strategy: str = "preserve",
     page_limit: int | None = None,
     split_text: bool = False,
 ) -> RefinePlan:
     """由 ContentIR、诊断报告与模板 profile 生成确定性改造计划（只读）。"""
+    if strategy not in OPTIMIZE_STRATEGIES:
+        raise ValueError(
+            f"不支持的优化策略：{strategy!r}（可选 {', '.join(OPTIMIZE_STRATEGIES)}）"
+        )
     if content_mode not in CONTENT_MODES:
         raise ValueError(
             f"不支持的内容模式：{content_mode!r}（可选 {', '.join(CONTENT_MODES)}）"
@@ -213,6 +237,24 @@ def build_plan(
 
         placeable = [item for item in planned if item.action != "unsupported"]
         page_needs_user: list[str] = []
+        optimization_spec: dict[str, Any] | None = None
+        page_issues = {
+            finding.code
+            for finding in report.findings
+            if finding.page == slide.index and finding.code in _OPTIMIZE_ISSUE_CODES
+        }
+        if strategy == "optimize" and not overflow and slide.role_hint == "content":
+            has_unsupported = any(item.action == "unsupported" for item in planned)
+            spec: dict[str, Any] | None = None
+            opt_reason = ""
+            if has_unsupported:
+                opt_reason = "含不支持对象"
+            else:
+                spec, opt_reason = build_optimized_page(slide)
+            if spec is not None:
+                optimization_spec = spec
+            elif page_issues:
+                page_needs_user.append(f"P{slide.index} 优化重排不可用：{opt_reason}")
         split_page = overflow and len(placeable) >= 2
         text_fragments: list[list[TextSplitPart]] | None = None
         split_reason = ""
@@ -226,7 +268,16 @@ def build_plan(
                     text_fragments = split_result.fragments
                 else:
                     split_reason = split_result.reason
-        if text_fragments is not None and placeable:
+        if optimization_spec is not None and placeable:
+            target_pages = [cursor]
+            action = "redesign"
+            cursor += 1
+            skeleton = str(optimization_spec["skeleton"])
+            for item in placeable:
+                item.action = "redesign"
+                item.target_page = target_pages[0]
+                item.reason = f"骨架重排（optimize→{skeleton}）"
+        elif text_fragments is not None and placeable:
             sole = placeable[0]
             total = len(text_fragments)
             target_pages = [cursor + i for i in range(total)]
@@ -288,6 +339,7 @@ def build_plan(
                 skeleton=skeleton,
                 elements=planned,
                 needs_user=page_needs_user,
+                optimized_page=optimization_spec,
             )
         )
         global_needs_user.extend(page_needs_user)
@@ -314,6 +366,7 @@ def build_plan(
         template_origin=profile.origin,
         template_path=template_path,
         content_mode=content_mode,
+        strategy=strategy,
         page_limit=page_limit,
         findings=report.counts(),
         fallbacks=fallbacks,
@@ -328,6 +381,7 @@ def plan_deck(
     *,
     template: str | Path | None = None,
     content_mode: str = "verbatim",
+    strategy: str = "preserve",
     page_limit: int | None = None,
     split_text: bool = False,
 ) -> RefinePlan:
@@ -340,6 +394,7 @@ def plan_deck(
         report,
         profile,
         content_mode=content_mode,
+        strategy=strategy,
         page_limit=page_limit,
         split_text=split_text,
     )
