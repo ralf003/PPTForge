@@ -1,6 +1,6 @@
 # Golden 验收：双场景交付级 A/B（SV-001）
 
-状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-24 18:52 CST，基线 `origin/main=902297b`，含 RF-022/RF-025 与 WIP-001 文档；`7a9589e` 为基线祖先）。
+状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-24 19:38 CST，基线 `origin/main=7e20ea5`：含 RF-022/RF-025/WIP-001 与 thin-caller workflow 迁移；`902297b`/`7a9589e` 为基线祖先，代码行为未变）。
 关联：`docs/design/product/README.md`、`requirements.md`、`solution-design.md`、`delivery-plan.md`；
 实现卡：RF-022（已合并）/ RF-023（场景 A）、RF-025（字体别名+诊断，并行）、GEN-001 / GEN-002 / GEN-003 / GEN-004（场景 B）。
 
@@ -68,7 +68,7 @@ PDF 说明：为保持"零新依赖 + 确定性"，该 PDF 仅含 ASCII 英文�
 
 ## 3. Golden A：已有 PPT 优化验收入口
 
-### 3.1 当前可执行命令（基线 `902297b`，已验证含 `7a9589e` RF-022 与 `418e962` RF-025）
+### 3.1 当前可执行命令（基线 `7e20ea5`，含 `7a9589e` RF-022 与 `418e962` RF-025）
 
 ```bash
 python3 examples/product/generate_fixtures.py
@@ -192,7 +192,7 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 | --- | --- | --- | --- | --- | --- | --- |
 | 例：`quarterly_review_ugly.pptx` optimize | RF-023 完成后 | 待填 | 待填 | 待填 | 待填 | 待填 |
 
-## 6. 当前基线实测（SV-001，2026-12-24 18:52 CST，基线 `902297b`）
+## 6. 当前基线实测（SV-001，2026-12-24 19:38 CST，基线 `7e20ea5`；数值在 `902297b` 采集并复核）
 
 环境：干净 venv `/tmp/civenv-steward`（Python 3.11.15、python-pptx 1.0.2、Pillow 13.0.0）；
 `soffice`/`pdftoppm` 可用（LibreOffice 7.3.3.2）；`pptforge doctor` 报告本地 Microsoft YaHei 可用。
