@@ -1,5 +1,9 @@
 name: base-ref
 on:
+  # Temporary bootstrap trigger: remove once this pull_request_target caller is on main.
+  pull_request:
+    branches: ["main"]
+    types: [opened, synchronize, reopened]
   pull_request_target:
     branches: ["main"]
     types: [opened, synchronize, reopened]
