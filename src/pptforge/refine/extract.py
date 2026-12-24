@@ -236,13 +236,26 @@ def _autoshape_line(shape) -> tuple[str | None, float | None, str | None]:
         return None, None, f"AUTO_SHAPE 线条无法读取：{exc}"
     ln = shape._element.spPr.find(qn("a:ln"))
     if ln is not None:
+        for attr in ln.attrib:
+            if attr != "w":
+                return None, None, f"AUTO_SHAPE 线条属性暂不支持无损重建：{attr}"
+        solid_count = 0
+        nofill_count = 0
         for child in ln:
-            if child.tag in (qn("a:headEnd"), qn("a:tailEnd")):
+            if child.tag == qn("a:solidFill"):
+                solid_count += 1
+            elif child.tag == qn("a:noFill"):
+                nofill_count += 1
+            elif child.tag in (qn("a:headEnd"), qn("a:tailEnd")):
                 if child.get("type") not in (None, "none"):
                     return None, None, "AUTO_SHAPE 线条箭头暂不支持无损重建"
             elif child.tag == qn("a:prstDash"):
                 if child.get("val") not in (None, "solid"):
                     return None, None, "AUTO_SHAPE 线条虚线暂不支持无损重建"
+            else:
+                return None, None, "AUTO_SHAPE 线条属性暂不支持无损重建"
+        if solid_count > 1 or (solid_count and nofill_count):
+            return None, None, "AUTO_SHAPE 线条结构无法无损重建"
     if line_type in (None, MSO_FILL_TYPE.BACKGROUND):
         return None, None, None
     if line_type != MSO_FILL_TYPE.SOLID:
@@ -264,8 +277,10 @@ def _autoshape_line(shape) -> tuple[str | None, float | None, str | None]:
             candidate = round(float(shape.line.width.pt), 2)
             if candidate > 0:
                 width_pt = candidate
-    except Exception:
-        width_pt = None
+    except Exception as exc:
+        return None, None, f"AUTO_SHAPE 线条宽度无法读取：{exc}"
+    if width_pt is None:
+        return None, None, "AUTO_SHAPE 线条宽度缺失或为 0，暂不支持无损重建"
     return value.upper(), width_pt, None
 
 
@@ -309,6 +324,20 @@ def _extract_autoshape(shape, base: dict[str, Any]) -> SourceElement:
     if not hasattr(MSO_SHAPE, auto_name):
         return _autoshape_fallback(shape, base, f"不支持的 AUTO_SHAPE 类型：{auto_name}")
     spPr = element.spPr
+    allowed_sppr = {
+        qn("a:xfrm"),
+        qn("a:prstGeom"),
+        qn("a:solidFill"),
+        qn("a:noFill"),
+        qn("a:ln"),
+        qn("a:effectLst"),
+    }
+    for child in spPr:
+        if child.tag not in allowed_sppr:
+            local = str(child.tag).split("}")[-1]
+            return _autoshape_fallback(
+                shape, base, f"AUTO_SHAPE 含暂不支持的几何/样式元素：{local}"
+            )
     effect = spPr.find(qn("a:effectLst"))
     if (effect is not None and len(effect) > 0) or spPr.find(qn("a:effectDag")) is not None:
         return _autoshape_fallback(

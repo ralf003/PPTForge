@@ -4,7 +4,7 @@
 
 规则码（稳定、不复用；与 R3 计划 §3.3 对齐）：
 - RD001 模板/主题继承失败或回退（本卡不接收模板；报告标记 not_evaluated）
-- RD002 不支持的源对象（kind=other 或 unsupported_reason 非空）
+- RD002 不支持的源对象（kind=other、unsupported_reason 非空或 degradation_note 非空）
 - RD003 内容超容量 / 拆页需求（页面内多个文本溢出，或单个文本需求远超框高）
 - RD004 重复/冗余内容（跨元素重复的长文本）
 - RD005 页数/时长目标偏差（提供 page_limit 且页数超过目标）
@@ -377,8 +377,8 @@ def _overlap_findings(slide: SourceSlide) -> list[RefineFinding]:
 def _unsupported_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     for element in slide.flat_elements():
-        if element.kind == "other" or element.unsupported_reason:
-            reason = element.unsupported_reason or element.kind
+        if element.kind == "other" or element.unsupported_reason or element.degradation_note:
+            reason = element.unsupported_reason or element.degradation_note or element.kind
             findings.append(
                 RefineFinding(
                     code="RD002",

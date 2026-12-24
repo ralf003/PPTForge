@@ -181,7 +181,8 @@ def test_unsupported_autoshape_variants_are_explicit(tmp_path: Path) -> None:
     assert elements["半透明块"].kind == "other"
     assert "透明度" in (elements["半透明块"].unsupported_reason or "")
     assert elements["渐变圆"].kind == "other"
-    assert "填充类型" in (elements["渐变圆"].unsupported_reason or "")
+    grad_reason = elements["渐变圆"].unsupported_reason or ""
+    assert "填充类型" in grad_reason or "gradFill" in grad_reason
 
     plan = plan_deck(path)
     unsupported = [
@@ -190,7 +191,7 @@ def test_unsupported_autoshape_variants_are_explicit(tmp_path: Path) -> None:
     assert len(unsupported) == 2
     reasons = [item.reason for item in unsupported]
     assert any("透明度" in reason for reason in reasons)
-    assert any("填充类型" in reason for reason in reasons)
+    assert any("填充类型" in reason or "gradFill" in reason for reason in reasons)
 
 
 def test_transform_roundtrip_preserves_autoshapes(tmp_path: Path) -> None:
@@ -309,10 +310,18 @@ def test_autoshape_text_preserved_when_decoration_unsupported(tmp_path: Path) ->
     assert plan_item.action == "preserve"
     assert "p:style" in plan_item.reason
 
+    from pptforge.refine.diagnose import diagnose_ir
+
+    diag = diagnose_ir(ir)
+    assert any(
+        finding.code == "RD002" and finding.element_id == element.id
+        for finding in diag.findings
+    )
     out = tmp_path / "out" / "legacy_text.pptx"
     report = transform_deck(path, out, plan=plan)
     mapping = next(m for m in report.mappings if m.source_id == element.id)
-    assert mapping.status == "preserved"
+    assert mapping.status == "degraded"
+    assert report.coverage.get("degraded") == 1
     assert "装饰未保留" in mapping.note
     rebuilt = Presentation(str(out))
     texts = [
@@ -403,3 +412,61 @@ def test_invalid_ir_fields_rejected_and_transform_needs_user(tmp_path: Path) -> 
         _add_autoshape(slide, replace(base, rotation_deg=float("nan")), box)[0]
         == "needs_user"
     )
+
+
+def test_autoshape_strict_line_and_sppr_checks(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    double_line = _clean_shape(
+        slide,
+        MSO_SHAPE.RECTANGLE,
+        "双线框",
+        1,
+        1,
+        2,
+        1,
+        fill="112233",
+        line="FFFFFF",
+        line_pt=1.5,
+    )
+    ln = double_line._element.spPr.find(qn("a:ln"))
+    assert ln is not None
+    ln.set("cmpd", "dbl")
+    no_width = _clean_shape(
+        slide,
+        MSO_SHAPE.RECTANGLE,
+        "无宽线框",
+        1,
+        3,
+        2,
+        1,
+        fill="112233",
+        line="FFFFFF",
+        line_pt=1.5,
+    )
+    ln2 = no_width._element.spPr.find(qn("a:ln"))
+    assert ln2 is not None
+    ln2.attrib.pop("w", None)
+    three_d = _clean_shape(
+        slide,
+        MSO_SHAPE.RECTANGLE,
+        "三维块",
+        1,
+        5,
+        2,
+        1,
+        fill="112233",
+    )
+    spPr = three_d._element.spPr
+    spPr.append(spPr.makeelement(qn("a:sp3d"), {}))
+    path = tmp_path / "strict.pptx"
+    prs.save(str(path))
+    elements = {element.name: element for element in extract_deck(path).all_elements()}
+    assert elements["双线框"].kind == "other"
+    assert "线条属性" in (elements["双线框"].unsupported_reason or "")
+    assert elements["无宽线框"].kind == "other"
+    assert "线条宽度" in (elements["无宽线框"].unsupported_reason or "")
+    assert elements["三维块"].kind == "other"
+    assert "几何/样式元素" in (elements["三维块"].unsupported_reason or "")

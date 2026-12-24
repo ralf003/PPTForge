@@ -747,6 +747,8 @@ def transform_deck(
                         if note
                         else element.degradation_note
                     )
+                    if status == "preserved":
+                        status = "degraded"
                 if item.fragment_index is not None and status == "preserved":
                     prefix = (
                         f"文本拆页片段 {item.fragment_index + 1}/{item.fragment_count}"
