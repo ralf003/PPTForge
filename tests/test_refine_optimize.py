@@ -162,10 +162,14 @@ def test_plan_optimize_redesign_and_preserve_compat(tmp_path: Path) -> None:
     payload = json.loads(plan.to_json())
     assert payload["strategy"] == "optimize"
     assert payload["pages"][1]["optimized_page"]["skeleton"] == "track"
+    payload["pages"][1]["optimized_page"]["items"][0]["name"] = "篡改"
+    assert plan.pages[1].optimized_page["items"][0]["name"] == "增长 12.5%"
     assert plan.to_json() == plan_deck(src, strategy="optimize").to_json()
     assert _sha(src) == before
     with pytest.raises(ValueError, match="不支持的优化策略"):
         plan_deck(src, strategy="bad")
+    with pytest.raises(ValueError, match="optimize 策略目前仅支持 verbatim"):
+        plan_deck(src, content_mode="normalize", strategy="optimize")
 
 
 def test_transform_optimize_redesign_render_and_report(tmp_path: Path) -> None:
@@ -227,6 +231,9 @@ def test_transform_optimize_rejects_tampered_spec_and_strategy_mismatch(
 
     with pytest.raises(ValueError, match="策略"):
         transform_deck(src, out, plan=plan)
+    assert not out.exists()
+    with pytest.raises(ValueError, match="optimize 策略目前仅支持 verbatim"):
+        transform_deck(src, out, content_mode="normalize", strategy="optimize")
     assert not out.exists()
 
 
@@ -301,6 +308,10 @@ def test_optimize_helper_capacity_and_eligible_reasons(tmp_path: Path) -> None:
     spec2, reason2 = build_optimized_page(ir2.slides[1])
     assert spec2 is None
     assert "正文条目不足" in reason2
+    plan2 = plan_deck(path2, strategy="optimize")
+    assert plan2.pages[1].action == "layout"
+    assert any("优化重排不可用" in item for item in plan2.needs_user)
+    assert any("正文条目不足" in item for item in plan2.pages[1].needs_user)
     cover_spec, cover_reason = build_optimized_page(ir.slides[0])
     assert cover_spec is None
     assert "content" in cover_reason
@@ -352,3 +363,51 @@ def test_cli_strategy_flag_module_and_main(tmp_path: Path, capsys) -> None:
     capsys.readouterr()
     module_data = json.loads(module_plan.read_text(encoding="utf-8"))
     assert module_data["pages"][1]["action"] == "redesign"
+
+
+def test_theme_from_profile_and_4x3_optimize(tmp_path: Path) -> None:
+    from pptforge.refine.optimize import theme_from_profile
+    from pptforge.refine.template import TemplateProfile, ThemeProfile
+
+    profile = TemplateProfile(
+        origin="template",
+        path=None,
+        sha256=None,
+        slide_width_in=10.0,
+        slide_height_in=7.5,
+        aspect="4:3",
+        master_count=1,
+        theme=ThemeProfile(
+            source="template",
+            colors={"dk1": "112233", "accent1": "AABBCC", "lt2": "FAFAFA"},
+        ),
+    )
+    theme = theme_from_profile(profile, 10.0, 7.5)
+    assert theme.palette.dark == "112233"
+    assert theme.palette.blue == "AABBCC"
+    assert theme.palette.bg == "FAFAFA"
+    assert theme.slide_width_in == 10.0
+    assert theme.font_family == "Microsoft YaHei"
+
+    prs = Presentation()
+    prs.slide_width = Inches(10)
+    prs.slide_height = Inches(7.5)
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(cover, 1, 2, 8, 1, "封面", font="Microsoft YaHei", size=28)
+    content = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(content, 3, 2, 4, 0.5, "核心进展", font="Arial", size=13)
+    for idx in range(4):
+        _text(content, 0.3, 0.3 + idx * 0.5, 3.5, 0.4, f"要点 {idx + 1}", size=10)
+    summary = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(summary, 1, 2, 8, 1, "结论", font="Microsoft YaHei", size=22)
+    src = tmp_path / "ugly_43.pptx"
+    prs.save(str(src))
+    plan = plan_deck(src, strategy="optimize")
+    assert plan.pages[1].action == "redesign"
+    out = tmp_path / "out" / "optimized_43.pptx"
+    report = transform_deck(src, out, plan=plan, strategy="optimize")
+    assert report.coverage["preserved"] == 7
+    assert validate_pptx_package(out).ok
+    rebuilt = Presentation(str(out))
+    assert rebuilt.slide_width == Inches(10)
+    assert run_gates(rebuilt).ok

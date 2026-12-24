@@ -58,6 +58,7 @@ from pptforge.refine.optimize import (
     OPTIMIZE_STRATEGIES,
     build_optimized_page,
     optimized_page_model,
+    theme_from_profile,
 )
 from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
 from pptforge.refine.template import load_template_profile
@@ -613,16 +614,16 @@ def _place_element(
     return "needs_user", f"未支持的 kind={element.kind}"
 
 
-def _render_redesign_page(prs, target_w: float, target_h: float, page_model) -> None:
+def _render_redesign_page(
+    prs, target_w: float, target_h: float, layout_info, profile, page_model
+) -> None:
     from pptforge.engine.renderer import Renderer
-    from pptforge.theme import Theme
 
-    theme = Theme(slide_width_in=target_w, slide_height_in=target_h)
+    theme = theme_from_profile(profile, target_w, target_h)
     renderer = Renderer(theme)
-    renderer.prs = prs
-    blank_info = _fallback_layout(prs)
-    renderer._blank_layout = get_layout(prs, blank_info)
-    renderer._dispatch(page_model)
+    layout_obj = get_layout(prs, layout_info)
+    slide = renderer.append_page(prs, layout_obj, page_model)
+    _remove_placeholders(slide)
 
 
 def _inherit_table_styles(source_path: Path, output_path: Path) -> None:
@@ -851,6 +852,8 @@ def transform_deck(
         raise ValueError(
             f"不支持的优化策略：{strategy!r}（可选 {', '.join(OPTIMIZE_STRATEGIES)}）"
         )
+    if strategy == "optimize" and content_mode != "verbatim":
+        raise ValueError("optimize 策略目前仅支持 verbatim 内容模式")
     if content_mode == "normalize":
         if normalize_report is None:
             raise ValueError(
@@ -885,6 +888,7 @@ def transform_deck(
             required_protected_terms=required_protected_terms,
         )
 
+    profile = load_template_profile(source_path, template)
     page_limit: int | None = None
     if plan is not None:
         if plan.schema_version != PLAN_SCHEMA_VERSION:
@@ -903,7 +907,6 @@ def transform_deck(
         if normalize_report is not None:
             plan = None
     if plan is None:
-        profile = load_template_profile(source_path, template)
         plan = build_plan(
             ir,
             diagnose_ir(ir, page_limit=page_limit),
@@ -981,16 +984,29 @@ def transform_deck(
                     raise ValueError(f"P{page.source_page} redesign 缺少优化规格")
                 if len(page.target_pages) != 1:
                     raise ValueError(f"P{page.source_page} redesign 只能对应一个目标页")
-                expected_spec, _ = build_optimized_page(source_slide)
+                expected_spec, _ = build_optimized_page(
+                    source_slide, ir.slide_width_in, ir.slide_height_in
+                )
                 if expected_spec is None or expected_spec != page.optimized_page:
                     raise ValueError(
                         f"P{page.source_page} 优化规格与源内容不一致，请重新生成计划"
+                    )
+                target_spec, target_reason = build_optimized_page(
+                    source_slide, target_w, target_h
+                )
+                if target_spec is None or target_spec != page.optimized_page:
+                    raise ValueError(
+                        f"P{page.source_page} 优化规格在目标画布 "
+                        f"{target_w:.3f}x{target_h:.3f} 下不可用："
+                        f"{target_reason or '布局容量不一致'}"
                     )
                 page_model = optimized_page_model(
                     page.optimized_page,
                     note=source_slide.notes if source_slide.notes.strip() else None,
                 )
-                _render_redesign_page(prs, target_w, target_h, page_model)
+                _render_redesign_page(
+                    prs, target_w, target_h, layout, profile, page_model
+                )
                 slides_written += 1
                 if source_slide.notes.strip():
                     notes_migrated += 1

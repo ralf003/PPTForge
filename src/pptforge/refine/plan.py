@@ -16,6 +16,7 @@ import json
 import math
 import os
 import tempfile
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,22 +28,12 @@ from pptforge.refine.optimize import OPTIMIZE_STRATEGIES, build_optimized_page
 from pptforge.refine.template import TemplateProfile, load_template_profile, match_layout
 from pptforge.refine.text_split import TextSplitPart, split_text_element
 
+# v1 contract is additive: strategy/optimized_page/action=redesign only appear
+# when strategy=optimize; default preserve output remains byte-compatible with v1.
 PLAN_SCHEMA_VERSION = 1
 CONTENT_MODES = ("verbatim", "normalize", "rewrite")
 _ELEMENT_ACTION = {"verbatim": "preserve", "normalize": "normalize", "rewrite": "rewrite"}
 _OVERFLOW_CODES = ("RD003", "ST005")
-_OPTIMIZE_ISSUE_CODES = {
-    "RD001",
-    "RD003",
-    "RD004",
-    "RD006",
-    "ST001",
-    "ST002",
-    "ST003",
-    "ST004",
-    "ST005",
-    "ST006",
-}
 
 
 @dataclass
@@ -102,7 +93,7 @@ class PlanPage:
             "needs_user": list(self.needs_user),
         }
         if self.optimized_page is not None:
-            data["optimized_page"] = dict(self.optimized_page)
+            data["optimized_page"] = deepcopy(self.optimized_page)
         return data
 
 
@@ -171,6 +162,8 @@ def build_plan(
         raise ValueError(
             f"不支持的优化策略：{strategy!r}（可选 {', '.join(OPTIMIZE_STRATEGIES)}）"
         )
+    if strategy == "optimize" and content_mode != "verbatim":
+        raise ValueError("optimize 策略目前仅支持 verbatim 内容模式")
     if content_mode not in CONTENT_MODES:
         raise ValueError(
             f"不支持的内容模式：{content_mode!r}（可选 {', '.join(CONTENT_MODES)}）"
@@ -238,11 +231,6 @@ def build_plan(
         placeable = [item for item in planned if item.action != "unsupported"]
         page_needs_user: list[str] = []
         optimization_spec: dict[str, Any] | None = None
-        page_issues = {
-            finding.code
-            for finding in report.findings
-            if finding.page == slide.index and finding.code in _OPTIMIZE_ISSUE_CODES
-        }
         if strategy == "optimize" and not overflow and slide.role_hint == "content":
             has_unsupported = any(item.action == "unsupported" for item in planned)
             spec: dict[str, Any] | None = None
@@ -250,10 +238,12 @@ def build_plan(
             if has_unsupported:
                 opt_reason = "含不支持对象"
             else:
-                spec, opt_reason = build_optimized_page(slide)
+                spec, opt_reason = build_optimized_page(
+                    slide, ir.slide_width_in, ir.slide_height_in
+                )
             if spec is not None:
                 optimization_spec = spec
-            elif page_issues:
+            else:
                 page_needs_user.append(f"P{slide.index} 优化重排不可用：{opt_reason}")
         split_page = overflow and len(placeable) >= 2
         text_fragments: list[list[TextSplitPart]] | None = None
