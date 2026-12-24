@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import zipfile
 from copy import deepcopy
 from pathlib import Path
 
@@ -22,6 +23,22 @@ from pptforge.refine.transform import transform_deck
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _zip_bytes(path: Path, member: str) -> bytes:
+    with zipfile.ZipFile(path) as zf:
+        return zf.read(member)
+
+
+def _replace_zip_member(path: Path, member: str, data: bytes) -> None:
+    tmp = path.with_suffix(".tmp.zip")
+    with zipfile.ZipFile(path) as in_zip, zipfile.ZipFile(
+        tmp, "w", zipfile.ZIP_DEFLATED
+    ) as out_zip:
+        for info in in_zip.infolist():
+            payload = data if info.filename == member else in_zip.read(info.filename)
+            out_zip.writestr(info, payload)
+    tmp.replace(path)
 
 
 def _fidelity_source(tmp_path: Path) -> Path:
@@ -125,8 +142,14 @@ def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
         "unsupported": 0,
         "needs_user": 0,
     }
+    table_mapping = next(m for m in report.mappings if m.kind == "table")
+    assert "样式引用" in table_mapping.note
+    assert "合并单元格" in table_mapping.note
     assert _sha(src) == before
     assert validate_pptx_package(out).ok
+    assert _zip_bytes(out, "ppt/tableStyles.xml") == _zip_bytes(
+        src, "ppt/tableStyles.xml"
+    )
 
     rebuilt = extract_deck(out)
     re_elements = {e.kind: e for e in rebuilt.all_elements()}
@@ -258,6 +281,9 @@ def test_table_without_tblpr_extracts_and_rebuilds(tmp_path: Path) -> None:
     out = tmp_path / "out" / "no_tblpr.pptx"
     report = transform_deck(src, out)
     assert report.coverage["preserved"] == 1
+    mapping = report.mappings[0]
+    assert "样式引用" not in mapping.note
+    assert "列宽比例" in mapping.note
     rebuilt = Presentation(str(out))
     out_tables = [s for s in rebuilt.slides[0].shapes if getattr(s, "has_table", False)]
     assert len(out_tables) == 1
@@ -326,11 +352,13 @@ def test_relaxed_crop_range_and_degenerate_merge_transform(tmp_path: Path) -> No
 
     src = _fidelity_source(tmp_path)
     ir = extract_deck(src)
-    relaxed = deepcopy(ir)
-    picture = next(e for e in relaxed.all_elements() if e.kind == "picture")
+    out_of_range = deepcopy(ir)
+    picture = next(e for e in out_of_range.all_elements() if e.kind == "picture")
     picture.crop_left = -1.5
     picture.crop_right = 2.0
-    assert relaxed.validate() == []
+    problems = out_of_range.validate()
+    assert any("crop_left" in problem for problem in problems)
+    assert any("crop_right" in problem for problem in problems)
 
     table = next(e for e in ir.all_elements() if e.kind == "table")
     prs = Presentation()
@@ -345,3 +373,47 @@ def test_relaxed_crop_range_and_degenerate_merge_transform(tmp_path: Path) -> No
     assert status == "needs_user"
     assert "表格重建失败" in note
     assert len(slide.shapes) == 0
+    overlap_status, overlap_note = _place_element(
+        slide,
+        replace(table, table_merged_cells=[[0, 0, 2, 2], [1, 1, 2, 2]]),
+        (1.0, 1.0, 4.0, 2.0),
+        {},
+        {},
+    )
+    assert overlap_status == "needs_user"
+    assert "表格重建失败" in overlap_note
+    assert len(slide.shapes) == 0
+
+    from pptforge.refine.transform import _load_media
+
+    picture_element = next(e for e in ir.all_elements() if e.kind == "picture")
+    media = _load_media(src, {picture_element.media_part})
+    media_by_sha = {asset.sha256: asset.part_name for asset in ir.media}
+    bad_picture_status, bad_picture_note = _place_element(
+        slide,
+        replace(picture_element, alt_text=123),  # type: ignore[arg-type]
+        (1.0, 1.0, 2.0, 2.0),
+        media,
+        media_by_sha,
+    )
+    assert bad_picture_status == "needs_user"
+    assert "图片外观恢复失败" in bad_picture_note
+    assert len(slide.shapes) == 0
+
+
+def test_template_transform_inherits_source_table_styles(tmp_path: Path) -> None:
+    src = _fidelity_source(tmp_path)
+    template = Presentation()
+    template_path = tmp_path / "template.pptx"
+    template.save(str(template_path))
+    template_styles = _zip_bytes(template_path, "ppt/tableStyles.xml") + b"\n"
+    _replace_zip_member(template_path, "ppt/tableStyles.xml", template_styles)
+    out = tmp_path / "out" / "templated.pptx"
+    report = transform_deck(src, out, template=template_path)
+    assert report.template_origin == "template"
+    assert report.coverage["preserved"] == 3
+    assert _zip_bytes(out, "ppt/tableStyles.xml") == _zip_bytes(
+        src, "ppt/tableStyles.xml"
+    )
+    assert _zip_bytes(out, "ppt/tableStyles.xml") != template_styles
+    assert validate_pptx_package(out).ok

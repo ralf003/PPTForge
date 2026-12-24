@@ -281,7 +281,12 @@ class ContentIR:
                         ("crop_top", element.crop_top),
                         ("crop_bottom", element.crop_bottom),
                     ):
-                        if not _is_number(value) or not math.isfinite(float(value)):
+                        if (
+                            not _is_number(value)
+                            or not math.isfinite(float(value))
+                            or float(value) < -1.0
+                            or float(value) > 1.0
+                        ):
                             problems.append(
                                 f"element {element.id} {label} 非法：{value!r}"
                             )

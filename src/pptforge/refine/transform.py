@@ -367,6 +367,7 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
         if attr not in allowed_flags:
             raise ValueError(f"不支持的表格样式标志：{attr}")
     merges: list[tuple[int, int, int, int]] = []
+    occupied: set[tuple[int, int]] = set()
     for merge in element.table_merged_cells:
         if len(merge) != 4:
             raise ValueError(f"表格合并单元格格式非法：{merge}")
@@ -382,45 +383,57 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
             or col_idx + span_cols > ncols
         ):
             raise ValueError(f"表格合并单元格越界：{merge}")
+        region = {
+            (r, c)
+            for r in range(row_idx, row_idx + span_rows)
+            for c in range(col_idx, col_idx + span_cols)
+        }
+        if region & occupied:
+            raise ValueError(f"表格合并单元格重叠：{merge}")
+        occupied |= region
         merges.append((row_idx, col_idx, span_rows, span_cols))
 
     shape = slide.shapes.add_table(
         nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
     )
-    table = shape.table
-    widths = _fit_lengths(element.table_col_widths_in, width, ncols)
-    heights = _fit_lengths(element.table_row_heights_in, height, nrows)
-    for ci, value in enumerate(widths):
-        table.columns[ci].width = Inches(value)
-    for ri, value in enumerate(heights):
-        table.rows[ri].height = Inches(value)
-    shape.width = sum(column.width for column in table.columns)
-    shape.height = sum(row.height for row in table.rows)
-    for ri, row in enumerate(rows):
-        for ci in range(ncols):
-            text = row[ci] if ci < len(row) else ""
-            cell = table.cell(ri, ci)
-            cell.text = str(text)
-            cell.text_frame.word_wrap = True
-    for row_idx, col_idx, span_rows, span_cols in merges:
-        table.cell(row_idx, col_idx).merge(
-            table.cell(row_idx + span_rows - 1, col_idx + span_cols - 1)
-        )
-    tbl_pr = table._tbl.tblPr
-    for attr in allowed_flags:
-        tbl_pr.set(attr, "1" if element.table_style_flags.get(attr, False) else "0")
-    style_el = tbl_pr.find(qn("a:tableStyleId"))
-    if element.table_style_id:
-        if style_el is None:
-            style_el = tbl_pr.makeelement(qn("a:tableStyleId"), {})
-            ext = tbl_pr.find(qn("a:extLst"))
-            if ext is not None:
-                tbl_pr.insert(list(tbl_pr).index(ext), style_el)
-            else:
-                tbl_pr.append(style_el)
-        style_el.text = element.table_style_id
-    elif style_el is not None:
-        tbl_pr.remove(style_el)
+    try:
+        table = shape.table
+        widths = _fit_lengths(element.table_col_widths_in, width, ncols)
+        heights = _fit_lengths(element.table_row_heights_in, height, nrows)
+        for ci, value in enumerate(widths):
+            table.columns[ci].width = Inches(value)
+        for ri, value in enumerate(heights):
+            table.rows[ri].height = Inches(value)
+        shape.width = sum(column.width for column in table.columns)
+        shape.height = sum(row.height for row in table.rows)
+        for ri, row in enumerate(rows):
+            for ci in range(ncols):
+                text = row[ci] if ci < len(row) else ""
+                cell = table.cell(ri, ci)
+                cell.text = str(text)
+                cell.text_frame.word_wrap = True
+        for row_idx, col_idx, span_rows, span_cols in merges:
+            table.cell(row_idx, col_idx).merge(
+                table.cell(row_idx + span_rows - 1, col_idx + span_cols - 1)
+            )
+        tbl_pr = table._tbl.tblPr
+        for attr in allowed_flags:
+            tbl_pr.set(attr, "1" if element.table_style_flags.get(attr, False) else "0")
+        style_el = tbl_pr.find(qn("a:tableStyleId"))
+        if element.table_style_id:
+            if style_el is None:
+                style_el = tbl_pr.makeelement(qn("a:tableStyleId"), {})
+                ext = tbl_pr.find(qn("a:extLst"))
+                if ext is not None:
+                    tbl_pr.insert(list(tbl_pr).index(ext), style_el)
+                else:
+                    tbl_pr.append(style_el)
+            style_el.text = element.table_style_id
+        elif style_el is not None:
+            tbl_pr.remove(style_el)
+    except Exception:
+        slide.shapes._spTree.remove(shape._element)
+        raise
 
 
 def _add_chart(
@@ -475,9 +488,32 @@ def _add_picture(
 
 def _restore_picture_appearance(picture, element: SourceElement) -> None:
     if element.name:
+        if not isinstance(element.name, str):
+            raise ValueError("图片名称非法")
         picture.name = element.name
     if element.alt_text is not None:
+        if not isinstance(element.alt_text, str):
+            raise ValueError("图片替代文本非法")
         picture._element.nvPicPr.cNvPr.set("descr", element.alt_text)
+    for label, value in (
+        ("crop_left", element.crop_left),
+        ("crop_right", element.crop_right),
+        ("crop_top", element.crop_top),
+        ("crop_bottom", element.crop_bottom),
+    ):
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(float(value))
+            or not (-1.0 <= float(value) <= 1.0)
+        ):
+            raise ValueError(f"图片裁切值非法：{label}={value!r}")
+    if (
+        not isinstance(element.rotation_deg, (int, float))
+        or isinstance(element.rotation_deg, bool)
+        or not math.isfinite(float(element.rotation_deg))
+    ):
+        raise ValueError(f"图片旋转角非法：{element.rotation_deg!r}")
     if element.crop_left:
         picture.crop_left = element.crop_left
     if element.crop_right:
@@ -512,10 +548,28 @@ def _place_element(
             _add_table(slide, element, box)
         except Exception as exc:
             return "needs_user", f"表格重建失败：{exc}"
-        return (
-            "preserved",
-            "表格样式为近似重建；列宽/行高比例/合并单元格/样式引用已保留",
-        )
+        row_count = len(element.table_rows)
+        col_count = max((len(row) for row in element.table_rows), default=0)
+        preserved_parts: list[str] = []
+        if (
+            element.table_col_widths_in
+            and len(element.table_col_widths_in) == col_count
+        ):
+            preserved_parts.append("列宽比例")
+        if (
+            element.table_row_heights_in
+            and len(element.table_row_heights_in) == row_count
+        ):
+            preserved_parts.append("行高比例")
+        if element.table_merged_cells:
+            preserved_parts.append("合并单元格")
+        if element.table_style_id:
+            preserved_parts.append("样式引用")
+        if preserved_parts:
+            note = "表格样式为近似重建；已保留：" + "、".join(preserved_parts)
+        else:
+            note = "表格样式/列宽为近似重建"
+        return "preserved", note
     if element.kind == "chart":
         if not element.chart_series:
             return "needs_user", "图表缺少系列数据"
@@ -533,11 +587,49 @@ def _place_element(
         picture = _add_picture(slide, element, box, media, media_by_sha)
         if picture is None:
             return "needs_user", "图片媒体缺失或无法解码"
-        _restore_picture_appearance(picture, element)
+        try:
+            _restore_picture_appearance(picture, element)
+        except Exception as exc:
+            slide.shapes._spTree.remove(picture._element)
+            return "needs_user", f"图片外观恢复失败：{exc}"
         return "preserved", ""
     if element.kind == "group":
         return "needs_user", "group 容器待按子元素结果判定"
     return "needs_user", f"未支持的 kind={element.kind}"
+
+
+def _inherit_table_styles(source_path: Path, output_path: Path) -> None:
+    with zipfile.ZipFile(source_path) as source_zip:
+        if "ppt/tableStyles.xml" not in source_zip.namelist():
+            return
+        table_styles = source_zip.read("ppt/tableStyles.xml")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent)
+    )
+    os.close(fd)
+    replaced = False
+    try:
+        with zipfile.ZipFile(output_path) as in_zip, zipfile.ZipFile(
+            tmp_name, "w", zipfile.ZIP_DEFLATED
+        ) as out_zip:
+            for info in in_zip.infolist():
+                data = in_zip.read(info.filename)
+                if info.filename == "ppt/tableStyles.xml":
+                    data = table_styles
+                    replaced = True
+                out_zip.writestr(info, data)
+        if replaced:
+            try:
+                os.chmod(tmp_name, stat.S_IMODE(output_path.stat().st_mode))
+            except OSError:
+                pass
+            os.replace(tmp_name, output_path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
 
 
 def _same_file(first: Path, second: Path) -> bool:
@@ -957,6 +1049,7 @@ def transform_deck(
         coverage["degraded"] = degraded_count
     unsupported = [m.source_id for m in mappings if m.status == "unsupported"]
     saved = save_presentation(prs, out_path)
+    _inherit_table_styles(source_path, Path(saved))
     return TransformReport(
         source_path=str(source_path.resolve()),
         source_sha256=source_sha,

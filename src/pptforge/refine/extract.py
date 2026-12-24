@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -255,14 +256,26 @@ def _picture_media(shape, media_by_hash: dict[str, MediaAsset]) -> dict:
         rotation_deg = round(float(shape.rotation or 0.0), 2)
     except Exception:
         rotation_deg = 0.0
+    if not math.isfinite(rotation_deg):
+        rotation_deg = 0.0
+
+    def crop_value(attr: str) -> float:
+        try:
+            value = float(getattr(shape, attr) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value):
+            return 0.0
+        return round(max(-1.0, min(1.0, value)), 4)
+
     return {
         "media_part": media_part,
         "media_sha256": media_sha,
         "alt_text": alt_text,
-        "crop_left": round(float(shape.crop_left or 0.0), 4),
-        "crop_right": round(float(shape.crop_right or 0.0), 4),
-        "crop_top": round(float(shape.crop_top or 0.0), 4),
-        "crop_bottom": round(float(shape.crop_bottom or 0.0), 4),
+        "crop_left": crop_value("crop_left"),
+        "crop_right": crop_value("crop_right"),
+        "crop_top": crop_value("crop_top"),
+        "crop_bottom": crop_value("crop_bottom"),
         "rotation_deg": rotation_deg,
     }
 
