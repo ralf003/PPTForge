@@ -984,8 +984,10 @@ def transform_deck(
                     raise ValueError(f"P{page.source_page} redesign 缺少优化规格")
                 if len(page.target_pages) != 1:
                     raise ValueError(f"P{page.source_page} redesign 只能对应一个目标页")
+                profile_w = profile.slide_width_in or ir.slide_width_in
+                profile_h = profile.slide_height_in or ir.slide_height_in
                 expected_spec, _ = build_optimized_page(
-                    source_slide, ir.slide_width_in, ir.slide_height_in
+                    source_slide, profile_w, profile_h
                 )
                 if expected_spec is None or expected_spec != page.optimized_page:
                     raise ValueError(
@@ -1016,16 +1018,21 @@ def transform_deck(
                         raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
                     if item.action == "unsupported":
                         continue
+                    mapping_note = (
+                        f"{item.reason}；内容保留"
+                        if item.reason
+                        else (
+                            f"骨架重排→{page.optimized_page['skeleton']}"
+                            "（optimize：版式/主题统一；内容保留）"
+                        )
+                    )
                     mappings_by_key[(item.source_id, item.fragment_index)] = ElementMapping(
                         source_id=item.source_id,
                         kind=element.kind,
                         status="preserved",
                         source_page=page.source_page,
                         target_page=target_page,
-                        note=(
-                            f"骨架重排→{page.optimized_page['skeleton']}"
-                            "（optimize：版式/主题统一；内容保留）"
-                        ),
+                        note=mapping_note,
                         fragment_index=item.fragment_index,
                     )
                 continue

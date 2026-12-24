@@ -119,7 +119,7 @@ fixture：3 页（封面/内容/结论）——内容页为典型“丑稿”：
 `pptforge refine transform source.pptx --strategy optimize --out-dir out --preview` → `preserved 7/7`、`unsupported 0`。
 
 真实渲染对比（内容页 `slide-2.png`，角色 content）：
-- **before（源稿）**：墨迹 **0.9%** / 最大空白块 **44.4%** → 视觉门**未通过**（疑似空页 + 大片留白），与用户“已有 PPT 图和格式不好看”痛点一致。
+- **before（源稿）**：墨迹 **0.8%** / 最大空白块 **53.7%** → 视觉门**未通过**（疑似空页 + 大片留白），与用户“已有 PPT 图和格式不好看”痛点一致。
 - **after（optimize）**：墨迹 **26.1%** / 最大空白块 **24.3%** → 视觉门**通过**（content 阈值 ≥15% / ≤28%）。
 - 逐页回看：标题区强调竖条+统一微软雅黑；3 条指标沿轨迹线/蓝→琥珀→红节点排布；末条以深底结论带呈现；数字 12.5%/8%/30%/96% 与文字全部保留；备注迁移；无溢出/重叠。
-- 兼容：默认 `strategy=preserve` 行为与旧断言不变；optimize 为 opt-in（`--strategy optimize`）；非 content 页、非文本对象页、正文不足 4 条或超过 5 条等不安全情况显式 needs_user（不静默改写/丢弃）。
+- 兼容：默认 `strategy=preserve` 行为与旧断言不变；optimize 为 opt-in（`--strategy optimize`）；语义规则：标题取最上方且字号比正文高 ≥1.2 倍，末条须有明显更低的位置线索才作结论带，且把角色映射（title/track/claim/empty）写入计划元素与 mapping note；不满足的 content 页记录非阻塞 `OPT-001` fallback 并保留原版式（不阻塞整稿）；容量门与 track 骨架复用 `TRACK_LAYOUT`/`fit_font_size` 同一组参数与缩放，模板深底/低对比色板回退到默认安全色板。

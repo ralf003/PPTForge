@@ -238,13 +238,19 @@ def build_plan(
             if has_unsupported:
                 opt_reason = "含不支持对象"
             else:
-                spec, opt_reason = build_optimized_page(
-                    slide, ir.slide_width_in, ir.slide_height_in
-                )
+                canvas_w = profile.slide_width_in or ir.slide_width_in
+                canvas_h = profile.slide_height_in or ir.slide_height_in
+                spec, opt_reason = build_optimized_page(slide, canvas_w, canvas_h)
             if spec is not None:
                 optimization_spec = spec
             else:
-                page_needs_user.append(f"P{slide.index} 优化重排不可用：{opt_reason}")
+                fallbacks.append(
+                    {
+                        "code": "OPT-001",
+                        "message": f"P{slide.index} 未应用 optimize 重排：{opt_reason}",
+                        "detail": "保留原版式（preserve 路径）",
+                    }
+                )
         split_page = overflow and len(placeable) >= 2
         text_fragments: list[list[TextSplitPart]] | None = None
         split_reason = ""
@@ -263,10 +269,21 @@ def build_plan(
             action = "redesign"
             cursor += 1
             skeleton = str(optimization_spec["skeleton"])
+            role_labels = {
+                "title": "标题→标题区",
+                "track": "条目→轨迹",
+                "claim": "末条→结论带",
+                "empty": "空文本框移除",
+            }
+            raw_roles = optimization_spec.get("roles", {})
+            roles: dict[str, str] = raw_roles if isinstance(raw_roles, dict) else {}
             for item in placeable:
+                role = str(roles.get(item.source_id, "track"))
                 item.action = "redesign"
                 item.target_page = target_pages[0]
-                item.reason = f"骨架重排（optimize→{skeleton}）"
+                item.reason = (
+                    f"骨架重排：{role_labels.get(role, role)}（optimize→{skeleton}）"
+                )
         elif text_fragments is not None and placeable:
             sole = placeable[0]
             total = len(text_fragments)
