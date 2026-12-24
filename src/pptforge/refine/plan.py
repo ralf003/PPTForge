@@ -578,6 +578,16 @@ def plan_from_dict(data: dict[str, Any]) -> RefinePlan:
     source_sha256 = data.get("source_sha256", "")
     if not isinstance(source_path, str) or not isinstance(source_sha256, str):
         raise ValueError("source_path/source_sha256 必须是字符串")
+    pages = [_load_page_dict(page) for page in raw_pages]
+    for page in pages:
+        if strategy != "optimize" and (
+            page.action == "redesign" or page.optimized_page is not None
+        ):
+            raise ValueError(
+                "strategy != 'optimize' 的计划不允许 redesign/optimized_page"
+            )
+        if page.action == "redesign" and page.optimized_page is None:
+            raise ValueError(f"P{page.source_page} redesign 缺少 optimized_page")
     return RefinePlan(
         schema_version=PLAN_SCHEMA_VERSION,
         source_path=source_path,
@@ -591,7 +601,7 @@ def plan_from_dict(data: dict[str, Any]) -> RefinePlan:
         fallbacks=[dict(note) for note in raw_fallbacks],
         unsupported=list(unsupported),
         needs_user=list(needs_user),
-        pages=[_load_page_dict(page) for page in raw_pages],
+        pages=pages,
     )
 
 

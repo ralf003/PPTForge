@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from pptx import Presentation
 from pptx.dml.color import RGBColor
+from pptx.enum.dml import MSO_FILL_TYPE
 from pptx.util import Inches, Pt
 
 from pptforge import cli
@@ -17,7 +18,7 @@ from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.refine import cli as refine_cli
 from pptforge.refine.extract import extract_deck
-from pptforge.refine.optimize import build_optimized_page
+from pptforge.refine.optimize import build_optimized_page, theme_from_profile
 from pptforge.refine.plan import plan_deck
 from pptforge.refine.transform import transform_deck
 from pptforge.theme import Palette
@@ -478,6 +479,21 @@ def test_theme_from_profile_and_4x3_optimize(tmp_path: Path) -> None:
     rebuilt = Presentation(str(out))
     assert rebuilt.slide_width == Inches(10)
     assert run_gates(rebuilt).ok
+    from pptforge.refine.template import load_template_profile
+
+    expected_theme = theme_from_profile(load_template_profile(src), 10.0, 7.5)
+    for slide in rebuilt.slides:
+        for shape in slide.shapes:
+            assert shape.left >= 0
+            assert shape.top >= 0
+            assert shape.left + shape.width <= rebuilt.slide_width + 1000
+            assert shape.top + shape.height <= rebuilt.slide_height + 1000
+    design_slide = rebuilt.slides[1]
+    backdrop = design_slide.shapes[0]
+    assert backdrop.width == rebuilt.slide_width
+    assert backdrop.height == rebuilt.slide_height
+    assert backdrop.fill.type == MSO_FILL_TYPE.SOLID
+    assert str(backdrop.fill.fore_color.rgb) == expected_theme.palette.bg
 
 
 def test_optimize_template_canvas_consistency_and_title_semantics(
@@ -501,6 +517,21 @@ def test_optimize_template_canvas_consistency_and_title_semantics(
     rebuilt = Presentation(str(out))
     assert rebuilt.slide_width == Inches(10)
     assert run_gates(rebuilt).ok
+    from pptforge.refine.template import load_template_profile
+
+    expected_theme = theme_from_profile(load_template_profile(src), 10.0, 7.5)
+    for slide in rebuilt.slides:
+        for shape in slide.shapes:
+            assert shape.left >= 0
+            assert shape.top >= 0
+            assert shape.left + shape.width <= rebuilt.slide_width + 1000
+            assert shape.top + shape.height <= rebuilt.slide_height + 1000
+    design_slide = rebuilt.slides[1]
+    backdrop = design_slide.shapes[0]
+    assert backdrop.width == rebuilt.slide_width
+    assert backdrop.height == rebuilt.slide_height
+    assert backdrop.fill.type == MSO_FILL_TYPE.SOLID
+    assert str(backdrop.fill.fore_color.rgb) == expected_theme.palette.bg
 
     prs2 = Presentation()
     prs2.slide_width = Inches(13.333)
@@ -632,3 +663,37 @@ def test_plan_loader_roundtrip_and_empty_role_mapping(tmp_path: Path) -> None:
     bad_payload["pages"][1]["optimized_page"] = "bad"
     with pytest.raises(ValueError, match="optimized_page"):
         plan_from_dict(bad_payload)
+    forged_payload = json.loads(plan_path.read_text(encoding="utf-8"))
+    forged_payload.pop("strategy", None)
+    with pytest.raises(ValueError, match="strategy"):
+        plan_from_dict(forged_payload)
+
+
+def test_split_plan_loader_roundtrip(tmp_path: Path) -> None:
+    from pptforge.refine.plan import load_plan
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(4.0), Inches(0.8))
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "".join(f"第{i}句内容。" for i in range(1, 13))
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(20)
+    src = tmp_path / "split_source.pptx"
+    prs.save(str(src))
+    plan = plan_deck(src, split_text=True)
+    assert plan.pages[0].action == "split"
+    plan_path = tmp_path / "split_plan.json"
+    plan_path.write_text(plan.to_json(), encoding="utf-8")
+    loaded = load_plan(plan_path)
+    assert loaded.pages[0].elements[0].fragment_parts is not None
+    assert all(
+        isinstance(part, dict) and "paragraph" in part and "text" in part
+        for part in loaded.pages[0].elements[0].fragment_parts
+    )
+    out = tmp_path / "out" / "split_loaded.pptx"
+    report = transform_deck(src, out, plan=loaded)
+    assert report.slides_written == len(plan.pages[0].target_pages)
+    assert validate_pptx_package(out).ok

@@ -916,6 +916,11 @@ def transform_deck(
             page_limit=page_limit,
             split_text=split_text,
         )
+    if strategy != "optimize" and any(
+        page.action == "redesign" or page.optimized_page is not None
+        for page in plan.pages
+    ):
+        raise ValueError("redesign/optimized_page 仅允许 strategy=optimize")
     blocking = [item for page in plan.pages for item in page.needs_user]
     if blocking:
         raise ValueError("计划含需人工确认项，不能自动 transform：" + "；".join(blocking))
