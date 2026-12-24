@@ -132,6 +132,41 @@ def _extract_table(shape) -> list[list[str]]:
     ]
 
 
+def _table_meta(shape) -> dict[str, Any]:
+    table = shape.table
+    col_widths = [
+        round(float(column.width) / _EMU_PER_INCH, 4) for column in table.columns
+    ]
+    row_heights = [
+        round(float(row.height) / _EMU_PER_INCH, 4) for row in table.rows
+    ]
+    merged: list[list[int]] = []
+    for row_idx in range(len(table.rows)):
+        for col_idx in range(len(table.columns)):
+            cell = table.cell(row_idx, col_idx)
+            if cell.is_merge_origin and (cell.span_height > 1 or cell.span_width > 1):
+                merged.append(
+                    [row_idx, col_idx, int(cell.span_height), int(cell.span_width)]
+                )
+    tbl_pr = table._tbl.tblPr
+    style_el = tbl_pr.find(qn("a:tableStyleId"))
+    style_id: str | None = None
+    if style_el is not None and style_el.text and style_el.text.strip():
+        style_id = style_el.text.strip()
+    flags: dict[str, bool] = {}
+    for attr in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol"):
+        value = tbl_pr.get(attr)
+        if value is not None:
+            flags[attr] = value in ("1", "true")
+    return {
+        "table_col_widths_in": col_widths,
+        "table_row_heights_in": row_heights,
+        "table_merged_cells": merged,
+        "table_style_id": style_id,
+        "table_style_flags": flags,
+    }
+
+
 def _chart_title(chart) -> str | None:
     try:
         if chart.has_title and chart.chart_title is not None:
@@ -205,7 +240,21 @@ def _picture_media(shape, media_by_hash: dict[str, MediaAsset]) -> dict:
             media_part = asset.part_name
     except Exception:
         media_sha = None
-    return {"media_part": media_part, "media_sha256": media_sha, "alt_text": alt_text}
+    rotation_deg = 0.0
+    try:
+        rotation_deg = round(float(shape.rotation or 0.0), 2)
+    except Exception:
+        rotation_deg = 0.0
+    return {
+        "media_part": media_part,
+        "media_sha256": media_sha,
+        "alt_text": alt_text,
+        "crop_left": round(float(shape.crop_left or 0.0), 4),
+        "crop_right": round(float(shape.crop_right or 0.0), 4),
+        "crop_top": round(float(shape.crop_top or 0.0), 4),
+        "crop_bottom": round(float(shape.crop_bottom or 0.0), 4),
+        "rotation_deg": rotation_deg,
+    }
 
 
 def _autoshape_fill(shape) -> tuple[str | None, str | None]:
@@ -415,7 +464,12 @@ def _extract_shape(
             )
         return SourceElement(kind="group", children=children, **base)
     if getattr(shape, "has_table", False):
-        return SourceElement(kind="table", table_rows=_extract_table(shape), **base)
+        return SourceElement(
+            kind="table",
+            table_rows=_extract_table(shape),
+            **_table_meta(shape),
+            **base,
+        )
     if getattr(shape, "has_chart", False):
         return SourceElement(kind="chart", **_extract_chart(shape), **base)
     if shape_type == MSO_SHAPE_TYPE.PICTURE:

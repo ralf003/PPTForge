@@ -51,6 +51,11 @@ class SourceElement:
     height_in: float | None = None
     paragraphs: list[TextParagraph] = field(default_factory=list)
     table_rows: list[list[str]] = field(default_factory=list)
+    table_col_widths_in: list[float] = field(default_factory=list)
+    table_row_heights_in: list[float] = field(default_factory=list)
+    table_merged_cells: list[list[int]] = field(default_factory=list)
+    table_style_id: str | None = None
+    table_style_flags: dict[str, bool] = field(default_factory=dict)
     chart_type: str | None = None
     chart_title: str | None = None
     chart_categories: list[str] = field(default_factory=list)
@@ -58,6 +63,10 @@ class SourceElement:
     media_part: str | None = None
     media_sha256: str | None = None
     alt_text: str | None = None
+    crop_left: float = 0.0
+    crop_right: float = 0.0
+    crop_top: float = 0.0
+    crop_bottom: float = 0.0
     auto_shape_type: str | None = None
     fill_color: str | None = None
     line_color: str | None = None
@@ -169,6 +178,116 @@ class ContentIR:
                     widths = {len(row) for row in element.table_rows}
                     if len(widths) > 1:
                         problems.append(f"element {element.id} table 行宽不一致")
+                    nrows = len(element.table_rows)
+                    ncols = max(widths, default=0)
+                    col_widths = element.table_col_widths_in
+                    if not isinstance(col_widths, list) or any(
+                        not _is_number(value)
+                        or not math.isfinite(float(value))
+                        or float(value) < 0
+                        for value in col_widths
+                    ):
+                        problems.append(
+                            f"element {element.id} table_col_widths_in 含非法值"
+                        )
+                    elif col_widths and len(col_widths) != ncols:
+                        problems.append(
+                            f"element {element.id} table_col_widths_in 数量与列数不一致"
+                        )
+                    row_heights = element.table_row_heights_in
+                    if not isinstance(row_heights, list) or any(
+                        not _is_number(value)
+                        or not math.isfinite(float(value))
+                        or float(value) < 0
+                        for value in row_heights
+                    ):
+                        problems.append(
+                            f"element {element.id} table_row_heights_in 含非法值"
+                        )
+                    elif row_heights and len(row_heights) != nrows:
+                        problems.append(
+                            f"element {element.id} table_row_heights_in 数量与行数不一致"
+                        )
+                    merges = element.table_merged_cells
+                    occupied: set[tuple[int, int]] = set()
+                    if not isinstance(merges, list):
+                        problems.append(f"element {element.id} table_merged_cells 非法")
+                    else:
+                        for merge in merges:
+                            if (
+                                not isinstance(merge, list)
+                                or len(merge) != 4
+                                or any(
+                                    not isinstance(part, int) or isinstance(part, bool)
+                                    for part in merge
+                                )
+                            ):
+                                problems.append(
+                                    f"element {element.id} table_merged_cells 条目非法"
+                                )
+                                continue
+                            row_idx, col_idx, span_rows, span_cols = merge
+                            if (
+                                row_idx < 0
+                                or col_idx < 0
+                                or span_rows < 1
+                                or span_cols < 1
+                                or row_idx + span_rows > nrows
+                                or col_idx + span_cols > ncols
+                            ):
+                                problems.append(
+                                    f"element {element.id} table 合并区域越界：{merge}"
+                                )
+                                continue
+                            region = {
+                                (r, c)
+                                for r in range(row_idx, row_idx + span_rows)
+                                for c in range(col_idx, col_idx + span_cols)
+                            }
+                            if region & occupied:
+                                problems.append(
+                                    f"element {element.id} table 合并区域重叠：{merge}"
+                                )
+                            occupied |= region
+                    style_id = element.table_style_id
+                    if style_id is not None and (
+                        not isinstance(style_id, str) or not style_id.strip()
+                    ):
+                        problems.append(f"element {element.id} table_style_id 非法")
+                    flags = element.table_style_flags
+                    allowed_flag_keys = {
+                        "firstRow",
+                        "bandRow",
+                        "firstCol",
+                        "lastCol",
+                        "bandCol",
+                    }
+                    if not isinstance(flags, dict) or any(
+                        key not in allowed_flag_keys or not isinstance(value, bool)
+                        for key, value in flags.items()
+                    ):
+                        problems.append(f"element {element.id} table_style_flags 非法")
+                if element.kind == "picture":
+                    for label, value in (
+                        ("crop_left", element.crop_left),
+                        ("crop_right", element.crop_right),
+                        ("crop_top", element.crop_top),
+                        ("crop_bottom", element.crop_bottom),
+                    ):
+                        if (
+                            not _is_number(value)
+                            or not math.isfinite(float(value))
+                            or float(value) < 0
+                            or float(value) > 1
+                        ):
+                            problems.append(
+                                f"element {element.id} {label} 非法：{value!r}"
+                            )
+                    rotation = element.rotation_deg
+                    if not _is_number(rotation) or not math.isfinite(float(rotation)):
+                        problems.append(
+                            f"element {element.id} rotation_deg 非法：{rotation!r}"
+                        )
                 if element.kind == "chart":
                     for series in element.chart_series:
                         if len(series.values) != len(element.chart_categories):
@@ -186,16 +305,16 @@ class ContentIR:
                         problems.append(
                             f"element {element.id} autoshape 类型非法：{shape_type!r}"
                         )
-                    for label, value in (
+                    for color_label, color_value in (
                         ("fill_color", element.fill_color),
                         ("line_color", element.line_color),
                     ):
-                        if value is not None and (
-                            not isinstance(value, str)
-                            or not _HEX_COLOR_RE.fullmatch(value)
+                        if color_value is not None and (
+                            not isinstance(color_value, str)
+                            or not _HEX_COLOR_RE.fullmatch(color_value)
                         ):
                             problems.append(
-                                f"element {element.id} {label} 非法：{value!r}"
+                                f"element {element.id} {color_label} 非法：{color_value!r}"
                             )
                     width = element.line_width_pt
                     if width is not None and (

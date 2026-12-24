@@ -1,0 +1,207 @@
+"""RF-020 regression: table geometry/merges/style and picture crop/rotation fidelity."""
+
+from __future__ import annotations
+
+import hashlib
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.oxml.ns import qn
+from pptx.util import Inches, Pt
+
+from pptforge.gates.ooxml import validate_pptx_package
+from pptforge.refine.extract import extract_deck
+from pptforge.refine.plan import plan_deck
+from pptforge.refine.transform import transform_deck
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fidelity_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(0.8), Inches(0.5), Inches(8), Inches(0.7))
+    box.name = "标题"
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "表格与图片保真"
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(28)
+    run.font.color.rgb = RGBColor.from_string("0B1F3A")
+
+    table = slide.shapes.add_table(
+        3, 3, Inches(0.8), Inches(1.5), Inches(6), Inches(2.4)
+    ).table
+    values = [
+        ["列A", "列B", "列C"],
+        ["行1", "合并区", "值1"],
+        ["行2", "值2", "值3"],
+    ]
+    for ri, row in enumerate(values):
+        for ci, text in enumerate(row):
+            table.cell(ri, ci).text = text
+    table.cell(1, 1).merge(table.cell(2, 2))
+    for ci, width in enumerate((2.0, 1.0, 3.0)):
+        table.columns[ci].width = Inches(width)
+    for ri, height in enumerate((0.5, 0.8, 1.1)):
+        table.rows[ri].height = Inches(height)
+    tbl_pr = table._tbl.tblPr
+    style_el = tbl_pr.find(qn("a:tableStyleId"))
+    assert style_el is not None
+    style_el.text = "{11111111-2222-3333-4444-555555555555}"
+    tbl_pr.set("firstRow", "0")
+    tbl_pr.set("bandRow", "0")
+    tbl_pr.set("firstCol", "1")
+
+    image_path = tmp_path / "photo.png"
+    Image.new("RGB", (120, 80), (30, 90, 150)).save(image_path)
+    picture = slide.shapes.add_picture(
+        str(image_path), Inches(8), Inches(1.5), Inches(3.6), Inches(2.4)
+    )
+    picture.name = "裁切主图"
+    picture._element.nvPicPr.cNvPr.set("descr", "裁切图片")
+    picture.crop_left = 0.1
+    picture.crop_right = 0.2
+    picture.crop_top = 0.05
+    picture.crop_bottom = 0.15
+    picture.rotation = 12.0
+    slide.notes_slide.notes_text_frame.text = "保真备注"
+    path = tmp_path / "fidelity.pptx"
+    prs.save(str(path))
+    return path
+
+
+def test_extract_table_and_picture_fidelity_fields(tmp_path: Path) -> None:
+    src = _fidelity_source(tmp_path)
+    before = _sha(src)
+    ir = extract_deck(src)
+    elements = {e.kind: e for e in ir.all_elements()}
+    table = elements["table"]
+    assert table.table_col_widths_in == pytest.approx([2.0, 1.0, 3.0], abs=0.01)
+    assert table.table_row_heights_in == pytest.approx([0.5, 0.8, 1.1], abs=0.01)
+    assert table.table_merged_cells == [[1, 1, 2, 2]]
+    assert table.table_style_id == "{11111111-2222-3333-4444-555555555555}"
+    assert table.table_style_flags == {
+        "firstRow": False,
+        "bandRow": False,
+        "firstCol": True,
+    }
+    picture = elements["picture"]
+    assert picture.name == "裁切主图"
+    assert picture.alt_text == "裁切图片"
+    assert picture.crop_left == pytest.approx(0.1)
+    assert picture.crop_right == pytest.approx(0.2)
+    assert picture.crop_top == pytest.approx(0.05)
+    assert picture.crop_bottom == pytest.approx(0.15)
+    assert picture.rotation_deg == pytest.approx(12.0)
+    assert ir.validate() == []
+    assert extract_deck(src).to_dict() == ir.to_dict()
+    assert _sha(src) == before
+
+
+def test_transform_preserves_table_and_picture_fidelity(tmp_path: Path) -> None:
+    src = _fidelity_source(tmp_path)
+    before = _sha(src)
+    plan = plan_deck(src)
+    assert plan.unsupported == []
+    out = tmp_path / "out" / "fidelity.pptx"
+    report = transform_deck(src, out, plan=plan)
+
+    assert report.coverage == {
+        "total": 3,
+        "preserved": 3,
+        "unsupported": 0,
+        "needs_user": 0,
+    }
+    assert _sha(src) == before
+    assert validate_pptx_package(out).ok
+
+    rebuilt = extract_deck(out)
+    re_elements = {e.kind: e for e in rebuilt.all_elements()}
+    table = re_elements["table"]
+    assert table.table_merged_cells == [[1, 1, 2, 2]]
+    assert table.table_style_id == "{11111111-2222-3333-4444-555555555555}"
+    assert table.table_style_flags == {
+        "firstRow": False,
+        "bandRow": False,
+        "firstCol": True,
+    }
+    assert sum(table.table_col_widths_in) == pytest.approx(6.0, abs=0.05)
+    ratios = [
+        value / sum(table.table_col_widths_in) for value in table.table_col_widths_in
+    ]
+    assert ratios == pytest.approx([2 / 6, 1 / 6, 3 / 6], abs=0.02)
+    height_ratios = [
+        value / sum(table.table_row_heights_in) for value in table.table_row_heights_in
+    ]
+    assert height_ratios == pytest.approx([0.5 / 2.4, 0.8 / 2.4, 1.1 / 2.4], abs=0.02)
+    picture = re_elements["picture"]
+    assert picture.name == "裁切主图"
+    assert picture.alt_text == "裁切图片"
+    assert picture.crop_left == pytest.approx(0.1, abs=0.001)
+    assert picture.crop_right == pytest.approx(0.2, abs=0.001)
+    assert picture.crop_top == pytest.approx(0.05, abs=0.001)
+    assert picture.crop_bottom == pytest.approx(0.15, abs=0.001)
+    assert picture.rotation_deg == pytest.approx(12.0, abs=0.01)
+    assert rebuilt.slides[0].notes == "保真备注"
+
+    prs = Presentation(str(out))
+    table_shapes = [s for s in prs.slides[0].shapes if getattr(s, "has_table", False)]
+    assert len(table_shapes) == 1
+    out_table = table_shapes[0].table
+    assert out_table.cell(1, 1).is_merge_origin
+    assert out_table.cell(1, 1).span_height == 2
+    assert out_table.cell(1, 1).span_width == 2
+    assert out_table.cell(2, 2).is_spanned
+    tbl_pr = out_table._tbl.tblPr
+    style_el = tbl_pr.find(qn("a:tableStyleId"))
+    assert style_el is not None
+    assert style_el.text == "{11111111-2222-3333-4444-555555555555}"
+    assert tbl_pr.get("firstRow") == "0"
+    assert tbl_pr.get("bandRow") == "0"
+    assert tbl_pr.get("firstCol") == "1"
+    pic_shapes = [
+        s for s in prs.slides[0].shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE
+    ]
+    assert len(pic_shapes) == 1
+    out_pic = pic_shapes[0]
+    assert out_pic.name == "裁切主图"
+    assert out_pic.crop_left == pytest.approx(0.1, abs=0.001)
+    assert out_pic.crop_right == pytest.approx(0.2, abs=0.001)
+    assert out_pic.crop_top == pytest.approx(0.05, abs=0.001)
+    assert out_pic.crop_bottom == pytest.approx(0.15, abs=0.001)
+    assert out_pic.rotation == pytest.approx(12.0, abs=0.01)
+    assert out_pic._element.nvPicPr.cNvPr.get("descr") == "裁切图片"
+
+
+def test_invalid_table_picture_ir_fields_return_problems(tmp_path: Path) -> None:
+    src = _fidelity_source(tmp_path)
+    bad = deepcopy(extract_deck(src))
+    elements = {e.kind: e for e in bad.all_elements()}
+    table = elements["table"]
+    table.table_col_widths_in = [2.0, -1.0]
+    table.table_row_heights_in = ["bad"]
+    table.table_merged_cells = [[1, 1, 5, 2], [0, 0, 1, 1], [0, 0, 1, 1]]
+    table.table_style_flags = {"firstRow": "yes"}  # type: ignore[dict-item]
+    picture = elements["picture"]
+    picture.crop_left = 2.0
+    picture.crop_right = "0.2"  # type: ignore[assignment]
+    picture.rotation_deg = float("nan")
+    problems = bad.validate()
+    assert any("table_col_widths_in" in problem for problem in problems)
+    assert any("table_row_heights_in" in problem for problem in problems)
+    assert any("table 合并区域越界" in problem for problem in problems)
+    assert any("table 合并区域重叠" in problem for problem in problems)
+    assert any("table_style_flags" in problem for problem in problems)
+    assert any("crop_left" in problem for problem in problems)
+    assert any("crop_right" in problem for problem in problems)
+    assert any("rotation_deg" in problem for problem in problems)
+    assert extract_deck(src).validate() == []

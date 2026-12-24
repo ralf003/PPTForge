@@ -35,6 +35,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 from pptforge.engine.shapes import strip_theme_style
@@ -340,16 +341,55 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
         nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
     )
     table = shape.table
-    for ci in range(ncols):
-        table.columns[ci].width = Inches(width / ncols)
-    for ri in range(nrows):
-        table.rows[ri].height = Inches(height / nrows)
+    col_widths = element.table_col_widths_in
+    if col_widths and len(col_widths) == ncols and sum(col_widths) > 0:
+        scale_w = width / sum(col_widths)
+        for ci in range(ncols):
+            table.columns[ci].width = Inches(max(0.05, col_widths[ci] * scale_w))
+    else:
+        for ci in range(ncols):
+            table.columns[ci].width = Inches(width / ncols)
+    row_heights = element.table_row_heights_in
+    if row_heights and len(row_heights) == nrows and sum(row_heights) > 0:
+        scale_h = height / sum(row_heights)
+        for ri in range(nrows):
+            table.rows[ri].height = Inches(max(0.05, row_heights[ri] * scale_h))
+    else:
+        for ri in range(nrows):
+            table.rows[ri].height = Inches(height / nrows)
     for ri, row in enumerate(rows):
         for ci in range(ncols):
             text = row[ci] if ci < len(row) else ""
             cell = table.cell(ri, ci)
             cell.text = str(text)
             cell.text_frame.word_wrap = True
+    for merge in element.table_merged_cells:
+        if len(merge) != 4:
+            raise ValueError(f"表格合并单元格格式非法：{merge}")
+        row_idx, col_idx, span_rows, span_cols = merge
+        if (
+            row_idx < 0
+            or col_idx < 0
+            or span_rows < 1
+            or span_cols < 1
+            or row_idx + span_rows > nrows
+            or col_idx + span_cols > ncols
+        ):
+            raise ValueError(f"表格合并单元格越界：{merge}")
+        table.cell(row_idx, col_idx).merge(
+            table.cell(row_idx + span_rows - 1, col_idx + span_cols - 1)
+        )
+    tbl_pr = table._tbl.tblPr
+    for attr, value in element.table_style_flags.items():
+        if attr not in ("firstRow", "bandRow", "firstCol", "lastCol", "bandCol"):
+            raise ValueError(f"不支持的表格样式标志：{attr}")
+        tbl_pr.set(attr, "1" if value else "0")
+    if element.table_style_id:
+        style_el = tbl_pr.find(qn("a:tableStyleId"))
+        if style_el is None:
+            style_el = tbl_pr.makeelement(qn("a:tableStyleId"), {})
+            tbl_pr.append(style_el)
+        style_el.text = element.table_style_id
 
 
 def _add_chart(
@@ -384,22 +424,39 @@ def _add_picture(
     box: tuple[float, float, float, float],
     media: dict[str, bytes],
     media_by_sha: dict[str, str],
-) -> bool:
+) -> Any | None:
     data = media.get(element.media_part) if element.media_part else None
     if data is None and element.media_sha256:
         part = media_by_sha.get(element.media_sha256)
         if part:
             data = media.get(part)
     if data is None:
-        return False
+        return None
     left, top, width, height = box
     try:
-        slide.shapes.add_picture(
+        picture = slide.shapes.add_picture(
             io.BytesIO(data), Inches(left), Inches(top), Inches(width), Inches(height)
         )
     except Exception:
-        return False
-    return True
+        return None
+    return picture
+
+
+def _restore_picture_appearance(picture, element: SourceElement) -> None:
+    if element.name:
+        picture.name = element.name
+    if element.alt_text is not None:
+        picture._element.nvPicPr.cNvPr.set("descr", element.alt_text)
+    if element.crop_left:
+        picture.crop_left = element.crop_left
+    if element.crop_right:
+        picture.crop_right = element.crop_right
+    if element.crop_top:
+        picture.crop_top = element.crop_top
+    if element.crop_bottom:
+        picture.crop_bottom = element.crop_bottom
+    if element.rotation_deg:
+        picture.rotation = element.rotation_deg
 
 
 def _place_element(
@@ -421,7 +478,10 @@ def _place_element(
         ):
             return "needs_user", "表格无数据"
         _add_table(slide, element, box)
-        return "preserved", "表格样式/列宽为近似重建"
+        return (
+            "preserved",
+            "表格样式为近似重建；列宽/行高比例/合并单元格/样式引用已保留",
+        )
     if element.kind == "chart":
         if not element.chart_series:
             return "needs_user", "图表缺少系列数据"
@@ -434,11 +494,13 @@ def _place_element(
         if any(len(series.values) != expected for series in element.chart_series):
             return "needs_user", "图表系列数值数量与分类数量不一致"
         _add_chart(slide, element, box, chart_kind)
-        return "preserved", ""
+        return "preserved", "图表数据/类型/标题保留；图表样式为近似重建"
     if element.kind == "picture":
-        if _add_picture(slide, element, box, media, media_by_sha):
-            return "preserved", ""
-        return "needs_user", "图片媒体缺失或无法解码"
+        picture = _add_picture(slide, element, box, media, media_by_sha)
+        if picture is None:
+            return "needs_user", "图片媒体缺失或无法解码"
+        _restore_picture_appearance(picture, element)
+        return "preserved", ""
     if element.kind == "group":
         return "needs_user", "group 容器待按子元素结果判定"
     return "needs_user", f"未支持的 kind={element.kind}"
