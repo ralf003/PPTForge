@@ -330,6 +330,7 @@ def _refine_plan(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             page_limit=args.page_limit,
+            split_text=args.split_overflow_text,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -344,6 +345,18 @@ def _refine_plan(args: argparse.Namespace) -> int:
     else:
         print(plan.to_json())
     return 0
+
+
+def _refine_normalize(args: argparse.Namespace) -> int:
+    from pptforge.refine.cli import run_normalize
+
+    return run_normalize(args)
+
+
+def _refine_rewrite(args: argparse.Namespace) -> int:
+    from pptforge.refine.cli import run_rewrite
+
+    return run_rewrite(args)
 
 
 def _commit_delivery(
@@ -403,9 +416,34 @@ def _refine_transform(args: argparse.Namespace) -> int:
     from pptforge.refine.plan import plan_deck
     from pptforge.refine.transform import transform_deck, write_transform_report
 
-    if args.content_mode != "verbatim":
-        print("错误：transform v1 仅支持 verbatim 模式", file=sys.stderr)
+    if args.normalize_report and args.content_mode != "normalize":
+        print(
+            "错误：--normalize-report 仅用于 --content-mode normalize",
+            file=sys.stderr,
+        )
         return 2
+    if args.content_mode == "normalize" and not args.normalize_report:
+        print(
+            "错误：transform v1 仅支持 verbatim 模式（normalize 需显式传入"
+            " --normalize-report）",
+            file=sys.stderr,
+        )
+        return 2
+    if args.content_mode == "rewrite":
+        print(
+            "错误：transform v1 仅支持 verbatim 模式（rewrite 由后续卡片实现）",
+            file=sys.stderr,
+        )
+        return 2
+    normalize_report = None
+    if args.normalize_report:
+        from pptforge.refine.cli import load_normalize_report
+
+        try:
+            normalize_report = load_normalize_report(args.normalize_report)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
     if args.preview and (
         shutil.which("soffice") is None or shutil.which("pdftoppm") is None
     ):
@@ -420,6 +458,7 @@ def _refine_transform(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             page_limit=args.page_limit,
+            split_text=args.split_overflow_text,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -443,6 +482,9 @@ def _refine_transform(args: argparse.Namespace) -> int:
             template=args.template,
             plan=plan,
             content_mode=args.content_mode,
+            normalize_report=normalize_report,
+            required_protected_terms=args.protected_terms,
+            split_text=args.split_overflow_text,
         )
         write_transform_report(report, staging / "report.json")
         content_map = {
@@ -493,6 +535,10 @@ def cmd_refine(args: argparse.Namespace) -> int:
         return _refine_plan(args)
     if args.refine_command == "transform":
         return _refine_transform(args)
+    if args.refine_command == "normalize":
+        return _refine_normalize(args)
+    if args.refine_command == "rewrite":
+        return _refine_rewrite(args)
     return 2
 
 def build_parser() -> argparse.ArgumentParser:
@@ -544,7 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_refine = sub.add_parser(
-        "refine", help="现有 PPTX 的 Refine：diagnose / plan / transform"
+        "refine",
+        help="现有 PPTX 的 Refine：diagnose / plan / transform / normalize / rewrite",
     )
     refine_sub = p_refine.add_subparsers(dest="refine_command", required=True)
 
@@ -565,6 +612,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     r_plan.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
     r_plan.add_argument("--out", type=Path, default=None, help="写入计划 JSON 路径")
+    r_plan.add_argument(
+        "--split-overflow-text",
+        action="store_true",
+        help="单元素超容量文本按段/句自动拆页（opt-in；默认 needs_user 人工确认）",
+    )
 
     r_tr = refine_sub.add_parser("transform", help="按计划重建新 PPTX 并写交付包")
     r_tr.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
@@ -574,13 +626,90 @@ def build_parser() -> argparse.ArgumentParser:
         "--content-mode",
         choices=("verbatim", "normalize", "rewrite"),
         default="verbatim",
-        help="内容模式（transform v1 仅支持 verbatim）",
+        help="内容模式（verbatim；normalize 需配合 --normalize-report）",
+    )
+    r_tr.add_argument(
+        "--normalize-report",
+        type=Path,
+        default=None,
+        help="已确认的 normalize 报告 JSON（仅配合 --content-mode normalize）",
+    )
+    r_tr.add_argument(
+        "--protected-term",
+        dest="protected_terms",
+        action="append",
+        default=[],
+        help="normalize 报告必须包含的受保护术语（可重复）",
+    )
+    r_tr.add_argument(
+        "--split-overflow-text",
+        action="store_true",
+        help="单元素超容量文本按段/句自动拆页（opt-in）",
     )
     r_tr.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
     r_tr.add_argument(
         "--preview",
         action="store_true",
         help="渲染 before/after 预览 PNG（需要 soffice/pdftoppm）",
+    )
+
+    from pptforge.refine.normalize import DEFAULT_RULES
+
+    r_norm = refine_sub.add_parser(
+        "normalize", help="只读生成确定性规范化建议报告（未确认不落地）"
+    )
+    r_norm.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
+    r_norm.add_argument(
+        "--rules",
+        default=",".join(DEFAULT_RULES),
+        help="逗号分隔的规范化规则（默认全部：" + ", ".join(DEFAULT_RULES) + "）",
+    )
+    r_norm.add_argument(
+        "--protected-term",
+        dest="protected_terms",
+        action="append",
+        default=[],
+        help="受保护术语（可重复；处理时原样保留）",
+    )
+    r_norm.add_argument(
+        "--confirm",
+        action="store_true",
+        help="标记建议为已确认（仅影响报告 status，不改源文件）",
+    )
+    r_norm.add_argument(
+        "--out", dest="report_out", type=Path, default=None, help="写入报告 JSON 路径"
+    )
+
+    r_rew = refine_sub.add_parser(
+        "rewrite", help="只读生成结构化改写建议报告（需 LLM 后端或 --replay）"
+    )
+    r_rew.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
+    r_rew.add_argument(
+        "--protected-term",
+        dest="protected_terms",
+        action="append",
+        default=[],
+        help="受保护术语（可重复；数字/引用自动保护）",
+    )
+    r_rew.add_argument(
+        "--confirm",
+        action="store_true",
+        help="标记建议为已确认（仅影响报告 status，不改源文件）",
+    )
+    r_rew.add_argument(
+        "--max-attempts",
+        type=int,
+        default=2,
+        help="输出非法/后端异常时的最大尝试次数（默认 2）",
+    )
+    r_rew.add_argument(
+        "--replay",
+        type=Path,
+        default=None,
+        help='Replay JSON 文件（格式 {"responses": {...}, "default": ""}）',
+    )
+    r_rew.add_argument(
+        "--out", dest="report_out", type=Path, default=None, help="写入报告 JSON 路径"
     )
     return parser
 
