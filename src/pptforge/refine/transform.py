@@ -7,7 +7,8 @@
   text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、
   autoshape（原生几何/纯色填充/线条/旋转/调整值；主题样式引用/特效/渐变等显式
   unsupported）、notes 迁移；
-- 不支持/缺失项显式进入 report（status=unsupported/needs_user），不静默丢失；
+- 不支持/缺失项显式进入 report（status=unsupported/needs_user/degraded），不静默丢失/降级；
+  degraded=内容/主体保留但装饰或几何近似（计入 coverage.degraded，不冒充 preserved）；
 - 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
 - 支持 verbatim 与 normalize：normalize 必须显式传入已确认的 NormalizeReport
   （sha256 匹配、before 逐项校验、受保护项校验，见 RF-012 ``apply_normalize_report``）；
@@ -53,7 +54,7 @@ from pptforge.refine.ooxml import (
 from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
 from pptforge.refine.template import load_template_profile
 
-TRANSFORM_SCHEMA_VERSION = 1
+TRANSFORM_SCHEMA_VERSION = 2
 _DEFAULT_SOURCE_W = 13.333
 _DEFAULT_SOURCE_H = 7.5
 _EMU_PER_INCH = 914400
@@ -315,17 +316,18 @@ def _add_autoshape(
                 for idx, value in enumerate(element.adjustments):
                     shape.adjustments[idx] = value
             else:
-                adjustment_note = "调整值数量不匹配未应用"
+                adjustment_note = "AUTO_SHAPE 调整值数量不匹配未应用（几何近似）"
         except Exception as exc:
-            adjustment_note = f"调整值应用失败：{exc}"
+            adjustment_note = f"AUTO_SHAPE 调整值应用失败：{exc}"
     if element.paragraphs:
         _fill_text_frame(shape.text_frame, element)
         note = "AUTO_SHAPE 文本版式为近似重建"
         if adjustment_note:
             note = f"{note}；{adjustment_note}"
+            return "degraded", note
         return "preserved", note
     if adjustment_note:
-        return "preserved", adjustment_note
+        return "degraded", adjustment_note
     return "preserved", ""
 
 

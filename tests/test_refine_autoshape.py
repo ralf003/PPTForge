@@ -470,3 +470,154 @@ def test_autoshape_strict_line_and_sppr_checks(tmp_path: Path) -> None:
     assert "线条宽度" in (elements["无宽线框"].unsupported_reason or "")
     assert elements["三维块"].kind == "other"
     assert "几何/样式元素" in (elements["三维块"].unsupported_reason or "")
+
+
+def test_degraded_reported_in_cli_summary_and_coverage(tmp_path: Path, capsys) -> None:
+    import json
+
+    from pptforge.refine import cli as refine_cli
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.OVAL, Inches(2), Inches(2), Inches(3), Inches(1)
+    )
+    shape.name = "带文字装饰椭圆"
+    shape.text_frame.text = "保留文字"
+    src = tmp_path / "legacy_text.pptx"
+    prs.save(str(src))
+
+    out = tmp_path / "out" / "optimized.pptx"
+    report_path = tmp_path / "out" / "report.json"
+    rc = refine_cli.main(
+        ["transform", str(src), "--out", str(out), "--report", str(report_path)]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "degraded 1" in captured.out
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 2
+    assert data["coverage"]["degraded"] == 1
+    assert (
+        data["coverage"]["preserved"]
+        + data["coverage"]["degraded"]
+        + data["coverage"]["unsupported"]
+        + data["coverage"]["needs_user"]
+        == data["coverage"]["total"]
+    )
+    mapping = next(
+        item
+        for item in data["mappings"]
+        if item["source_id"] == "p1:s1"
+    )
+    assert mapping["status"] == "degraded"
+
+
+def test_autoshape_text_rules_diagnose_overflow_and_normalize(tmp_path: Path) -> None:
+    from pptforge.refine.diagnose import diagnose_ir
+    from pptforge.refine.normalize import apply_normalize_report, normalize_ir
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    overflow_shape = _clean_shape(
+        slide,
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        "溢出标签",
+        1,
+        1,
+        2.0,
+        0.4,
+        fill="112233",
+    )
+    run = overflow_shape.text_frame.paragraphs[0].add_run()
+    run.text = "这是一段明显超出文本框容量的长文本内容" * 3
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(20)
+    path = tmp_path / "overflow_badge.pptx"
+    prs.save(str(path))
+
+    ir = extract_deck(path)
+    element = next(e for e in ir.all_elements() if e.kind == "autoshape")
+    diag = diagnose_ir(ir)
+    assert any(
+        finding.code == "ST005" and finding.element_id == element.id
+        for finding in diag.findings
+    )
+    plan_default = plan_deck(path)
+    assert plan_default.pages[0].action == "layout"
+    assert any("仅单个内容元素超容量" in item for item in plan_default.needs_user)
+    plan_split = plan_deck(path, split_text=True)
+    assert plan_split.pages[0].action == "layout"
+    assert any("仅单个内容元素超容量" in item for item in plan_split.needs_user)
+    with pytest.raises(ValueError, match="需人工确认"):
+        transform_deck(path, tmp_path / "out" / "overflow.pptx")
+
+    noisy = Presentation()
+    noisy_slide = noisy.slides.add_slide(noisy.slide_layouts[6])
+    label = _clean_shape(
+        noisy_slide,
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        "规范标签",
+        1,
+        1,
+        4,
+        1,
+        fill="112233",
+    )
+    run = label.text_frame.paragraphs[0].add_run()
+    run.text = "  标签，，文字  "
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(18)
+    noisy_path = tmp_path / "noisy_badge.pptx"
+    noisy.save(str(noisy_path))
+    noisy_ir = extract_deck(noisy_path)
+    report = normalize_ir(noisy_ir, confirm=True)
+    assert any(change.target == "paragraph[0]" for change in report.changes)
+    applied = apply_normalize_report(noisy_ir, report)
+    applied_element = next(
+        e for e in applied.all_elements() if e.kind == "autoshape"
+    )
+    assert applied_element.paragraphs[0].text == "标签，文字"
+    assert applied_element.paragraphs[0].runs[0].font_name == "Microsoft YaHei"
+
+
+def test_ir_validate_handles_wrong_types_without_crashing(tmp_path: Path) -> None:
+    from copy import deepcopy
+
+    src = _autoshape_source(tmp_path)
+    bad = deepcopy(extract_deck(src))
+    element = next(e for e in bad.all_elements() if e.kind == "autoshape")
+    element.auto_shape_type = 123  # type: ignore[assignment]
+    element.fill_color = 456  # type: ignore[assignment]
+    element.line_color = ["xyz"]  # type: ignore[assignment]
+    element.line_width_pt = "wide"  # type: ignore[assignment]
+    element.rotation_deg = None  # type: ignore[assignment]
+    element.adjustments = ["bad", float("inf")]  # type: ignore[list-item]
+    problems = bad.validate()
+    assert any("autoshape 类型非法" in problem for problem in problems)
+    assert any("fill_color 非法" in problem for problem in problems)
+    assert any("line_color 非法" in problem for problem in problems)
+    assert any("line_width_pt 非法" in problem for problem in problems)
+    assert any("rotation_deg 非法" in problem for problem in problems)
+    assert any("adjustments" in problem for problem in problems)
+
+
+def test_adjustment_mismatch_marks_degraded(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from pptforge.refine.transform import _add_autoshape
+
+    src = _autoshape_source(tmp_path)
+    ir = extract_deck(src)
+    accent = next(e for e in ir.all_elements() if e.name == "强调条")
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    status, note = _add_autoshape(
+        slide, replace(accent, adjustments=[0.25, 0.3]), (1, 1, 1, 1)
+    )
+    assert status == "degraded"
+    assert "调整值" in note

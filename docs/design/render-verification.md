@@ -45,7 +45,7 @@
 
 ### 2.2 RF-019 修复后复验（2026-12-24 12:45 CST）
 
-实现：IR 新增 `kind="autoshape"`（`auto_shape_type`/`fill_color`/`line_color`/`line_width_pt`/`rotation_deg`/`adjustments`/`name` + 文本），extract→plan→transform 原生重建纯色填充/无填充、实线/无线条、旋转、调整值与名称；依赖主题样式引用（`p:style`）、渐变/图案/图片填充、主题色/透明度、阴影特效、翻转、虚线/箭头等复杂情况**显式归入 unsupported（RD002）**，不静默降级。
+实现：IR 新增 `kind="autoshape"`（`auto_shape_type`/`fill_color`/`line_color`/`line_width_pt`/`rotation_deg`/`adjustments`/`name` + 文本），extract→plan→transform 原生重建纯色填充/无填充、实线/无线条、旋转、调整值与名称；依赖主题样式引用（`p:style`）、渐变/图案/图片填充、主题色/透明度、阴影特效、翻转、虚线/箭头等复杂情况**显式归入 unsupported（RD002）**；其中带文字的复杂 autoshape 保留文本（`kind=text`）但标记 `status=degraded` + `coverage.degraded` + RD002，不冒充 preserved。report schema 升至 v2。
 
 同一命令复验（6 页）：
 - 覆盖：**`preserved 51/51`，`unsupported 0`，`needs_user 0`**；`validate_pptx_package` 通过。

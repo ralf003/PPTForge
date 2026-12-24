@@ -520,10 +520,12 @@ def _refine_transform(args: argparse.Namespace) -> int:
         return 2
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    degraded = report.coverage.get("degraded", 0)
+    degraded_part = f"（degraded {degraded}）" if degraded else ""
     print(
         f"refine transform 完成：{report.slides_written} 页，"
         f"preserved {report.coverage.get('preserved', 0)}/{report.coverage.get('total', 0)}"
-        f" -> {out_dir}"
+        f"{degraded_part} -> {out_dir}"
     )
     return 0
 

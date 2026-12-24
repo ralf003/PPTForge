@@ -1,5 +1,8 @@
 """Deterministic paragraph/sentence-level splitting for oversized text elements (RF-013).
 
+仅针对 kind="text"：带文本 autoshape 的容量/溢出仍由 diagnose 诊断，
+plan 对单元素溢出走 needs_user（不自动拆分装饰形状）。
+
 只读、确定性：只做文本切分规划，不修改传入元素；供 ``plan`` 以 opt-in 方式使用。
 切分优先保持完整段落；单段超出文本框容量时按句末标点/换行拆句；单句仍超出或段落
 含多种 run 格式时显式拒绝（走 needs_user），不静默丢失格式或内容。

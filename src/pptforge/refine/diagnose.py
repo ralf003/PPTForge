@@ -278,7 +278,9 @@ def _overflow_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     overflowing: list[tuple[SourceElement, float, float]] = []
     for element in slide.elements:
-        if element.kind != "text":
+        if element.kind not in ("text", "autoshape"):
+            continue
+        if element.kind == "autoshape" and not element.all_text().strip():
             continue
         estimate = _estimate_text_need(element)
         if estimate is None:
@@ -337,7 +339,7 @@ def _overlap_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     boxes: list[tuple[SourceElement, float, float, float, float]] = []
     for element in slide.elements:
-        if element.kind != "text" or not element.all_text().strip():
+        if element.kind not in ("text", "autoshape") or not element.all_text().strip():
             continue
         box = _bbox(element)
         if box is None:
@@ -399,7 +401,7 @@ def _unsupported_findings(slide: SourceSlide) -> list[RefineFinding]:
 
 def _text_fragments(slide: SourceSlide):
     for element in slide.flat_elements():
-        if element.kind == "text":
+        if element.kind in ("text", "autoshape"):
             for para in element.paragraphs:
                 yield element, para.text
         elif element.kind == "table":

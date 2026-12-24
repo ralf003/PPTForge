@@ -11,6 +11,10 @@ from typing import Any
 _HEX_COLOR_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 @dataclass
 class TextRun:
     text: str
@@ -175,7 +179,7 @@ class ContentIR:
                 if element.kind == "autoshape":
                     shape_type = element.auto_shape_type
                     if (
-                        not shape_type
+                        not isinstance(shape_type, str)
                         or not shape_type.isidentifier()
                         or not shape_type.isupper()
                     ):
@@ -186,23 +190,34 @@ class ContentIR:
                         ("fill_color", element.fill_color),
                         ("line_color", element.line_color),
                     ):
-                        if value is not None and not _HEX_COLOR_RE.fullmatch(value):
+                        if value is not None and (
+                            not isinstance(value, str)
+                            or not _HEX_COLOR_RE.fullmatch(value)
+                        ):
                             problems.append(
                                 f"element {element.id} {label} 非法：{value!r}"
                             )
-                    if element.line_width_pt is not None and (
-                        not math.isfinite(element.line_width_pt)
-                        or element.line_width_pt <= 0
+                    width = element.line_width_pt
+                    if width is not None and (
+                        not _is_number(width)
+                        or not math.isfinite(float(width))
+                        or float(width) <= 0
                     ):
                         problems.append(
-                            f"element {element.id} line_width_pt 非法："
-                            f"{element.line_width_pt!r}"
+                            f"element {element.id} line_width_pt 非法：{width!r}"
                         )
-                    if not math.isfinite(element.rotation_deg):
-                        problems.append(f"element {element.id} rotation_deg 非法")
-                    if any(not math.isfinite(value) for value in element.adjustments):
+                    rotation = element.rotation_deg
+                    if not _is_number(rotation) or not math.isfinite(float(rotation)):
                         problems.append(
-                            f"element {element.id} adjustments 含非有限数"
+                            f"element {element.id} rotation_deg 非法：{rotation!r}"
+                        )
+                    adjustments = element.adjustments
+                    if not isinstance(adjustments, list) or any(
+                        not _is_number(value) or not math.isfinite(float(value))
+                        for value in adjustments
+                    ):
+                        problems.append(
+                            f"element {element.id} adjustments 含非法/非有限数"
                         )
         return problems
 
