@@ -16,6 +16,24 @@ SLIDE_HEIGHT_IN = 7.5
 # 默认字体：微软雅黑（在 PPTX 内仅为字体名字符串，Windows 端正确显示）
 FONT_FAMILY = "Microsoft YaHei"
 
+# 微软雅黑合法别名：真实 PPTX 可能写入中文名或 UI 变体
+FONT_FAMILY_ALIASES: frozenset[str] = frozenset(
+    {FONT_FAMILY, "Microsoft YaHei UI", "微软雅黑", "微软雅黑 UI"}
+)
+
+
+def normalize_font_name(name: str) -> str:
+    """字体名规范化：折叠空白并忽略大小写。"""
+    return " ".join(name.split()).casefold()
+
+
+_NORMALIZED_FONT_ALIASES = frozenset(normalize_font_name(alias) for alias in FONT_FAMILY_ALIASES)
+
+
+def is_font_family_allowed(name: str) -> bool:
+    """判断字体名是否为微软雅黑或其合法别名（大小写/空白不敏感）。"""
+    return normalize_font_name(name) in _NORMALIZED_FONT_ALIASES
+
 
 @dataclass(frozen=True)
 class Palette:

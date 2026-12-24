@@ -18,7 +18,7 @@ from pptx.oxml.ns import qn
 from pptx.presentation import Presentation
 from pptx.util import Inches
 
-from pptforge.theme import FONT_FAMILY
+from pptforge.theme import FONT_FAMILY, is_font_family_allowed
 
 # 投影级最小字号（pt），脚注为全稿下限
 MIN_RUN_SIZE = 13
@@ -105,7 +105,7 @@ def _check_fonts(slide_idx: int, slide, issues: list[str]) -> None:
         for para in shape.text_frame.paragraphs:
             for run in para.runs:
                 names = _run_font_names(run)
-                if names and FONT_FAMILY not in names:
+                if names and not all(is_font_family_allowed(name) for name in names):
                     issues.append(
                         f"P{slide_idx} 字体非{FONT_FAMILY}：{run.text[:20]!r} -> {names}"
                     )
