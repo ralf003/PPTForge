@@ -4,7 +4,9 @@
 - 只读：源文件永不修改；输出必须是独立路径（不得等于源路径）；
 - 基底：``load_template_base`` + ``strip_slides`` → 继承 template/source 的 theme/master/layout；
 - 每页按计划版式新建 slide，清除克隆占位符后按源元素几何等比映射放置内容：
-  text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、notes 迁移；
+  text（段落/run 基本属性）、table（原生）、chart（原生数据）、picture（媒体复用）、
+  autoshape（原生几何/纯色填充/线条/旋转/调整值；主题样式引用/特效/渐变等显式
+  unsupported）、notes 迁移；
 - 不支持/缺失项显式进入 report（status=unsupported/needs_user），不静默丢失；
 - 计划含页级 needs_user（如单元素超容量拆页）时拒绝自动 transform，避免静默产出不可信结果；
 - 支持 verbatim 与 normalize：normalize 必须显式传入已确认的 NormalizeReport
@@ -30,8 +32,10 @@ from typing import Any
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
 
+from pptforge.engine.shapes import strip_theme_style
 from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceElement, TextParagraph, TextRun
@@ -215,12 +219,7 @@ def _xl_chart_type(chart_type: str | None) -> Any | None:
     return _CHART_TYPES.get(name)
 
 
-def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
-    left, top, width, height = box
-    shape = slide.shapes.add_textbox(
-        Inches(left), Inches(top), Inches(width), Inches(height)
-    )
-    frame = shape.text_frame
+def _fill_text_frame(frame, element: SourceElement) -> None:
     frame.word_wrap = True
     first = True
     for para in element.paragraphs:
@@ -240,6 +239,69 @@ def _add_text(slide, element: SourceElement, box: tuple[float, float, float, flo
                 out_run.font.name = run.font_name
             if run.color_hex:
                 out_run.font.color.rgb = RGBColor.from_string(run.color_hex)
+
+
+def _add_text(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+    left, top, width, height = box
+    shape = slide.shapes.add_textbox(
+        Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    if element.name:
+        shape.name = element.name
+    _fill_text_frame(shape.text_frame, element)
+
+
+def _add_autoshape(
+    slide, element: SourceElement, box: tuple[float, float, float, float]
+) -> tuple[str, str]:
+    if not element.auto_shape_type:
+        return "needs_user", "AUTO_SHAPE 缺少形状类型"
+    shape_type = getattr(MSO_SHAPE, element.auto_shape_type, None)
+    if shape_type is None:
+        return "needs_user", f"不支持的 AUTO_SHAPE 类型：{element.auto_shape_type!r}"
+    left, top, width, height = box
+    shape = slide.shapes.add_shape(
+        shape_type, Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    strip_theme_style(shape)
+    if element.fill_color:
+        shape.fill.solid()
+        shape.fill.fore_color.rgb = RGBColor.from_string(element.fill_color)
+    else:
+        shape.fill.background()
+    if element.line_color:
+        shape.line.color.rgb = RGBColor.from_string(element.line_color)
+        width_pt = (
+            element.line_width_pt
+            if element.line_width_pt is not None and element.line_width_pt > 0
+            else 0.75
+        )
+        shape.line.width = Pt(width_pt)
+    else:
+        shape.line.fill.background()
+    if element.rotation_deg:
+        shape.rotation = element.rotation_deg
+    if element.name:
+        shape.name = element.name
+    adjustment_note = ""
+    if element.adjustments:
+        try:
+            if len(shape.adjustments) == len(element.adjustments):
+                for idx, value in enumerate(element.adjustments):
+                    shape.adjustments[idx] = value
+            else:
+                adjustment_note = "调整值数量不匹配未应用"
+        except Exception as exc:
+            adjustment_note = f"调整值应用失败：{exc}"
+    if element.paragraphs:
+        _fill_text_frame(shape.text_frame, element)
+        note = "AUTO_SHAPE 文本版式为近似重建"
+        if adjustment_note:
+            note = f"{note}；{adjustment_note}"
+        return "preserved", note
+    if adjustment_note:
+        return "preserved", adjustment_note
+    return "preserved", ""
 
 
 def _add_table(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
@@ -320,6 +382,8 @@ def _place_element(
     media: dict[str, bytes],
     media_by_sha: dict[str, str],
 ) -> tuple[str, str]:
+    if element.kind == "autoshape":
+        return _add_autoshape(slide, element, box)
     if element.kind == "text":
         _add_text(slide, element, box)
         return "preserved", "文本版式（对齐/行距/边距等）为近似重建"

@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from pptx import Presentation
-from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.enum.dml import MSO_FILL_TYPE
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
+from pptx.oxml.ns import qn
 from pptx.presentation import Presentation as PptxPresentation
 
 from pptforge.refine.ir import (
@@ -206,6 +208,142 @@ def _picture_media(shape, media_by_hash: dict[str, MediaAsset]) -> dict:
     return {"media_part": media_part, "media_sha256": media_sha, "alt_text": alt_text}
 
 
+def _autoshape_fill(shape) -> tuple[str | None, str | None]:
+    try:
+        fill_type = shape.fill.type
+    except Exception as exc:
+        return None, f"AUTO_SHAPE 填充无法读取：{exc}"
+    if fill_type in (None, MSO_FILL_TYPE.BACKGROUND):
+        return None, None
+    if fill_type != MSO_FILL_TYPE.SOLID:
+        return None, f"AUTO_SHAPE 填充类型暂不支持无损重建：{fill_type}"
+    solid = shape._element.spPr.find(qn("a:solidFill"))
+    if solid is None or len(solid) != 1:
+        return None, "AUTO_SHAPE 实色填充结构无法无损重建"
+    color = solid[0]
+    if color.tag != qn("a:srgbClr") or len(color) > 0:
+        return None, "AUTO_SHAPE 填充使用主题色/透明度等效果，暂不支持无损重建"
+    value = color.get("val")
+    if not value:
+        return None, "AUTO_SHAPE 实色填充缺少色值"
+    return value.upper(), None
+
+
+def _autoshape_line(shape) -> tuple[str | None, float | None, str | None]:
+    try:
+        line_type = shape.line.fill.type
+    except Exception as exc:
+        return None, None, f"AUTO_SHAPE 线条无法读取：{exc}"
+    ln = shape._element.spPr.find(qn("a:ln"))
+    if ln is not None:
+        for child in ln:
+            if child.tag in (qn("a:headEnd"), qn("a:tailEnd")):
+                if child.get("type") not in (None, "none"):
+                    return None, None, "AUTO_SHAPE 线条箭头暂不支持无损重建"
+            elif child.tag == qn("a:prstDash"):
+                return None, None, "AUTO_SHAPE 线条虚线暂不支持无损重建"
+    if line_type in (None, MSO_FILL_TYPE.BACKGROUND):
+        return None, None, None
+    if line_type != MSO_FILL_TYPE.SOLID:
+        return None, None, f"AUTO_SHAPE 线条类型暂不支持无损重建：{line_type}"
+    if ln is None:
+        return None, None, "AUTO_SHAPE 线条结构缺失"
+    solid = ln.find(qn("a:solidFill"))
+    if solid is None or len(solid) != 1:
+        return None, None, "AUTO_SHAPE 线条实色结构无法无损重建"
+    color = solid[0]
+    if color.tag != qn("a:srgbClr") or len(color) > 0:
+        return None, None, "AUTO_SHAPE 线条颜色使用主题色/透明度等效果，暂不支持无损重建"
+    value = color.get("val")
+    if not value:
+        return None, None, "AUTO_SHAPE 线条缺少色值"
+    width_pt: float | None = None
+    try:
+        if shape.line.width is not None:
+            candidate = round(float(shape.line.width.pt), 2)
+            if candidate > 0:
+                width_pt = candidate
+    except Exception:
+        width_pt = None
+    return value.upper(), width_pt, None
+
+
+def _extract_autoshape(shape, base: dict[str, Any]) -> SourceElement:
+    element = shape._element
+    if element.find(qn("p:style")) is not None:
+        return SourceElement(
+            kind="other",
+            unsupported_reason=(
+                "AUTO_SHAPE 依赖主题样式引用（p:style），暂不支持无损重建"
+            ),
+            **base,
+        )
+    try:
+        auto_name = shape.auto_shape_type.name
+    except Exception as exc:
+        return SourceElement(
+            kind="other",
+            unsupported_reason=f"AUTO_SHAPE 类型无法识别：{exc}",
+            **base,
+        )
+    if not hasattr(MSO_SHAPE, auto_name):
+        return SourceElement(
+            kind="other",
+            unsupported_reason=f"不支持的 AUTO_SHAPE 类型：{auto_name}",
+            **base,
+        )
+    spPr = element.spPr
+    effect = spPr.find(qn("a:effectLst"))
+    if (effect is not None and len(effect) > 0) or spPr.find(qn("a:effectDag")) is not None:
+        return SourceElement(
+            kind="other",
+            unsupported_reason="AUTO_SHAPE 含阴影/特效，暂不支持无损重建",
+            **base,
+        )
+    xfrm = spPr.find(qn("a:xfrm"))
+    if xfrm is not None and (
+        xfrm.get("flipH") in ("1", "true") or xfrm.get("flipV") in ("1", "true")
+    ):
+        return SourceElement(
+            kind="other",
+            unsupported_reason="AUTO_SHAPE 含翻转，暂不支持无损重建",
+            **base,
+        )
+    fill_color, reason = _autoshape_fill(shape)
+    if reason:
+        return SourceElement(kind="other", unsupported_reason=reason, **base)
+    line_color, line_width_pt, reason = _autoshape_line(shape)
+    if reason:
+        return SourceElement(kind="other", unsupported_reason=reason, **base)
+    rotation_deg = 0.0
+    try:
+        rotation_deg = round(float(shape.rotation or 0.0), 2)
+    except Exception:
+        rotation_deg = 0.0
+    adjustments: list[float] = []
+    try:
+        adjustments = [round(float(value), 6) for value in shape.adjustments]
+    except Exception:
+        adjustments = []
+    paragraphs: list[TextParagraph] = []
+    try:
+        if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
+            paragraphs = _extract_paragraphs(shape.text_frame)
+    except Exception:
+        paragraphs = []
+    return SourceElement(
+        kind="autoshape",
+        auto_shape_type=auto_name,
+        fill_color=fill_color,
+        line_color=line_color,
+        line_width_pt=line_width_pt,
+        rotation_deg=rotation_deg,
+        adjustments=adjustments,
+        paragraphs=paragraphs,
+        **base,
+    )
+
+
 def _extract_shape(
     shape,
     element_id: str,
@@ -238,6 +376,8 @@ def _extract_shape(
     if shape_type == MSO_SHAPE_TYPE.PICTURE:
         media = _picture_media(shape, media_by_hash)
         return SourceElement(kind="picture", **media, **base)
+    if shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
+        return _extract_autoshape(shape, base)
     if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
         return SourceElement(
             kind="text", paragraphs=_extract_paragraphs(shape.text_frame), **base

@@ -1,0 +1,284 @@
+"""RF-019 regression: preserve explicit-property AUTO_SHAPE decorations in Refine."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import pytest
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.enum.dml import MSO_FILL_TYPE
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
+from pptx.oxml.ns import qn
+from pptx.util import Inches, Pt
+
+from pptforge.engine.shapes import strip_theme_style
+from pptforge.gates.ooxml import validate_pptx_package
+from pptforge.refine.extract import extract_deck
+from pptforge.refine.plan import plan_deck
+from pptforge.refine.transform import transform_deck
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _clean_shape(
+    slide,
+    shape_type,
+    name: str,
+    left: float,
+    top: float,
+    width: float,
+    height: float,
+    *,
+    fill: str | None = None,
+    line: str | None = None,
+    line_pt: float | None = None,
+    rotation: float = 0.0,
+    adjustment: float | None = None,
+):
+    shape = slide.shapes.add_shape(
+        shape_type, Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    strip_theme_style(shape)
+    shape.name = name
+    if fill is not None:
+        shape.fill.solid()
+        shape.fill.fore_color.rgb = RGBColor.from_string(fill)
+    else:
+        shape.fill.background()
+    if line is not None:
+        shape.line.color.rgb = RGBColor.from_string(line)
+        shape.line.width = Pt(line_pt if line_pt is not None else 1.0)
+    else:
+        shape.line.fill.background()
+    if rotation:
+        shape.rotation = rotation
+    if adjustment is not None:
+        shape.adjustments[0] = adjustment
+    return shape
+
+
+def _autoshape_source(tmp_path: Path) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _clean_shape(
+        slide,
+        MSO_SHAPE.RECTANGLE,
+        "背景",
+        0,
+        0,
+        13.333,
+        7.5,
+        fill="0B1F3A",
+    )
+    _clean_shape(
+        slide,
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        "强调条",
+        1.0,
+        1.0,
+        2.5,
+        0.6,
+        fill="22D3EE",
+        line="FFFFFF",
+        line_pt=1.5,
+        rotation=12.0,
+        adjustment=0.25,
+    )
+    _clean_shape(
+        slide,
+        MSO_SHAPE.OVAL,
+        "圆点",
+        4.0,
+        2.0,
+        1.2,
+        1.2,
+        fill="F59E0B",
+    )
+    box = slide.shapes.add_textbox(Inches(1), Inches(2.2), Inches(5), Inches(0.8))
+    box.name = "标题"
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "标题文字"
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(28)
+    run.font.color.rgb = RGBColor.from_string("FFFFFF")
+    slide.notes_slide.notes_text_frame.text = "装饰页备注"
+    out = tmp_path / "decor.pptx"
+    prs.save(str(out))
+    return out
+
+
+def test_extract_autoshape_properties_and_compat(tmp_path: Path) -> None:
+    src = _autoshape_source(tmp_path)
+    before = _sha(src)
+    ir = extract_deck(src)
+    shapes = {
+        element.name: element
+        for element in ir.all_elements()
+        if element.kind == "autoshape"
+    }
+    assert set(shapes) == {"背景", "强调条", "圆点"}
+    bg = shapes["背景"]
+    assert bg.auto_shape_type == "RECTANGLE"
+    assert bg.fill_color == "0B1F3A"
+    assert bg.line_color is None
+    assert bg.rotation_deg == 0.0
+    accent = shapes["强调条"]
+    assert accent.auto_shape_type == "ROUNDED_RECTANGLE"
+    assert accent.fill_color == "22D3EE"
+    assert accent.line_color == "FFFFFF"
+    assert accent.line_width_pt == 1.5
+    assert accent.rotation_deg == 12.0
+    assert accent.adjustments == pytest.approx([0.25])
+    assert shapes["圆点"].auto_shape_type == "OVAL"
+    assert ir.validate() == []
+    assert extract_deck(src).to_dict() == ir.to_dict()
+    assert _sha(src) == before
+
+    prs = Presentation()
+    legacy = prs.slides.add_slide(prs.slide_layouts[6])
+    legacy.shapes.add_shape(MSO_SHAPE.OVAL, Inches(1), Inches(1), Inches(1), Inches(1))
+    legacy_path = tmp_path / "legacy.pptx"
+    prs.save(str(legacy_path))
+    legacy_other = next(
+        element
+        for element in extract_deck(legacy_path).all_elements()
+        if element.kind == "other"
+    )
+    assert legacy_other.unsupported_reason
+    assert "p:style" in legacy_other.unsupported_reason
+
+
+def test_unsupported_autoshape_variants_are_explicit(tmp_path: Path) -> None:
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    alpha_shape = _clean_shape(
+        slide, MSO_SHAPE.RECTANGLE, "半透明块", 1, 1, 2, 1, fill="112233"
+    )
+    solid = alpha_shape._element.spPr.find(qn("a:solidFill"))
+    assert solid is not None
+    color = solid[0]
+    alpha = color.makeelement(qn("a:alpha"), {"val": "50000"})
+    color.append(alpha)
+    _clean_shape(
+        slide,
+        MSO_SHAPE.OVAL,
+        "渐变圆",
+        4,
+        1,
+        1,
+        1,
+        fill="445566",
+    ).fill.gradient()
+    path = tmp_path / "complex.pptx"
+    prs.save(str(path))
+    elements = {element.name: element for element in extract_deck(path).all_elements()}
+    assert elements["半透明块"].kind == "other"
+    assert "透明度" in (elements["半透明块"].unsupported_reason or "")
+    assert elements["渐变圆"].kind == "other"
+    assert "填充类型" in (elements["渐变圆"].unsupported_reason or "")
+
+    plan = plan_deck(path)
+    unsupported = [
+        item for item in plan.pages[0].elements if item.action == "unsupported"
+    ]
+    assert len(unsupported) == 2
+    reasons = [item.reason for item in unsupported]
+    assert any("透明度" in reason for reason in reasons)
+    assert any("填充类型" in reason for reason in reasons)
+
+
+def test_transform_roundtrip_preserves_autoshapes(tmp_path: Path) -> None:
+    src = _autoshape_source(tmp_path)
+    before = _sha(src)
+    plan = plan_deck(src)
+    assert plan.unsupported == []
+    assert plan.needs_user == []
+    assert plan.pages[0].elements[0].kind == "autoshape"
+    out = tmp_path / "out" / "rebuilt.pptx"
+    report = transform_deck(src, out, plan=plan)
+
+    assert report.coverage == {
+        "total": 4,
+        "preserved": 4,
+        "unsupported": 0,
+        "needs_user": 0,
+    }
+    assert _sha(src) == before
+    assert out.is_file()
+    assert validate_pptx_package(out).ok
+
+    rebuilt = extract_deck(out)
+    names = {element.name: element for element in rebuilt.all_elements()}
+    bg = names["背景"]
+    assert bg.kind == "autoshape"
+    assert bg.auto_shape_type == "RECTANGLE"
+    assert bg.fill_color == "0B1F3A"
+    assert bg.line_color is None
+    assert bg.width_in == pytest.approx(13.333, abs=0.02)
+    assert bg.height_in == pytest.approx(7.5, abs=0.02)
+    accent = names["强调条"]
+    assert accent.kind == "autoshape"
+    assert accent.auto_shape_type == "ROUNDED_RECTANGLE"
+    assert accent.fill_color == "22D3EE"
+    assert accent.line_color == "FFFFFF"
+    assert accent.line_width_pt == pytest.approx(1.5, abs=0.01)
+    assert accent.rotation_deg == pytest.approx(12.0, abs=0.01)
+    assert accent.adjustments == pytest.approx([0.25], abs=0.001)
+    assert names["圆点"].auto_shape_type == "OVAL"
+    assert names["圆点"].fill_color == "F59E0B"
+    assert names["标题"].kind == "text"
+    assert rebuilt.slides[0].notes == "装饰页备注"
+
+    prs = Presentation(str(out))
+    backdrop = next(shape for shape in prs.slides[0].shapes if shape.name == "背景")
+    assert backdrop.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE
+    assert backdrop._element.find(qn("p:style")) is None
+    assert backdrop.fill.type == MSO_FILL_TYPE.SOLID
+    assert str(backdrop.fill.fore_color.rgb) == "0B1F3A"
+    assert backdrop.line.fill.type == MSO_FILL_TYPE.BACKGROUND
+
+
+def test_transform_preserves_autoshape_text_as_approximation(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    badge = _clean_shape(
+        slide,
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        "标签块",
+        1,
+        1,
+        2.5,
+        0.8,
+        fill="1F6FEB",
+    )
+    run = badge.text_frame.paragraphs[0].add_run()
+    run.text = "标签文字"
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(18)
+    run.font.color.rgb = RGBColor.from_string("FFFFFF")
+    src = tmp_path / "badge.pptx"
+    prs.save(str(src))
+
+    ir = extract_deck(src)
+    badge_ir = next(e for e in ir.all_elements() if e.kind == "autoshape")
+    assert badge_ir.paragraphs and badge_ir.paragraphs[0].text == "标签文字"
+
+    out = tmp_path / "out" / "badge.pptx"
+    report = transform_deck(src, out)
+    mapping = next(m for m in report.mappings if m.source_id == badge_ir.id)
+    assert mapping.status == "preserved"
+    assert "文本版式" in mapping.note
+    rebuilt = extract_deck(out)
+    out_badge = next(e for e in rebuilt.all_elements() if e.kind == "autoshape")
+    assert out_badge.auto_shape_type == "ROUNDED_RECTANGLE"
+    assert out_badge.paragraphs[0].text == "标签文字"
+    assert out_badge.paragraphs[0].runs[0].text == "标签文字"
+    assert validate_pptx_package(out).ok

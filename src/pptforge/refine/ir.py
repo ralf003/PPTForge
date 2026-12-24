@@ -35,7 +35,7 @@ class SourceElement:
     """One source object with a stable source-scoped ID (`p{page}:s{path}`)."""
 
     id: str
-    kind: str  # text|table|chart|picture|group|other
+    kind: str  # text|table|chart|picture|group|autoshape|other
     name: str
     left_in: float | None = None
     top_in: float | None = None
@@ -50,12 +50,18 @@ class SourceElement:
     media_part: str | None = None
     media_sha256: str | None = None
     alt_text: str | None = None
+    auto_shape_type: str | None = None
+    fill_color: str | None = None
+    line_color: str | None = None
+    line_width_pt: float | None = None
+    rotation_deg: float = 0.0
+    adjustments: list[float] = field(default_factory=list)
     children: list[SourceElement] = field(default_factory=list)
     unsupported_reason: str | None = None
 
     def all_text(self) -> str:
         """Return plain text of this element (including group children)."""
-        if self.kind == "text":
+        if self.kind in ("text", "autoshape"):
             return "\n".join(paragraph.text for paragraph in self.paragraphs)
         if self.kind == "table":
             return "\n".join("\t".join(row) for row in self.table_rows)
@@ -144,6 +150,7 @@ class ContentIR:
                     "chart",
                     "picture",
                     "group",
+                    "autoshape",
                     "other",
                 ):
                     problems.append(f"element {element.id} kind 非法：{element.kind!r}")
