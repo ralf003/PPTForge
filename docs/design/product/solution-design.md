@@ -1,7 +1,7 @@
 # PPTForge 解决方案与实现设计（双场景）
 
 状态：v1 草案（2026-12-24）
-关联：`docs/product/requirements.md`、`delivery-plan.md`
+关联：`docs/design/product/requirements.md`、`delivery-plan.md`
 
 ## 1. 总体架构：一条确定性底座，两条产品流水线
 
@@ -105,4 +105,4 @@
 
 - `tests/test_product_*` / 现有测试扩展：摄取解析、DeckBrief/证据、CLI 端到端（Replay）、Refine autoshape/optimize、门禁/错误路径。
 - 黄金语料：`examples/product/`（md/txt/docx/pdf 素材、坏稿 pptx、模板）；真实渲染验证脚本化命令记录到 `docs/design/render-verification.md` 或 `docs/evals/`。
-- 指标看板：`docs/status.md`（真实性单一来源）+ `docs/product/metrics.md`（交付达标率/保真率/耗时/验收评分）。
+- 指标看板：`docs/status.md`（真实性单一来源）+ `docs/design/product/metrics.md`（交付达标率/保真率/耗时/验收评分）。

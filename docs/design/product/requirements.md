@@ -1,7 +1,7 @@
 # PPTForge 产品需求说明书（PRD）
 
 状态：v1 草案（2026-12-24，基于用户原始痛点与 origin/main 实测现状）
-关联：`docs/product/README.md`、`solution-design.md`、`delivery-plan.md`
+关联：`docs/design/product/README.md`、`solution-design.md`、`delivery-plan.md`
 
 ## 1. 背景与痛点
 
