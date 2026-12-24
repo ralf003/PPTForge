@@ -26,7 +26,7 @@ from typing import Any
 from pptforge.gates.checks import MIN_RUN_SIZE, OVERFLOW_TOL_IN, OVERLAP_MIN_AREA
 from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import ContentIR, SourceElement, SourceSlide, TextParagraph
-from pptforge.theme import FONT_FAMILY
+from pptforge.theme import FONT_FAMILY, is_font_family_allowed
 
 _TOL_IN = 0.02
 _DUPLICATE_MIN_CHARS = 8
@@ -170,7 +170,7 @@ def _iter_text_runs(slide: SourceSlide):
 def _font_findings(slide: SourceSlide) -> list[RefineFinding]:
     findings: list[RefineFinding] = []
     for element, run in _iter_text_runs(slide):
-        if run.font_name and run.font_name != FONT_FAMILY:
+        if run.font_name and not is_font_family_allowed(run.font_name):
             findings.append(
                 RefineFinding(
                     code="ST001",

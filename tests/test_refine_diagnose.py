@@ -57,14 +57,14 @@ def _issues_source(tmp_path: Path) -> Path:
     return out
 
 
-def _clean_source(tmp_path: Path) -> Path:
+def _clean_source(tmp_path: Path, *, font: str = "Microsoft YaHei") -> Path:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     first = prs.slides.add_slide(prs.slide_layouts[6])
-    _add_text(first, 1, 1, 8, 1.2, "季度复盘", size=32)
+    _add_text(first, 1, 1, 8, 1.2, "季度复盘", size=32, font=font)
     second = prs.slides.add_slide(prs.slide_layouts[6])
-    _add_text(second, 1, 1, 8, 0.8, "核心结论", size=20)
+    _add_text(second, 1, 1, 8, 0.8, "核心结论", size=20, font=font)
     out = tmp_path / "clean.pptx"
     prs.save(str(out))
     return out
@@ -132,6 +132,63 @@ def test_diagnose_clean_fixture_has_no_findings(tmp_path: Path) -> None:
     report = diagnose_file(_clean_source(tmp_path))
     assert report.findings == []
     assert report.counts()["total"] == 0
+
+
+@pytest.mark.parametrize(
+    "font",
+    [
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "微软雅黑 UI",
+        "microsoft yahei",
+        "  Microsoft   YaHei  ",
+    ],
+)
+def test_yahei_font_aliases_report_no_st001(tmp_path: Path, font: str) -> None:
+    report = diagnose_file(_clean_source(tmp_path, font=font))
+    assert "ST001" not in {finding.code for finding in report.findings}
+    assert report.findings == []
+
+
+@pytest.mark.parametrize("font", ["Arial", "Consolas"])
+def test_non_yahei_font_still_reports_st001(tmp_path: Path, font: str) -> None:
+    report = diagnose_file(_clean_source(tmp_path, font=font))
+    st001 = [finding for finding in report.findings if finding.code == "ST001"]
+    assert len(st001) == 2
+    assert all(finding.severity == "critical" for finding in st001)
+    assert all(font in finding.evidence for finding in st001)
+
+
+def test_chinese_yahei_with_low_size_still_reports_st002(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _add_text(slide, 1, 1, 8, 0.8, "低于下限的正文", size=12, font="微软雅黑")
+    _add_text(slide, 1, 2.2, 8, 0.8, "达到下限的正文", size=13, font="微软雅黑")
+    out = tmp_path / "sizes.pptx"
+    prs.save(str(out))
+    report = diagnose_file(out)
+    assert "ST001" not in {finding.code for finding in report.findings}
+    st002 = [finding for finding in report.findings if finding.code == "ST002"]
+    assert len(st002) == 1
+    assert st002[0].meta["size_pt"] == 12.0
+
+
+def test_chinese_yahei_and_consolas_mixed_deck(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _add_text(slide, 1, 1, 6, 0.8, "合规中文文本", size=20, font="微软雅黑")
+    _add_text(slide, 1, 2.2, 6, 0.8, "代码片段", size=20, font="Consolas")
+    out = tmp_path / "mixed.pptx"
+    prs.save(str(out))
+    report = diagnose_file(out)
+    st001 = [finding for finding in report.findings if finding.code == "ST001"]
+    assert len(st001) == 1
+    assert "Consolas" in st001[0].evidence
 
 
 def test_page_limit_rule_rd005(tmp_path: Path) -> None:
