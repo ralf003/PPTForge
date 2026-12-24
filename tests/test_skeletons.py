@@ -84,6 +84,34 @@ CHART_PAGE = Page(
     note="图表数据与口径留档。",
 )
 
+FLOW_PAGE = Page(
+    role="content",
+    skeleton="flow",
+    title="流程图骨架：从素材到交付的四步流水线",
+    items=[
+        Item(name="素材摄取", desc="解析章节、表格与图片"),
+        Item(name="大纲规划", desc="冻结主张与证据映射"),
+        Item(name="骨架渲染", desc="确定性引擎生成原生 PPTX"),
+        Item(name="质量门验收", desc="静态、OOXML 与视觉门全绿"),
+    ],
+    claim="把每一步的判定变成可执行门禁，而不是事后补测。",
+    note="流程步骤口径与来源留档。",
+)
+
+MATRIX_PAGE = Page(
+    role="content",
+    skeleton="matrix",
+    title="矩阵骨架：四类交付风险对照",
+    items=[
+        Item(name="内容失真", desc="数字、引用或专有名词被静默改写"),
+        Item(name="版式崩坏", desc="溢出、重叠与大片留白未被拦截"),
+        Item(name="保真缺失", desc="装饰形状、表格与图片在重建中丢失"),
+        Item(name="验证缺位", desc="只看结构不渲染，问题留到会上暴露"),
+    ],
+    claim="四类风险都必须由硬门在交付前拦截。",
+    note="矩阵要点与判定口径留档。",
+)
+
 
 def _deck(page: Page) -> Deck:
     return Deck(title="骨架测试", pages=[page])
@@ -102,12 +130,45 @@ def _build(page: Page, tmp_path, name: str) -> Presentation:
         (TOPO_PAGE, "topology"),
         (TABLE_PAGE, "table"),
         (CHART_PAGE, "chart"),
+        (FLOW_PAGE, "flow"),
+        (MATRIX_PAGE, "matrix"),
     ],
 )
 def test_each_skeleton_passes_gates(page: Page, name: str, tmp_path) -> None:
     prs = _build(page, tmp_path, name)
     report = run_gates(prs)
     assert report.ok, f"{name} 骨架未通过门禁：{report.issues}"
+
+
+@pytest.mark.parametrize(
+    "skeleton,count",
+    [
+        ("flow", 3),
+        ("flow", 4),
+        ("flow", 5),
+        ("matrix", 4),
+        ("matrix", 5),
+        ("matrix", 6),
+    ],
+)
+def test_flow_and_matrix_capacity_range_passes_gates(
+    skeleton: str, count: int, tmp_path
+) -> None:
+    page = Page(
+        role="content",
+        skeleton=skeleton,
+        title=f"{skeleton} 骨架容量 {count} 条",
+        items=[
+            Item(name=f"步骤{i + 1}", desc=f"第 {i + 1} 条说明文本")
+            for i in range(count)
+        ],
+        claim="结论带与主体内容互不遮挡。",
+        note="容量回归留档。",
+    )
+    assert page.validate() == []
+    prs = _build(page, tmp_path, f"{skeleton}_{count}")
+    report = run_gates(prs)
+    assert report.ok, f"{skeleton}/{count} 未通过门禁：{report.issues}"
 
 
 def test_registry_matches_model_contract() -> None:
@@ -206,7 +267,14 @@ def test_topology_single_hides_layer_arrows(tmp_path) -> None:
 
 @pytest.mark.parametrize(
     "skeleton,cap",
-    [("track", 4), ("stat", 4), ("split", 4), ("topology", 5)],
+    [
+        ("track", 4),
+        ("stat", 4),
+        ("split", 4),
+        ("topology", 5),
+        ("flow", 5),
+        ("matrix", 6),
+    ],
 )
 def test_skeleton_rejects_over_capacity(skeleton: str, cap: int, tmp_path) -> None:
     items = [Item(name=f"要点{i}") for i in range(cap + 1)]
@@ -217,13 +285,31 @@ def test_skeleton_rejects_over_capacity(skeleton: str, cap: int, tmp_path) -> No
         render_deck(_deck(page), tmp_path / "over.pptx")
 
 
-@pytest.mark.parametrize("skeleton", ["track", "stat", "topology", "split"])
+@pytest.mark.parametrize(
+    "skeleton", ["track", "stat", "topology", "split", "flow", "matrix"]
+)
 def test_skeleton_rejects_empty_items(skeleton: str, tmp_path) -> None:
     page = Page(
         role="content", skeleton=skeleton, title="标题", items=[], note="备注"
     )
     with pytest.raises(ValueError, match="至少需要一个条目"):
         render_deck(_deck(page), tmp_path / "empty.pptx")
+
+
+@pytest.mark.parametrize(
+    "skeleton,count",
+    [("flow", 1), ("flow", 2), ("matrix", 1), ("matrix", 2), ("matrix", 3)],
+)
+def test_flow_and_matrix_reject_insufficient_items(
+    skeleton: str, count: int, tmp_path
+) -> None:
+    items = [Item(name=f"要点{i}") for i in range(count)]
+    page = Page(
+        role="content", skeleton=skeleton, title="标题", items=items, note="备注"
+    )
+    assert any("条目不足" in problem for problem in page.validate())
+    with pytest.raises(ValueError, match="条目不足"):
+        render_deck(_deck(page), tmp_path / "under.pptx")
 
 
 def test_table_row_cap_is_enforced(tmp_path) -> None:

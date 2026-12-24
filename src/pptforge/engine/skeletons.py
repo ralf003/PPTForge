@@ -21,7 +21,13 @@ from pptforge.engine.fonts import apply_paragraph_font, set_chart_font
 from pptforge.engine.shapes import rgb as _rgb
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.engine.text_metrics import measure_text_width_in
-from pptforge.models import Page
+from pptforge.models import (
+    FLOW_MAX_ITEMS,
+    FLOW_MIN_ITEMS,
+    MATRIX_MAX_ITEMS,
+    MATRIX_MIN_ITEMS,
+    Page,
+)
 from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, FontScale, Theme
 
 # 各骨架正文条目容量上限；超容量抛 ValueError，不静默截断。
@@ -31,6 +37,42 @@ SKELETON_CAPACITY: dict[str, int] = {
     "stat": 4,
     "topology": 5,
     "split": 4,
+    "flow": FLOW_MAX_ITEMS,
+    "matrix": MATRIX_MAX_ITEMS,
+}
+
+# 有最小条目数要求的骨架：不足时同样抛 ValueError，不静默压缩或降级。
+SKELETON_MIN_ITEMS: dict[str, int] = {
+    "flow": FLOW_MIN_ITEMS,
+    "matrix": MATRIX_MIN_ITEMS,
+}
+
+FLOW_LAYOUT: dict[str, float] = {
+    "x": 0.85,
+    "w": 11.63,
+    "gap": 0.46,
+    "card_max_h": 3.60,
+    "badge_d": 0.58,
+    "badge_top": 0.28,
+    "name_top": 1.04,
+    "name_h": 0.78,
+    "desc_gap": 0.12,
+    "card_bottom_pad": 0.20,
+    "arrow_h": 0.42,
+}
+
+MATRIX_LAYOUT: dict[str, float] = {
+    "x": 0.85,
+    "w": 11.63,
+    "col_gap": 0.35,
+    "row_gap": 0.26,
+    "top_margin": 0.10,
+    "row_max_h_2": 1.90,
+    "row_max_h_3": 1.65,
+    "badge_d": 0.52,
+    "badge_left_pad": 0.26,
+    "text_gap": 0.24,
+    "text_right_pad": 0.25,
 }
 
 # track 骨架几何与容量参数：refine.optimize 的容量门禁直接复用同一组常量，
@@ -100,6 +142,25 @@ def _rect(slide, x: float, y: float, w: float, h: float, color: str, shape=MSO_S
 def _circle(slide, cx: float, cy: float, d: float, color: str):
     bx, by, bw, bh = _box(slide, cx - d / 2, cy - d / 2, d, d)
     s = slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(bx), Inches(by), Inches(bw), Inches(bh))
+    s.fill.solid()
+    s.fill.fore_color.rgb = _rgb(color)
+    s.line.fill.background()
+    _no_shadow(s)
+    return s
+
+
+def _arrow(
+    slide,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    color: str,
+    shape=MSO_SHAPE.RIGHT_ARROW,
+):
+    """连接箭头：保留预设箭头比例，不套用圆角矩形的 adjustments[0]。"""
+    bx, by, bw, bh = _box(slide, x, y, w, h)
+    s = slide.shapes.add_shape(shape, Inches(bx), Inches(by), Inches(bw), Inches(bh))
     s.fill.solid()
     s.fill.fore_color.rgb = _rgb(color)
     s.line.fill.background()
@@ -821,6 +882,188 @@ def _chart(r: Renderer, page: Page) -> None:
 
 
 
+# ---------------- 骨架：flow（顺序流程） ----------------
+def _flow(r: Renderer, page: Page) -> None:
+    """3–5 个步骤横向顺序排布：圆角步骤卡 + 编号徽标 + 箭头连接，可挂结论带。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
+    slide = r._add_slide(p.bg)
+    y0 = _header(r, slide, page, theme)
+
+    steps = page.items
+    n = len(steps)
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
+
+    x0 = FLOW_LAYOUT["x"]
+    total_w = FLOW_LAYOUT["w"]
+    gap = FLOW_LAYOUT["gap"]
+    card_w = (total_w - gap * (n - 1)) / n
+    available_h = limit - y0 - 0.30
+    card_h = min(FLOW_LAYOUT["card_max_h"], max(2.20, available_h))
+    top = y0 + max(0.05, (limit - y0 - card_h) / 2)
+
+    badge_d = FLOW_LAYOUT["badge_d"]
+    badge_top = top + FLOW_LAYOUT["badge_top"]
+    badge_cy = badge_top + badge_d / 2
+    inner_x_pad = 0.16
+    inner_w = card_w - inner_x_pad * 2
+    name_y = top + FLOW_LAYOUT["name_top"]
+    name_h = FLOW_LAYOUT["name_h"]
+    desc_y = name_y + name_h + FLOW_LAYOUT["desc_gap"]
+    desc_h = max(0.40, top + card_h - FLOW_LAYOUT["card_bottom_pad"] - desc_y)
+
+    for i, item in enumerate(steps):
+        x = x0 + i * (card_w + gap)
+        cx = x + card_w / 2
+        _rect(slide, x, top, card_w, card_h, p.tint, shape=MSO_SHAPE.ROUNDED_RECTANGLE)
+        _circle(slide, cx, badge_cy, badge_d, p.blue)
+        number = str(i + 1)
+        number_size = fit_font_size(
+            number, s.item_name - 2, badge_d, badge_d, min_size=min_fs
+        )
+        r._add_text(
+            slide,
+            cx - badge_d / 2,
+            badge_top,
+            badge_d,
+            badge_d,
+            [(number, number_size, p.white, True)],
+            anchor=MIDDLE,
+            align=CENTER,
+        )
+        name_size = fit_font_size(item.name, s.item_name, inner_w, name_h, min_size=min_fs)
+        r._add_text(
+            slide,
+            x + inner_x_pad,
+            name_y,
+            inner_w,
+            name_h,
+            [(item.name, name_size, p.dark, True)],
+            anchor=MIDDLE,
+            align=CENTER,
+        )
+        if item.desc:
+            desc_size = fit_font_size(item.desc, s.body, inner_w, desc_h, min_size=min_fs)
+            r._add_text(
+                slide,
+                x + inner_x_pad,
+                desc_y,
+                inner_w,
+                desc_h,
+                [(item.desc, desc_size, p.mute, False)],
+                anchor=MIDDLE,
+                align=CENTER,
+            )
+        if i < n - 1:
+            arrow_w = min(0.30, gap - 0.14)
+            arrow_h = FLOW_LAYOUT["arrow_h"]
+            arrow_x = x + card_w + (gap - arrow_w) / 2
+            arrow_y = top + card_h / 2 - arrow_h / 2
+            _arrow(slide, arrow_x, arrow_y, arrow_w, arrow_h, p.blue)
+
+    if page.claim:
+        _claim_band(r, slide, page, theme)
+    _notes(slide, page)
+
+
+# ---------------- 骨架：matrix（2 列卡片矩阵） ----------------
+def _matrix(r: Renderer, page: Page) -> None:
+    """4–6 个要点排成 2 列卡片矩阵：4 条 2×2，5/6 条 2×3（5 条末行通栏）。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    min_fs = theme.layout.min_font_pt
+    slide = r._add_slide(p.bg)
+    y0 = _header(r, slide, page, theme)
+
+    items = page.items
+    n = len(items)
+    limit = theme.layout.claim_band_top - 0.15 if page.claim else theme.layout.content_bottom
+
+    x0 = MATRIX_LAYOUT["x"]
+    total_w = MATRIX_LAYOUT["w"]
+    col_gap = MATRIX_LAYOUT["col_gap"]
+    row_gap = MATRIX_LAYOUT["row_gap"]
+    rows = 2 if n == 4 else 3
+    col_w = (total_w - col_gap) / 2
+    usable_h = limit - y0 - 0.20
+    row_max_h = MATRIX_LAYOUT["row_max_h_2"] if rows == 2 else MATRIX_LAYOUT["row_max_h_3"]
+    row_h = min(row_max_h, (usable_h - row_gap * (rows - 1)) / rows)
+    grid_h = row_h * rows + row_gap * (rows - 1)
+    top = y0 + MATRIX_LAYOUT["top_margin"] + max(0.0, (usable_h - grid_h) / 2)
+
+    badge_d = MATRIX_LAYOUT["badge_d"]
+    badge_left_pad = MATRIX_LAYOUT["badge_left_pad"]
+    text_offset = badge_left_pad + badge_d + MATRIX_LAYOUT["text_gap"]
+    text_right_pad = MATRIX_LAYOUT["text_right_pad"]
+
+    name_h = 0.52 if rows == 2 else 0.38
+    name_gap = 0.08 if rows == 2 else 0.04
+    desc_h = min(0.86, max(0.50, row_h - name_h - name_gap - 0.22))
+    group_h = name_h + name_gap + desc_h
+
+    for i, item in enumerate(items):
+        if n == 5 and i == 4:
+            row_idx = rows - 1
+            card_x = x0
+            card_w = total_w
+        else:
+            row_idx = i // 2
+            card_x = x0 + (i % 2) * (col_w + col_gap)
+            card_w = col_w
+        card_y = top + row_idx * (row_h + row_gap)
+
+        _rect(
+            slide, card_x, card_y, card_w, row_h, p.tint,
+            shape=MSO_SHAPE.ROUNDED_RECTANGLE,
+        )
+        badge_x = card_x + badge_left_pad
+        badge_cy = card_y + row_h / 2
+        _circle(slide, badge_x + badge_d / 2, badge_cy, badge_d, p.blue)
+        number = str(i + 1)
+        number_size = fit_font_size(
+            number, s.item_name - 2, badge_d, badge_d, min_size=min_fs
+        )
+        r._add_text(
+            slide,
+            badge_x,
+            badge_cy - badge_d / 2,
+            badge_d,
+            badge_d,
+            [(number, number_size, p.white, True)],
+            anchor=MIDDLE,
+            align=CENTER,
+        )
+        text_x = card_x + text_offset
+        text_w = card_w - text_offset - text_right_pad
+        text_top = card_y + (row_h - group_h) / 2
+        name_size = fit_font_size(item.name, s.item_name, text_w, name_h, min_size=min_fs)
+        r._add_text(
+            slide,
+            text_x,
+            text_top,
+            text_w,
+            name_h,
+            [(item.name, name_size, p.dark, True)],
+            anchor=MIDDLE,
+        )
+        if item.desc:
+            desc_size = fit_font_size(item.desc, s.body, text_w, desc_h, min_size=min_fs)
+            r._add_text(
+                slide,
+                text_x,
+                text_top + name_h + name_gap,
+                text_w,
+                desc_h,
+                [(item.desc, desc_size, p.mute, False)],
+                anchor=MIDDLE,
+            )
+
+    if page.claim:
+        _claim_band(r, slide, page, theme)
+    _notes(slide, page)
+
+
 REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
     "track": _track,
     "stat": _stat,
@@ -829,14 +1072,16 @@ REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
     "split": _split,
     "table": _table,
     "chart": _chart,
+    "flow": _flow,
+    "matrix": _matrix,
 }
 
 
 def render_skeleton(r: Renderer, page: Page) -> None:
     """按 page.skeleton 分发；未知骨架直接报错，不静默降级。
 
-    带容量口径的骨架在分发前硬校验：空条目页与超容量条目直接抛
-    ValueError，不静默退化为标题页、不静默截断多余条目。
+    带容量口径的骨架在分发前硬校验：空条目页、条目不足与超容量条目直接抛
+    ValueError，不静默退化为标题页、不静默截断或压缩多余条目。
     """
     key = page.skeleton or ""
     fn = REGISTRY.get(key)
@@ -850,6 +1095,12 @@ def render_skeleton(r: Renderer, page: Page) -> None:
         if n > cap:
             raise ValueError(
                 f"骨架 {key} 容量上限 {cap} 条，收到 {n} 条；超出条目不得静默截断"
+            )
+        min_items = SKELETON_MIN_ITEMS.get(key)
+        if min_items is not None and n < min_items:
+            raise ValueError(
+                f"骨架 {key} 条目不足：至少需要 {min_items} 条，收到 {n} 条；"
+                "不得静默降级"
             )
     fn(r, page)
 
