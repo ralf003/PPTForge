@@ -1018,6 +1018,23 @@ def transform_deck(
                         raise ValueError(f"计划引用了不存在的源元素：{item.source_id}")
                     if item.action == "unsupported":
                         continue
+                    roles = page.optimized_page.get("roles")
+                    role = (
+                        roles.get(item.source_id) if isinstance(roles, dict) else None
+                    )
+                    if role == "empty":
+                        mappings_by_key[(item.source_id, item.fragment_index)] = (
+                            ElementMapping(
+                                source_id=item.source_id,
+                                kind=element.kind,
+                                status="degraded",
+                                source_page=page.source_page,
+                                target_page=None,
+                                note="骨架重排：空文本框（无文本）移除，无内容损失",
+                                fragment_index=item.fragment_index,
+                            )
+                        )
+                        continue
                     mapping_note = (
                         f"{item.reason}；内容保留"
                         if item.reason

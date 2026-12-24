@@ -231,7 +231,8 @@ def build_plan(
         placeable = [item for item in planned if item.action != "unsupported"]
         page_needs_user: list[str] = []
         optimization_spec: dict[str, Any] | None = None
-        if strategy == "optimize" and not overflow and slide.role_hint == "content":
+        optimize_content = strategy == "optimize" and slide.role_hint == "content"
+        if optimize_content:
             has_unsupported = any(item.action == "unsupported" for item in planned)
             spec: dict[str, Any] | None = None
             opt_reason = ""
@@ -251,10 +252,11 @@ def build_plan(
                         "detail": "保留原版式（preserve 路径）",
                     }
                 )
-        split_page = overflow and len(placeable) >= 2
+        effective_overflow = overflow and not optimize_content
+        split_page = effective_overflow and len(placeable) >= 2
         text_fragments: list[list[TextSplitPart]] | None = None
         split_reason = ""
-        if overflow and split_text and len(placeable) == 1:
+        if effective_overflow and split_text and len(placeable) == 1:
             candidate = next(
                 (item for item in flat if item.id == placeable[0].source_id), None
             )
@@ -319,7 +321,7 @@ def build_plan(
             cursor += 1
             for item in placeable:
                 item.target_page = target_pages[0]
-            if overflow:
+            if effective_overflow:
                 if len(placeable) == 1:
                     suffix = (
                         f"（{split_reason}；当前计划按单页保留）"
@@ -431,3 +433,174 @@ def write_plan_json(plan: RefinePlan, path: str | Path) -> Path:
     target = Path(path)
     _atomic_write_text(target, plan.to_json() + "\n")
     return target
+
+
+def _load_element_dict(raw: Any) -> PlanElement:
+    if not isinstance(raw, dict):
+        raise ValueError("计划元素必须是对象")
+    source_id = raw.get("source_id")
+    kind = raw.get("kind")
+    action = raw.get("action")
+    if not isinstance(source_id, str) or not isinstance(kind, str) or not isinstance(action, str):
+        raise ValueError("计划元素缺少 source_id/kind/action")
+    target_page = raw.get("target_page")
+    if target_page is not None and (
+        not isinstance(target_page, int) or isinstance(target_page, bool)
+    ):
+        raise ValueError("计划元素 target_page 必须是整数或 null")
+    reason = raw.get("reason", "")
+    if not isinstance(reason, str):
+        raise ValueError("计划元素 reason 必须是字符串")
+    fragment_index = raw.get("fragment_index")
+    fragment_count = raw.get("fragment_count")
+    if fragment_index is not None and (
+        not isinstance(fragment_index, int) or isinstance(fragment_index, bool)
+    ):
+        raise ValueError("fragment_index 必须是整数或 null")
+    if fragment_count is not None and (
+        not isinstance(fragment_count, int) or isinstance(fragment_count, bool)
+    ):
+        raise ValueError("fragment_count 必须是整数或 null")
+    fragment_parts = raw.get("fragment_parts")
+    if fragment_parts is not None:
+        if not isinstance(fragment_parts, list) or any(
+            not isinstance(part, dict)
+            or not isinstance(part.get("paragraph"), int)
+            or isinstance(part.get("paragraph"), bool)
+            or not isinstance(part.get("text"), str)
+            for part in fragment_parts
+        ):
+            raise ValueError("fragment_parts 格式非法")
+    return PlanElement(
+        source_id=source_id,
+        kind=kind,
+        action=action,
+        target_page=target_page,
+        reason=reason,
+        fragment_index=fragment_index,
+        fragment_count=fragment_count,
+        fragment_parts=fragment_parts,
+    )
+
+
+def _load_page_dict(raw: Any) -> PlanPage:
+    if not isinstance(raw, dict):
+        raise ValueError("计划页面必须是对象")
+    source_page = raw.get("source_page")
+    if not isinstance(source_page, int) or isinstance(source_page, bool):
+        raise ValueError("计划页面 source_page 必须是整数")
+    target_pages = raw.get("target_pages")
+    if not isinstance(target_pages, list) or any(
+        not isinstance(page, int) or isinstance(page, bool) for page in target_pages
+    ):
+        raise ValueError("计划页面 target_pages 必须是整数数组")
+    role_hint = raw.get("role_hint", "content")
+    action = raw.get("action")
+    if not isinstance(role_hint, str) or not isinstance(action, str):
+        raise ValueError("计划页面缺少 role_hint/action")
+    layout_name = raw.get("layout_name")
+    if layout_name is not None and not isinstance(layout_name, str):
+        raise ValueError("layout_name 必须是字符串或 null")
+    skeleton = raw.get("skeleton")
+    if skeleton is not None and not isinstance(skeleton, str):
+        raise ValueError("skeleton 必须是字符串或 null")
+    layout_matched_by = raw.get("layout_matched_by", "")
+    layout_reason = raw.get("layout_reason", "")
+    if not isinstance(layout_matched_by, str) or not isinstance(layout_reason, str):
+        raise ValueError("layout 字段必须是字符串")
+    raw_elements = raw.get("elements", [])
+    if not isinstance(raw_elements, list):
+        raise ValueError("elements 必须是数组")
+    raw_needs = raw.get("needs_user", [])
+    if not isinstance(raw_needs, list) or any(not isinstance(v, str) for v in raw_needs):
+        raise ValueError("needs_user 必须是字符串数组")
+    optimized = raw.get("optimized_page")
+    if optimized is not None and not isinstance(optimized, dict):
+        raise ValueError("optimized_page 必须是对象或 null")
+    return PlanPage(
+        source_page=source_page,
+        target_pages=list(target_pages),
+        role_hint=role_hint,
+        action=action,
+        layout_name=layout_name,
+        layout_matched_by=layout_matched_by,
+        layout_reason=layout_reason,
+        skeleton=skeleton,
+        elements=[_load_element_dict(item) for item in raw_elements],
+        needs_user=list(raw_needs),
+        optimized_page=optimized,
+    )
+
+
+def plan_from_dict(data: dict[str, Any]) -> RefinePlan:
+    """Deserialize a plan JSON payload (including strategy/optimized_page)."""
+    if not isinstance(data, dict):
+        raise ValueError("计划必须是 JSON 对象")
+    schema_version = data.get("schema_version")
+    if schema_version != PLAN_SCHEMA_VERSION:
+        raise ValueError(f"不支持的 plan schema_version：{schema_version!r}")
+    content_mode = data.get("content_mode", "verbatim")
+    if content_mode not in CONTENT_MODES:
+        raise ValueError(f"不支持的内容模式：{content_mode!r}")
+    strategy = data.get("strategy", "preserve")
+    if strategy not in OPTIMIZE_STRATEGIES:
+        raise ValueError(f"不支持的优化策略：{strategy!r}")
+    page_limit = data.get("page_limit")
+    if page_limit is not None and (
+        not isinstance(page_limit, int) or isinstance(page_limit, bool)
+    ):
+        raise ValueError("page_limit 必须是整数或 null")
+    raw_findings = data.get("findings", {})
+    if not isinstance(raw_findings, dict) or any(
+        not isinstance(key, str) or not isinstance(value, int)
+        for key, value in raw_findings.items()
+    ):
+        raise ValueError("findings 必须是字符串到整数对象")
+    raw_fallbacks = data.get("fallbacks", [])
+    if not isinstance(raw_fallbacks, list) or any(
+        not isinstance(note, dict) for note in raw_fallbacks
+    ):
+        raise ValueError("fallbacks 必须是对象数组")
+    unsupported = data.get("unsupported", [])
+    needs_user = data.get("needs_user", [])
+    if not isinstance(unsupported, list) or not isinstance(needs_user, list):
+        raise ValueError("unsupported/needs_user 必须是数组")
+    raw_pages = data.get("pages", [])
+    if not isinstance(raw_pages, list):
+        raise ValueError("pages 必须是数组")
+    template_path = data.get("template_path")
+    if template_path is not None and not isinstance(template_path, str):
+        raise ValueError("template_path 必须是字符串或 null")
+    template_origin = data.get("template_origin", "source")
+    if not isinstance(template_origin, str):
+        raise ValueError("template_origin 必须是字符串")
+    source_path = data.get("source_path", "")
+    source_sha256 = data.get("source_sha256", "")
+    if not isinstance(source_path, str) or not isinstance(source_sha256, str):
+        raise ValueError("source_path/source_sha256 必须是字符串")
+    return RefinePlan(
+        schema_version=PLAN_SCHEMA_VERSION,
+        source_path=source_path,
+        source_sha256=source_sha256,
+        template_origin=template_origin,
+        template_path=template_path,
+        content_mode=content_mode,
+        strategy=strategy,
+        page_limit=page_limit,
+        findings={str(k): int(v) for k, v in raw_findings.items()},
+        fallbacks=[dict(note) for note in raw_fallbacks],
+        unsupported=list(unsupported),
+        needs_user=list(needs_user),
+        pages=[_load_page_dict(page) for page in raw_pages],
+    )
+
+
+def load_plan(path: str | Path) -> RefinePlan:
+    plan_path = Path(path)
+    if not plan_path.is_file():
+        raise FileNotFoundError(f"计划文件不存在：{plan_path}")
+    try:
+        data = json.loads(plan_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"计划文件不是合法 JSON：{exc}") from exc
+    return plan_from_dict(data)

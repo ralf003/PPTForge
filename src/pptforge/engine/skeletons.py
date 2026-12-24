@@ -107,6 +107,20 @@ def _circle(slide, cx: float, cy: float, d: float, color: str):
     return s
 
 
+TEXT_BOX_INSET_W_IN = 0.10
+TEXT_LINE_HEIGHT_FACTOR = 1.28
+
+
+def text_fits_box(text: str, size: float, box_w: float, box_h: float) -> bool:
+    """Shared fit check: CJK-aware width estimate + line height must fit box."""
+    usable_w = max(0.2, box_w - TEXT_BOX_INSET_W_IN)
+    measured = measure_text_width_in(text, size)
+    heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
+    width = max(heuristic, measured or 0.0)
+    lines = max(1, math.ceil(width / usable_w))
+    return lines * size * TEXT_LINE_HEIGHT_FACTOR / 72 <= box_h + 0.05
+
+
 def fit_font_size(
     text: str,
     base: float,
@@ -116,15 +130,8 @@ def fit_font_size(
     min_size: int = 18,
 ) -> int:
     """在给定基准文本框内选能容纳的最大字号（按全角 1.0/半角 0.55 em 估算）。"""
-    usable_w = max(0.2, box_w - 0.10)
     for size in range(int(base), min_size - 1, -1):
-        measured = measure_text_width_in(text, size)
-        # 保守取字符宽度估算与字体度量的较大值：本机可能回退到缺 CJK 字形的
-        # 字体而低估中文宽度，静态门/CI 环境则按宽松估算，必须两边都成立。
-        heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * size / 72
-        width = max(heuristic, measured or 0.0)
-        lines = max(1, math.ceil(width / usable_w))
-        if lines * size * 1.28 / 72 <= box_h + 0.05:
+        if text_fits_box(text, size, box_w, box_h):
             return size
     return min_size
 
@@ -224,7 +231,12 @@ def _track(r: Renderer, page: Page) -> None:
         d = 0.70
         desc_h = TRACK_LAYOUT["single_desc_h"] if item.desc else 0.0
         value_h = 0.50 if item.value else 0.0
-        block_h = d + 0.16 + 0.60 + (0.16 + desc_h if item.desc else 0.0)
+        block_h = (
+            d
+            + 0.16
+            + TRACK_LAYOUT["single_name_h"]
+            + (0.16 + desc_h if item.desc else 0.0)
+        )
         block_h += 0.16 + value_h if item.value else 0.0
         top = y0 + max(0.10, (limit - y0 - block_h) / 2)
 

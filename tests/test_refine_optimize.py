@@ -494,3 +494,116 @@ def test_optimize_template_canvas_consistency_and_title_semantics(
     spec, reason = build_optimized_page(ir.slides[1])
     assert spec is None
     assert "标题字号相对正文无明显优势" in reason
+
+
+def _boundary_deck(tmp_path: Path, body_count: int, name: str) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(cover, 1, 2, 8, 1, "封面", font="Microsoft YaHei", size=28)
+    content = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(content, 6, 0.1, 5, 0.5, "核心进展", size=16)
+    for idx in range(body_count):
+        _text(
+            content,
+            0.5 + (idx % 2) * 5,
+            1.0 + idx * 0.9,
+            3.5,
+            0.5,
+            f"要点 {idx + 1}",
+            size=10,
+        )
+    summary = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(summary, 1, 2, 8, 1, "结论", font="Microsoft YaHei", size=22)
+    path = tmp_path / name
+    prs.save(str(path))
+    return path
+
+
+def test_optimize_five_six_body_boundary_and_overflow_fallback(tmp_path: Path) -> None:
+    five = _boundary_deck(tmp_path, 5, "five.pptx")
+    plan = plan_deck(five, strategy="optimize")
+    page = plan.pages[1]
+    assert page.action == "redesign"
+    assert page.needs_user == []
+    assert page.optimized_page is not None
+    assert len(page.optimized_page["items"]) == 4
+    assert page.optimized_page["claim"] == "要点 5"
+    out = tmp_path / "out" / "five.pptx"
+    report = transform_deck(five, out, plan=plan, strategy="optimize")
+    assert report.coverage["preserved"] == 8
+    assert validate_pptx_package(out).ok
+    assert run_gates(Presentation(str(out))).ok
+
+    six = _boundary_deck(tmp_path, 6, "six.pptx")
+    plan_six = plan_deck(six, strategy="optimize")
+    page_six = plan_six.pages[1]
+    assert page_six.action == "layout"
+    assert page_six.needs_user == []
+    assert plan_six.needs_user == []
+    assert any(
+        "未应用 optimize 重排" in note["message"]
+        and "超过 track 容量上限" in note["message"]
+        for note in plan_six.fallbacks
+    )
+    out_six = tmp_path / "out" / "six.pptx"
+    report_six = transform_deck(six, out_six, strategy="optimize")
+    assert report_six.coverage["total"] == 9
+    assert report_six.coverage["preserved"] == 9
+    assert validate_pptx_package(out_six).ok
+
+    overflow = Presentation()
+    overflow.slide_width = Inches(13.333)
+    overflow.slide_height = Inches(7.5)
+    c = overflow.slides.add_slide(overflow.slide_layouts[6])
+    _text(c, 1, 2, 8, 1, "封面", font="Microsoft YaHei", size=28)
+    body = overflow.slides.add_slide(overflow.slide_layouts[6])
+    _text(
+        body,
+        1,
+        1,
+        2.0,
+        0.4,
+        "这是一段明显超出文本框容量的长文本内容" * 3,
+        size=20,
+    )
+    s = overflow.slides.add_slide(overflow.slide_layouts[6])
+    _text(s, 1, 2, 8, 1, "结论", font="Microsoft YaHei", size=22)
+    overflow_path = tmp_path / "overflow_content.pptx"
+    overflow.save(str(overflow_path))
+    plan_overflow = plan_deck(overflow_path, strategy="optimize")
+    overflow_page = plan_overflow.pages[1]
+    assert overflow_page.action == "layout"
+    assert overflow_page.needs_user == []
+    assert plan_overflow.needs_user == []
+    assert any("未应用 optimize 重排" in note["message"] for note in plan_overflow.fallbacks)
+    out_overflow = tmp_path / "out" / "overflow_content.pptx"
+    report_overflow = transform_deck(
+        overflow_path, out_overflow, strategy="optimize"
+    )
+    assert report_overflow.coverage["preserved"] == 3
+
+
+def test_plan_loader_roundtrip_and_empty_role_mapping(tmp_path: Path) -> None:
+    from pptforge.refine.plan import load_plan, plan_from_dict
+
+    src = _ugly_source(tmp_path)
+    plan = plan_deck(src, strategy="optimize")
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(plan.to_json(), encoding="utf-8")
+    loaded = load_plan(plan_path)
+    assert loaded.strategy == "optimize"
+    assert loaded.pages[1].action == "redesign"
+    assert loaded.pages[1].optimized_page == plan.pages[1].optimized_page
+    out = tmp_path / "out" / "loaded.pptx"
+    report = transform_deck(src, out, plan=loaded, strategy="optimize")
+    assert report.coverage["preserved"] == 7
+    assert validate_pptx_package(out).ok
+
+    preserve_payload = json.loads(plan_deck(src).to_json())
+    assert plan_from_dict(preserve_payload).strategy == "preserve"
+    bad_payload = json.loads(plan_path.read_text(encoding="utf-8"))
+    bad_payload["pages"][1]["optimized_page"] = "bad"
+    with pytest.raises(ValueError, match="optimized_page"):
+        plan_from_dict(bad_payload)

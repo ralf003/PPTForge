@@ -9,11 +9,9 @@ PPTForge 确定性 ``track`` 骨架（统一微软雅黑字体、主题配色、
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
-from pptforge.engine.skeletons import TRACK_LAYOUT, fit_font_size
-from pptforge.engine.text_metrics import measure_text_width_in
+from pptforge.engine.skeletons import TRACK_LAYOUT, fit_font_size, text_fits_box
 from pptforge.models import Item, Page
 from pptforge.refine.ir import SourceElement, SourceSlide
 from pptforge.refine.template import TemplateProfile
@@ -29,6 +27,7 @@ OPTIMIZE_STRATEGIES = ("preserve", "optimize")
 OPTIMIZE_SKELETON = "track"
 OPTIMIZE_REASON = "optimize：文本页按 track 骨架重排（统一字体/配色/间距）"
 _MIN_CONTRAST = 4.5
+_UNKNOWN_FONT_PT = 18.0
 
 
 def _paragraph_texts(element: SourceElement) -> list[str]:
@@ -55,17 +54,10 @@ def _fits_rendered(
     sy: float,
     font_scale: float,
 ) -> bool:
-    """Mirror skeleton fit-to-shrink + renderer scaling to verify final render fit."""
+    """Reuse skeleton fit_font_size + shared text_fits_box with renderer scaling."""
     chosen = fit_font_size(text, base_pt, box_w, box_h, min_size=min_pt)
     actual_size = max(min_pt, round(chosen * font_scale))
-    actual_w = box_w * sx
-    actual_h = box_h * sy
-    usable_w = max(0.2, actual_w - 0.10)
-    measured = measure_text_width_in(text, actual_size)
-    heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in text) * actual_size / 72
-    width = max(heuristic, measured or 0.0)
-    lines = max(1, math.ceil(width / usable_w))
-    return lines * actual_size * 1.28 / 72 <= actual_h + 0.05
+    return text_fits_box(text, actual_size, box_w * sx, box_h * sy)
 
 
 def _luminance(color: str) -> float:
@@ -115,11 +107,14 @@ def build_optimized_page(
         nonempty, key=lambda element: (element.top_in, element.left_in, element.id)
     )
     title_element = by_position[0]
-    title_size = _max_font_size(title_element)
-    runner_size = max((_max_font_size(element) for element in by_position[1:]), default=0.0)
-    if title_size <= 0:
-        return None, "标题缺少字号信息"
-    if runner_size > 0 and title_size < runner_size * 1.2:
+    # Runs without explicit size inherit theme/body default; use projection body
+    # default (18pt) as conservative fallback instead of skipping hierarchy check.
+    title_size = _max_font_size(title_element) or _UNKNOWN_FONT_PT
+    runner_size = max(
+        ((_max_font_size(element) or _UNKNOWN_FONT_PT) for element in by_position[1:]),
+        default=_UNKNOWN_FONT_PT,
+    )
+    if title_size < runner_size * 1.2:
         return None, "标题字号相对正文无明显优势，无法确定标题"
     title_paras = _paragraph_texts(title_element)
     title = " ".join(title_paras)
