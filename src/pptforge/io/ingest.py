@@ -19,7 +19,9 @@ import json
 import posixpath
 import re
 import subprocess
+import threading
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 import zipfile
 import zlib
 from collections.abc import Iterator
@@ -51,7 +53,9 @@ MAX_DOCX_ENTRY_BYTES = 20 * 1024 * 1024
 MAX_DOCX_XML_BYTES = 20 * 1024 * 1024
 MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MAX_PDF_OUTPUT_BYTES = 20 * 1024 * 1024
+MAX_PDF_STDERR_BYTES = 64 * 1024
 PDF_TIMEOUT_SECONDS = 30.0
+_PDF_READ_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass
@@ -161,6 +165,10 @@ def _normalize_text(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     normalized = normalized.replace("\u2028", "\n").replace("\u2029", "\n")
     return _CONTROL_CHARS_RE.sub("", normalized)
+
+
+def _has_unsafe_chars(text: str) -> bool:
+    return bool(_CONTROL_CHARS_RE.search(text)) or "\u2028" in text or "\u2029" in text
 
 
 def sanitize_text(text: str, *, max_chars: int | None = None) -> str:
@@ -307,7 +315,7 @@ def ingest_document(path: str | Path) -> DocumentContent:
 
     source_path = str(path)
     fmt = _detect_format(Path(path))
-    p, raw, sha256 = _read_source(Path(path))
+    _, raw, sha256 = _read_source(Path(path))
     warnings: list[str] = []
     if fmt == "md":
         sections, metadata = _parse_markdown(raw, warnings)
@@ -316,7 +324,7 @@ def ingest_document(path: str | Path) -> DocumentContent:
     elif fmt == "docx":
         sections, metadata = _parse_docx(raw, warnings)
     else:
-        sections, metadata = _parse_pdf(p, raw, warnings)
+        sections, metadata = _parse_pdf(raw, warnings)
     return DocumentContent(
         format=fmt,
         source_path=source_path,
@@ -571,7 +579,6 @@ _CP_NS = "http://schemas.openxmlformats.org/package/2006/metadata/core-propertie
 _DC_NS = "http://purl.org/dc/elements/1.1/"
 _DCTERMS_NS = "http://purl.org/dc/terms/"
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-_XML_ENTITY_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 _HEADING_STYLE_RE = re.compile(r"^(?:heading|标题)[ \t]*([1-6])$", re.IGNORECASE)
 _IMAGE_CONTENT_TYPES = {
     "png": "image/png",
@@ -593,8 +600,26 @@ def _qn(namespace: str, tag: str) -> str:
 
 
 def _parse_xml(data: bytes, *, label: str) -> ET.Element:
-    if _XML_ENTITY_RE.search(data):
+    guard = expat.ParserCreate()
+    guard.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def reject_declaration(*_args: object) -> None:
         raise ValueError(f"{label} 包含不允许的 XML DOCTYPE/ENTITY 声明")
+
+    def reject_external_entity(*_args: object) -> int:
+        raise ValueError(f"{label} 包含不允许的 XML DOCTYPE/ENTITY 声明")
+
+    guard.StartDoctypeDeclHandler = reject_declaration
+    guard.EntityDeclHandler = reject_declaration
+    guard.UnparsedEntityDeclHandler = reject_declaration
+    guard.NotationDeclHandler = reject_declaration
+    guard.ExternalEntityRefHandler = reject_external_entity
+    try:
+        guard.Parse(data, True)
+    except ValueError:
+        raise
+    except expat.ExpatError as exc:
+        raise ValueError(f"{label} XML 解析失败: {exc}") from exc
     try:
         return ET.fromstring(data)
     except ET.ParseError as exc:
@@ -611,6 +636,8 @@ def _validate_zip(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
         name = info.filename
         if not name or "\x00" in name:
             raise ValueError("docx zip 包含非法条目名")
+        if _has_unsafe_chars(name):
+            raise ValueError(f"docx zip 条目名包含非法字符: {_clip(name)!r}")
         if name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name):
             raise ValueError(f"docx zip 包含绝对路径条目: {_clip(name)!r}")
         if "\\" in name:
@@ -785,6 +812,10 @@ def _read_relationships(
 def _resolve_media_target(target: str) -> str:
     if not target or "\x00" in target or "\\" in target:
         raise ValueError(f"docx 图片关系目标非法: {_clip(target)!r}")
+    if _has_unsafe_chars(target):
+        raise ValueError(
+            f"docx 图片关系目标包含非法字符: {_clip(target)!r}"
+        )
     if target.startswith("/"):
         resolved = posixpath.normpath(target.lstrip("/"))
     else:
@@ -955,52 +986,150 @@ def _parse_docx(
         return builder.sections, metadata
 
 
-def _parse_pdf(
-    path: Path, raw: bytes, warnings: list[str]
-) -> tuple[list[Section], dict[str, Any]]:
-    if b"%PDF-" not in raw[:1024]:
-        raise ValueError("不是有效的 PDF 文件（缺少 %PDF- 头）")
-    command = ["pdftotext", "-layout", str(path.resolve()), "-"]
+def _run_pdftotext(raw: bytes) -> bytes:
+    command = ["pdftotext", "-layout", "-", "-"]
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
-            capture_output=True,
-            check=False,
-            timeout=PDF_TIMEOUT_SECONDS,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             "未找到 pdftotext：PDF 解析需要 poppler-utils"
             "（如 Debian/Ubuntu: apt-get install poppler-utils）"
         ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(
-            f"pdftotext 解析超时（超过 {PDF_TIMEOUT_SECONDS:g} 秒）"
-        ) from exc
     except OSError as exc:
         raise ValueError(f"无法执行 pdftotext: {exc}") from exc
-    if completed.returncode != 0:
-        stderr_raw = completed.stderr or b""
-        if isinstance(stderr_raw, bytes):
-            stderr_text = stderr_raw.decode("utf-8", errors="replace")
-        else:
-            stderr_text = str(stderr_raw)
-        stderr = sanitize_text(stderr_text, max_chars=500).strip()
-        message = f"pdftotext 解析失败（返回码 {completed.returncode}）"
-        if stderr:
-            message = f"{message}: {stderr}"
-        raise ValueError(message)
-    stdout_raw = completed.stdout or b""
-    if isinstance(stdout_raw, str):
-        stdout_bytes = stdout_raw.encode("utf-8", errors="replace")
-        stdout_text = stdout_raw
-    else:
-        stdout_bytes = bytes(stdout_raw)
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-    if len(stdout_bytes) > MAX_PDF_OUTPUT_BYTES:
+    stdin = process.stdin
+    stdout = process.stdout
+    stderr = process.stderr
+    if stdin is None or stdout is None or stderr is None:
+        try:
+            process.kill()
+            process.wait(timeout=5.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise ValueError("无法建立 pdftotext 管道")
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    overflow: list[str] = []
+    lock = threading.Lock()
+
+    def kill_process() -> None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    def feed_stdin(stream: Any) -> None:
+        try:
+            stream.write(raw)
+            stream.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def read_stream(
+        stream: Any, chunks: list[bytes], limit: int, name: str
+    ) -> None:
+        try:
+            total = 0
+            while True:
+                chunk = stream.read(_PDF_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    with lock:
+                        overflow.append(name)
+                    kill_process()
+                    break
+                chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    threads = [
+        threading.Thread(target=feed_stdin, args=(stdin,), daemon=True),
+        threading.Thread(
+            target=read_stream,
+            args=(stdout, stdout_chunks, MAX_PDF_OUTPUT_BYTES, "stdout"),
+            daemon=True,
+        ),
+        threading.Thread(
+            target=read_stream,
+            args=(stderr, stderr_chunks, MAX_PDF_STDERR_BYTES, "stderr"),
+            daemon=True,
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        process.wait(timeout=PDF_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        kill_process()
+        try:
+            process.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if process.poll() is None:
+            kill_process()
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        for thread in threads:
+            thread.join(timeout=5.0)
+        for stream in (stdin, stdout, stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if timed_out:
         raise ValueError(
-            f"pdftotext 输出超过上限 {MAX_PDF_OUTPUT_BYTES} 字节"
+            f"pdftotext 解析超时（超过 {PDF_TIMEOUT_SECONDS:g} 秒）"
         )
+    if overflow:
+        if "stdout" in overflow:
+            raise ValueError(
+                f"pdftotext 输出超过上限 {MAX_PDF_OUTPUT_BYTES} 字节"
+            )
+        raise ValueError(
+            f"pdftotext 错误输出超过上限 {MAX_PDF_STDERR_BYTES} 字节"
+        )
+    if process.returncode != 0:
+        stderr_text = b"".join(stderr_chunks).decode(
+            "utf-8", errors="replace"
+        )
+        stderr_text = sanitize_text(stderr_text, max_chars=500).strip()
+        message = f"pdftotext 解析失败（返回码 {process.returncode}）"
+        if stderr_text:
+            message = f"{message}: {stderr_text}"
+        raise ValueError(message)
+    return b"".join(stdout_chunks)
+
+
+def _parse_pdf(
+    raw: bytes, warnings: list[str]
+) -> tuple[list[Section], dict[str, Any]]:
+    if b"%PDF-" not in raw[:1024]:
+        raise ValueError("不是有效的 PDF 文件（缺少 %PDF- 头）")
+    stdout_bytes = _run_pdftotext(raw)
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
     raw_pages = stdout_text.split("\f")
     if raw_pages and not raw_pages[-1].strip():
         raw_pages.pop()

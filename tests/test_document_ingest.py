@@ -95,7 +95,7 @@ def _write_docx(
     media: dict[str, bytes] | None = None,
     core: str | None = None,
     extra: dict[str, bytes | str] | None = None,
-    document_xml: str | None = None,
+    document_xml: str | bytes | None = None,
 ) -> Path:
     entries: dict[str, bytes | str] = {
         "word/document.xml": (
@@ -134,6 +134,74 @@ def _mark_zip_encrypted(path: Path) -> None:
             struct.pack_into("<H", data, found + flag_offset, flags)
             index = found + 4
     path.write_bytes(bytes(data))
+
+
+class _FakeStream:
+    def __init__(self, data: bytes = b"") -> None:
+        self._data = bytearray(data)
+        self._position = 0
+        self.written = bytearray()
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            chunk = bytes(self._data[self._position :])
+            self._position = len(self._data)
+            return chunk
+        chunk = bytes(self._data[self._position : self._position + size])
+        self._position += len(chunk)
+        return chunk
+
+    def write(self, data: bytes) -> int:
+        if self.closed:
+            raise ValueError("stream closed")
+        self.written.extend(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeProcess:
+    def __init__(
+        self,
+        command: list[str],
+        *,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        returncode: int = 0,
+        timeout_on_first_wait: bool = False,
+    ) -> None:
+        self.command = command
+        self.stdin = _FakeStream()
+        self.stdout = _FakeStream(stdout)
+        self.stderr = _FakeStream(stderr)
+        self.returncode: int | None = None
+        self._target_returncode = returncode
+        self._timeout_on_first_wait = timeout_on_first_wait
+        self._wait_count = 0
+        self.wait_timeouts: list[float | None] = []
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._wait_count += 1
+        self.wait_timeouts.append(timeout)
+        if self._timeout_on_first_wait and self._wait_count == 1:
+            raise subprocess.TimeoutExpired(self.command, timeout)
+        if self.killed:
+            self.returncode = -9
+        else:
+            self.returncode = self._target_returncode
+        return self.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
 
 
 def test_ingest_markdown_sections_paragraphs_tables_and_locators(
@@ -490,6 +558,16 @@ def test_docx_image_warnings_missing_media_and_traversal(
     with pytest.raises(ValueError, match="越界"):
         ingest_document(bad_path)
 
+    bidi_path = _write_docx(
+        tmp_path / "bidi_rel.docx",
+        bad_body.replace("rIdBad", "rIdBidi"),
+        relationships=_relationships_xml(
+            ("rIdBidi", "media/bad\u202ename.png", None)
+        ),
+    )
+    with pytest.raises(ValueError, match="非法字符"):
+        ingest_document(bidi_path)
+
     work = tmp_path / "work"
     work.mkdir()
     traversal_path = _write_docx(
@@ -499,8 +577,18 @@ def test_docx_image_warnings_missing_media_and_traversal(
     )
     with pytest.raises(ValueError, match="路径穿越"):
         ingest_document(traversal_path)
+    control_entry = _write_docx(
+        work / "control_name.docx",
+        "<w:p><w:r><w:t>ok</w:t></w:r></w:p>",
+        extra={"word/media/bad\u202eimage.png": b"x"},
+    )
+    with pytest.raises(ValueError, match="非法字符"):
+        ingest_document(control_entry)
     assert not (tmp_path / "escaped.txt").exists()
-    assert sorted(item.name for item in work.iterdir()) == ["traversal.docx"]
+    assert sorted(item.name for item in work.iterdir()) == [
+        "control_name.docx",
+        "traversal.docx",
+    ]
 
 
 def test_docx_corrupt_non_zip_encrypted_and_xml_entities(
@@ -546,6 +634,30 @@ def test_docx_corrupt_non_zip_encrypted_and_xml_entities(
     )
     with pytest.raises(ValueError, match="DOCTYPE"):
         ingest_document(xxe_path)
+
+    xxe_utf16_xml = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        f'<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r>'
+        "<w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
+    ).encode("utf-16")
+    xxe_utf16_path = _write_docx(
+        tmp_path / "xxe_utf16.docx", "", document_xml=xxe_utf16_xml
+    )
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        ingest_document(xxe_utf16_path)
+
+    benign_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r>'
+        "<w:t><![CDATA[<!DOCTYPE literal>]]></w:t>"
+        "</w:r></w:p></w:body></w:document>"
+    )
+    benign_path = _write_docx(
+        tmp_path / "benign_cdata.docx", "", document_xml=benign_xml
+    )
+    benign_content = ingest_document(benign_path)
+    assert benign_content.sections[0].paragraphs[0].text == "<!DOCTYPE literal>"
 
 
 def test_docx_zip_bomb_and_limit_errors(
@@ -672,40 +784,37 @@ def test_ingest_pdf_real_pdftotext_integration(tmp_path: Path) -> None:
 def test_pdf_subprocess_args_and_page_parsing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pdf_bytes = b"%PDF-1.4\n%dummy\n"
     path = tmp_path / "mock.pdf"
-    path.write_bytes(b"%PDF-1.4\n%dummy\n")
-    captured_command: list[str] = []
-    captured_kwargs: dict[str, object] = {}
+    path.write_bytes(pdf_bytes)
+    captured: dict[str, object] = {}
 
-    def fake_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[bytes]:
-        captured_command.extend(command)
-        captured_kwargs.update(kwargs)
-        return subprocess.CompletedProcess(
+    def fake_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+        process = _FakeProcess(
             command,
-            0,
             stdout=(
                 b"Page one first\n\n"
                 b"Page one second\x00\n"
                 b"\f\fPage three\n\f"
             ),
-            stderr=b"",
         )
+        captured["command"] = list(command)
+        captured["kwargs"] = dict(kwargs)
+        captured["process"] = process
+        return process
 
-    monkeypatch.setattr(ingest_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ingest_module.subprocess, "Popen", fake_popen)
     content = ingest_document(path)
-    assert captured_command == [
-        "pdftotext",
-        "-layout",
-        str(path.resolve()),
-        "-",
-    ]
-    assert captured_kwargs == {
-        "capture_output": True,
-        "check": False,
-        "timeout": ingest_module.PDF_TIMEOUT_SECONDS,
+    assert captured["command"] == ["pdftotext", "-layout", "-", "-"]
+    assert captured["kwargs"] == {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
     }
+    process = captured["process"]
+    assert isinstance(process, _FakeProcess)
+    assert bytes(process.stdin.written) == pdf_bytes
+    assert process.wait_timeouts == [ingest_module.PDF_TIMEOUT_SECONDS]
     assert content.metadata == {"page_count": 3}
     assert [section.locator for section in content.sections] == [
         "page:1",
@@ -737,58 +846,63 @@ def test_pdf_errors_are_explicit(
     path = tmp_path / "error.pdf"
     path.write_bytes(b"%PDF-1.4\n%dummy\n")
 
-    def raise_missing(command: list[str], **kwargs: object) -> None:
+    def raise_missing(command: list[str], **kwargs: object) -> _FakeProcess:
         raise FileNotFoundError("pdftotext missing")
 
-    monkeypatch.setattr(ingest_module.subprocess, "run", raise_missing)
+    monkeypatch.setattr(ingest_module.subprocess, "Popen", raise_missing)
     with pytest.raises(FileNotFoundError, match="poppler-utils"):
         ingest_document(path)
 
-    def raise_timeout(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[bytes]:
-        timeout = kwargs.get("timeout", 1.0)
-        raise subprocess.TimeoutExpired(
-            command, timeout if isinstance(timeout, float) else 1.0
-        )
+    timeout_processes: list[_FakeProcess] = []
 
-    monkeypatch.setattr(ingest_module.subprocess, "run", raise_timeout)
+    def timeout_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+        process = _FakeProcess(command, timeout_on_first_wait=True)
+        timeout_processes.append(process)
+        return process
+
+    monkeypatch.setattr(ingest_module.subprocess, "Popen", timeout_popen)
     with pytest.raises(ValueError, match="超时"):
         ingest_document(path)
+    assert timeout_processes[0].killed is True
+    assert timeout_processes[0].returncode == -9
 
-    def fail_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.CompletedProcess(
-            command, 1, stdout=b"", stderr=b"bad pdf \x00 input"
+    def fail_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+        return _FakeProcess(
+            command, stderr=b"bad pdf \x00 input", returncode=1
         )
 
-    monkeypatch.setattr(ingest_module.subprocess, "run", fail_run)
+    monkeypatch.setattr(ingest_module.subprocess, "Popen", fail_popen)
     with pytest.raises(ValueError, match="返回码 1") as error_info:
         ingest_document(path)
     assert "\x00" not in str(error_info.value)
 
-    def empty_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+    def empty_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+        return _FakeProcess(command)
 
-    monkeypatch.setattr(ingest_module.subprocess, "run", empty_run)
+    monkeypatch.setattr(ingest_module.subprocess, "Popen", empty_popen)
     with pytest.raises(ValueError, match="未提取到文本"):
         ingest_document(path)
 
     with monkeypatch.context() as patch:
         patch.setattr(ingest_module, "MAX_PDF_OUTPUT_BYTES", 8)
 
-        def big_run(
-            command: list[str], **kwargs: object
-        ) -> subprocess.CompletedProcess[bytes]:
-            return subprocess.CompletedProcess(
-                command, 0, stdout=b"123456789", stderr=b""
-            )
+        def big_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+            return _FakeProcess(command, stdout=b"123456789")
 
-        patch.setattr(ingest_module.subprocess, "run", big_run)
+        patch.setattr(ingest_module.subprocess, "Popen", big_popen)
         with pytest.raises(ValueError, match="输出超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_PDF_STDERR_BYTES", 8)
+
+        def big_stderr_popen(
+            command: list[str], **kwargs: object
+        ) -> _FakeProcess:
+            return _FakeProcess(command, stderr=b"123456789")
+
+        patch.setattr(ingest_module.subprocess, "Popen", big_stderr_popen)
+        with pytest.raises(ValueError, match="错误输出超过上限"):
             ingest_document(path)
 
 
