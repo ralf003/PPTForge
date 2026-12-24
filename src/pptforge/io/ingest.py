@@ -321,6 +321,23 @@ class _SectionBuilder:
         section.images.append(image)
         self._image_count += 1
 
+    def add_page(self, blocks: list[str], locator: str) -> Section | None:
+        if len(self.sections) >= MAX_SECTIONS:
+            raise ValueError(f"章节数超过上限 {MAX_SECTIONS}")
+        section = Section(title="", level=0, locator=locator)
+        for block in blocks:
+            text = self.cleaner.clean(block).strip()
+            if not text:
+                continue
+            if self._paragraph_count >= MAX_PARAGRAPHS:
+                raise ValueError(f"段落数超过上限 {MAX_PARAGRAPHS}")
+            section.paragraphs.append(Paragraph(text=text, locator=locator))
+            self._paragraph_count += 1
+        if not section.paragraphs:
+            return None
+        self.sections.append(section)
+        return section
+
 
 _SUFFIX_FORMATS: dict[str, DocumentFormat] = {
     ".md": "md",
@@ -393,9 +410,15 @@ def _decode_text(raw: bytes, *, label: str) -> str:
         raise ValueError(f"{label} 不是有效的 UTF-8 文本") from exc
 
 
+def _normalized_line_count(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
 def _split_normalized_lines(text: str) -> list[str]:
     normalized = _normalize_text(text)
-    if normalized.count("\n") + 1 > MAX_TEXT_LINES:
+    if _normalized_line_count(normalized) > MAX_TEXT_LINES:
         raise ValueError(f"文本行数超过上限 {MAX_TEXT_LINES}")
     lines = normalized.split("\n")
     if lines and lines[-1] == "":
@@ -821,10 +844,8 @@ def _heading_level(
     outline = properties.find(_qn(_W_NS, "outlineLvl"))
     if outline is not None:
         raw_level = outline.get(_qn(_W_NS, "val"))
-        if raw_level is not None and raw_level.isdigit():
-            level = int(raw_level)
-            if 0 <= level <= 5:
-                return level + 1
+        if raw_level in {"0", "1", "2", "3", "4", "5"}:
+            return int(raw_level) + 1
     return None
 
 
@@ -1227,33 +1248,27 @@ def _parse_pdf(
         raise ValueError("不是有效的 PDF 文件（缺少 %PDF- 头）")
     stdout_bytes = _run_pdftotext(raw)
     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-    if stdout_text.count("\f") + 1 > MAX_PDF_PAGES:
-        raise ValueError(f"PDF 页数超过上限 {MAX_PDF_PAGES}")
+    if _normalized_line_count(_normalize_text(stdout_text)) > MAX_TEXT_LINES:
+        raise ValueError(f"文本行数超过上限 {MAX_TEXT_LINES}")
     raw_pages = stdout_text.split("\f")
     if raw_pages and not raw_pages[-1].strip():
         raw_pages.pop()
+    if len(raw_pages) > MAX_PDF_PAGES:
+        raise ValueError(f"PDF 页数超过上限 {MAX_PDF_PAGES}")
     if not raw_pages:
         raise ValueError("PDF 未提取到文本（可能为空文档或扫描件）")
-    cleaner = _TextCleaner(warnings)
-    sections: list[Section] = []
+    builder = _SectionBuilder(warnings)
     for page_number, page_raw in enumerate(raw_pages, 1):
         page_text = _normalize_text(page_raw)
         if not page_text.strip():
             warnings.append(f"PDF 第 {page_number} 页无可提取文本")
             continue
         locator = f"page:{page_number}"
-        section = Section(title="", level=0, locator=locator)
-        for block in re.split(r"\n[ \t]*\n+", page_text):
-            cleaned = cleaner.clean(block).strip()
-            if cleaned:
-                section.paragraphs.append(
-                    Paragraph(text=cleaned, locator=locator)
-                )
-        if not section.paragraphs:
+        blocks = re.split(r"\n[ \t]*\n+", page_text)
+        section = builder.add_page(blocks, locator)
+        if section is None:
             warnings.append(f"PDF 第 {page_number} 页无可提取文本")
-            continue
-        sections.append(section)
-    if not sections:
+    if not builder.sections:
         raise ValueError("PDF 未提取到文本（可能为空文档或扫描件）")
     metadata = {"page_count": len(raw_pages)}
-    return sections, metadata
+    return builder.sections, metadata

@@ -666,6 +666,23 @@ def test_docx_corrupt_non_zip_encrypted_and_xml_entities(
     assert benign_content.sections[0].paragraphs[0].text == "<!DOCTYPE literal>"
 
 
+def test_docx_invalid_outline_level_is_ignored(tmp_path: Path) -> None:
+    body = (
+        '<w:p><w:pPr><w:outlineLvl w:val="\u00b2"/></w:pPr>'
+        "<w:r><w:t>普通段落</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr>'
+        "<w:r><w:t>提纲二级</w:t></w:r></w:p>"
+    )
+    path = _write_docx(tmp_path / "outline.docx", body)
+    content = ingest_document(path)
+    assert content.sections[0].title == ""
+    assert [paragraph.text for paragraph in content.sections[0].paragraphs] == [
+        "普通段落"
+    ]
+    assert content.sections[1].title == "提纲二级"
+    assert content.sections[1].level == 2
+
+
 def test_table_shape_limits_avoid_ragged_amplification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -899,13 +916,53 @@ def test_pdf_subprocess_args_and_page_parsing(
     assert content.warnings == ["PDF 第 2 页无可提取文本"]
     assert json.loads(content.to_json()) == content.to_dict()
     with monkeypatch.context() as patch:
-        patch.setattr(ingest_module, "MAX_PDF_PAGES", 1)
+        patch.setattr(ingest_module, "MAX_PDF_PAGES", 2)
 
-        def pages_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+        def two_pages_popen(
+            command: list[str], **kwargs: object
+        ) -> _FakeProcess:
             return _FakeProcess(command, stdout=b"Page one\fPage two\f")
 
-        patch.setattr(ingest_module.subprocess, "Popen", pages_popen)
+        patch.setattr(ingest_module.subprocess, "Popen", two_pages_popen)
+        allowed = ingest_document(path)
+        assert [section.locator for section in allowed.sections] == [
+            "page:1",
+            "page:2",
+        ]
+
+        def three_pages_popen(
+            command: list[str], **kwargs: object
+        ) -> _FakeProcess:
+            return _FakeProcess(
+                command, stdout=b"Page one\fPage two\fPage three\f"
+            )
+
+        patch.setattr(ingest_module.subprocess, "Popen", three_pages_popen)
         with pytest.raises(ValueError, match="页数超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_PARAGRAPHS", 2)
+
+        def paragraphs_popen(
+            command: list[str], **kwargs: object
+        ) -> _FakeProcess:
+            return _FakeProcess(command, stdout=b"p1\n\np2\n\np3\n\f")
+
+        patch.setattr(ingest_module.subprocess, "Popen", paragraphs_popen)
+        with pytest.raises(ValueError, match="段落数超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_TEXT_LINES", 2)
+
+        def lines_popen(
+            command: list[str], **kwargs: object
+        ) -> _FakeProcess:
+            return _FakeProcess(command, stdout=b"a\nb\nc\n\f")
+
+        patch.setattr(ingest_module.subprocess, "Popen", lines_popen)
+        with pytest.raises(ValueError, match="行数超过上限"):
             ingest_document(path)
 
 
