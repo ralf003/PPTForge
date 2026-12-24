@@ -33,6 +33,11 @@ DOC_NAMES = (
     "data_governance_policy_note.pdf",
 )
 GOLDEN_DOC = ROOT / "docs" / "design" / "product" / "golden-acceptance.md"
+EXPECTED_MERGED_TEXTS = {
+    "quarterly_review_ugly.pptx": ["合计（含渠道返点调整）"],
+    "market_insight_ugly.pptx": ["王总监 / 陈经理（合并跟进）"],
+    "product_launch_ugly.pptx": ["阶段 / 时间窗口"],
+}
 
 
 def _load_generator() -> ModuleType:
@@ -133,14 +138,14 @@ def test_generator_is_deterministic_and_matches_committed_corpus(tmp_path: Path)
     )
     for rel in rel_names:
         assert _sha256(first / rel) == _sha256(second / rel), rel
+        committed = PRODUCT_DIR / rel
+        assert committed.is_file(), rel
+        assert _sha256(committed) == _sha256(first / rel), rel
 
     for name in DECK_NAMES:
         committed = PRODUCT_DIR / "ugly_decks" / name
         regenerated = first / "ugly_decks" / name
-        assert committed.is_file()
         assert _pptx_signature(committed) == _pptx_signature(regenerated), name
-    for name in DOC_NAMES:
-        assert (PRODUCT_DIR / "source_docs" / name).is_file()
 
 
 def test_ugly_decks_cover_required_pathologies() -> None:
@@ -200,6 +205,21 @@ def test_ugly_decks_cover_required_pathologies() -> None:
         assert has_table
         assert has_chart
         assert has_picture
+
+        merged_texts = []
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if not shape.has_table:
+                    continue
+                table = shape.table
+                for r_idx in range(len(table.rows)):
+                    for c_idx in range(len(table.columns)):
+                        cell = table.cell(r_idx, c_idx)
+                        if cell.is_merge_origin and (
+                            cell.span_width > 1 or cell.span_height > 1
+                        ):
+                            merged_texts.append(cell.text)
+        assert merged_texts == EXPECTED_MERGED_TEXTS[name], name
 
         report = diagnose_file(path)
         codes = Counter(finding.code for finding in report.findings)

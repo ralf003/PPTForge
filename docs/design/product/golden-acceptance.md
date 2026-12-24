@@ -85,6 +85,7 @@ pptforge refine transform examples/product/ugly_decks/quarterly_review_ugly.pptx
   --strategy optimize --out-dir /tmp/golden-a/quarterly/deliver --preview
 
 # 独立渲染 + 视觉门（角色按实际页序给；当前 optimize 在溢出页 split 后为 7 页）
+mkdir -p /tmp/golden-a/quarterly/render
 soffice --headless --convert-to pdf --outdir /tmp/golden-a/quarterly/render \
   /tmp/golden-a/quarterly/deliver/optimized.pptx
 pdftoppm -png -r 110 /tmp/golden-a/quarterly/render/optimized.pdf /tmp/golden-a/quarterly/render/slide

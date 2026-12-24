@@ -170,6 +170,7 @@ def _set_cell(
         cell.fill.fore_color.rgb = RGBColor.from_string(fill)
     tf = cell.text_frame
     tf.word_wrap = True
+    tf.clear()
     para = tf.paragraphs[0]
     run = para.add_run()
     _set_run(run, text, font=font, size=size, color=color, bold=bold)
@@ -1060,7 +1061,7 @@ def _generate_pdf(path: Path) -> None:
         + stream
         + b"endstream",
     ]
-    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    out = bytearray(b"%PDF-1.4\n%ASCII-only Golden fixture\n")
     offsets: list[int] = []
     for number, obj in enumerate(objects, start=1):
         offsets.append(len(out))
