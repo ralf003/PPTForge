@@ -891,7 +891,7 @@ def _place_element(
 
 def _render_redesign_page(
     prs, target_w: float, target_h: float, layout_info, profile, page_model
-) -> None:
+):
     from pptforge.engine.renderer import Renderer
 
     theme = theme_from_profile(profile, target_w, target_h)
@@ -899,6 +899,7 @@ def _render_redesign_page(
     layout_obj = get_layout(prs, layout_info)
     slide = renderer.append_page(prs, layout_obj, page_model)
     _remove_placeholders(slide)
+    return slide
 
 
 def _render_preserve_fallback_page(
@@ -933,6 +934,8 @@ def _render_preserve_fallback_page(
                 if note
                 else element.degradation_note
             )
+            if status == "preserved":
+                status = "degraded"
         statuses[element.id] = (status, note)
     return statuses
 
@@ -1392,6 +1395,7 @@ def transform_deck(
                     )
                 placement_statuses: dict[str, tuple[str, str]] = {}
                 layout_fallback_error: str | None = None
+                slide = None
                 if page.optimized_page.get("skeleton") == LAYOUT_OPTIMIZE_SKELETON:
                     def _mapper(box: tuple[float, float, float, float]):
                         return _map_box_values(
@@ -1444,17 +1448,18 @@ def transform_deck(
                         page.optimized_page,
                         note=source_slide.notes if source_slide.notes.strip() else None,
                     )
-                    _render_redesign_page(
+                    slide = _render_redesign_page(
                         prs, target_w, target_h, layout, profile, page_model
                     )
                 slides_written += 1
                 if source_slide.notes.strip():
-                    if page.optimized_page.get("skeleton") == LAYOUT_OPTIMIZE_SKELETON:
-                        notes_frame = slide.notes_slide.notes_text_frame
-                        if notes_frame is not None:
-                            notes_frame.text = source_slide.notes
-                            notes_migrated += 1
-                    else:
+                    notes_frame = (
+                        slide.notes_slide.notes_text_frame
+                        if slide is not None
+                        else None
+                    )
+                    if notes_frame is not None:
+                        notes_frame.text = source_slide.notes
                         notes_migrated += 1
                 for item in page.elements:
                     element = element_by_id.get(item.source_id)
@@ -1492,6 +1497,14 @@ def transform_deck(
                             f"骨架重排→{page.optimized_page['skeleton']}"
                             "（optimize：版式/主题统一；内容保留）"
                         )
+                    if element.degradation_note:
+                        placement_note = (
+                            f"{placement_note}；{element.degradation_note}"
+                            if placement_note
+                            else element.degradation_note
+                        )
+                        if mapping_status == "preserved":
+                            mapping_status = "degraded"
                     if placement_note:
                         mapping_note = f"{mapping_note}；{placement_note}"
                     mappings_by_key[(item.source_id, item.fragment_index)] = ElementMapping(
