@@ -144,14 +144,7 @@ def _parse_color_xml(
     return color, None
 
 
-def _run_color_hex(run, theme_colors: dict[str, str]) -> str | None:
-    rPr = run._r.find(qn("a:rPr"))
-    if rPr is not None:
-        solid = rPr.find(qn("a:solidFill"))
-        if solid is not None and len(solid) == 1:
-            value, reason = _parse_color_xml(solid[0], theme_colors)
-            if reason is None and value is not None:
-                return value
+def _fallback_run_rgb(run) -> str | None:
     try:
         rgb = run.font.color.rgb
         if rgb is not None:
@@ -159,6 +152,24 @@ def _run_color_hex(run, theme_colors: dict[str, str]) -> str | None:
     except Exception:
         return None
     return None
+
+
+def _run_color_result(
+    run, theme_colors: dict[str, str]
+) -> tuple[str | None, str | None]:
+    rPr = run._r.find(qn("a:rPr"))
+    if rPr is not None:
+        solid = rPr.find(qn("a:solidFill"))
+        if solid is not None and len(solid) == 1:
+            value, reason = _parse_color_xml(solid[0], theme_colors)
+            if reason is None and value is not None:
+                return value, None
+            return _fallback_run_rgb(run), reason
+    return _fallback_run_rgb(run), None
+
+
+def _run_color_hex(run, theme_colors: dict[str, str]) -> str | None:
+    return _run_color_result(run, theme_colors)[0]
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -300,20 +311,55 @@ def _paragraph_meta(
                 and spacing_pct > 0
             ):
                 meta["line_spacing_pct"] = round(spacing_pct, 2)
-    for field_name, tag in (("space_before_pt", "a:spcBef"), ("space_after_pt", "a:spcAft")):
+        else:
+            pts = ln_spc.find(qn("a:spcPts"))
+            if pts is not None:
+                raw = pts.get("val")
+                try:
+                    spacing_pt = float(raw) / 100.0 if raw is not None else None
+                except ValueError:
+                    spacing_pt = None
+                if (
+                    spacing_pt is not None
+                    and math.isfinite(spacing_pt)
+                    and spacing_pt > 0
+                ):
+                    meta["line_spacing_pt"] = round(spacing_pt, 2)
+    for field_name, tag in (
+        ("space_before_pt", "a:spcBef"),
+        ("space_after_pt", "a:spcAft"),
+    ):
         spacing = pPr.find(qn(tag))
         if spacing is None:
             continue
         pts = spacing.find(qn("a:spcPts"))
-        if pts is None:
+        if pts is not None:
+            raw = pts.get("val")
+            try:
+                spacing_pt = float(raw) / 100.0 if raw is not None else None
+            except ValueError:
+                spacing_pt = None
+            if (
+                spacing_pt is not None
+                and math.isfinite(spacing_pt)
+                and spacing_pt >= 0
+            ):
+                meta[field_name] = round(spacing_pt, 2)
             continue
-        raw = pts.get("val")
-        try:
-            spacing_pt = float(raw) / 100.0 if raw is not None else None
-        except ValueError:
-            spacing_pt = None
-        if spacing_pt is not None and math.isfinite(spacing_pt) and spacing_pt >= 0:
-            meta[field_name] = round(spacing_pt, 2)
+        pct = spacing.find(qn("a:spcPct"))
+        if pct is not None:
+            raw = pct.get("val")
+            try:
+                spacing_pct = float(raw) / 1000.0 if raw is not None else None
+            except ValueError:
+                spacing_pct = None
+            if (
+                spacing_pct is not None
+                and math.isfinite(spacing_pct)
+                and spacing_pct >= 0
+            ):
+                pct_field = field_name.replace("_pt", "_pct")
+                meta[pct_field] = round(spacing_pct, 2)
     return meta
 
 
@@ -322,6 +368,7 @@ def _extract_paragraphs(
     theme_colors: dict[str, str] | None = None,
     *,
     preserve_formatting: bool = False,
+    format_issues: list[str] | None = None,
 ) -> list[TextParagraph]:
     paragraphs: list[TextParagraph] = []
     colors = theme_colors or {}
@@ -329,7 +376,9 @@ def _extract_paragraphs(
         runs: list[TextRun] = []
         for run in para.runs:
             if preserve_formatting:
-                color_hex = _run_color_hex(run, colors)
+                color_hex, color_reason = _run_color_result(run, colors)
+                if color_reason and format_issues is not None:
+                    format_issues.append(f"文本颜色近似重建：{color_reason}")
             else:
                 legacy_color: str | None = None
                 try:
@@ -724,19 +773,24 @@ def _autoshape_fallback(
     except Exception:
         has_text = False
     if has_text:
+        issues: list[str] = []
         try:
             paragraphs = _extract_paragraphs(
                 shape.text_frame,
                 theme_colors,
                 preserve_formatting=preserve_formatting,
+                format_issues=issues if preserve_formatting else None,
             )
         except Exception:
             paragraphs = []
         if paragraphs:
+            note = f"AUTO_SHAPE 装饰未保留：{reason}"
+            if issues:
+                note = f"{note}；" + "；".join(dict.fromkeys(issues))
             return SourceElement(
                 kind="text",
                 paragraphs=paragraphs,
-                degradation_note=f"AUTO_SHAPE 装饰未保留：{reason}",
+                degradation_note=note,
                 **base,
             )
     return SourceElement(kind="other", unsupported_reason=reason, **base)
@@ -837,18 +891,23 @@ def _extract_autoshape(
         )
     except Exception as exc:
         return fallback(f"AUTO_SHAPE 文本无法读取：{exc}")
+    color_issues: list[str] = []
     if has_text:
         try:
             paragraphs = _extract_paragraphs(
                 shape.text_frame,
                 colors,
                 preserve_formatting=preserve_theme_shapes,
+                format_issues=color_issues if preserve_theme_shapes else None,
             )
         except Exception as exc:
             return fallback(f"AUTO_SHAPE 文本无法读取：{exc}")
     return SourceElement(
         kind="autoshape",
         auto_shape_type=auto_name,
+        degradation_note=(
+            "；".join(dict.fromkeys(color_issues)) if color_issues else None
+        ),
         fill_color=fill_color,
         line_color=line_color,
         line_width_pt=line_width_pt,
@@ -915,12 +974,18 @@ def _extract_shape(
             theme_colors=theme_colors,
         )
     if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
+        color_issues: list[str] = []
+        paragraphs = _extract_paragraphs(
+            shape.text_frame,
+            theme_colors,
+            preserve_formatting=preserve_theme_shapes,
+            format_issues=color_issues if preserve_theme_shapes else None,
+        )
         return SourceElement(
             kind="text",
-            paragraphs=_extract_paragraphs(
-                shape.text_frame,
-                theme_colors,
-                preserve_formatting=preserve_theme_shapes,
+            paragraphs=paragraphs,
+            degradation_note=(
+                "；".join(dict.fromkeys(color_issues)) if color_issues else None
             ),
             **base,
         )
@@ -939,6 +1004,42 @@ def _role_hint(index: int, total: int, layout_name: str, elements: list[SourceEl
     ):
         return "summary"
     return "content"
+
+
+def _resolve_slide_background(
+    slide, theme_colors: dict[str, str]
+) -> str | None:
+    roots = []
+    try:
+        roots = [
+            slide._element,
+            slide.slide_layout._element,
+            slide.slide_layout.slide_master._element,
+        ]
+    except Exception:
+        roots = []
+    for root in roots:
+        cSld = root.find(qn("p:cSld"))
+        if cSld is None:
+            continue
+        bg = cSld.find(qn("p:bg"))
+        if bg is None:
+            continue
+        bg_pr = bg.find(qn("p:bgPr"))
+        if bg_pr is not None:
+            solid = bg_pr.find(qn("a:solidFill"))
+            if solid is not None and len(solid) == 1:
+                color, reason = _parse_color_xml(solid[0], theme_colors)
+                if reason is None and color:
+                    return color
+            return None
+        bg_ref = bg.find(qn("p:bgRef"))
+        if bg_ref is not None and len(bg_ref) == 1:
+            color, reason = _parse_color_xml(bg_ref[0], theme_colors)
+            if reason is None and color:
+                return color
+        return None
+    return "FFFFFF"
 
 
 def _extract_slide(
@@ -964,11 +1065,17 @@ def _extract_slide(
     notes = ""
     if slide.has_notes_slide:
         notes = str(slide.notes_slide.notes_text_frame.text)
+    background_hex = (
+        _resolve_slide_background(slide, theme_colors or {})
+        if preserve_theme_shapes
+        else None
+    )
     return SourceSlide(
         index=index,
         layout_name=layout_name,
         role_hint=_role_hint(index, total, layout_name, elements),
         notes=notes,
+        background_hex=background_hex,
         elements=elements,
     )
 

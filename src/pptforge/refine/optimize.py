@@ -326,7 +326,9 @@ def _contrast_safe_color(
     return target, True
 
 
-def _background_map(elements: list[SourceElement]) -> dict[str, str | None]:
+def _background_map(
+    elements: list[SourceElement], slide_background: str | None = None
+) -> dict[str, str | None]:
     filled: list[tuple[int, Box, str | None]] = []
     for idx, element in enumerate(elements):
         box = _element_box(element)
@@ -350,7 +352,7 @@ def _background_map(elements: list[SourceElement]) -> dict[str, str | None]:
             continue
         cx = box[0] + box[2] / 2.0
         cy = box[1] + box[3] / 2.0
-        background: str | None = "FFFFFF"
+        background: str | None = slide_background
         for filled_idx, filled_box, color in reversed(filled):
             if filled_idx > idx:
                 continue
@@ -396,17 +398,27 @@ def _optimize_text_copy(
     for para, para_sizes in zip(
         optimized.paragraphs, _sizes_at_scale(element, scale), strict=True
     ):
-        if para.line_spacing_pct != 100.0:
+        if (
+            para.line_spacing_pct != 100.0
+            or para.line_spacing_pt is not None
+        ):
             spacing_normalized = True
         para.line_spacing_pct = 100.0
-        if para.space_before_pt != 0.0:
+        para.line_spacing_pt = None
+        if para.space_before_pt != 0.0 or para.space_before_pct is not None:
             spacing_normalized = True
         para.space_before_pt = 0.0
+        para.space_before_pct = None
         original_after = para.space_after_pt or 0.0
         target_after = round(min(original_after, space_cap), 2)
-        if para.space_after_pt is None or abs(para.space_after_pt - target_after) > 1e-6:
+        if (
+            para.space_after_pt is None
+            or abs(para.space_after_pt - target_after) > 1e-6
+            or para.space_after_pct is not None
+        ):
             spacing_normalized = True
         para.space_after_pt = target_after
+        para.space_after_pct = None
         for run, size in zip(para.runs, para_sizes, strict=True):
             if run.font_name != FONT_FAMILY:
                 font_normalized = True
@@ -540,6 +552,31 @@ def _compute_layout_optimization(
             return None, [], f"元素缺少几何信息：{element.id}"
 
     source_boxes = {element.id: _element_box(element) for element in elements}
+    index_by_id = {element.id: idx for idx, element in enumerate(elements)}
+
+    def candidate_blocker(
+        candidate: Box, outer_id: str
+    ) -> str | None:
+        outer_index = index_by_id[outer_id]
+        for other_index, other in enumerate(elements):
+            if other.id == outer_id or other_index <= outer_index:
+                continue
+            other_box = source_boxes[other.id]
+            if other_box is None:
+                continue
+            if _intersection_area(candidate, other_box) <= 0.01:
+                continue
+            visible = (
+                other.fill_color is not None
+                or other.line_color is not None
+                or other.fill_in_style
+                or other.line_in_style
+                or other.theme_style_xml is not None
+                or other.all_text().strip()
+            )
+            if visible:
+                return other.id
+        return None
     text_elements = [
         element for element in elements if element.all_text().strip()
     ]
@@ -588,7 +625,7 @@ def _compute_layout_optimization(
                 )
             detach_ids.add(outer.id)
 
-    backgrounds = _background_map(elements)
+    backgrounds = _background_map(elements, slide.background_hex)
     placements: list[LayoutPlacement] = []
     entries: list[dict[str, Any]] = []
     roles: dict[str, str] = {}
@@ -629,6 +666,12 @@ def _compute_layout_optimization(
             chosen_source_box: Box | None = None
             last_reason = ""
             for candidate in candidates:
+                blocker = candidate_blocker(candidate, element.id)
+                if blocker is not None:
+                    last_reason = (
+                        f"容器文本安全区域被后续元素遮挡：{element.id}/{blocker}"
+                    )
+                    continue
                 candidate_target = mapped(candidate)
                 text_copy, candidate_meta, reason = _optimize_text_copy(
                     element,

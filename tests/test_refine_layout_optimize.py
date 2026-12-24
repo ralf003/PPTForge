@@ -11,6 +11,7 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
@@ -1165,3 +1166,146 @@ def test_layout_render_records_needs_user_without_aborting() -> None:
     statuses = _render_layout_optimized_page(slide, [placement])
     assert statuses["p1:s1"][0] == "needs_user"
     assert "不支持的 AUTO_SHAPE 类型" in statuses["p1:s1"][1]
+    assert "文本已以文本框保留" in statuses["p1:s1"][1]
+    assert len(slide.shapes) == 1
+    assert slide.shapes[0].text_frame.text == "保留文本"
+
+
+def test_contrast_uses_layout_dark_background(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    layout = prs.slide_layouts[6]
+    cSld = layout._element.find(qn("p:cSld"))
+    assert cSld is not None
+    cSld.insert(
+        0,
+        parse_xml(
+            '<p:bg xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<p:bgPr><a:solidFill><a:srgbClr val="0B1F3A"/></a:solidFill></p:bgPr>'
+            "</p:bg>"
+        ),
+    )
+    slide = prs.slides.add_slide(layout)
+    _textbox(
+        slide,
+        "深底白字",
+        1.0,
+        2.0,
+        8.0,
+        1.0,
+        "深色版式背景上的白色文字",
+        font="Microsoft YaHei",
+        size=24,
+        color="FFFFFF",
+        bold=True,
+    )
+    src = tmp_path / "dark_layout_bg.pptx"
+    prs.save(str(src))
+
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    assert ir.slides[0].background_hex == "0B1F3A"
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    spec = plan.pages[0].optimized_page
+    assert spec is not None
+    assert spec["stats"]["contrast_fixed"] == 0
+    entry = spec["elements"][0]
+    assert entry["contrast_fixed"] is False
+    out = tmp_path / "out" / "dark_layout_bg.pptx"
+    report = transform_deck(
+        src,
+        out,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 1
+    rebuilt = extract_deck(out, preserve_theme_shapes=True)
+    assert rebuilt.slides[0].elements[0].paragraphs[0].runs[0].color_hex == "FFFFFF"
+
+
+def test_detached_container_text_blocked_by_later_decoration_falls_back(
+    tmp_path: Path,
+) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _textbox(
+        cover,
+        "封面",
+        1.0,
+        2.0,
+        8.0,
+        1.0,
+        "遮挡测试",
+        font="Microsoft YaHei",
+        size=30,
+        color="1B2B3A",
+        bold=True,
+    )
+    content = prs.slides.add_slide(prs.slide_layouts[6])
+    _shape_card(
+        content,
+        "外框卡片",
+        0.62,
+        1.5,
+        6.0,
+        1.8,
+        fill="EFF4FA",
+        line="AE3535",
+        paragraphs=[[("容器标题文字", "Microsoft YaHei", 12, "AE3535", True)]],
+        alignment=PP_ALIGN.LEFT,
+        anchor=MSO_ANCHOR.TOP,
+        margins=(0.16, 0.1, 0.1, 0.04),
+    )
+    _shape_card(
+        content,
+        "内卡片",
+        4.6,
+        2.4,
+        1.7,
+        0.75,
+        fill="FFFFFF",
+        line="D2DDE8",
+        paragraphs=[[("标签", "Microsoft YaHei", 10, "1B2B3A", False)]],
+        alignment=PP_ALIGN.CENTER,
+        anchor=MSO_ANCHOR.MIDDLE,
+    )
+    _shape_card(
+        content,
+        "后续遮挡块",
+        0.5,
+        1.55,
+        6.2,
+        0.85,
+        shape_type=MSO_SHAPE.RECTANGLE,
+        fill="999999",
+        line=None,
+    )
+    src = tmp_path / "blocked_detach.pptx"
+    prs.save(str(src))
+
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    page = plan.pages[1]
+    assert page.action == "layout"
+    assert page.needs_user == []
+    assert any(
+        "未应用 optimize 重排" in note["message"]
+        and "安全区域" in note["message"]
+        for note in plan.fallbacks
+    )
+    out = tmp_path / "out" / "blocked_detach.pptx"
+    report = transform_deck(
+        src,
+        out,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 4
+    assert validate_pptx_package(out).ok
+    texts = " ".join(_all_texts(out))
+    assert "容器标题文字" in texts
+    assert "标签" in texts

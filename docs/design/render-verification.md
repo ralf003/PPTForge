@@ -177,14 +177,16 @@ CLI 打印“待渲染验证”。默认 `verify_quality=False` 行为、report 
   段落/run/对齐/行距/段距/项目符号与缩进/锚点/内边距；无法安全处理的显式渐变/透明度/阴影/翻转等仍显式
   unsupported/degraded，不静默丢。
 - **兼容红线**：默认 `preserve_theme_shapes=False` 与 `strategy=preserve` 保持旧行为与旧断言
-  （默认 extract 仍把 `p:style` 判 unsupported/degraded，plan JSON 不出现新字段，base-ref 旧测试
-  全绿）。启用保真必须显式传 flag；plan 与 transform 的 flag 不一致会报错。
+  （默认 extract 仍把 `p:style` 判 unsupported/degraded、不写入富文本/项目符号/背景元数据，
+  默认 transform 输出 XML 不附加锚点/边距/项目符号/ea/cs；plan JSON 不出现新字段，base-ref
+  旧测试全绿）。启用保真必须显式传 flag；plan 与 transform 的 flag 不一致会报错。
 - **optimize 扩展（opt-in 布局模式）**：`--strategy optimize --preserve-theme-shapes` 时，含
   AUTO_SHAPE 的卡片/色块/图示页、多栏文本页、封面/结论页走新的 `preserve-layout` 骨架：
   保留原几何/填充/线条/z-order，确定性统一字体 Microsoft YaHei（latin+ea+cs）、投影级字号
   （下限 13pt，13–17pt 提升至 18pt 或按容量回退，>=18pt 保持）、行距/段距规范化、有效背景
-  对比度修复、容器嵌套文本拆分至安全区域消除重叠；文字/数字/引用不改写；无法安全容纳或
-  非容器重叠时显式 `OPT-001` fallback（保留原版式，不丢内容）；目标画布更小时若优化字号
+  对比度修复（背景取源页/版式/母版纯色填充或显式色块，主题填充/复杂背景未知时跳过避免误改
+  白字）、容器嵌套文本拆分至安全区域消除重叠（并避开后续装饰遮挡）；文字/数字/引用不改写；
+  无法安全容纳、非容器重叠或安全区域被遮挡时显式 `OPT-001` fallback（保留原版式，不丢内容）；目标画布更小时若优化字号
   不能安全容纳，也会逐页回退 preserve 版式并在 report.fallbacks 显式记录 `OPT-001`
   （不中断整个 transform）。默认 `optimize`（未传 flag）保持旧行为：文本页走旧 `track` 逻辑，
   含非文本对象（含显式/p:style AUTO_SHAPE）仍显式 `OPT-001` fallback。

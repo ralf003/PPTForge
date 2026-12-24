@@ -84,8 +84,11 @@ class TextParagraph:
     level: int = 0
     alignment: str | None = None
     line_spacing_pct: float | None = None
+    line_spacing_pt: float | None = None
     space_before_pt: float | None = None
     space_after_pt: float | None = None
+    space_before_pct: float | None = None
+    space_after_pct: float | None = None
     bullet_char: str | None = None
     bullet_font: str | None = None
     bullet_color_hex: str | None = None
@@ -175,6 +178,7 @@ class SourceSlide:
     layout_name: str
     role_hint: str  # cover|section|content|summary
     notes: str = ""
+    background_hex: str | None = None
     elements: list[SourceElement] = field(default_factory=list)
 
     def flat_elements(self) -> list[SourceElement]:
@@ -205,6 +209,16 @@ def _theme_style_problem(xml: str) -> str | None:
         return f"theme_style_xml 非法 XML：{exc}"
     if root.tag != f"{{{_P_NS}}}style":
         return "theme_style_xml 根节点必须是 p:style"
+    expected_refs = ["lnRef", "fillRef", "effectRef", "fontRef"]
+    actual_refs = [_local_name(ref.tag) for ref in root]
+    if actual_refs != expected_refs:
+        missing_refs = [name for name in expected_refs if name not in actual_refs]
+        if missing_refs:
+            return (
+                "theme_style_xml 缺少必需引用节点："
+                + "/".join(missing_refs)
+            )
+        return "theme_style_xml 引用节点顺序非法：应为 lnRef/fillRef/effectRef/fontRef"
     seen_refs: set[str] = set()
     for ref in root:
         name = _local_name(ref.tag)
@@ -260,9 +274,31 @@ def _paragraph_problem(paragraph: TextParagraph) -> str | None:
         or float(paragraph.line_spacing_pct) <= 0
     ):
         return f"段落 line_spacing_pct 非法：{paragraph.line_spacing_pct!r}"
+    if paragraph.line_spacing_pct is not None and paragraph.line_spacing_pt is not None:
+        return "段落行距同时设置百分比与固定磅值"
     for label, value in (
         ("space_before_pt", paragraph.space_before_pt),
         ("space_after_pt", paragraph.space_after_pt),
+    ):
+        if value is not None and (
+            not _is_number(value)
+            or not math.isfinite(float(value))
+            or float(value) < 0
+        ):
+            return f"段落 {label} 非法：{value!r}"
+    if paragraph.line_spacing_pt is not None and (
+        not _is_number(paragraph.line_spacing_pt)
+        or not math.isfinite(float(paragraph.line_spacing_pt))
+        or float(paragraph.line_spacing_pt) <= 0
+    ):
+        return f"段落 line_spacing_pt 非法：{paragraph.line_spacing_pt!r}"
+    if paragraph.space_before_pt is not None and paragraph.space_before_pct is not None:
+        return "段落段前间距同时设置磅值与百分比"
+    if paragraph.space_after_pt is not None and paragraph.space_after_pct is not None:
+        return "段落段后间距同时设置磅值与百分比"
+    for label, value in (
+        ("space_before_pct", paragraph.space_before_pct),
+        ("space_after_pct", paragraph.space_after_pct),
     ):
         if value is not None and (
             not _is_number(value)
@@ -371,6 +407,13 @@ class ContentIR:
                 problems.append(f"slide index 非法：{slide.index}")
             if slide.role_hint not in ("cover", "section", "content", "summary"):
                 problems.append(f"P{slide.index} role_hint 非法：{slide.role_hint!r}")
+            if slide.background_hex is not None and (
+                not isinstance(slide.background_hex, str)
+                or not _HEX_COLOR_RE.fullmatch(slide.background_hex)
+            ):
+                problems.append(
+                    f"P{slide.index} background_hex 非法：{slide.background_hex!r}"
+                )
             for element in slide.flat_elements():
                 if not element.id:
                     problems.append(f"P{slide.index} 存在空 element id")

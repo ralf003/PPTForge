@@ -670,6 +670,21 @@ def test_scheme_aliases_color_validation_and_text_color_fallback(
     runs = text.paragraphs[0].runs
     assert runs[0].color_hex == "1B2B3A"
     assert runs[1].color_hex == profile.colors["dk1"].upper()
+    assert text.degradation_note is not None
+    assert "文本颜色近似重建" in text.degradation_note
+    assert "透明度" in text.degradation_note
+    out = tmp_path / "out" / "alias_bad.pptx"
+    report = transform_deck(src, out, preserve_theme_shapes=True)
+    assert validate_pptx_package(out).ok
+    mapping = next(
+        item
+        for item in report.mappings
+        if item.source_id == text.id
+    )
+    assert "文本颜色近似重建" in mapping.note
+    rebuilt = extract_deck(out, preserve_theme_shapes=True)
+    rebuilt_text = next(e for e in rebuilt.all_elements() if e.name == "文字颜色")
+    assert rebuilt_text.paragraphs[0].runs[0].color_hex == "1B2B3A"
 
 
 def test_style_xml_and_flag_invariants(tmp_path: Path) -> None:
@@ -679,28 +694,54 @@ def test_style_xml_and_flag_invariants(tmp_path: Path) -> None:
     assert theme_element.theme_style_xml is not None
     assert _theme_style_problem(theme_element.theme_style_xml) is None
 
-    nested = (
+    prefix = (
         '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
         'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-        '<a:fillRef idx="1"><a:schemeClr val="accent1">'
+    )
+    effect_ref = '<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef>'
+    font_ref = '<a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef>'
+    valid_ln = '<a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef>'
+
+    nested = (
+        prefix
+        + valid_ln
+        + '<a:fillRef idx="1"><a:schemeClr val="accent1">'
         '<a:lumMod val="50000"><a:alpha val="50000"/></a:lumMod>'
-        "</a:schemeClr></a:fillRef></p:style>"
+        '</a:schemeClr></a:fillRef>'
+        + effect_ref
+        + font_ref
+        + "</p:style>"
     )
     assert "颜色变换结构非法" in (_theme_style_problem(nested) or "")
     bad_attr = (
-        '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
-        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-        '<a:fillRef idx="1" foo="x"><a:schemeClr val="accent1"/></a:fillRef>'
-        "</p:style>"
+        prefix
+        + valid_ln
+        + '<a:fillRef idx="1" foo="x"><a:schemeClr val="accent1"/></a:fillRef>'
+        + effect_ref
+        + font_ref
+        + "</p:style>"
     )
     assert "属性非法" in (_theme_style_problem(bad_attr) or "")
     bad_color_attr = (
-        '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
-        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-        '<a:fillRef idx="1"><a:schemeClr val="accent1" foo="x"/></a:fillRef>'
-        "</p:style>"
+        prefix
+        + valid_ln
+        + '<a:fillRef idx="1"><a:schemeClr val="accent1" foo="x"/></a:fillRef>'
+        + effect_ref
+        + font_ref
+        + "</p:style>"
     )
     assert "颜色节点属性非法" in (_theme_style_problem(bad_color_attr) or "")
+    missing_ref = prefix + valid_ln + "</p:style>"
+    assert "缺少必需引用节点" in (_theme_style_problem(missing_ref) or "")
+    reordered = (
+        prefix
+        + '<a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>'
+        + valid_ln
+        + effect_ref
+        + font_ref
+        + "</p:style>"
+    )
+    assert "顺序非法" in (_theme_style_problem(reordered) or "")
 
     broken = replace(theme_element, theme_style_xml=None, fill_in_style=True)
     broken_ir = extract_deck(src, preserve_theme_shapes=True)
@@ -751,6 +792,13 @@ def _bullet_modes_source(tmp_path: Path) -> Path:
         frame.add_paragraph().text = "后续段落"
     first, second, third = frame.paragraphs
     first_pPr = first._p.get_or_add_pPr()
+    first.line_spacing = Pt(10.5)
+    spc_bef = first_pPr.makeelement(qn("a:spcBef"), {})
+    spc_bef.append(first_pPr.makeelement(qn("a:spcPct"), {"val": "20000"}))
+    spc_aft = first_pPr.makeelement(qn("a:spcAft"), {})
+    spc_aft.append(first_pPr.makeelement(qn("a:spcPct"), {"val": "15000"}))
+    first_pPr.append(spc_bef)
+    first_pPr.append(spc_aft)
     first_pPr.append(first_pPr.makeelement(qn("a:buNone"), {}))
     second_pPr = second._p.get_or_add_pPr()
     second_pPr.append(
@@ -777,6 +825,9 @@ def test_bullet_none_and_auto_num_roundtrip(tmp_path: Path) -> None:
     paras = ir.slides[0].elements[0].paragraphs
     assert paras[0].bullet_none is True
     assert paras[0].bullet_char is None
+    assert paras[0].line_spacing_pt == pytest.approx(10.5)
+    assert paras[0].space_before_pct == pytest.approx(20.0)
+    assert paras[0].space_after_pct == pytest.approx(15.0)
     assert paras[1].bullet_auto_num_type == "arabicPeriod"
     assert paras[1].bullet_auto_num_start == 3
     assert paras[2].bullet_char == "▪"
@@ -788,13 +839,26 @@ def test_bullet_none_and_auto_num_roundtrip(tmp_path: Path) -> None:
     rebuilt_paras = rebuilt.paragraphs
     assert rebuilt_paras[0].bullet_none is True
     assert rebuilt_paras[0].bullet_char is None
+    assert rebuilt_paras[0].line_spacing_pt == pytest.approx(10.5)
+    assert rebuilt_paras[0].space_before_pct == pytest.approx(20.0)
+    assert rebuilt_paras[0].space_after_pct == pytest.approx(15.0)
     assert rebuilt_paras[1].bullet_auto_num_type == "arabicPeriod"
     assert rebuilt_paras[1].bullet_auto_num_start == 3
     assert rebuilt_paras[2].bullet_char == "▪"
     assert rebuilt_paras[2].bullet_font == "Arial"
     shape_xml = Presentation(str(out)).slides[0].shapes[0]._element
     p_prs = shape_xml.txBody.findall(qn("a:p"))
-    assert p_prs[0].find(qn("a:pPr")).find(qn("a:buNone")) is not None
+    first_ppr = p_prs[0].find(qn("a:pPr"))
+    assert first_ppr.find(qn("a:buNone")) is not None
+    assert first_ppr.find(qn("a:lnSpc")).find(qn("a:spcPts")).get("val") == "1050"
+    assert (
+        first_ppr.find(qn("a:spcBef")).find(qn("a:spcPct")).get("val")
+        == "20000"
+    )
+    assert (
+        first_ppr.find(qn("a:spcAft")).find(qn("a:spcPct")).get("val")
+        == "15000"
+    )
     assert p_prs[1].find(qn("a:pPr")).find(qn("a:buAutoNum")) is not None
     assert p_prs[2].find(qn("a:pPr")).find(qn("a:buChar")) is not None
 

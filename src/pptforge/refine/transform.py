@@ -331,6 +331,63 @@ def _insert_ppr_child(pPr, node) -> None:
     pPr.append(node)
 
 
+_PPR_AFTER_SPACING = tuple(
+    qn(tag)
+    for tag in (
+        "a:buClrTx",
+        "a:buClr",
+        "a:buSzTx",
+        "a:buSzPct",
+        "a:buSzPts",
+        "a:buFontTx",
+        "a:buFont",
+        "a:buNone",
+        "a:buAutoNum",
+        "a:buChar",
+        "a:tabLst",
+        "a:defRPr",
+        "a:extLst",
+    )
+)
+
+
+def _insert_before_spacing_successors(pPr, node, after_tag: str) -> None:
+    start = False
+    for child in list(pPr):
+        if child.tag == after_tag:
+            start = True
+            continue
+        if start and child.tag in _PPR_AFTER_SPACING:
+            child.addprevious(node)
+            return
+    if not start:
+        for child in list(pPr):
+            if child.tag in _PPR_AFTER_SPACING:
+                child.addprevious(node)
+                return
+    pPr.append(node)
+
+
+def _apply_paragraph_spacing_pct(out_para, para) -> None:
+    pPr = out_para._p.get_or_add_pPr()
+    specs = (
+        ("space_before_pct", "a:spcBef", qn("a:lnSpc")),
+        ("space_after_pct", "a:spcAft", qn("a:spcBef")),
+    )
+    for field_name, tag, after_tag in specs:
+        pct = getattr(para, field_name)
+        if pct is None:
+            continue
+        for existing in pPr.findall(qn(tag)):
+            pPr.remove(existing)
+        node = pPr.makeelement(qn(tag), {})
+        child = pPr.makeelement(
+            qn("a:spcPct"), {"val": str(round(pct * 1000))}
+        )
+        node.append(child)
+        _insert_before_spacing_successors(pPr, node, after_tag)
+
+
 def _apply_paragraph_bullet(out_para, para) -> None:
     pPr = out_para._p.get_or_add_pPr()
     if para.left_indent_in is not None:
@@ -392,10 +449,13 @@ def _fill_text_frame(
                 out_para.alignment = _ALIGNMENTS_MAP[para.alignment]
             if para.line_spacing_pct is not None:
                 out_para.line_spacing = para.line_spacing_pct / 100.0
+            elif para.line_spacing_pt is not None:
+                out_para.line_spacing = Pt(para.line_spacing_pt)
             if para.space_before_pt is not None:
                 out_para.space_before = Pt(para.space_before_pt)
             if para.space_after_pt is not None:
                 out_para.space_after = Pt(para.space_after_pt)
+            _apply_paragraph_spacing_pct(out_para, para)
             _apply_paragraph_bullet(out_para, para)
         for run in para.runs:
             out_run = out_para.add_run()
@@ -748,7 +808,15 @@ def _place_element(
     rich_text: bool = False,
 ) -> tuple[str, str]:
     if element.kind == "autoshape":
-        return _add_autoshape(slide, element, box, rich_text=rich_text)
+        status, note = _add_autoshape(slide, element, box, rich_text=rich_text)
+        if status == "needs_user" and element.paragraphs:
+            text_fallback = deepcopy(element)
+            text_fallback.name = (
+                f"{element.name} 文本" if element.name else "形状文本"
+            )
+            _add_text(slide, text_fallback, box, rich_text=rich_text)
+            note = f"{note}；形状未重建，文本已以文本框保留"
+        return status, note
     if element.kind == "text":
         _add_text(slide, element, box, rich_text=rich_text)
         return "preserved", "文本版式（对齐/行距/边距等）为近似重建"
@@ -876,6 +944,21 @@ def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str
             )
             if place_status != "preserved":
                 status = place_status
+            if place_status == "needs_user" and placement.shape.paragraphs:
+                text_fallback = deepcopy(placement.shape)
+                text_fallback.name = (
+                    f"{placement.shape.name} 文本"
+                    if placement.shape.name
+                    else "形状文本"
+                )
+                _add_text(
+                    slide, text_fallback, placement.box, rich_text=True
+                )
+                place_note = (
+                    f"{place_note}；形状未重建，文本已以文本框保留"
+                    if place_note
+                    else "形状未重建，文本已以文本框保留"
+                )
             if place_note:
                 notes.append(place_note)
         if placement.text is not None:
