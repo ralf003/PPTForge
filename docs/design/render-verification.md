@@ -95,3 +95,16 @@
 - Refine normalize 应用：确认报告应用、文本规范化与 AUTOSHAPE 保真在真实渲染下可用；元素级拆页后的视觉均衡仍是已知缺口（P3/P4 留白超阈值），归入优化策略卡。
 - Refine split-overflow-text：opt-in 拆页渲染无裁剪/溢出（裸文本框白底视觉门失败属输入无设计元素，预期）。
 - 下一步：按 `docs/design/product/delivery-plan.md` 推进 RF-020（保真补全）/ RF-021（optimize 重设计，含拆页均衡）/ RF-022（交付级验证）。
+
+## 6. RF-020 表格/图片/图表保真（2026-12-24 13:45 CST）
+
+fixture：1 页 13.333×7.5in——清理后的背景 `AUTO_SHAPE`、标题、3×3 原生表格（合并 `(1,1)-(2,1)`、列宽 `[2.2,1.4,2.6]in`、行高 `[0.55,0.9,1.15]in`、自定义 `tableStyleId` 与 `firstRow/bandRow/firstCol` 标志）、带裁切（left 0.1/right 0.2/top 0.05/bottom 0.15）与 12° 旋转的图片、原生柱状图（2 系列 3 分类 + 标题）、备注。
+
+命令：`pptforge refine transform source.pptx --out-dir out --preview` → `preserved 5/5，unsupported 0`（`AUTO_SHAPE` + 文本 + 表格 + 图片 + 图表）。
+
+实测结果：
+- 源/ rebuilt 均为 1 页；`validate_pptx_package` 通过；缺失/降级项 0。
+- 真实渲染前后对比（110dpi）：mean abs RGB 差 **2.269**，像素差>8 占比 **1.33%**（主要来自文本对齐/行距的近似重建）。
+- 逐页回看：合并单元格、列宽/行高比例、表格样式引用、图片裁切区域与旋转角度、图表数据/系列颜色/标题、背景与备注均与源稿一致。
+- 保真细节：表格保留列宽/行高比例、合并单元格、`tableStyleId` 与七项样式标志（firstRow/bandRow/firstCol/lastCol/bandCol/lastRow/rtl），输出包继承源 `ppt/tableStyles.xml`（模板场景亦然）；图片保留裁切（ST_Percentage `[-1,1]`）、旋转、alt 与名称。
+- 边界：表格单元格字体/填充与图表详细样式仍为近似重建（已在 mapping note 标注）；主题/母版/版式继承与备注迁移由既有测试回归覆盖。

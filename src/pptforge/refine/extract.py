@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -126,10 +127,60 @@ def _extract_paragraphs(text_frame) -> list[TextParagraph]:
 
 def _extract_table(shape) -> list[list[str]]:
     table = shape.table
-    return [
-        [table.cell(row_idx, col_idx).text for col_idx in range(len(table.columns))]
-        for row_idx in range(len(table.rows))
+    rows: list[list[str]] = []
+    for row_idx in range(len(table.rows)):
+        row: list[str] = []
+        for col_idx in range(len(table.columns)):
+            cell = table.cell(row_idx, col_idx)
+            row.append("" if cell.is_spanned else cell.text)
+        rows.append(row)
+    return rows
+
+
+def _table_meta(shape) -> dict[str, Any]:
+    table = shape.table
+    col_widths = [
+        round(float(column.width) / _EMU_PER_INCH, 4) for column in table.columns
     ]
+    row_heights = [
+        round(float(row.height) / _EMU_PER_INCH, 4) for row in table.rows
+    ]
+    merged: list[list[int]] = []
+    for row_idx in range(len(table.rows)):
+        for col_idx in range(len(table.columns)):
+            cell = table.cell(row_idx, col_idx)
+            if cell.is_merge_origin and (cell.span_height > 1 or cell.span_width > 1):
+                merged.append(
+                    [row_idx, col_idx, int(cell.span_height), int(cell.span_width)]
+                )
+    tbl_pr = table._tbl.tblPr
+    style_id: str | None = None
+    flags: dict[str, bool] = {
+        attr: False
+        for attr in (
+            "firstRow",
+            "bandRow",
+            "firstCol",
+            "lastCol",
+            "bandCol",
+            "lastRow",
+            "rtl",
+        )
+    }
+    if tbl_pr is not None:
+        style_el = tbl_pr.find(qn("a:tableStyleId"))
+        if style_el is not None and style_el.text and style_el.text.strip():
+            style_id = style_el.text.strip()
+        for attr in list(flags):
+            raw = (tbl_pr.get(attr) or "").strip().lower()
+            flags[attr] = raw in ("1", "true", "on")
+    return {
+        "table_col_widths_in": col_widths,
+        "table_row_heights_in": row_heights,
+        "table_merged_cells": merged,
+        "table_style_id": style_id,
+        "table_style_flags": flags,
+    }
 
 
 def _chart_title(chart) -> str | None:
@@ -205,7 +256,33 @@ def _picture_media(shape, media_by_hash: dict[str, MediaAsset]) -> dict:
             media_part = asset.part_name
     except Exception:
         media_sha = None
-    return {"media_part": media_part, "media_sha256": media_sha, "alt_text": alt_text}
+    rotation_deg = 0.0
+    try:
+        rotation_deg = round(float(shape.rotation or 0.0), 2)
+    except Exception:
+        rotation_deg = 0.0
+    if not math.isfinite(rotation_deg):
+        rotation_deg = 0.0
+
+    def crop_value(attr: str) -> float:
+        try:
+            value = float(getattr(shape, attr) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value):
+            return 0.0
+        return round(max(-1.0, min(1.0, value)), 4)
+
+    return {
+        "media_part": media_part,
+        "media_sha256": media_sha,
+        "alt_text": alt_text,
+        "crop_left": crop_value("crop_left"),
+        "crop_right": crop_value("crop_right"),
+        "crop_top": crop_value("crop_top"),
+        "crop_bottom": crop_value("crop_bottom"),
+        "rotation_deg": rotation_deg,
+    }
 
 
 def _autoshape_fill(shape) -> tuple[str | None, str | None]:
@@ -415,7 +492,12 @@ def _extract_shape(
             )
         return SourceElement(kind="group", children=children, **base)
     if getattr(shape, "has_table", False):
-        return SourceElement(kind="table", table_rows=_extract_table(shape), **base)
+        return SourceElement(
+            kind="table",
+            table_rows=_extract_table(shape),
+            **_table_meta(shape),
+            **base,
+        )
     if getattr(shape, "has_chart", False):
         return SourceElement(kind="chart", **_extract_chart(shape), **base)
     if shape_type == MSO_SHAPE_TYPE.PICTURE:
