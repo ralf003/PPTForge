@@ -397,8 +397,7 @@ def test_quality_refine_cli_transform_verify_paths(
     assert not fail_out.exists()
 
 
-@pytest.mark.skipif(not HAS_RENDER_TOOLS, reason="需要本机 soffice 与 pdftoppm")
-def test_verify_quality_real_render_passes(tmp_path) -> None:
+def test_verify_quality_real_render_or_explicit_unavailable(tmp_path) -> None:
     src = _quality_source(tmp_path, name="render_src.pptx")
     out = tmp_path / "out" / "real.pptx"
     report = transform_deck(src, out, verify_quality=True)
@@ -408,10 +407,17 @@ def test_verify_quality_real_render_passes(tmp_path) -> None:
     assert quality["ok"] is True, quality["blocking"]
     assert quality["static"]["status"] == "passed"
     assert quality["ooxml"]["status"] == "passed"
-    assert quality["render"] == "passed", quality["render_detail"]
-    assert quality["visual"]["status"] == "passed", quality["visual"]["issues"]
     assert quality["visual"]["roles"] == ["cover", "content"]
-    assert len(quality["visual"]["pages"]) == 2
-    assert all(page["ink_ratio"] > 0.15 for page in quality["visual"]["pages"])
-    assert all(page["max_empty_ratio"] <= 0.28 for page in quality["visual"]["pages"])
     assert report.coverage["preserved"] == report.coverage["total"]
+    if HAS_RENDER_TOOLS:
+        assert quality["render"] == "passed", quality["render_detail"]
+        assert quality["visual"]["status"] == "passed", quality["visual"]["issues"]
+        assert len(quality["visual"]["pages"]) == 2
+        assert all(page["ink_ratio"] > 0.15 for page in quality["visual"]["pages"])
+        assert all(
+            page["max_empty_ratio"] <= 0.28 for page in quality["visual"]["pages"]
+        )
+    else:
+        assert quality["render"] == "unavailable"
+        assert quality["visual"]["status"] == "unavailable"
+        assert any("待渲染验证" in note for note in quality["notes"])

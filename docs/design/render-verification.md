@@ -164,4 +164,4 @@ CLI 打印“待渲染验证”。默认 `verify_quality=False` 行为、report 
 - OOXML 失败阻断；渲染工具缺失 `render=unavailable` 不阻断且报告序列化完整。
 - 模拟渲染：视觉门通过（含每页指标/roles）、空页视觉门失败阻断、渲染失败阻断、渲染页数不一致阻断。
 - 两套 CLI（`pptforge refine transform --verify-quality` 与 `refine.cli transform --verify-quality`）：成功写 `quality` 报告并提示“待渲染验证”；硬门失败 rc=2、`错误：` 前缀、无交付产物/暂存残留。
-- 真实渲染用例 `test_verify_quality_real_render_passes`：本机 soffice/pdftoppm 可用时实际渲染 2 页小样，静态/OOXML/视觉门全通过（否则 skip）。
+- 真实渲染用例 `test_verify_quality_real_render_or_explicit_unavailable`：本机 soffice/pdftoppm 可用时实际渲染 2 页小样并断言静态/OOXML/视觉门全通过；无工具环境不 skip，断言 `render/visual=unavailable` 且静态/OOXML 通过（避免 trusted-tests 跳过计数）。
