@@ -666,6 +666,34 @@ def test_docx_corrupt_non_zip_encrypted_and_xml_entities(
     assert benign_content.sections[0].paragraphs[0].text == "<!DOCTYPE literal>"
 
 
+def test_markdown_empty_table_not_counted_in_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "empty_table.md"
+    path.write_text(
+        "# 标题\n\n|  |  |\n| --- | --- |\n|  |  |\n", encoding="utf-8"
+    )
+    content = ingest_document(path)
+    assert content.metadata["table_count"] == 0
+    assert all(not section.tables for section in content.sections)
+
+
+def test_docx_tab_stops_and_nested_text_are_not_merged(
+    tmp_path: Path,
+) -> None:
+    body = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>'
+        "</w:pPr><w:r><w:t>带制表位</w:t><w:tab/><w:t>后</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>宿主</w:t></w:r>"
+        "<w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>文本框内容</w:t>"
+        "</w:r></w:p></w:txbxContent></w:drawing></w:r></w:p>"
+    )
+    path = _write_docx(tmp_path / "tabs.docx", body)
+    content = ingest_document(path)
+    assert [paragraph.text for paragraph in content.sections[0].paragraphs] == [
+        "带制表位\t后",
+        "宿主",
+    ]
+
+
 def test_docx_invalid_outline_level_is_ignored(tmp_path: Path) -> None:
     body = (
         '<w:p><w:pPr><w:outlineLvl w:val="\u00b2"/></w:pPr>'

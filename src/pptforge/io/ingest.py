@@ -280,9 +280,7 @@ class _SectionBuilder:
         section.paragraphs.append(Paragraph(text=cleaned, locator=locator))
         self._paragraph_count += 1
 
-    def add_table(self, rows: list[list[str]], locator: str) -> None:
-        if self._table_count >= MAX_TABLES:
-            raise ValueError(f"表格数超过上限 {MAX_TABLES}")
+    def add_table(self, rows: list[list[str]], locator: str) -> bool:
         if len(rows) > MAX_TABLE_ROWS:
             raise ValueError(f"表格行数超过上限 {MAX_TABLE_ROWS}")
         width = 0
@@ -293,7 +291,7 @@ class _SectionBuilder:
             width = max(width, len(row))
             actual_cells += len(row)
         if not rows or width == 0:
-            return
+            return False
         if actual_cells > MAX_TABLE_CELLS:
             raise ValueError(f"表格单元格数超过上限 {MAX_TABLE_CELLS}")
         padded_cells = len(rows) * width
@@ -307,12 +305,15 @@ class _SectionBuilder:
             [self.cleaner.clean(cell).strip() for cell in row] for row in rows
         ]
         if not any(cell for row in cleaned_rows for cell in row):
-            return
+            return False
+        if self._table_count >= MAX_TABLES:
+            raise ValueError(f"表格数超过上限 {MAX_TABLES}")
         normalized = [row + [""] * (width - len(row)) for row in cleaned_rows]
         section = self._ensure_section(locator)
         section.tables.append(Table(rows=normalized, locator=locator))
         self._table_cells_used += padded_cells
         self._table_count += 1
+        return True
 
     def add_image(self, image: ImageRef) -> None:
         if self._image_count >= MAX_IMAGES:
@@ -592,8 +593,8 @@ def _parse_markdown(
                         )
                     rows.append(row)
                     next_index += 1
-                builder.add_table(rows, f"line:{lineno}")
-                table_count += 1
+                if builder.add_table(rows, f"line:{lineno}"):
+                    table_count += 1
                 index = next_index
                 continue
         if _HR_RE.match(line):
@@ -816,14 +817,22 @@ def _paragraph_text(paragraph: ET.Element) -> str:
     text_tag = _qn(_W_NS, "t")
     tab_tag = _qn(_W_NS, "tab")
     break_tags = {_qn(_W_NS, "br"), _qn(_W_NS, "cr")}
-    for element in paragraph.iter():
-        if element.tag == text_tag:
+    skip_tags = {_qn(_W_NS, "pPr"), _qn(_W_NS, "p")}
+    stack = list(reversed(list(paragraph)))
+    while stack:
+        element = stack.pop()
+        tag = element.tag
+        if tag in skip_tags:
+            continue
+        if tag == text_tag:
             if element.text:
                 parts.append(element.text)
-        elif element.tag == tab_tag:
+        elif tag == tab_tag:
             parts.append("\t")
-        elif element.tag in break_tags:
+        elif tag in break_tags:
             parts.append("\n")
+        else:
+            stack.extend(reversed(list(element)))
     return "".join(parts)
 
 
