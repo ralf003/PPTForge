@@ -106,4 +106,5 @@ fixture：1 页 13.333×7.5in——清理后的背景 `AUTO_SHAPE`、标题、3�
 - 源/ rebuilt 均为 1 页；`validate_pptx_package` 通过；缺失/降级项 0。
 - 真实渲染前后对比（110dpi）：mean abs RGB 差 **2.269**，像素差>8 占比 **1.33%**（主要来自文本对齐/行距的近似重建）。
 - 逐页回看：合并单元格、列宽/行高比例、表格样式引用、图片裁切区域与旋转角度、图表数据/系列颜色/标题、背景与备注均与源稿一致。
+- 保真细节：表格保留列宽/行高比例、合并单元格、`tableStyleId` 与七项样式标志（firstRow/bandRow/firstCol/lastCol/bandCol/lastRow/rtl），输出包继承源 `ppt/tableStyles.xml`（模板场景亦然）；图片保留裁切（ST_Percentage `[-1,1]`）、旋转、alt 与名称。
 - 边界：表格单元格字体/填充与图表详细样式仍为近似重建（已在 mapping note 标注）；主题/母版/版式继承与备注迁移由既有测试回归覆盖。
