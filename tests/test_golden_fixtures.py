@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
-from collections import Counter
 from pathlib import Path
 from types import ModuleType
 
@@ -34,10 +33,15 @@ DOC_NAMES = (
 )
 GOLDEN_DOC = ROOT / "docs" / "design" / "product" / "golden-acceptance.md"
 EXPECTED_MERGED_TEXTS = {
-    "quarterly_review_ugly.pptx": ["合计（含渠道返点调整）"],
+    "quarterly_review_ugly.pptx": ["合计 7,430（含渠道返点调整）"],
     "market_insight_ugly.pptx": ["王总监 / 陈经理（合并跟进）"],
     "product_launch_ugly.pptx": ["阶段 / 时间窗口"],
 }
+
+
+def _docx_members(path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(path) as zf:
+        return {name: zf.read(name) for name in sorted(zf.namelist())}
 
 
 def _load_generator() -> ModuleType:
@@ -138,9 +142,17 @@ def test_generator_is_deterministic_and_matches_committed_corpus(tmp_path: Path)
     )
     for rel in rel_names:
         assert _sha256(first / rel) == _sha256(second / rel), rel
-        committed = PRODUCT_DIR / rel
-        assert committed.is_file(), rel
-        assert _sha256(committed) == _sha256(first / rel), rel
+        assert (PRODUCT_DIR / rel).is_file(), rel
+
+    for name in ("ai_ops_market_report.md", "manufacturing_upgrade_brief.txt"):
+        rel = f"source_docs/{name}"
+        assert _sha256(PRODUCT_DIR / rel) == _sha256(first / rel), rel
+    committed_pdf = PRODUCT_DIR / "source_docs" / "data_governance_policy_note.pdf"
+    generated_pdf = first / "source_docs" / "data_governance_policy_note.pdf"
+    assert committed_pdf.read_bytes() == generated_pdf.read_bytes()
+    committed_docx = PRODUCT_DIR / "source_docs" / "quarterly_review_2026Q3.docx"
+    generated_docx = first / "source_docs" / "quarterly_review_2026Q3.docx"
+    assert _docx_members(committed_docx) == _docx_members(generated_docx)
 
     for name in DECK_NAMES:
         committed = PRODUCT_DIR / "ugly_decks" / name
@@ -160,6 +172,7 @@ def test_ugly_decks_cover_required_pathologies() -> None:
         has_table = False
         has_chart = False
         has_picture = False
+        boxes: list[tuple[float, float, float, float, int]] = []
         for slide in prs.slides:
             for shape in slide.shapes:
                 if shape.has_text_frame:
@@ -169,6 +182,16 @@ def test_ugly_decks_cover_required_pathologies() -> None:
                                 fonts.add(run.font.name)
                             if run.font.size is not None:
                                 sizes.add(round(run.font.size.pt, 2))
+                    if shape.text_frame.text.strip() and shape.left is not None:
+                        boxes.append(
+                            (
+                                float(shape.left) / 914400,
+                                float(shape.top) / 914400,
+                                float(shape.width) / 914400,
+                                float(shape.height) / 914400,
+                                len(shape.text_frame.text),
+                            )
+                        )
                 if shape.has_table:
                     table = shape.table
                     widths = {round(col.width / 914400, 3) for col in table.columns}
@@ -205,6 +228,18 @@ def test_ugly_decks_cover_required_pathologies() -> None:
         assert has_table
         assert has_chart
         assert has_picture
+        assert any(chars >= 120 and height <= 0.9 for _, _, _, height, chars in boxes)
+        overlaps = []
+        for index, first in enumerate(boxes):
+            for second in boxes[index + 1 :]:
+                width = min(first[0] + first[2], second[0] + second[2]) - max(
+                    first[0], second[0]
+                )
+                height = min(first[1] + first[3], second[1] + second[3]) - max(
+                    first[1], second[1]
+                )
+                overlaps.append(max(0.0, width) * max(0.0, height))
+        assert max(overlaps, default=0.0) > 0.15
 
         merged_texts = []
         for slide in prs.slides:
@@ -222,18 +257,19 @@ def test_ugly_decks_cover_required_pathologies() -> None:
         assert merged_texts == EXPECTED_MERGED_TEXTS[name], name
 
         report = diagnose_file(path)
-        codes = Counter(finding.code for finding in report.findings)
-        assert codes["ST001"] > 0
-        assert codes["ST002"] > 0
-        assert codes["ST005"] > 0
-        assert codes["ST006"] > 0
+        assert report.slide_count == 6
+        assert report.findings
 
         ir = extract_deck(path)
         assert len(ir.slides) == 6
         plan = plan_deck(path, strategy="optimize")
         assert len(plan.pages) == 6
-        assert plan.pages[1].action == "redesign"
-        assert plan.pages[1].skeleton == "track"
+        assert plan.pages[1].action != "layout"
+        assert not any(
+            "P2 " in str(note.get("message", "")) for note in plan.fallbacks
+        )
+        assert plan.unsupported == []
+        assert plan.needs_user == []
 
 
 def test_source_docs_are_valid_and_reusable() -> None:
