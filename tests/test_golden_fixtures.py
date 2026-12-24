@@ -44,6 +44,13 @@ def _docx_members(path: Path) -> dict[str, bytes]:
         return {name: zf.read(name) for name in sorted(zf.namelist())}
 
 
+def _is_merged_origin(table, row: int, column: int) -> bool:
+    cell = table.cell(row, column)
+    return cell.is_merge_origin and (
+        cell.span_width > 1 or cell.span_height > 1
+    )
+
+
 def _load_generator() -> ModuleType:
     path = PRODUCT_DIR / "generate_fixtures.py"
     spec = importlib.util.spec_from_file_location("golden_generate_fixtures", path)
@@ -88,13 +95,14 @@ def _pptx_signature(path: Path) -> list[dict]:
                 table = shape.table
                 item["table"] = {
                     "rows": [[cell.text for cell in row.cells] for row in table.rows],
-                    "col_widths": [round(col.width / 914400, 3) for col in table.columns],
+                    "col_widths": [
+                        round(col.width / 914400, 3) for col in table.columns
+                    ],
                     "merged": [
                         [r, c]
                         for r in range(len(table.rows))
                         for c in range(len(table.columns))
-                        if table.cell(r, c).is_merge_origin
-                        and (table.cell(r, c).span_width > 1 or table.cell(r, c).span_height > 1)
+                        if _is_merged_origin(table, r, c)
                     ],
                 }
             if shape.has_chart:
@@ -119,12 +127,18 @@ def _pptx_signature(path: Path) -> list[dict]:
                     "alt": shape._element.nvPicPr.cNvPr.get("descr"),
                 }
             shapes.append(item)
-        notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide else ""
+        notes = (
+            slide.notes_slide.notes_text_frame.text
+            if slide.has_notes_slide
+            else ""
+        )
         slides.append({"shapes": shapes, "notes": notes})
     return slides
 
 
-def test_generator_is_deterministic_and_matches_committed_corpus(tmp_path: Path) -> None:
+def test_generator_is_deterministic_and_matches_committed_corpus(
+    tmp_path: Path,
+) -> None:
     module = _load_generator()
     first = tmp_path / "first"
     second = tmp_path / "second"
@@ -172,8 +186,11 @@ def test_ugly_decks_cover_required_pathologies() -> None:
         has_table = False
         has_chart = False
         has_picture = False
-        boxes: list[tuple[float, float, float, float, int]] = []
+        per_slide_boxes: list[
+            list[tuple[float, float, float, float, int]]
+        ] = []
         for slide in prs.slides:
+            slide_boxes: list[tuple[float, float, float, float, int]] = []
             for shape in slide.shapes:
                 if shape.has_text_frame:
                     for para in shape.text_frame.paragraphs:
@@ -183,7 +200,7 @@ def test_ugly_decks_cover_required_pathologies() -> None:
                             if run.font.size is not None:
                                 sizes.add(round(run.font.size.pt, 2))
                     if shape.text_frame.text.strip() and shape.left is not None:
-                        boxes.append(
+                        slide_boxes.append(
                             (
                                 float(shape.left) / 914400,
                                 float(shape.top) / 914400,
@@ -199,8 +216,7 @@ def test_ugly_decks_cover_required_pathologies() -> None:
                         (r, c)
                         for r in range(len(table.rows))
                         for c in range(len(table.columns))
-                        if table.cell(r, c).is_merge_origin
-                        and (table.cell(r, c).span_width > 1 or table.cell(r, c).span_height > 1)
+                        if _is_merged_origin(table, r, c)
                     ]
                     has_table = has_table or (len(widths) > 1 and bool(merged))
                 if shape.has_chart:
@@ -221,24 +237,30 @@ def test_ugly_decks_cover_required_pathologies() -> None:
                     has_picture = has_picture or (
                         cropped and abs(float(shape.rotation or 0.0)) > 0.0
                     )
+            per_slide_boxes.append(slide_boxes)
 
+        boxes = [box for slide_boxes in per_slide_boxes for box in slide_boxes]
         assert "Microsoft YaHei" not in fonts
         assert any(size < 13 for size in sizes)
         assert len(sizes) >= 4
         assert has_table
         assert has_chart
         assert has_picture
-        assert any(chars >= 120 and height <= 0.9 for _, _, _, height, chars in boxes)
+        assert any(
+            chars >= 120 and height <= 0.9
+            for _, _, _, height, chars in boxes
+        )
         overlaps = []
-        for index, first in enumerate(boxes):
-            for second in boxes[index + 1 :]:
-                width = min(first[0] + first[2], second[0] + second[2]) - max(
-                    first[0], second[0]
-                )
-                height = min(first[1] + first[3], second[1] + second[3]) - max(
-                    first[1], second[1]
-                )
-                overlaps.append(max(0.0, width) * max(0.0, height))
+        for slide_boxes in per_slide_boxes:
+            for index, first in enumerate(slide_boxes):
+                for second in slide_boxes[index + 1 :]:
+                    width = min(
+                        first[0] + first[2], second[0] + second[2]
+                    ) - max(first[0], second[0])
+                    height = min(
+                        first[1] + first[3], second[1] + second[3]
+                    ) - max(first[1], second[1])
+                    overlaps.append(max(0.0, width) * max(0.0, height))
         assert max(overlaps, default=0.0) > 0.15
 
         merged_texts = []
@@ -249,11 +271,8 @@ def test_ugly_decks_cover_required_pathologies() -> None:
                 table = shape.table
                 for r_idx in range(len(table.rows)):
                     for c_idx in range(len(table.columns)):
-                        cell = table.cell(r_idx, c_idx)
-                        if cell.is_merge_origin and (
-                            cell.span_width > 1 or cell.span_height > 1
-                        ):
-                            merged_texts.append(cell.text)
+                        if _is_merged_origin(table, r_idx, c_idx):
+                            merged_texts.append(table.cell(r_idx, c_idx).text)
         assert merged_texts == EXPECTED_MERGED_TEXTS[name], name
 
         report = diagnose_file(path)

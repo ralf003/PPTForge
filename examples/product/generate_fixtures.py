@@ -94,19 +94,27 @@ def _image_stream(kind: str) -> io.BytesIO:
             draw.line([(0, y), (640, y)], fill=color)
         for c in range(7):
             x = 60 + c * 80
-            draw.ellipse([x, 90 + (c % 3) * 30, x + 110, 200 + (c % 3) * 30], fill="#F59E0B")
+            draw.ellipse(
+                [x, 90 + (c % 3) * 30, x + 110, 200 + (c % 3) * 30],
+                fill="#F59E0B",
+            )
         draw.line([(0, 300), (640, 60)], fill="#FFFFFF", width=8)
     elif kind == "bars":
         draw.rectangle([0, 0, 640, 360], fill="#FFF7ED")
         for i, h in enumerate((120, 180, 90, 230, 160, 260)):
             x = 60 + i * 90
-            draw.rectangle([x, 320 - h, x + 60, 320], fill=("#1F6FEB" if i % 2 == 0 else "#DC2626"))
+            fill = "#1F6FEB" if i % 2 == 0 else "#DC2626"
+            draw.rectangle([x, 320 - h, x + 60, 320], fill=fill)
         draw.line([(40, 320), (600, 320)], fill="#1F2937", width=4)
         draw.line([(40, 40), (40, 320)], fill="#1F2937", width=4)
     else:
         for y in range(360):
             ratio = y / 359
-            color = (int(250 - 60 * ratio), int(240 - 90 * ratio), int(220 - 40 * ratio))
+            color = (
+                int(250 - 60 * ratio),
+                int(240 - 90 * ratio),
+                int(220 - 40 * ratio),
+            )
             draw.line([(0, y), (640, y)], fill=color)
         draw.polygon([(80, 280), (280, 90), (520, 250)], fill="#0F766E")
         draw.rectangle([380, 60, 600, 180], fill="#FDE68A")
@@ -117,7 +125,15 @@ def _image_stream(kind: str) -> io.BytesIO:
     return buf
 
 
-def _set_run(run, text: str, *, font: str, size: float, color: str, bold: bool = False) -> None:
+def _set_run(
+    run,
+    text: str,
+    *,
+    font: str,
+    size: float,
+    color: str,
+    bold: bool = False,
+) -> None:
     run.text = text
     run.font.name = font
     run.font.size = Pt(size)
@@ -849,7 +865,11 @@ def _docx_table(rows: list[list[str]]) -> str:
     for r_idx, row in enumerate(rows):
         cells = []
         for cell in row:
-            shade = '<w:shd w:val="clear" w:color="auto" w:fill="DCE6F5"/>' if r_idx == 0 else ""
+            shade = (
+                '<w:shd w:val="clear" w:color="auto" w:fill="DCE6F5"/>'
+                if r_idx == 0
+                else ""
+            )
             bold = "<w:b/>" if r_idx == 0 else ""
             cells.append(
                 "<w:tc><w:tcPr>"
@@ -955,7 +975,8 @@ def _generate_docx(path: Path) -> None:
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
         '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/officeDocument" '
         'Target="word/document.xml"/>'
         '<Relationship Id="rId2" '
         'Type="http://schemas.openxmlformats.org/package/2006/relationships/'
@@ -971,21 +992,25 @@ def _generate_docx(path: Path) -> None:
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
         '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/styles" '
         'Target="styles.xml"/>'
         "</Relationships>"
     )
     core = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         "<cp:coreProperties "
-        "xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" "
+        "xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/"
+        "metadata/core-properties\" "
         "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
         "xmlns:dcterms=\"http://purl.org/dc/terms/\" "
         "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
         "<dc:title>2026 年第三季度经营复盘</dc:title>"
         "<dc:creator>PPTForge Golden Corpus</dc:creator>"
-        '<dcterms:created xsi:type="dcterms:W3CDTF">2026-01-01T00:00:00Z</dcterms:created>'
-        '<dcterms:modified xsi:type="dcterms:W3CDTF">2026-01-01T00:00:00Z</dcterms:modified>'
+        '<dcterms:created xsi:type="dcterms:W3CDTF">'
+        "2026-01-01T00:00:00Z</dcterms:created>"
+        '<dcterms:modified xsi:type="dcterms:W3CDTF">'
+        "2026-01-01T00:00:00Z</dcterms:modified>"
         "</cp:coreProperties>"
     )
     app = (
@@ -1080,7 +1105,8 @@ def _generate_pdf(path: Path) -> None:
 
 MARKDOWN_REPORT = """# 企业级 AIOps 市场洞察报告
 
-> 来源：PPTForge Golden 语料（合成但结构真实）；用于 GEN-001 摄取与 GEN-002/003 大纲/证据规划验收。
+> 来源：PPTForge Golden 语料（合成但结构真实）；
+> 用于 GEN-001 摄取与 GEN-002/003 大纲/证据规划验收。
 
 ## 一、市场概况
 
@@ -1110,7 +1136,8 @@ MARKDOWN_REPORT = """# 企业级 AIOps 市场洞察报告
 
 ## 四、机会与建议
 
-1. 以“告警降噪 + 根因定位”为切入口，先在金融与零售行业落地，目标将告警量降低 50%、MTTR 缩短 40%。
+1. 以“告警降噪 + 根因定位”为切入口，先在金融与零售行业落地，
+   目标将告警量降低 50%、MTTR 缩短 40%。
 2. 用知识库与故障复盘形成数据飞轮，推动复盘沉淀率从 27% 提升到 80% 以上。
 3. 建立按效果付费的试点方案，6 周内验证 3 个可量化指标，再扩展到全量环境。
 
