@@ -144,6 +144,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Set up Node.js for reviewer signing
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '20'
+
       - name: Install pinned change-harness tooling
         run: python -m pip install --no-deps --disable-pip-version-check -e "$GITHUB_WORKSPACE/change-harness-tools"
 
@@ -173,7 +178,8 @@ jobs:
             --attempt-timeout 180 \
             --retries 2 \
             --retry-delay 5 \
-            --cosign /tmp/cosign
+            --cosign /tmp/cosign \
+            --signing-backend node
 
       - name: Upload signed reviewer evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -285,7 +291,8 @@ jobs:
             --attempt-timeout 180 \
             --retries 2 \
             --retry-delay 5 \
-            --cosign /tmp/cosign
+            --cosign /tmp/cosign \
+            --signing-backend node
 
       - name: Upload signed reviewer evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
