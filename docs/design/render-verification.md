@@ -189,7 +189,8 @@ CLI 打印“待渲染验证”。默认 `verify_quality=False` 行为、report 
   白字）、容器嵌套文本拆分至安全区域消除重叠（并避开后续装饰遮挡）；文字/数字/引用不改写；
   无法安全容纳、非容器重叠或安全区域被遮挡时显式 `OPT-001` fallback（保留原版式，不丢内容）；目标画布更小时若优化字号
   不能安全容纳，也会逐页回退 preserve 版式并在 report.fallbacks 显式记录 `OPT-001`
-  （不中断整个 transform）。默认 `optimize`（未传 flag）保持旧行为：文本页走旧 `track` 逻辑，
+  （不中断整个 transform；回退页逐元素保留原版式并记录 degrade/needs_user 注记）。
+  默认 `optimize`（未传 flag）保持旧行为：文本页走旧 `track` 逻辑，
   含非文本对象（含显式/p:style AUTO_SHAPE）仍显式 `OPT-001` fallback。
 - **默认迁移方案**：当前默认 `strategy=preserve`、`preserve_theme_shapes=False` 不变；现有含
   `p:style` 主题形状的稿件建议显式传 `--preserve-theme-shapes`（需要重排时再叠加
