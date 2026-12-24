@@ -851,8 +851,14 @@ def transform_deck(
         "unsupported": 0,
         "needs_user": 0,
     }
+    degraded_count = 0
     for mapping in mappings:
+        if mapping.status == "degraded":
+            degraded_count += 1
+            continue
         coverage[mapping.status] = coverage.get(mapping.status, 0) + 1
+    if degraded_count:
+        coverage["degraded"] = degraded_count
     unsupported = [m.source_id for m in mappings if m.status == "unsupported"]
     saved = save_presentation(prs, out_path)
     return TransformReport(
