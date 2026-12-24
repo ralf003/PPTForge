@@ -34,8 +34,18 @@ __all__ = [
     "DocumentFormat",
     "ImageRef",
     "MAX_DOCUMENT_CHARS",
+    "MAX_DOCUMENT_TABLE_CELLS",
     "MAX_FILE_BYTES",
+    "MAX_IMAGES",
+    "MAX_PARAGRAPHS",
+    "MAX_PDF_PAGES",
+    "MAX_SECTIONS",
+    "MAX_TABLE_CELLS",
+    "MAX_TABLE_COLUMNS",
+    "MAX_TABLE_ROWS",
+    "MAX_TABLES",
     "MAX_TEXT_CHARS",
+    "MAX_TEXT_LINES",
     "Paragraph",
     "Section",
     "Table",
@@ -48,6 +58,16 @@ DocumentFormat = Literal["md", "txt", "docx", "pdf"]
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_TEXT_CHARS = 100_000
 MAX_DOCUMENT_CHARS = 2_000_000
+MAX_TABLE_ROWS = 2_000
+MAX_TABLE_COLUMNS = 64
+MAX_TABLE_CELLS = 20_000
+MAX_DOCUMENT_TABLE_CELLS = 100_000
+MAX_TABLES = 10_000
+MAX_TEXT_LINES = 200_000
+MAX_SECTIONS = 10_000
+MAX_PARAGRAPHS = 100_000
+MAX_IMAGES = 10_000
+MAX_PDF_PAGES = 10_000
 MAX_DOCX_ENTRIES = 512
 MAX_DOCX_ENTRY_BYTES = 20 * 1024 * 1024
 MAX_DOCX_XML_BYTES = 20 * 1024 * 1024
@@ -232,6 +252,10 @@ class _SectionBuilder:
     def __init__(self, warnings: list[str]) -> None:
         self.cleaner = _TextCleaner(warnings)
         self.sections: list[Section] = []
+        self._table_cells_used = 0
+        self._table_count = 0
+        self._paragraph_count = 0
+        self._image_count = 0
 
     def _ensure_section(self, locator: str) -> Section:
         if not self.sections:
@@ -242,33 +266,60 @@ class _SectionBuilder:
         cleaned = self.cleaner.clean(title).strip()
         if not cleaned:
             return
+        if len(self.sections) >= MAX_SECTIONS:
+            raise ValueError(f"章节数超过上限 {MAX_SECTIONS}")
         self.sections.append(Section(title=cleaned, level=level, locator=locator))
 
     def add_paragraph(self, text: str, locator: str) -> None:
         cleaned = self.cleaner.clean(text).strip()
         if not cleaned:
             return
+        if self._paragraph_count >= MAX_PARAGRAPHS:
+            raise ValueError(f"段落数超过上限 {MAX_PARAGRAPHS}")
         section = self._ensure_section(locator)
         section.paragraphs.append(Paragraph(text=cleaned, locator=locator))
+        self._paragraph_count += 1
 
     def add_table(self, rows: list[list[str]], locator: str) -> None:
+        if self._table_count >= MAX_TABLES:
+            raise ValueError(f"表格数超过上限 {MAX_TABLES}")
+        if len(rows) > MAX_TABLE_ROWS:
+            raise ValueError(f"表格行数超过上限 {MAX_TABLE_ROWS}")
+        width = 0
+        actual_cells = 0
+        for row in rows:
+            if len(row) > MAX_TABLE_COLUMNS:
+                raise ValueError(f"表格列数超过上限 {MAX_TABLE_COLUMNS}")
+            width = max(width, len(row))
+            actual_cells += len(row)
+        if not rows or width == 0:
+            return
+        if actual_cells > MAX_TABLE_CELLS:
+            raise ValueError(f"表格单元格数超过上限 {MAX_TABLE_CELLS}")
+        padded_cells = len(rows) * width
+        if padded_cells > MAX_TABLE_CELLS:
+            raise ValueError(f"表格单元格数超过上限 {MAX_TABLE_CELLS}")
+        if self._table_cells_used + padded_cells > MAX_DOCUMENT_TABLE_CELLS:
+            raise ValueError(
+                f"文档表格总单元格数超过上限 {MAX_DOCUMENT_TABLE_CELLS}"
+            )
         cleaned_rows = [
             [self.cleaner.clean(cell).strip() for cell in row] for row in rows
         ]
-        if not cleaned_rows:
-            return
-        width = max((len(row) for row in cleaned_rows), default=0)
-        if width == 0:
-            return
         if not any(cell for row in cleaned_rows for cell in row):
             return
         normalized = [row + [""] * (width - len(row)) for row in cleaned_rows]
         section = self._ensure_section(locator)
         section.tables.append(Table(rows=normalized, locator=locator))
+        self._table_cells_used += padded_cells
+        self._table_count += 1
 
     def add_image(self, image: ImageRef) -> None:
+        if self._image_count >= MAX_IMAGES:
+            raise ValueError(f"图片引用数超过上限 {MAX_IMAGES}")
         section = self._ensure_section(image.locator)
         section.images.append(image)
+        self._image_count += 1
 
 
 _SUFFIX_FORMATS: dict[str, DocumentFormat] = {
@@ -343,7 +394,10 @@ def _decode_text(raw: bytes, *, label: str) -> str:
 
 
 def _split_normalized_lines(text: str) -> list[str]:
-    lines = _normalize_text(text).split("\n")
+    normalized = _normalize_text(text)
+    if normalized.count("\n") + 1 > MAX_TEXT_LINES:
+        raise ValueError(f"文本行数超过上限 {MAX_TEXT_LINES}")
+    lines = normalized.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     return lines
@@ -361,6 +415,8 @@ _TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 def _split_pipe_row(line: str) -> list[str] | None:
     stripped = line.strip()
     if "|" not in stripped:
+        return None
+    if stripped.count("|") > MAX_TABLE_COLUMNS + 1:
         return None
     if stripped.startswith("|"):
         stripped = stripped[1:]
@@ -477,8 +533,13 @@ def _parse_markdown(
                 and len(separator) == len(header)
                 and all(_TABLE_SEP_CELL_RE.match(cell) for cell in separator)
             ):
+                if len(header) > MAX_TABLE_COLUMNS:
+                    raise ValueError(
+                        f"Markdown 表格列数超过上限 {MAX_TABLE_COLUMNS}"
+                    )
                 flush_paragraph()
                 rows = [header]
+                cell_count = len(header)
                 next_index = index + 2
                 while next_index < len(lines):
                     row_line = lines[next_index]
@@ -486,9 +547,26 @@ def _parse_markdown(
                         break
                     if _ATX_HEADING_RE.match(row_line) or _FENCE_RE.match(row_line):
                         break
+                    if row_line.count("|") > MAX_TABLE_COLUMNS + 1:
+                        raise ValueError(
+                            f"Markdown 表格列数超过上限 {MAX_TABLE_COLUMNS}"
+                        )
                     row = _split_pipe_row(row_line)
                     if row is None:
                         break
+                    if len(row) > MAX_TABLE_COLUMNS:
+                        raise ValueError(
+                            f"Markdown 表格列数超过上限 {MAX_TABLE_COLUMNS}"
+                        )
+                    if len(rows) >= MAX_TABLE_ROWS:
+                        raise ValueError(
+                            f"Markdown 表格行数超过上限 {MAX_TABLE_ROWS}"
+                        )
+                    cell_count += len(row)
+                    if cell_count > MAX_TABLE_CELLS:
+                        raise ValueError(
+                            f"Markdown 表格单元格数超过上限 {MAX_TABLE_CELLS}"
+                        )
                     rows.append(row)
                     next_index += 1
                 builder.add_table(rows, f"line:{lineno}")
@@ -750,13 +828,28 @@ def _heading_level(
     return None
 
 
+def _child_elements(element: ET.Element, tag_name: str) -> Iterator[ET.Element]:
+    tag = _qn(_W_NS, tag_name)
+    for child in element:
+        if child.tag == tag:
+            yield child
+
+
 def _table_rows(table: ET.Element) -> list[list[str]]:
     rows: list[list[str]] = []
-    for row_el in table.findall(_qn(_W_NS, "tr")):
+    cell_count = 0
+    for row_el in _child_elements(table, "tr"):
+        if len(rows) >= MAX_TABLE_ROWS:
+            raise ValueError(f"表格行数超过上限 {MAX_TABLE_ROWS}")
         cells: list[str] = []
-        for cell_el in row_el.findall(_qn(_W_NS, "tc")):
+        for cell_el in _child_elements(row_el, "tc"):
+            if len(cells) >= MAX_TABLE_COLUMNS:
+                raise ValueError(f"表格列数超过上限 {MAX_TABLE_COLUMNS}")
+            cell_count += 1
+            if cell_count > MAX_TABLE_CELLS:
+                raise ValueError(f"表格单元格数超过上限 {MAX_TABLE_CELLS}")
             cell_paragraphs: list[str] = []
-            for paragraph_el in cell_el.findall(_qn(_W_NS, "p")):
+            for paragraph_el in _child_elements(cell_el, "p"):
                 cell_text = _paragraph_text(paragraph_el).strip()
                 if cell_text:
                     cell_paragraphs.append(cell_text)
@@ -852,11 +945,15 @@ def _collect_images(
             _qn(_R_NS, "link")
         )
         if rel_id and rel_id not in seen_rids:
+            if len(relationship_ids) >= MAX_IMAGES:
+                raise ValueError(f"图片引用数超过上限 {MAX_IMAGES}")
             seen_rids.add(rel_id)
             relationship_ids.append(rel_id)
     for imagedata in element.iter(_qn(_V_NS, "imagedata")):
         rel_id = imagedata.get(_qn(_R_NS, "id"))
         if rel_id and rel_id not in seen_rids:
+            if len(relationship_ids) >= MAX_IMAGES:
+                raise ValueError(f"图片引用数超过上限 {MAX_IMAGES}")
             seen_rids.add(rel_id)
             relationship_ids.append(rel_id)
     images: list[ImageRef] = []
@@ -1130,6 +1227,8 @@ def _parse_pdf(
         raise ValueError("不是有效的 PDF 文件（缺少 %PDF- 头）")
     stdout_bytes = _run_pdftotext(raw)
     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    if stdout_text.count("\f") + 1 > MAX_PDF_PAGES:
+        raise ValueError(f"PDF 页数超过上限 {MAX_PDF_PAGES}")
     raw_pages = stdout_text.split("\f")
     if raw_pages and not raw_pages[-1].strip():
         raw_pages.pop()

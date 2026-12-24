@@ -377,6 +377,12 @@ def test_text_limits_truncate_with_warnings(
     assert any("单块上限" in warning for warning in content.warnings)
     assert any("总长度" in warning for warning in content.warnings)
     assert content.to_dict() == ingest_document(path).to_dict()
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_TEXT_LINES", 2)
+        lines_path = tmp_path / "many_lines.txt"
+        lines_path.write_text("a\nb\nc\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="行数超过上限"):
+            ingest_document(lines_path)
 
 
 def test_input_validation_errors(
@@ -660,6 +666,65 @@ def test_docx_corrupt_non_zip_encrypted_and_xml_entities(
     assert benign_content.sections[0].paragraphs[0].text == "<!DOCTYPE literal>"
 
 
+def test_table_shape_limits_avoid_ragged_amplification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_TABLE_ROWS", 2)
+        path = tmp_path / "rows.md"
+        path.write_text(
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="行数超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_TABLE_COLUMNS", 2)
+        path = tmp_path / "cols.md"
+        path.write_text(
+            "| a | b |\n| --- | --- |\n| 1 | 2 | 3 |\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="列数超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_TABLE_CELLS", 6)
+        path = tmp_path / "cells.md"
+        path.write_text(
+            "| a | b | c |\n| --- | --- | --- |\n| 1 |\n| 2 |\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="单元格数超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_TABLE_COLUMNS", 2)
+        cells_xml = "".join(
+            f"<w:tc><w:p><w:r><w:t>{value}</w:t></w:r></w:p></w:tc>"
+            for value in range(3)
+        )
+        path = _write_docx(
+            tmp_path / "wide.docx",
+            f"<w:tbl><w:tr>{cells_xml}</w:tr></w:tbl>",
+        )
+        with pytest.raises(ValueError, match="列数超过上限"):
+            ingest_document(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_DOCUMENT_TABLE_CELLS", 4)
+        table = (
+            "<w:tbl><w:tr>"
+            "<w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc>"
+            "</w:tr></w:tbl>"
+        )
+        path = _write_docx(tmp_path / "many_tables.docx", table * 3)
+        with pytest.raises(ValueError, match="总单元格数超过上限"):
+            ingest_document(path)
+
+
 def test_docx_zip_bomb_and_limit_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -833,6 +898,15 @@ def test_pdf_subprocess_args_and_page_parsing(
     ]
     assert content.warnings == ["PDF 第 2 页无可提取文本"]
     assert json.loads(content.to_json()) == content.to_dict()
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module, "MAX_PDF_PAGES", 1)
+
+        def pages_popen(command: list[str], **kwargs: object) -> _FakeProcess:
+            return _FakeProcess(command, stdout=b"Page one\fPage two\f")
+
+        patch.setattr(ingest_module.subprocess, "Popen", pages_popen)
+        with pytest.raises(ValueError, match="页数超过上限"):
+            ingest_document(path)
 
 
 def test_pdf_errors_are_explicit(
