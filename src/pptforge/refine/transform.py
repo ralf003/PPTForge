@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import stat
 import tempfile
@@ -56,6 +57,16 @@ TRANSFORM_SCHEMA_VERSION = 1
 _DEFAULT_SOURCE_W = 13.333
 _DEFAULT_SOURCE_H = 7.5
 _EMU_PER_INCH = 914400
+_AUTO_SHAPES: dict[str, Any] = {member.name: member for member in MSO_SHAPE}
+
+
+def _parse_rgb(value: str | None) -> RGBColor | None:
+    if value is None or len(value) != 6:
+        return None
+    try:
+        return RGBColor.from_string(value)
+    except Exception:
+        return None
 
 
 @dataclass
@@ -256,26 +267,40 @@ def _add_autoshape(
 ) -> tuple[str, str]:
     if not element.auto_shape_type:
         return "needs_user", "AUTO_SHAPE 缺少形状类型"
-    shape_type = getattr(MSO_SHAPE, element.auto_shape_type, None)
+    shape_type = _AUTO_SHAPES.get(element.auto_shape_type)
     if shape_type is None:
         return "needs_user", f"不支持的 AUTO_SHAPE 类型：{element.auto_shape_type!r}"
+    fill_rgb: RGBColor | None = None
+    if element.fill_color is not None:
+        fill_rgb = _parse_rgb(element.fill_color)
+        if fill_rgb is None:
+            return "needs_user", f"AUTO_SHAPE 填充色非法：{element.fill_color!r}"
+    line_rgb: RGBColor | None = None
+    if element.line_color is not None:
+        line_rgb = _parse_rgb(element.line_color)
+        if line_rgb is None:
+            return "needs_user", f"AUTO_SHAPE 线条颜色非法：{element.line_color!r}"
+    if element.line_width_pt is not None and (
+        not math.isfinite(element.line_width_pt) or element.line_width_pt <= 0
+    ):
+        return "needs_user", f"AUTO_SHAPE 线宽非法：{element.line_width_pt!r}"
+    if not math.isfinite(element.rotation_deg):
+        return "needs_user", f"AUTO_SHAPE 旋转角度非法：{element.rotation_deg!r}"
+    if any(not math.isfinite(value) for value in element.adjustments):
+        return "needs_user", "AUTO_SHAPE 调整值非法"
     left, top, width, height = box
     shape = slide.shapes.add_shape(
         shape_type, Inches(left), Inches(top), Inches(width), Inches(height)
     )
     strip_theme_style(shape)
-    if element.fill_color:
+    if fill_rgb is not None:
         shape.fill.solid()
-        shape.fill.fore_color.rgb = RGBColor.from_string(element.fill_color)
+        shape.fill.fore_color.rgb = fill_rgb
     else:
         shape.fill.background()
-    if element.line_color:
-        shape.line.color.rgb = RGBColor.from_string(element.line_color)
-        width_pt = (
-            element.line_width_pt
-            if element.line_width_pt is not None and element.line_width_pt > 0
-            else 0.75
-        )
+    if line_rgb is not None:
+        shape.line.color.rgb = line_rgb
+        width_pt = element.line_width_pt if element.line_width_pt is not None else 0.75
         shape.line.width = Pt(width_pt)
     else:
         shape.line.fill.background()
@@ -716,6 +741,12 @@ def transform_deck(
                     )
                 except Exception as exc:
                     status, note = "needs_user", f"重建失败：{exc}"
+                if element.degradation_note:
+                    note = (
+                        f"{note}；{element.degradation_note}"
+                        if note
+                        else element.degradation_note
+                    )
                 if item.fragment_index is not None and status == "preserved":
                     prefix = (
                         f"文本拆页片段 {item.fragment_index + 1}/{item.fragment_count}"

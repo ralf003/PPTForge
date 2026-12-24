@@ -241,7 +241,8 @@ def _autoshape_line(shape) -> tuple[str | None, float | None, str | None]:
                 if child.get("type") not in (None, "none"):
                     return None, None, "AUTO_SHAPE 线条箭头暂不支持无损重建"
             elif child.tag == qn("a:prstDash"):
-                return None, None, "AUTO_SHAPE 线条虚线暂不支持无损重建"
+                if child.get("val") not in (None, "solid"):
+                    return None, None, "AUTO_SHAPE 线条虚线暂不支持无损重建"
     if line_type in (None, MSO_FILL_TYPE.BACKGROUND):
         return None, None, None
     if line_type != MSO_FILL_TYPE.SOLID:
@@ -268,69 +269,84 @@ def _autoshape_line(shape) -> tuple[str | None, float | None, str | None]:
     return value.upper(), width_pt, None
 
 
+def _autoshape_fallback(
+    shape, base: dict[str, Any], reason: str
+) -> SourceElement:
+    """Unsupported decoration: keep shape text (old text fallback) + explicit note."""
+    try:
+        has_text = bool(
+            getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip()
+        )
+    except Exception:
+        has_text = False
+    if has_text:
+        try:
+            paragraphs = _extract_paragraphs(shape.text_frame)
+        except Exception:
+            paragraphs = []
+        if paragraphs:
+            return SourceElement(
+                kind="text",
+                paragraphs=paragraphs,
+                degradation_note=f"AUTO_SHAPE 装饰未保留：{reason}",
+                **base,
+            )
+    return SourceElement(kind="other", unsupported_reason=reason, **base)
+
+
 def _extract_autoshape(shape, base: dict[str, Any]) -> SourceElement:
     element = shape._element
     if element.find(qn("p:style")) is not None:
-        return SourceElement(
-            kind="other",
-            unsupported_reason=(
-                "AUTO_SHAPE 依赖主题样式引用（p:style），暂不支持无损重建"
-            ),
-            **base,
+        return _autoshape_fallback(
+            shape,
+            base,
+            "AUTO_SHAPE 依赖主题样式引用（p:style），暂不支持无损重建",
         )
     try:
         auto_name = shape.auto_shape_type.name
     except Exception as exc:
-        return SourceElement(
-            kind="other",
-            unsupported_reason=f"AUTO_SHAPE 类型无法识别：{exc}",
-            **base,
-        )
+        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 类型无法识别：{exc}")
     if not hasattr(MSO_SHAPE, auto_name):
-        return SourceElement(
-            kind="other",
-            unsupported_reason=f"不支持的 AUTO_SHAPE 类型：{auto_name}",
-            **base,
-        )
+        return _autoshape_fallback(shape, base, f"不支持的 AUTO_SHAPE 类型：{auto_name}")
     spPr = element.spPr
     effect = spPr.find(qn("a:effectLst"))
     if (effect is not None and len(effect) > 0) or spPr.find(qn("a:effectDag")) is not None:
-        return SourceElement(
-            kind="other",
-            unsupported_reason="AUTO_SHAPE 含阴影/特效，暂不支持无损重建",
-            **base,
+        return _autoshape_fallback(
+            shape, base, "AUTO_SHAPE 含阴影/特效，暂不支持无损重建"
         )
     xfrm = spPr.find(qn("a:xfrm"))
     if xfrm is not None and (
         xfrm.get("flipH") in ("1", "true") or xfrm.get("flipV") in ("1", "true")
     ):
-        return SourceElement(
-            kind="other",
-            unsupported_reason="AUTO_SHAPE 含翻转，暂不支持无损重建",
-            **base,
+        return _autoshape_fallback(
+            shape, base, "AUTO_SHAPE 含翻转，暂不支持无损重建"
         )
     fill_color, reason = _autoshape_fill(shape)
     if reason:
-        return SourceElement(kind="other", unsupported_reason=reason, **base)
+        return _autoshape_fallback(shape, base, reason)
     line_color, line_width_pt, reason = _autoshape_line(shape)
     if reason:
-        return SourceElement(kind="other", unsupported_reason=reason, **base)
-    rotation_deg = 0.0
+        return _autoshape_fallback(shape, base, reason)
     try:
         rotation_deg = round(float(shape.rotation or 0.0), 2)
-    except Exception:
-        rotation_deg = 0.0
-    adjustments: list[float] = []
+    except Exception as exc:
+        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 旋转无法读取：{exc}")
     try:
         adjustments = [round(float(value), 6) for value in shape.adjustments]
-    except Exception:
-        adjustments = []
+    except Exception as exc:
+        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 调整值无法读取：{exc}")
     paragraphs: list[TextParagraph] = []
     try:
-        if getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
+        has_text = bool(
+            getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip()
+        )
+    except Exception as exc:
+        return _autoshape_fallback(shape, base, f"AUTO_SHAPE 文本无法读取：{exc}")
+    if has_text:
+        try:
             paragraphs = _extract_paragraphs(shape.text_frame)
-    except Exception:
-        paragraphs = []
+        except Exception as exc:
+            return _autoshape_fallback(shape, base, f"AUTO_SHAPE 文本无法读取：{exc}")
     return SourceElement(
         kind="autoshape",
         auto_shape_type=auto_name,

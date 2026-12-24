@@ -207,6 +207,7 @@ def build_plan(
                         kind=element.kind,
                         action=element_action,
                         target_page=None,
+                        reason=element.degradation_note or "",
                     )
                 )
 

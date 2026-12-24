@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+_HEX_COLOR_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 
 
 @dataclass
@@ -58,6 +62,7 @@ class SourceElement:
     adjustments: list[float] = field(default_factory=list)
     children: list[SourceElement] = field(default_factory=list)
     unsupported_reason: str | None = None
+    degradation_note: str | None = None
 
     def all_text(self) -> str:
         """Return plain text of this element (including group children)."""
@@ -167,6 +172,38 @@ class ContentIR:
                                 f"element {element.id} chart 系列 {series.label!r} 数值数"
                                 f"与 categories 数不一致"
                             )
+                if element.kind == "autoshape":
+                    shape_type = element.auto_shape_type
+                    if (
+                        not shape_type
+                        or not shape_type.isidentifier()
+                        or not shape_type.isupper()
+                    ):
+                        problems.append(
+                            f"element {element.id} autoshape 类型非法：{shape_type!r}"
+                        )
+                    for label, value in (
+                        ("fill_color", element.fill_color),
+                        ("line_color", element.line_color),
+                    ):
+                        if value is not None and not _HEX_COLOR_RE.fullmatch(value):
+                            problems.append(
+                                f"element {element.id} {label} 非法：{value!r}"
+                            )
+                    if element.line_width_pt is not None and (
+                        not math.isfinite(element.line_width_pt)
+                        or element.line_width_pt <= 0
+                    ):
+                        problems.append(
+                            f"element {element.id} line_width_pt 非法："
+                            f"{element.line_width_pt!r}"
+                        )
+                    if not math.isfinite(element.rotation_deg):
+                        problems.append(f"element {element.id} rotation_deg 非法")
+                    if any(not math.isfinite(value) for value in element.adjustments):
+                        problems.append(
+                            f"element {element.id} adjustments 含非有限数"
+                        )
         return problems
 
     def to_dict(self) -> dict[str, Any]:

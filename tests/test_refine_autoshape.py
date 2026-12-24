@@ -282,3 +282,124 @@ def test_transform_preserves_autoshape_text_as_approximation(tmp_path: Path) -> 
     assert out_badge.paragraphs[0].text == "标签文字"
     assert out_badge.paragraphs[0].runs[0].text == "标签文字"
     assert validate_pptx_package(out).ok
+
+
+def test_autoshape_text_preserved_when_decoration_unsupported(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.OVAL, Inches(2), Inches(2), Inches(3), Inches(1)
+    )
+    shape.name = "带文字装饰椭圆"
+    shape.text_frame.text = "保留文字"
+    path = tmp_path / "legacy_text.pptx"
+    prs.save(str(path))
+
+    ir = extract_deck(path)
+    element = next(e for e in ir.all_elements() if e.name == "带文字装饰椭圆")
+    assert element.kind == "text"
+    assert element.paragraphs and element.paragraphs[0].text == "保留文字"
+    assert element.degradation_note and "p:style" in element.degradation_note
+    assert ir.validate() == []
+
+    plan = plan_deck(path)
+    plan_item = next(item for item in plan.pages[0].elements if item.source_id == element.id)
+    assert plan_item.action == "preserve"
+    assert "p:style" in plan_item.reason
+
+    out = tmp_path / "out" / "legacy_text.pptx"
+    report = transform_deck(path, out, plan=plan)
+    mapping = next(m for m in report.mappings if m.source_id == element.id)
+    assert mapping.status == "preserved"
+    assert "装饰未保留" in mapping.note
+    rebuilt = Presentation(str(out))
+    texts = [
+        shape.text_frame.text
+        for shape in rebuilt.slides[0].shapes
+        if shape.has_text_frame
+    ]
+    assert any("保留文字" in text for text in texts)
+    assert validate_pptx_package(out).ok
+
+
+def test_solid_dash_supported_and_dash_unsupported(tmp_path: Path) -> None:
+    from pptx.enum.dml import MSO_LINE
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    solid = _clean_shape(
+        slide,
+        MSO_SHAPE.RECTANGLE,
+        "实线框",
+        1,
+        1,
+        2,
+        1,
+        fill="112233",
+        line="FFFFFF",
+        line_pt=1.5,
+    )
+    solid.line.dash_style = MSO_LINE.SOLID
+    dashed = _clean_shape(
+        slide,
+        MSO_SHAPE.RECTANGLE,
+        "虚线框",
+        1,
+        3,
+        2,
+        1,
+        fill="112233",
+        line="FFFFFF",
+        line_pt=1.5,
+    )
+    dashed.line.dash_style = MSO_LINE.DASH
+    path = tmp_path / "dash.pptx"
+    prs.save(str(path))
+    elements = {element.name: element for element in extract_deck(path).all_elements()}
+    assert elements["实线框"].kind == "autoshape"
+    assert elements["实线框"].line_color == "FFFFFF"
+    assert elements["虚线框"].kind == "other"
+    assert "虚线" in (elements["虚线框"].unsupported_reason or "")
+
+
+def test_invalid_ir_fields_rejected_and_transform_needs_user(tmp_path: Path) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from pptforge.refine.transform import _add_autoshape
+
+    src = _autoshape_source(tmp_path)
+    ir = extract_deck(src)
+    bad = deepcopy(ir)
+    element = next(e for e in bad.all_elements() if e.kind == "autoshape")
+    element.auto_shape_type = "__class__"
+    element.fill_color = "ZZZZZZ"
+    element.line_width_pt = -1.0
+    element.rotation_deg = float("nan")
+    element.adjustments = [float("inf")]
+    problems = bad.validate()
+    assert any("autoshape 类型非法" in problem for problem in problems)
+    assert any("fill_color 非法" in problem for problem in problems)
+    assert any("line_width_pt 非法" in problem for problem in problems)
+    assert any("rotation_deg 非法" in problem for problem in problems)
+    assert any("adjustments" in problem for problem in problems)
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    base = next(e for e in ir.all_elements() if e.kind == "autoshape")
+    box = (1, 1, 1, 1)
+    assert _add_autoshape(
+        slide, replace(base, auto_shape_type="__class__"), box
+    )[0] == "needs_user"
+    assert _add_autoshape(slide, replace(base, fill_color="XYZ"), box)[0] == "needs_user"
+    assert (
+        _add_autoshape(slide, replace(base, line_color="GGGGGG"), box)[0] == "needs_user"
+    )
+    assert (
+        _add_autoshape(slide, replace(base, rotation_deg=float("nan")), box)[0]
+        == "needs_user"
+    )
