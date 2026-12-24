@@ -26,6 +26,7 @@
     "docs/plan.json": "R0",
     "docs/roadmap.md": "R0",
     "src/pptforge/**": "R2",
-    "tests/**": "R1"
+    "tests/**": "R1",
+    "examples/**": "R1"
   }
 }

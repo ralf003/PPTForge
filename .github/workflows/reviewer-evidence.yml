@@ -1,4 +1,4 @@
-# Adapted from change-harness templates/hosts/reviewers/github-reviewer.yml@79bf1ecfca0b1d5e52e5b47f61ab0e9ca8fcef4a
+# Adapted from change-harness templates/hosts/reviewers/github-reviewer.yml@445234dc75296eb0bc2217aaffbc0dab1f9143b8
 # for ralf003/PPTForge: two seats (primary=kilo-cloud, adversarial=workbuddy-code-cli),
 # matching root/seat-roster.json. CHANGE_HARNESS_REPO/REF are pinned repo variables.
 #
