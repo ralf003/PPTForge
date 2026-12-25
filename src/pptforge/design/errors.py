@@ -21,6 +21,14 @@ class ProfileValidationError(DesignValidationError):
     """profile JSON 结构或语义校验失败。"""
 
 
+class StylePackNotFoundError(DesignValidationError):
+    """请求的内置风格模板包不存在（必须显式报错，不得静默回退默认风格）。"""
+
+
+class StylePackValidationError(DesignValidationError):
+    """风格模板包 JSON 结构、token 或语义校验失败。"""
+
+
 class DesignInputError(ValueError):
     """输入（PPTX/渲染图/评审契约/评审器返回值）缺失或非法。"""
 
