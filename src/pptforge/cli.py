@@ -716,7 +716,7 @@ def build_parser() -> argparse.ArgumentParser:
             type=Path,
             required=True,
             metavar="DOC",
-            help="来源文档（md/txt/docx/pdf，只读）",
+            help="来源文档（md/txt/docx/pdf，只读；不得位于 --out/--preview-dir 输出树内）",
         )
         p.add_argument(
             "--topic", default=None, help="覆盖 Deck 标题主题（默认从素材识别）"
@@ -789,7 +789,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         required=True,
         metavar="DIR",
-        help="交付目录（原子提交；失败不覆盖已有交付）",
+        help=(
+            "交付目录（原子提交；失败不覆盖已有交付；不能是源文档的祖先目录或包含源文档）"
+        ),
     )
     p_gen.add_argument(
         "--report",
@@ -808,7 +810,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         metavar="DIR",
-        help="额外输出真实渲染预览 PNG 到独立目录（soffice→pdftoppm）",
+        help=(
+            "额外输出真实渲染预览 PNG 到独立目录（soffice→pdftoppm；"
+            "不能是源文档的祖先目录或包含源文档）"
+        ),
     )
     p_gen.add_argument(
         "--dpi", type=int, default=110, help="预览 PNG 分辨率（默认 110）"

@@ -519,7 +519,7 @@ def _design_content_page(
         shown = len(chosen)
     return Page(
         role="content",
-        skeleton=plan.skeleton,
+        skeleton=skeleton,
         title=plan.topic,
         claim=plan.claim,
         subtitle=plan.principles[0] if plan.principles else None,

@@ -343,7 +343,8 @@ def _validate_output_location(
             continue
         if _entry_within(source, target):
             raise ValueError(
-                f"源文档位于 {label} 输出树内，违反源只读契约：{source}"
+                f"源文档位于 {label} 输出树内（{label} 不能是源文档的祖先目录或包含源文档），"
+                f"违反源只读契约：{source}"
             )
     if preview_dir is not None and _paths_overlap(out_dir, preview_dir):
         raise ValueError("--preview-dir 不能与 --out 相同或互相包含，请使用独立目录")
@@ -444,16 +445,22 @@ class _DirTarget:
                 elif os.path.lexists(target_path):
                     target_path.unlink()
             except OSError as exc:
-                problems.append(f"清理 {target_path} 失败：{exc}")
+                problems.append(
+                    f"清理 {target_path} 失败：{exc}（备份保留在 {self.backup}）"
+                )
         self.placed.clear()
         assert self.backup is not None
         for name in reversed(self.backed):
             try:
                 os.replace(self.backup / name, self.target / name)
             except OSError as exc:
-                problems.append(f"恢复 {self.target / name} 失败：{exc}")
+                problems.append(
+                    f"恢复 {self.target / name} 失败：{exc}（备份保留在 {self.backup}）"
+                )
         self.backed.clear()
         self.committed = False
+        if problems:
+            self.keep_backup = True
         return problems
 
     def rollback(self) -> list[str]:
@@ -525,7 +532,9 @@ class _FileTarget:
             try:
                 os.replace(self.backup, self.target)
             except OSError as exc:
-                problems.append(f"恢复 {self.target} 失败：{exc}")
+                problems.append(
+                    f"恢复 {self.target} 失败：{exc}（备份保留在 {self.backup}）"
+                )
                 self.keep_backup = True
         self.committed = False
         return problems
@@ -661,7 +670,7 @@ def _commit_transaction(
         for target in reversed(committed):
             problems.extend(target.rollback())
         for target in targets:
-            target.cleanup(keep_backup=bool(problems))
+            target.cleanup()
         if not problems:
             _cleanup_created_dirs(created_dirs)
         if problems:

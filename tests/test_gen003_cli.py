@@ -1544,3 +1544,179 @@ def test_report_rollback_restores_old_file_and_cleans_safe_backup(
         if path.name.startswith(".") and path.name not in {"delivery"}
     ]
     assert leftovers == []
+
+
+# ---- 第二轮 review 加固：不完整回滚备份保留 / skeleton None / 帮助契约 ----
+
+
+def test_generate_partial_rollback_preserves_backup_after_outer_cleanup(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    old_files = {
+        "deck.pptx": "OLD-DECK",
+        "brief.json": "OLD-BRIEF",
+        "evidence.json": "OLD-EVIDENCE",
+        "report.json": "OLD-REPORT",
+    }
+    for name, text in old_files.items():
+        (out_dir / name).write_text(text, encoding="utf-8")
+    real_replace = os.replace
+
+    def flaky(src_path, dst_path):
+        src = Path(src_path)
+        dst = Path(dst_path)
+        if src.parent.name.startswith(".delivery.backup-"):
+            raise OSError("restore denied")
+        if (
+            dst == out_dir / "report.json"
+            and src.parent.name.startswith(".delivery.staging-")
+        ):
+            raise OSError("disk full")
+        return real_replace(src_path, dst_path)
+
+    monkeypatch.setattr(delivery_module.os, "replace", flaky)
+    rc, _, err = _run_cli(
+        capsys,
+        ["generate", "--from", str(MD_FIXTURE), "--out", str(out_dir)],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "备份保留在" in err
+    backups = [
+        path for path in tmp_path.iterdir() if path.name.startswith(".delivery.backup-")
+    ]
+    assert len(backups) == 1
+    backup = backups[0]
+    assert backup.is_dir()
+    assert str(backup) in err
+    for name, text in old_files.items():
+        assert (backup / name).read_text(encoding="utf-8") == text
+    assert not any(
+        path.name.startswith(".delivery.staging-") for path in tmp_path.iterdir()
+    )
+
+
+def test_generate_complete_rollback_cleans_backup_and_restores_old_files(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    old_files = {
+        "deck.pptx": "OLD-DECK",
+        "brief.json": "OLD-BRIEF",
+        "evidence.json": "OLD-EVIDENCE",
+        "report.json": "OLD-REPORT",
+    }
+    for name, text in old_files.items():
+        (out_dir / name).write_text(text, encoding="utf-8")
+    real_replace = os.replace
+
+    def flaky(src_path, dst_path):
+        src = Path(src_path)
+        dst = Path(dst_path)
+        if (
+            dst == out_dir / "report.json"
+            and src.parent.name.startswith(".delivery.staging-")
+        ):
+            raise OSError("disk full")
+        return real_replace(src_path, dst_path)
+
+    monkeypatch.setattr(delivery_module.os, "replace", flaky)
+    rc, _, err = _run_cli(
+        capsys,
+        ["generate", "--from", str(MD_FIXTURE), "--out", str(out_dir)],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "提交失败" in err
+    for name, text in old_files.items():
+        assert (out_dir / name).read_text(encoding="utf-8") == text
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+
+def test_generate_success_replaces_existing_and_cleans_backup_dirs(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    (out_dir / "deck.pptx").write_text("OLD-DECK", encoding="utf-8")
+    (out_dir / "report.json").write_text("OLD-REPORT", encoding="utf-8")
+    rc, _, err = _run_cli(
+        capsys, ["generate", "--from", str(MD_FIXTURE), "--out", str(out_dir)]
+    )
+    assert rc == 0, err
+    assert (out_dir / "deck.pptx").read_bytes() != b"OLD-DECK"
+    assert (out_dir / "report.json").read_bytes() != b"OLD-REPORT"
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+
+def test_content_page_null_skeleton_defaults_to_track_and_renders(tmp_path) -> None:
+    from dataclasses import replace
+
+    from pptforge.engine.renderer import Renderer
+    from pptforge.generate.pages import _design_content_page
+
+    doc = ingest_document(MD_FIXTURE)
+    _, report = ingest_and_plan(MD_FIXTURE)
+    assert report.brief is not None
+    page_no, plan = next(
+        (idx, item)
+        for idx, item in enumerate(report.brief.pages, start=1)
+        if item.page_role == "content"
+    )
+    entry_pages = {
+        entry.claim: entry.page for entry in report.provenance.entries
+    }
+    cards = [card for card in report.cards if entry_pages.get(card.claim) == page_no]
+    assert cards
+    null_plan = replace(plan, skeleton=None)
+    page = _design_content_page(
+        null_plan,
+        cards,
+        doc,
+        deck_title=report.brief.title,
+        page_no=page_no,
+        protected_terms=(),
+    )
+    assert page.skeleton == "track"
+    assert page.validate() == []
+    deck = Deck(title=report.brief.title, pages=[page])
+    assert deck.validate() == []
+    output = Renderer().save(deck, tmp_path / "track-default.pptx")
+    assert output.exists() and output.stat().st_size > 0
+
+    explicit = _design_content_page(
+        plan,
+        cards,
+        doc,
+        deck_title=report.brief.title,
+        page_no=page_no,
+        protected_terms=(),
+    )
+    assert explicit.skeleton == plan.skeleton
+    assert explicit.validate() == []
+
+
+def test_generate_help_and_behavior_document_strict_source_ancestor_rule(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    rc, out, err = _run_cli(capsys, ["generate", "--help"])
+    assert rc == 0 and err == ""
+    assert "祖先目录" in out
+    assert "包含源文档" in out
+
+    _install_fake_preview(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    source = _mini_doc(tmp_path / "report.md")
+    before = source.read_bytes()
+    rc2, _, err2 = _run_cli(
+        capsys,
+        ["generate", "--from", "report.md", "--out", "."],
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：") and "祖先目录" in err2
+    assert source.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["report.md"]

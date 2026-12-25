@@ -53,11 +53,11 @@
 
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
-| `--from DOC` | 必填 | 来源文档（只读） |
-| `--out DIR` | 必填 | 交付目录；可已存在（原子替换固定交付文件并保留其他用户文件） |
+| `--from DOC` | 必填 | 来源文档（只读；不得位于 `--out`/`--preview-dir` 输出树内） |
+| `--out DIR` | 必填 | 交付目录；可已存在（原子替换固定交付文件并保留其他用户文件）；不能是源文档的祖先目录或包含源文档（如 `--from report.md --out .` 会被拒绝，与 `--help` 及错误信息一致） |
 | `--report FILE` | 无 | 额外写一份 `report.json` 副本（须在交付目录/preview 目录之外，与交付同事务提交/回滚） |
 | `--preview` | 关 | 交付包内包含 `preview/slide-N.png` |
-| `--preview-dir DIR` | 无 | 额外输出真实渲染 PNG 到独立目录（`soffice`→`pdftoppm`；与 `--out` 不能相同或互相包含） |
+| `--preview-dir DIR` | 无 | 额外输出真实渲染 PNG 到独立目录（`soffice`→`pdftoppm`；与 `--out` 不能相同或互相包含；不能是源文档的祖先目录或包含源文档） |
 | `--dpi N` | `110` | 预览 PNG 分辨率（正整数） |
 | `--topic/--audience/--max-pages/--protected-term/--replay/--max-attempts` | 同 `plan` | 透传 GEN-002 规划/证据；默认规则 fallback，不自动调用 live LLM |
 
@@ -199,11 +199,12 @@ GEN-002 规则 fallback 的 `ResearchReport` 是「每 content 页 1 张主张�
    - 上述校验在任何输出父目录/staging 创建**之前**执行（并在渲染后、准备暂存前再校验一次）。
 3. 全部通过后，把交付文件复制到目标同文件系统的隐藏 staging 目录，再事务式提交；
 4. 目标不存在：staging 目录 `os.replace` 原子改名为目标目录（失败清理 staging 与本次创建的空父目录）；
-5. 目标已存在：逐项把旧普通文件/受管预览目录移入隐藏备份目录，再把 staging 文件移入；失败按逆序删除已放置项并恢复备份，成功清理备份；`out` 上未涉及的旧用户文件保留；
-6. `--report` 安全备份使用同目录 `mkstemp` 生成唯一随机备份文件（O_EXCL；不拼 PID、绝不 `unlink` 预先存在的同名路径）；已有备份样式的文件/目录保持不变；目标为目录/符号链接在预检直接拒绝；
-7. 多目标（`--out`、`--preview-dir`、`--report`）同一事务：任一目标失败（含准备阶段 `ValueError`/`OSError` 或提交阶段异常）统一逆序回滚已准备/已提交目标、清理 staging/备份与本次创建的空父目录；不在目标目录内留下 `.staging-`/`.backup-` 残留；
-8. `--preview` 关闭时重新运行会 prune 旧受管 `preview/`；`--preview-dir` 重新运行会 prune 旧的多余 `slide-*.png`；
-9. 源文档只读；测试覆盖提交中途 `os.replace` 失败时旧 deck/report/png 保持不变，以及源文件位于输出树/相对路径/符号链接、`deck.pptx`/预览目标为目录、符号链接、`--report` 祖先路径、准备阶段异常清理、预存 PID 样式备份文件/目录不被删除。
+5. 目标已存在：逐项把旧普通文件/受管预览目录移入隐藏备份目录，再把 staging 文件移入；失败按逆序删除已放置项并恢复备份，成功/完整回滚清理备份；`out` 上未涉及的旧用户文件保留；
+6. **回滚不完整时备份保留（sticky）**：`_DirTarget._rollback_entries()` / `_FileTarget.rollback()` 只要出现清理或恢复失败，立即把实例 `keep_backup` 置为 True（不随后续列表清空丢失），错误信息附带真实存在的备份目录/文件路径；`_commit_transaction` 与外层 `generate_delivery` 的 `except` 统一只按 `keep_backup` 决定是否清理备份，绝不静默删除未能恢复的旧交付文件；完整回滚/成功路径仍清理全部 staging 与备份；
+7. `--report` 安全备份使用同目录 `mkstemp` 生成唯一随机备份文件（O_EXCL；不拼 PID、绝不 `unlink` 预先存在的同名路径）；已有备份样式的文件/目录保持不变；目标为目录/符号链接在预检直接拒绝；
+8. 多目标（`--out`、`--preview-dir`、`--report`）同一事务：任一目标失败（含准备阶段 `ValueError`/`OSError` 或提交阶段异常）统一逆序回滚已准备/已提交目标、清理 staging/备份与本次创建的空父目录（备份按上一条 sticky 规则保留）；不在目标目录内留下 `.staging-`/`.backup-` 残留；
+9. `--preview` 关闭时重新运行会 prune 旧受管 `preview/`；`--preview-dir` 重新运行会 prune 旧的多余 `slide-*.png`；
+10. 源文档只读；`--out`/`--preview-dir` 不能是源文档的祖先目录或包含源文档（如 `--from report.md --out .` 拒绝，`--help` 与本文档一致说明）；测试覆盖提交中途 `os.replace` 失败时旧 deck/report/png 保持不变（完整回滚清理备份）、部分恢复失败时外层清理后备份目录仍保留旧 deck/brief/evidence/report 且错误信息含真实备份路径、源文件位于输出树/相对路径/符号链接、`deck.pptx`/预览目标为目录、符号链接、`--report` 祖先路径、准备阶段异常清理、预存 PID 样式备份文件/目录不被删除；`content` 页 skeleton=None 默认 track 且 Page/Deck 校验与渲染通过。
 
 ### 4.4 Replay 离线路径
 
@@ -218,10 +219,10 @@ GEN-002 规则 fallback 的 `ResearchReport` 是「每 content 页 1 张主张�
 | 缺 `--from`/`--out`、未知选项、非法整数参数等 | `错误：参数错误：...`，rc=2 |
 | 源文件不存在 / 空文档 / 损坏 docx/pdf / 不支持格式 | 摄取异常转 `错误：...`，rc=2；不改已有输出/交付 |
 | `--max-pages`/`--audience`/`--topic`/`--max-attempts` 非法、Replay 篡改/缺失/非法 JSON | 规划异常转 `错误：...`，rc=2；不写 `brief.json`/`report.json`/交付 |
-| 源文档位于/等于 `--out`、`--preview-dir` 输出树内（相对路径/符号链接/非存在父目录），或与 `--report` 重叠 | 写入前路径包含校验 `错误：源文档...`，rc=2；无目录/文件副作用 |
+| 源文档位于/等于 `--out`、`--preview-dir` 输出树内（`--out`/`--preview-dir` 是源文档的祖先目录或包含源文档，如 `--from report.md --out .`；含相对路径/符号链接/非存在父目录），或与 `--report` 重叠 | 写入前路径包含校验 `错误：源文档位于 --out 输出树内（--out 不能是源文档的祖先目录或包含源文档）...`，rc=2；无目录/文件副作用 |
 | `--out` 已存在同名文件/符号链接、preview-dir 与 out 相同/互相包含、`--report` 在 out/preview 内、`--report` 为 out/preview 祖先路径 | 参数/路径校验 `错误：...`，rc=2；不创建父目录/staging |
 | 已有 `deck.pptx`/`brief.json`/`evidence.json`/`report.json`/`preview`/`slide-N.png`/`--report` 目标为目录、符号链接或非普通文件，或受管 `preview/` 含非交付内容 | 写入前类型校验 `错误：...`，rc=2；原目录/文件完整不变、无 staging/backup 残留 |
-| 准备/提交阶段出现 `ValueError`/`OSError`/异常（含 `--report` 暂存失败、`os.replace` 失败） | 统一回滚已准备/已提交目标并清理 staging/备份与本次创建的空父目录；`错误：...`，rc=2 |
+| 准备/提交阶段出现 `ValueError`/`OSError`/异常（含 `--report` 暂存失败、`os.replace` 失败） | 统一回滚已准备/已提交目标并清理 staging/备份与本次创建的空父目录；完整回滚/成功后无备份残留，**回滚不完整时 sticky 保留备份目录/文件并在错误消息给出真实路径**；`错误：...`，rc=2 |
 | 预先存在的 `.name.backup-<pid>` 样式文件/目录 | 不读取、不 `unlink`、不覆盖；成功/失败均保持原样 |
 | 静态门 / OOXML 预检 / 视觉门失败 | `错误：静态门未通过：...` / `错误：OOXML 包预检未通过：...` / `错误：视觉门未通过：...`，rc=2；无交付/预览；已有交付不动 |
 | 渲染工具缺失或转换失败、返回 PNG 页数不符、视觉门执行异常 | `错误：真实渲染预览不可用/失败/页数...`，rc=2；无交付/预览 |
@@ -239,11 +240,11 @@ uv venv <clean-venv>
 VIRTUAL_ENV=<clean-venv> uv pip install -e '.[dev]'
 <clean-venv>/bin/ruff check src tests     # All checks passed!
 <clean-venv>/bin/mypy src                 # Success: no issues found in 51 source files
-<clean-venv>/bin/pytest -o addopts= -q    # 589 passed, 1 warning
+<clean-venv>/bin/pytest -o addopts= -q    # 594 passed, 1 warning
 <clean-venv>/bin/pptforge doctor          # 环境就绪（Python 3.11.15 / python-pptx 1.0.2 / soffice / 微软雅黑）
 ```
 
-新增 GEN-003 测试：56 个（原基线 533 → 589），覆盖 help 可发现性、参数/路径错误、缺文件/空/损坏文档、规划选项与 Replay、`--out/--report` 原子写与确定性、交付包 schema、真实渲染条件路径（无工具时验证阻断 rc=2）、静态/OOXML/视觉门失败、渲染不可用/失败/页数不一致、table 缺数据阻断、Reviewer critical 阻断、提交回滚、preview prune、`--preview` 内嵌、`--report` 副本、source 只读、多章节 summary 布局，以及首轮评审加固：源文档位于 out/preview 树/相对路径/symlink 拒绝、交付目标为目录/symlink/非普通文件拒绝且保留原内容、`--report` 祖先路径无残留父目录、准备阶段 `ValueError`/`OSError` 空目录清理、PID 样式既有备份文件/目录不被删除、`--report` 事务回滚恢复旧文件。
+新增 GEN-003 测试：61 个（原基线 533 → 594），覆盖 help 可发现性、参数/路径错误、缺文件/空/损坏文档、规划选项与 Replay、`--out/--report` 原子写与确定性、交付包 schema、真实渲染条件路径（无工具时验证阻断 rc=2）、静态/OOXML/视觉门失败、渲染不可用/失败/页数不一致、table 缺数据阻断、Reviewer critical 阻断、提交回滚、preview prune、`--preview` 内嵌、`--report` 副本、source 只读、多章节 summary 布局，以及首轮评审加固：源文档位于 out/preview 树/相对路径/symlink 拒绝、交付目标为目录/symlink/非普通文件拒绝且保留原内容、`--report` 祖先路径无残留父目录、准备阶段 `ValueError`/`OSError` 空目录清理、PID 样式既有备份文件/目录不被删除、`--report` 事务回滚恢复旧文件。
 
 ### 6.2 真实出片 + 视觉门 + 逐页回看
 
