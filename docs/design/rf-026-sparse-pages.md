@@ -106,7 +106,7 @@ staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `rol
 ## 本地验收结果（部分验收）
 
 环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
-`pytest` 601 passed（含新增 66 项稀疏/非文本/回退/布局继承/对比度/背景解析/审计回归测试；base 版本
+`pytest` 688 passed（含新增 77 项稀疏/非文本/回退/布局继承/对比度/背景解析/审计/背景艺术/主题 metrics 回归测试；base 版本
 `tests/test_refine_layout_optimize.py` 原样未改且两项 trusted 测试通过）；渲染环境
 LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。新增测试文件无任何
 `skip`/`skipif`：有渲染工具时执行真实渲染视觉门阈值断言，CI 无工具时执行确定性替代断言
@@ -213,6 +213,33 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
   `fillRef idx=0` 在 autoshape 与 textbox 下的正确解析；未知 idx/缺失 fillRef/非零 idx 均停止回退。
   4 份 fixture 视觉与静态结果复跑不变；base 旧测试未改、无 skip。
 
+## 评审修订对应（Round 5）
+
+- **同步 main**：已合并 `origin/main 18ff949`（GEN-004），merge commit `9fb3387`；保留 GEN-004
+  模板/品牌/多画布/门禁改动 + GEN-003 generate 改动 + RF-026 全部稀疏逻辑。`gates/checks.py`
+  冲突已手工合并：保留 RF-026 三态背景/对比度解析，同时 GEN-004 的 slide 级背景识别由共享
+  `p_bg_state()` 覆盖（solid fill 可识别，渐变/图片等 unsupported 停回退）。
+- **SPARSE-BG-ART-LOSS**：新增共享模块 `src/pptforge/gates/background.py`（slide/layout/master
+  `p:bg` 三态 `absent/solid/solid-ref/unsupported` + theme 颜色解析），`gates/checks.py`、
+  `refine/extract.py` 共用，消除复制漂移；`SourceSlide` 增加 `background_state`（IR 校验同步）。
+  sparse 仅当 `background_state in ("absent","solid")` 时进入；gradFill/blipFill/patternFill/
+  显式 slide/layout bgRef/transform/unsupported 返回 `None`+明确 reason，回退 layout/preserve。
+  `transform.py` 在 layout-optimize/preserve 页面复制源 slide 级 `p:bg`（含 gradFill/blipFill
+  及嵌入图片关系），确保背景艺术不丢。新增 slide/layout/master 渐变背景、slide 嵌入图片
+  blipFill 背景回归：验证 extract `background_state=unsupported`、不进入 sparse、输出保真背景
+  （渐变 XML / blipFill 图片关系与原图字节一致）、coverage/notes 完整。
+- **GATE-BG-COLORSPACE-APPROX**：按评审选项 (b) 将 DrawingML 颜色变换（tint/shade/lumMod/
+  lumOff/satMod/alpha/未知）统一标 unsupported 并停止向下回退/跳过对比度检查，不再使用近似
+  sRGB 计算；`black tint=50000`、shade/lumMod/lumOff/satMod/组合顺序/scheme 变换均有回归断言
+  （`_slide_background_hex is None`、不产生对比度假报/漏报）。
+- **SPARSE-SPEC-DEFAULT-THEME**：`build_optimized_page()` / `_build_sparse_page_spec()` 新增
+  `theme` 参数，plan 与 transform 两侧统一传入 `theme_from_profile()` 的解析主题（scale /
+  min_font_pt）；track 与 sparse fit 均使用该主题 metrics。新增自定义 `cover_title=40` /
+  `min_font_pt=16`（monkeypatch `theme_from_profile`）回归：spec sizes 与真实渲染 run 字号
+  一致（40pt）；`min_font_pt=16` 下超容副标题显式回退而默认 13pt 可容纳。
+- **SPARSE-ROLE-FALLBACK**：`_build_sparse_page_spec()` 改为显式 `cover` / `summary` /
+  其它角色返回 `None`+reason，不再把非 cover 一律当 summary；新增 section/content/other 回归。
+
 ## 已知边界与遗留项
 
 - 仅处理 opt-in optimize 下纯文本 cover/summary；带 autoshape/多栏的页面仍保留原 `preserve-layout`
@@ -220,11 +247,13 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
 - cover 元信息行上限 3 行、summary 要点上限 4 条；超出时先回退 `layout-optimize-v1`，两者都无法
   安全容纳时才显式 `OPT-001`（不截断）。多段文本按首段/其余段拆分；极端长文本可能触发回退。
 - 新骨架背景为 slide 级 `p:bg` 主题纯色（不新增满版形状），静态门对比度真实生效：
-  `gates/checks.py` 以三态解析满版形状与 slide/layout/master 的 `p:bg`（含 DrawingML 颜色变换）；
-  不可解析/满版图片/渐变/alpha 等标 unknown 停止回退（跳过对比度而非拿低层颜色误判）；低对比/浅色
-  模板由 `theme_from_profile()` 安全回退默认色板；非法 hex/非法主题色由 Renderer safe helper
-  回退安全深色（均有回归测试覆盖）。既有 `tests/test_refine_layout_optimize.py` 保持 base 版本
-  不变（含 `elements[0]` 文本断言），两项 trusted 测试通过，新增测试文件无任何 skip/skipif。
+  `gates/checks.py` 与 `gates/background.py` 以三态解析满版形状与 slide/layout/master 的 `p:bg`；
+  DrawingML 颜色变换与不可解析背景/满版图片/渐变/alpha 等标 unknown 停止回退（跳过对比度而非拿
+  低层颜色误判）；低对比/浅色模板由 `theme_from_profile()` 安全回退默认色板；非法 hex/非法主题色
+  由 Renderer safe helper 回退安全深色（均有回归测试覆盖）。带渐变/图片背景艺术的 cover/summary
+  不进入 sparse，回退 layout/preserve 并复制保留源 slide `p:bg` 艺术（含嵌入图片）。
+  既有 `tests/test_refine_layout_optimize.py` 保持 base 版本不变（含 `elements[0]` 文本断言），
+  两项 trusted 测试通过，新增测试文件无任何 skip/skipif。
 - 本地视觉复核基于 LibreOffice 7.3.3.2 渲染，字体替换与 PowerPoint 存在细微字宽差异；单行标题已留
   90% 安全余量，最终交付仍保留人工/视觉确认位。
 - 本次未改 README / docs/status / 依赖 / `.github` / `scripts` / `examples`；未改 `theme.py` 公共契约。

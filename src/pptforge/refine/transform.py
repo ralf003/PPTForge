@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
@@ -889,6 +890,42 @@ def _place_element(
     return "needs_user", f"未支持的 kind={element.kind}"
 
 
+def _copy_slide_background(source_slide, target_slide) -> bool:
+    """Copy source slide-level p:bg (including grad/blip/pattern fill art)."""
+    try:
+        source_csld = source_slide._element.find(qn("p:cSld"))
+        if source_csld is None:
+            return False
+        source_bg = source_csld.find(qn("p:bg"))
+        if source_bg is None:
+            return False
+        new_bg = deepcopy(source_bg)
+        for blip in list(new_bg.iter(qn("a:blip"))):
+            old_rid = blip.get(qn("r:embed"))
+            if old_rid is None:
+                if blip.get(qn("r:link")) is not None:
+                    return False
+                continue
+            rel = source_slide.part.rels[old_rid]
+            if rel.is_external:
+                return False
+            image_blob = rel.target_part.blob
+            _image_part, new_rid = target_slide.part.get_or_add_image_part(
+                io.BytesIO(image_blob)
+            )
+            blip.set(qn("r:embed"), new_rid)
+        target_csld = target_slide._element.find(qn("p:cSld"))
+        if target_csld is None:
+            return False
+        existing = target_csld.find(qn("p:bg"))
+        if existing is not None:
+            target_csld.remove(existing)
+        target_csld.insert(0, new_bg)
+        return True
+    except Exception:
+        return False
+
+
 def _render_redesign_page(
     prs, target_w: float, target_h: float, layout_info, profile, page_model
 ):
@@ -1334,6 +1371,16 @@ def transform_deck(
                 needed_media.add(part)
     media = _load_media(source_path, needed_media)
     slides_by_index = {slide.index: slide for slide in ir.slides}
+    source_bg_slides: list[Any] | None = None
+
+    def _copy_source_background(target_slide, source_page: int) -> None:
+        nonlocal source_bg_slides
+        if source_bg_slides is None:
+            source_bg_slides = list(Presentation(str(source_path)).slides)
+        if 1 <= source_page <= len(source_bg_slides):
+            _copy_slide_background(
+                source_bg_slides[source_page - 1], target_slide
+            )
 
     fallbacks: list[dict[str, str]] = [dict(note) for note in plan.fallbacks]
     mappings_by_key: dict[tuple[str, int | None], ElementMapping] = {}
@@ -1378,6 +1425,11 @@ def transform_deck(
                     preserve_theme_shapes=preserve_theme_shapes,
                     source_width_in=source_w,
                     source_height_in=source_h,
+                    theme=theme_from_profile(
+                        profile,
+                        profile_w if profile_w and profile_w > 0 else _DEFAULT_SOURCE_W,
+                        profile_h if profile_h and profile_h > 0 else _DEFAULT_SOURCE_H,
+                    ),
                 )
                 if expected_spec is None or expected_spec != page.optimized_page:
                     raise ValueError(
@@ -1390,6 +1442,7 @@ def transform_deck(
                     preserve_theme_shapes=preserve_theme_shapes,
                     source_width_in=source_w,
                     source_height_in=source_h,
+                    theme=theme_from_profile(profile, target_w, target_h),
                 )
                 if target_spec is None or target_spec != page.optimized_page:
                     raise ValueError(
@@ -1421,6 +1474,7 @@ def transform_deck(
                             layout_fallback_error = fit_error
                     slide = add_slide_with_layout(prs, layout)
                     _remove_placeholders(slide)
+                    _copy_source_background(slide, page.source_page)
                     if layout_fallback_error is None:
                         placement_statuses = _render_layout_optimized_page(
                             slide, mapped_placements
@@ -1528,6 +1582,7 @@ def transform_deck(
             ]
             slide = add_slide_with_layout(prs, layout)
             _remove_placeholders(slide)
+            _copy_source_background(slide, page.source_page)
             slides_written += 1
             for item in assigned:
                 element = element_by_id.get(item.source_id)

@@ -1163,11 +1163,13 @@ def _build_sparse_page_spec(
     canvas_h: float,
     source_width_in: float | None = None,
     source_height_in: float | None = None,
+    *,
+    theme: Theme | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Deterministic semantic rebuild for text-only sparse cover/summary pages."""
-    theme = Theme()
-    scale = theme.scale
-    min_pt = theme.layout.min_font_pt
+    resolved_theme = theme if theme is not None else Theme()
+    scale = resolved_theme.scale
+    min_pt = resolved_theme.layout.min_font_pt
     sx = canvas_w / SLIDE_WIDTH_IN
     sy = canvas_h / SLIDE_HEIGHT_IN
     source_w = (
@@ -1184,6 +1186,12 @@ def _build_sparse_page_spec(
         )
     if any(element.unsupported_reason or element.degradation_note for element in elements):
         return None, "含不支持/降级对象，不能进入稀疏语义重排"
+    background_state = getattr(slide, "background_state", "absent")
+    if background_state not in ("absent", "solid"):
+        return None, (
+            "源页/版式/母版背景为图片/渐变/样式引用等不可安全重建的背景艺术"
+            f"（{background_state}），跳过稀疏重排以保留原背景"
+        )
     nonempty = [
         element
         for element in elements
@@ -1315,7 +1323,7 @@ def _build_sparse_page_spec(
             "claim": None,
             "reason": SPARSE_OPTIMIZE_REASON + "（封面：标题/副标题/元信息）",
         }
-    else:
+    elif slide.role_hint == "summary":
         ordered = sorted(
             nonempty,
             key=lambda element: (
@@ -1402,6 +1410,11 @@ def _build_sparse_page_spec(
             "claim": None,
             "reason": SPARSE_OPTIMIZE_REASON + "（结论：标题/结论要点）",
         }
+    else:
+        return None, (
+            "稀疏语义重排仅支持 cover/summary 角色，"
+            f"收到角色：{slide.role_hint!r}"
+        )
     entries = [
         _sparse_entry(
             element,
@@ -1432,6 +1445,7 @@ def build_optimized_page(
     preserve_theme_shapes: bool = False,
     source_width_in: float | None = None,
     source_height_in: float | None = None,
+    theme: Theme | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Return deterministic optimize spec for an eligible content page.
 
@@ -1444,6 +1458,7 @@ def build_optimized_page(
     """
     width = slide_width_in if slide_width_in and slide_width_in > 0 else SLIDE_WIDTH_IN
     height = slide_height_in if slide_height_in and slide_height_in > 0 else SLIDE_HEIGHT_IN
+    resolved_theme = theme if theme is not None else Theme()
     sx = width / SLIDE_WIDTH_IN
     sy = height / SLIDE_HEIGHT_IN
     font_scale = min(sx, sy)
@@ -1478,6 +1493,7 @@ def build_optimized_page(
             height,
             source_width_in=source_width_in,
             source_height_in=source_height_in,
+            theme=resolved_theme,
         )
         if sparse_spec is not None:
             return sparse_spec, ""
@@ -1546,7 +1562,7 @@ def build_optimized_page(
     claim_main = last_paras[0]
     claim_sub = " ".join(last_paras[1:]) if len(last_paras) > 1 else None
     claim = f"{claim_main}\n{claim_sub}" if claim_sub else claim_main
-    theme = Theme()
+    theme = resolved_theme
     scale = theme.scale
     min_pt = theme.layout.min_font_pt
 

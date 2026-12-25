@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import colorsys
 import math
 from dataclasses import dataclass
 
@@ -20,6 +19,8 @@ from pptx.oxml.ns import qn
 from pptx.presentation import Presentation
 from pptx.util import Inches
 
+from pptforge.gates.background import BG_SOLID, p_bg_state
+from pptforge.gates.background import valid_hex as _valid_hex
 from pptforge.theme import FONT_FAMILY, is_font_family_allowed
 
 # 投影级最小字号（pt），脚注为全稿下限
@@ -41,7 +42,6 @@ OVERFLOW_TOL_IN = 0.10
 OVERLAP_MIN_AREA = 0.15
 
 _EMU_PER_INCH = 914400
-_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
 @dataclass
@@ -81,175 +81,6 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
     lum_b = _relative_luminance(hex_b)
     hi, lo = max(lum_a, lum_b), min(lum_a, lum_b)
     return (hi + 0.05) / (lo + 0.05)
-
-
-def _valid_hex(value: str | None) -> str | None:
-    if not isinstance(value, str):
-        return None
-    raw = value.strip()
-    if len(raw) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
-        return raw.upper()
-    return None
-
-
-def _theme_color_map(slide) -> dict[str, str]:
-    """读取 slide master 关联 theme 的 clrScheme，用于解析 p:bg schemeClr。"""
-    try:
-        master = slide.slide_layout.slide_master
-        theme_blob = None
-        for rel in master.part.rels.values():
-            if not rel.is_external and rel.reltype.endswith("/theme"):
-                theme_blob = rel.target_part.blob
-                break
-        if theme_blob is None:
-            return {}
-        from xml.etree import ElementTree as ET
-
-        root = ET.fromstring(theme_blob)
-        clr_scheme = root.find(f".//{{{_A_NS}}}clrScheme")
-        if clr_scheme is None:
-            return {}
-        colors: dict[str, str] = {}
-        for slot in clr_scheme:
-            slot_name = slot.tag.rsplit("}", 1)[-1]
-            for child in slot:
-                child_tag = child.tag.rsplit("}", 1)[-1]
-                raw = None
-                if child_tag == "srgbClr":
-                    raw = child.get("val")
-                elif child_tag == "sysClr":
-                    raw = child.get("lastClr") or child.get("val")
-                color = _valid_hex(raw)
-                if color is not None:
-                    colors[slot_name] = color
-                    break
-        return colors
-    except Exception:
-        return {}
-
-
-_SCHEME_ALIASES = {
-    "tx1": "dk1",
-    "bg1": "lt1",
-    "tx2": "dk2",
-    "bg2": "lt2",
-    "dk1": "tx1",
-    "lt1": "bg1",
-    "dk2": "tx2",
-    "lt2": "bg2",
-}
-_BG_COLOR_TRANSFORMS = {"tint", "shade", "lumMod", "lumOff", "satMod"}
-_BG_ABSENT = "absent"
-_BG_SOLID = "solid"
-_BG_UNSUPPORTED = "unsupported"
-
-
-def _rgb_tuple(hex_color: str) -> tuple[float, float, float]:
-    return (
-        int(hex_color[0:2], 16) / 255.0,
-        int(hex_color[2:4], 16) / 255.0,
-        int(hex_color[4:6], 16) / 255.0,
-    )
-
-
-def _rgb_hex(rgb: tuple[float, float, float]) -> str:
-    return "".join(
-        f"{max(0, min(255, round(channel * 255))):02X}" for channel in rgb
-    )
-
-
-def _apply_bg_color_transform(hex_color: str, tag: str, value: float) -> str:
-    rgb = _rgb_tuple(hex_color)
-    r, g, b = rgb
-    if tag == "tint":
-        factor = max(0.0, value / 100000.0)
-        return _rgb_hex(
-            (
-                r * factor + (1.0 - factor),
-                g * factor + (1.0 - factor),
-                b * factor + (1.0 - factor),
-            )
-        )
-    if tag == "shade":
-        factor = max(0.0, value / 100000.0)
-        return _rgb_hex((r * factor, g * factor, b * factor))
-    hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
-    if tag == "lumMod":
-        lightness = max(0.0, min(1.0, lightness * value / 100000.0))
-    elif tag == "lumOff":
-        lightness = max(0.0, min(1.0, lightness + value / 100000.0))
-    elif tag == "satMod":
-        saturation = max(0.0, min(1.0, saturation * value / 100000.0))
-    else:
-        raise ValueError(f"unsupported color transform: {tag}")
-    rgb_out = colorsys.hls_to_rgb(hue, lightness, saturation)
-    return _rgb_hex((rgb_out[0], rgb_out[1], rgb_out[2]))
-
-
-def _resolve_bg_color_element(
-    color_el, theme_colors: dict[str, str]
-) -> tuple[str | None, str | None]:
-    tag = color_el.tag.rsplit("}", 1)[-1]
-    if tag == "srgbClr":
-        base = _valid_hex(color_el.get("val"))
-    elif tag == "schemeClr":
-        key = (color_el.get("val") or "").strip()
-        candidates = [key]
-        alias = _SCHEME_ALIASES.get(key)
-        if alias:
-            candidates.append(alias)
-        base = next(
-            (
-                color
-                for candidate in candidates
-                if (color := _valid_hex(theme_colors.get(candidate))) is not None
-            ),
-            None,
-        )
-    elif tag == "sysClr":
-        base = _valid_hex(color_el.get("lastClr") or color_el.get("val"))
-    else:
-        return None, f"unsupported color model: {tag}"
-    if base is None:
-        return None, "invalid color value"
-    color = base
-    for child in color_el:
-        child_name = child.tag.rsplit("}", 1)[-1]
-        if child_name not in _BG_COLOR_TRANSFORMS:
-            return None, f"unsupported color transform: {child_name}"
-        raw_value = child.get("val")
-        try:
-            value = float(raw_value) if raw_value is not None else None
-        except ValueError:
-            value = None
-        if value is None or not math.isfinite(value):
-            return None, f"invalid color transform value: {child_name}"
-        color = _apply_bg_color_transform(color, child_name, value)
-    return color, None
-
-
-def _xml_bg_state(root, theme_colors: dict[str, str]) -> tuple[str, str | None]:
-    c_sld = root.find(qn("p:cSld"))
-    if c_sld is None:
-        return _BG_ABSENT, None
-    bg = c_sld.find(qn("p:bg"))
-    if bg is None:
-        return _BG_ABSENT, None
-    bg_pr = bg.find(qn("p:bgPr"))
-    if bg_pr is None:
-        # bgRef or unknown p:bg representation: do not fall through to lower roots
-        return _BG_UNSUPPORTED, None
-    solid = bg_pr.find(qn("a:solidFill"))
-    if solid is None:
-        # gradFill/blipFill/patternFill/noFill on this level
-        return _BG_UNSUPPORTED, None
-    children = list(solid)
-    if len(children) != 1:
-        return _BG_UNSUPPORTED, None
-    color, reason = _resolve_bg_color_element(children[0], theme_colors)
-    if color is None or reason is not None:
-        return _BG_UNSUPPORTED, None
-    return _BG_SOLID, color
 
 
 def _is_textbox_shape(shape) -> bool:
@@ -346,26 +177,11 @@ def _slide_background_hex(slide, width: int, height: int) -> str | None:
         if state == "solid":
             return color
         return None
-    roots = []
-    try:
-        roots = [
-            slide._element,
-            slide.slide_layout._element,
-            slide.slide_layout.slide_master._element,
-        ]
-    except Exception:
-        roots = []
-    theme_colors: dict[str, str] | None = None
-    for root in roots:
-        if root is None:
-            continue
-        if theme_colors is None:
-            theme_colors = _theme_color_map(slide)
-        state, color = _xml_bg_state(root, theme_colors)
-        if state == _BG_SOLID:
-            return color
-        if state == _BG_UNSUPPORTED:
-            return None
+    state, color, _level = p_bg_state(slide)
+    if state == BG_SOLID and color is not None:
+        return color
+    # BG_SOLID_REF (legacy bgRef), unsupported art/transforms and absent keep
+    # prior contrast-gate behavior: unknown background -> skip contrast check.
     return None
 
 

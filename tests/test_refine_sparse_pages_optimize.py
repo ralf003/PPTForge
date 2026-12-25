@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import shutil
 import xml.etree.ElementTree as ET
@@ -53,7 +54,7 @@ from pptforge.refine.optimize import (
 from pptforge.refine.plan import plan_deck
 from pptforge.refine.template import load_template_profile
 from pptforge.refine.transform import transform_deck
-from pptforge.theme import Palette, Theme
+from pptforge.theme import FontScale, LayoutSpec, Palette, Theme
 
 HAS_RENDER_TOOLS = (
     shutil.which("soffice") is not None and shutil.which("pdftoppm") is not None
@@ -489,6 +490,81 @@ def _canvas_cover_source(
     _text(cover, 0.8, meta_top, 8.0, 0.4, "元信息日期", size=8)
     cover.notes_slide.notes_text_frame.text = "非默认画布备注"
     path = tmp_path / name
+    prs.save(str(path))
+    return path
+
+
+_GRAD_BG_XML = (
+    '<p:bgPr><a:gradFill><a:gsLst>'
+    '<a:gs pos="0"><a:srgbClr val="1F6FEB"/></a:gs>'
+    '<a:gs pos="100000"><a:srgbClr val="0B1F3A"/></a:gs>'
+    "</a:gsLst></a:gradFill><a:effectLst/></p:bgPr>"
+)
+
+
+def _art_bg_source(
+    tmp_path: Path,
+    level: str,
+    *,
+    blip_png: Path | None = None,
+    name: str | None = None,
+) -> Path:
+    prs = _blank_deck()
+    target = {
+        "slide": None,
+        "layout": prs.slide_layouts[6],
+        "master": prs.slide_masters[0],
+    }[level]
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    bg_target = slide._element if target is None else target._element
+    if blip_png is not None:
+        _image_part, r_id = slide.part.get_or_add_image_part(
+            io.BytesIO(blip_png.read_bytes())
+        )
+        _set_bg_xml(
+            bg_target,
+            f"<p:bgPr><a:blipFill><a:blip r:embed=\"{r_id}\"/>"
+            "<a:stretch><a:fillRect/></a:stretch></a:blipFill>"
+            "<a:effectLst/></p:bgPr>",
+        )
+    else:
+        _set_bg_xml(bg_target, _GRAD_BG_XML)
+    _text(
+        slide,
+        0.8,
+        0.8,
+        8.0,
+        0.7,
+        "艺术背景封面",
+        font="Microsoft YaHei",
+        size=15,
+        bold=True,
+        color="FFFFFF",
+    )
+    _text(
+        slide,
+        0.8,
+        1.6,
+        8.0,
+        0.4,
+        "副标题 12.5%",
+        font="Microsoft YaHei",
+        size=10,
+        color="FFFFFF",
+    )
+    _text(
+        slide,
+        0.8,
+        6.9,
+        6.0,
+        0.35,
+        "2026-10-08",
+        font="Microsoft YaHei",
+        size=8,
+        color="FFFFFF",
+    )
+    slide.notes_slide.notes_text_frame.text = "艺术背景备注"
+    path = tmp_path / (name or f"art_bg_{level}.pptx")
     prs.save(str(path))
     return path
 
@@ -1516,38 +1592,19 @@ def test_gate_full_bleed_gradient_shape_stops_p_bg_fallback() -> None:
 
 
 @pytest.mark.parametrize(
-    "color_xml,expected",
+    "color_xml",
     [
-        (
-            '<a:srgbClr val="808080"><a:lumMod val="50000"/></a:srgbClr>',
-            "404040",
-        ),
-        (
-            '<a:srgbClr val="000000"><a:lumOff val="20000"/></a:srgbClr>',
-            "333333",
-        ),
-        (
-            '<a:srgbClr val="000000"><a:tint val="50000"/></a:srgbClr>',
-            "808080",
-        ),
-        (
-            '<a:srgbClr val="FFFFFF"><a:shade val="50000"/></a:srgbClr>',
-            "808080",
-        ),
-        (
-            '<a:srgbClr val="000000"><a:lumOff val="10000"/>'
-            '<a:shade val="50000"/></a:srgbClr>',
-            "0D0D0D",
-        ),
-        (
-            '<a:schemeClr val="bg1"><a:lumMod val="50000"/></a:schemeClr>',
-            "808080",
-        ),
+        '<a:srgbClr val="000000"><a:tint val="50000"/></a:srgbClr>',
+        '<a:srgbClr val="FFFFFF"><a:shade val="50000"/></a:srgbClr>',
+        '<a:srgbClr val="808080"><a:lumMod val="50000"/></a:srgbClr>',
+        '<a:srgbClr val="000000"><a:lumOff val="20000"/></a:srgbClr>',
+        '<a:srgbClr val="808080"><a:satMod val="50000"/></a:srgbClr>',
+        '<a:srgbClr val="000000"><a:lumOff val="10000"/>'
+        '<a:shade val="50000"/></a:srgbClr>',
+        '<a:schemeClr val="bg1"><a:lumMod val="50000"/></a:schemeClr>',
     ],
 )
-def test_gate_p_bg_color_transforms_in_order(
-    color_xml: str, expected: str
-) -> None:
+def test_gate_p_bg_color_transforms_are_unsupported(color_xml: str) -> None:
     prs = _blank_deck()
     prs.slide_layouts[6].background.fill.solid()
     prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
@@ -1555,7 +1612,20 @@ def test_gate_p_bg_color_transforms_in_order(
     )
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     _set_bg_xml(slide._element, _bg_solid_xml(color_xml))
-    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) == expected
+    _text(
+        slide,
+        1.0,
+        1.0,
+        8.0,
+        1.0,
+        "变换背景白字",
+        font="Microsoft YaHei",
+        size=18,
+        color="FFFFFF",
+    )
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
 
 
 @pytest.mark.parametrize(
@@ -1978,6 +2048,168 @@ def test_sparse_cover_4x3_source_with_letterboxed_template(tmp_path: Path) -> No
     assert rebuilt.slide_height == Inches(10)
     assert run_gates(rebuilt).issues == []
     assert _texts_by_slide(out)[0] == ["非默认画布封面", "副标题文本", "元信息日期"]
+
+
+@pytest.mark.parametrize("level", ["slide", "layout", "master"])
+def test_sparse_rejects_gradient_bg_art_and_preserves_background(
+    tmp_path: Path, level: str
+) -> None:
+    src = _art_bg_source(tmp_path, level)
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    assert ir.slides[0].background_state == "unsupported"
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    page = plan.pages[0]
+    assert page.skeleton != COVER_OPTIMIZE_SKELETON
+    assert page.optimized_page is not None
+    assert page.optimized_page["skeleton"] != COVER_OPTIMIZE_SKELETON
+    out = tmp_path / "out" / f"art_bg_{level}.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage["preserved"] == 3
+    assert report.notes_migrated == 1
+    assert validate_pptx_package(out).ok
+    rebuilt = Presentation(str(out))
+    if level == "slide":
+        bg_host = rebuilt.slides[0]._element
+    elif level == "layout":
+        bg_host = rebuilt.slides[0].slide_layout._element
+    else:
+        bg_host = rebuilt.slides[0].slide_layout.slide_master._element
+    c_sld = bg_host.find(qn("p:cSld"))
+    assert c_sld is not None
+    bg = c_sld.find(qn("p:bg"))
+    assert bg is not None
+    assert any(True for _ in bg.iter(qn("a:gradFill")))
+    assert "艺术背景封面" in _texts_by_slide(out)[0]
+
+
+def test_sparse_rejects_blip_bg_art_and_preserves_embedded_image(
+    tmp_path: Path,
+) -> None:
+    png = _tiny_png(tmp_path / "bg.png")
+    src = _art_bg_source(tmp_path, "slide", blip_png=png)
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    assert ir.slides[0].background_state == "unsupported"
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    page = plan.pages[0]
+    assert page.optimized_page is not None
+    assert page.optimized_page["skeleton"] != COVER_OPTIMIZE_SKELETON
+    out = tmp_path / "out" / "art_bg_blip.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage["preserved"] == 3
+    assert report.notes_migrated == 1
+    assert validate_pptx_package(out).ok
+    rebuilt = Presentation(str(out))
+    slide = rebuilt.slides[0]
+    c_sld = slide._element.find(qn("p:cSld"))
+    assert c_sld is not None
+    bg = c_sld.find(qn("p:bg"))
+    assert bg is not None
+    blips = list(bg.iter(qn("a:blip")))
+    assert blips
+    rid = blips[0].get(qn("r:embed"))
+    assert rid
+    rel = slide.part.rels[rid]
+    assert rel.target_part.blob == png.read_bytes()
+
+
+def test_sparse_spec_rejects_unsupported_background_state_directly() -> None:
+    slide = SourceSlide(
+        index=1,
+        layout_name="Blank",
+        role_hint="cover",
+        background_state="unsupported",
+        elements=[
+            _text_element("p1:s1", "封面标题"),
+            _text_element("p1:s2", "副标题", top=1.6),
+        ],
+    )
+    spec, reason = _build_sparse_page_spec(slide, 13.333, 7.5)
+    assert spec is None
+    assert "背景" in reason
+    assert "保留原背景" in reason
+
+
+def test_sparse_spec_uses_resolved_theme_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_theme = Theme(
+        scale=FontScale(cover_title=40),
+        layout=LayoutSpec(min_font_pt=16),
+    )
+
+    def fake_theme(profile, width: float, height: float) -> Theme:
+        return replace(custom_theme, slide_width_in=width, slide_height_in=height)
+
+    monkeypatch.setattr(
+        "pptforge.refine.plan.theme_from_profile", fake_theme
+    )
+    monkeypatch.setattr(
+        "pptforge.refine.transform.theme_from_profile", fake_theme
+    )
+    src = _sparse_source(tmp_path)
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    spec = plan.pages[0].optimized_page
+    assert spec is not None
+    assert spec["elements"][0]["sizes_after_pt"] == [40.0]
+    out = tmp_path / "out" / "custom_theme_metrics.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage["preserved"] == 5
+    rebuilt = Presentation(str(out))
+    assert run_gates(rebuilt).issues == []
+    first_text = next(
+        shape
+        for shape in rebuilt.slides[0].shapes
+        if shape.has_text_frame and shape.text_frame.text.strip()
+    )
+    run = first_text.text_frame.paragraphs[0].runs[0]
+    assert run.font.size is not None
+    assert run.font.size.pt == 40.0
+
+
+def test_sparse_spec_respects_custom_theme_min_font_pt() -> None:
+    subtitle_text = "长副标题" * 37
+    slide = SourceSlide(
+        index=1,
+        layout_name="Blank",
+        role_hint="cover",
+        elements=[
+            _text_element("p1:s1", "封面标题"),
+            _text_element("p1:s2", subtitle_text, top=1.6),
+            _text_element("p1:s3", "2026-10-08", top=6.9),
+        ],
+    )
+    default_spec, default_reason = _build_sparse_page_spec(slide, 13.333, 7.5)
+    assert default_spec is not None, default_reason
+    assert default_spec["subtitle"] == subtitle_text
+    strict_theme = Theme(layout=LayoutSpec(min_font_pt=16))
+    strict_spec, strict_reason = _build_sparse_page_spec(
+        slide, 13.333, 7.5, theme=strict_theme
+    )
+    assert strict_spec is None
+    assert "cover 副标题超出骨架容量" in strict_reason
+
+
+@pytest.mark.parametrize("role", ["section", "content", "other"])
+def test_sparse_builder_rejects_unsupported_roles(role: str) -> None:
+    slide = SourceSlide(
+        index=1,
+        layout_name="Blank",
+        role_hint=role,
+        elements=[
+            _text_element("p1:s1", "标题"),
+            _text_element("p1:s2", "正文", top=4.0),
+        ],
+    )
+    spec, reason = _build_sparse_page_spec(slide, 13.333, 7.5)
+    assert spec is None
+    assert "cover/summary" in reason
+    assert role in reason
 
 
 def test_sparse_cover_summary_gates_and_fidelity(

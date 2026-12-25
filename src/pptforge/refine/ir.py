@@ -180,6 +180,7 @@ class SourceSlide:
     notes: str = ""
     elements: list[SourceElement] = field(default_factory=list)
     background_hex: str | None = None
+    background_state: str = "absent"  # absent|solid|unsupported (sparse safety)
 
     def flat_elements(self) -> list[SourceElement]:
         result: list[SourceElement] = []
@@ -413,6 +414,10 @@ class ContentIR:
             ):
                 problems.append(
                     f"P{slide.index} background_hex 非法：{slide.background_hex!r}"
+                )
+            if slide.background_state not in ("absent", "solid", "unsupported"):
+                problems.append(
+                    f"P{slide.index} background_state 非法：{slide.background_state!r}"
                 )
             for element in slide.flat_elements():
                 if not element.id:

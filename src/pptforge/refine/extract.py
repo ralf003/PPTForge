@@ -17,6 +17,12 @@ from pptx.oxml import etree as oxml_etree
 from pptx.oxml.ns import qn
 from pptx.presentation import Presentation as PptxPresentation
 
+from pptforge.gates.background import (
+    BG_ABSENT,
+    BG_SOLID,
+    BG_SOLID_REF,
+    p_bg_state,
+)
 from pptforge.refine.ir import (
     _ALIGNMENTS,
     _TEXT_ANCHORS,
@@ -1055,44 +1061,6 @@ def _role_hint(index: int, total: int, layout_name: str, elements: list[SourceEl
     return "content"
 
 
-def _resolve_slide_background(
-    slide, theme_colors: dict[str, str]
-) -> str | None:
-    roots = []
-    try:
-        roots = [
-            slide._element,
-            slide.slide_layout._element,
-            slide.slide_layout.slide_master._element,
-        ]
-    except Exception:
-        roots = []
-    for root in roots:
-        cSld = root.find(qn("p:cSld"))
-        if cSld is None:
-            continue
-        bg = cSld.find(qn("p:bg"))
-        if bg is None:
-            continue
-        bg_pr = bg.find(qn("p:bgPr"))
-        if bg_pr is not None:
-            solid = bg_pr.find(qn("a:solidFill"))
-            if solid is not None and len(solid) == 1:
-                color, reason = _parse_color_xml(solid[0], theme_colors)
-                if reason is None and color:
-                    return color
-            return None
-        bg_ref = bg.find(qn("p:bgRef"))
-        if bg_ref is not None:
-            if bg_ref.get("idx") != "1001" or len(bg_ref) != 1:
-                return None
-            color, reason = _parse_color_xml(bg_ref[0], theme_colors)
-            if reason is None and color:
-                return color
-        return None
-    return None
-
-
 def _extract_slide(
     slide,
     index: int,
@@ -1116,17 +1084,27 @@ def _extract_slide(
     notes = ""
     if slide.has_notes_slide:
         notes = str(slide.notes_slide.notes_text_frame.text)
-    background_hex = (
-        _resolve_slide_background(slide, theme_colors or {})
-        if preserve_theme_shapes
-        else None
-    )
+    background_hex: str | None = None
+    background_state = "absent"
+    if preserve_theme_shapes:
+        state, color, level = p_bg_state(slide)
+        if state in (BG_SOLID, BG_SOLID_REF) and color:
+            background_hex = color
+        if state == BG_ABSENT:
+            background_state = "absent"
+        elif state == BG_SOLID:
+            background_state = "solid"
+        elif state == BG_SOLID_REF and level == "master":
+            background_state = "solid"
+        else:
+            background_state = "unsupported"
     return SourceSlide(
         index=index,
         layout_name=layout_name,
         role_hint=_role_hint(index, total, layout_name, elements),
         notes=notes,
         background_hex=background_hex,
+        background_state=background_state,
         elements=elements,
     )
 
