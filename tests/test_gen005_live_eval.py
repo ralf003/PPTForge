@@ -363,6 +363,179 @@ def test_redaction_and_endpoint_sanitization() -> None:
     assert payload["count"] == 2
 
 
+def test_auth_header_redaction_covers_schemes_and_formats() -> None:
+    mod = _load_eval_module()
+    cases = [
+        ("Authorization: Basic dXNlcjpwYXNz", ["Basic", "dXNlcjpwYXNz"]),
+        (
+            'Authorization: Digest username="u", realm="r", response="deadbeef"',
+            ["Digest", "username=\"u\"", "deadbeef"],
+        ),
+        ("Authorization: Token token-one token-two", ["Token", "token-one", "token-two"]),
+        ("authorization=CustomScheme opaque-one opaque-two", ["opaque-one", "opaque-two"]),
+        (
+            "Proxy-Authorization: Basic proxy-basic-token",
+            ["Basic", "proxy-basic-token"],
+        ),
+        ("X-Api-Key: x-api-key-secret-token", ["x-api-key-secret-token"]),
+        ('x-auth-token: "quoted-auth-token"', ["quoted-auth-token"]),
+        (
+            '{"Authorization": "Bearer json-bearer-token", "X-Other": "visible"}',
+            ["json-bearer-token"],
+        ),
+        (
+            "{'Authorization': 'Basic single-quote-token', 'X-Other': 'visible'}",
+            ["single-quote-token"],
+        ),
+        (
+            "aUtHoRiZaTiOn: cuStOm multi-token-value tail-token",
+            ["multi-token-value", "tail-token"],
+        ),
+        (
+            "Authorization: Bearer line-token\nnext=visible",
+            ["line-token"],
+        ),
+        ("Authorization: Bearer end-token", ["end-token"]),
+    ]
+    for raw, forbidden in cases:
+        redacted = mod.redact_secrets(raw, [])
+        assert "[REDACTED]" in redacted
+        for value in forbidden:
+            assert value not in redacted
+        if "visible" in raw:
+            assert "visible" in redacted
+        if raw.startswith("{") or raw.startswith("{'"):
+            assert '"X-Other": "visible"' in redacted or "'X-Other': 'visible'" in redacted
+    assert mod.redact_secrets('"Authorization": "Bearer x"', []) == (
+        '"Authorization": "[REDACTED]"'
+    )
+    assert mod.redact_secrets("Proxy-Authorization: Basic x", []) == (
+        "Proxy-Authorization: [REDACTED]"
+    )
+    assert mod.redact_secrets("X-Api-Key: x", []) == "X-Api-Key: [REDACTED]"
+    nested_error = mod.sanitize_error(
+        RuntimeError(
+            "headers={'Authorization': 'Basic repr-secret', "
+            '"Proxy-Authorization": "Basic proxy-secret"}'
+        ),
+        [],
+    )
+    assert "repr-secret" not in nested_error
+    assert "proxy-secret" not in nested_error
+    nested_payload = mod.sanitize_payload(
+        {"headers": {"Authorization": "Basic payload-secret"}}, []
+    )
+    assert "payload-secret" not in json.dumps(nested_payload)
+
+
+def test_credential_metadata_reflects_actual_env(tmp_path, monkeypatch) -> None:
+    mod = _load_eval_module()
+    for name in mod.REQUIRED_ENV:
+        monkeypatch.delenv(name, raising=False)
+    missing = mod._credential_metadata({})
+    assert missing["configured"] is False
+    assert missing["api_key_present"] is False
+    assert all(value is False for value in missing["env_present"].values())
+    partial = mod._credential_metadata(
+        {
+            "PPTFORGE_LLM_BASE_URL": "https://api.example.invalid/v1",
+            "PPTFORGE_LLM_API_KEY": "sk-partial-secret-123456",
+        }
+    )
+    assert partial["configured"] is False
+    assert partial["api_key_present"] is True
+    assert partial["env_present"]["PPTFORGE_LLM_MODEL"] is False
+    assert "sk-partial-secret-123456" not in json.dumps(partial)
+    full_env = {
+        "PPTFORGE_LLM_BASE_URL": "https://api.example.invalid/v1",
+        "PPTFORGE_LLM_API_KEY": "sk-full-secret-123456",
+        "PPTFORGE_LLM_MODEL": "fake-model",
+    }
+    full = mod._credential_metadata(full_env)
+    assert full["configured"] is True
+    assert full["api_key_present"] is True
+    assert "sk-full-secret-123456" not in json.dumps(full)
+
+    _director, researcher, director_text = _md_replay_payloads()
+    research_text = json.dumps(researcher, ensure_ascii=False)
+
+    def replay_factory() -> ReplayBackend:
+        return ReplayBackend(
+            {"Director（导演）": director_text, "Researcher（研究专家）": research_text}
+        )
+
+    for name, value in full_env.items():
+        monkeypatch.setenv(name, value)
+    configured = mod.run_eval(
+        sources=[MD_FIXTURE],
+        out_root=tmp_path / "configured",
+        backend_factory=replay_factory,
+        secrets=("sk-full-secret-123456",),
+        max_attempts=1,
+        run_generate=False,
+        endpoint=full_env["PPTFORGE_LLM_BASE_URL"],
+        model=full_env["PPTFORGE_LLM_MODEL"],
+    )
+    assert configured["credentials"]["configured"] is True
+    assert configured["credentials"]["api_key_present"] is True
+    assert all(configured["credentials"]["env_present"].values())
+    assert "sk-full-secret-123456" not in json.dumps(configured)
+    for name in mod.REQUIRED_ENV:
+        monkeypatch.delenv(name, raising=False)
+    offline = mod.run_eval(
+        sources=[MD_FIXTURE],
+        out_root=tmp_path / "offline",
+        backend_factory=replay_factory,
+        secrets=("sk-offline-secret-123456",),
+        max_attempts=1,
+        run_generate=False,
+        endpoint="",
+        model="",
+    )
+    assert offline["credentials"]["configured"] is False
+    assert offline["credentials"]["api_key_present"] is False
+    assert all(value is False for value in offline["credentials"]["env_present"].values())
+    assert "sk-offline-secret-123456" not in json.dumps(offline)
+
+
+def test_command_source_paths_are_sanitized(tmp_path, monkeypatch, capsys) -> None:
+    mod = _load_eval_module()
+    _director, researcher, director_text = _md_replay_payloads()
+    research_text = json.dumps(researcher, ensure_ascii=False)
+    _install_stub_openai(mod, monkeypatch, director_text, research_text)
+    monkeypatch.setenv("PPTFORGE_LLM_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("PPTFORGE_LLM_API_KEY", "sk-command-secret-123456")
+    monkeypatch.setenv("PPTFORGE_LLM_MODEL", "fake-model")
+    source = tmp_path / "internal-user-dir" / "nested" / "doc.md"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(MD_FIXTURE.read_bytes())
+    out_dir = tmp_path / "command-out"
+    rc = mod.main(["--source", str(source), "--out-dir", str(out_dir), "--no-generate"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+    summary = mod.parse_eval_summary(summary_text)
+    assert summary["status"] == "plan_only_completed"
+    assert summary["credentials"]["configured"] is True
+    assert "--source doc.md" in summary["command"]
+    assert summary["results"][0]["source"]["path"] == "doc.md"
+    markdown = (out_dir / "report.md").read_text(encoding="utf-8")
+    leaked_paths = (
+        str(source),
+        str(source.parent),
+        str(tmp_path / "internal-user-dir"),
+        "internal-user-dir",
+    )
+    for leaked in (*leaked_paths, "sk-command-secret-123456"):
+        assert leaked not in summary_text
+        assert leaked not in markdown
+    for leaked in leaked_paths:
+        assert leaked not in captured.out
+        assert leaked not in captured.err
+    assert "sk-command-secret-123456" not in captured.out
+    assert "sk-command-secret-123456" not in captured.err
+
+
 def test_recording_backend_retries_and_schema_stability_offline() -> None:
     mod = _load_eval_module()
     doc = _doc()
@@ -517,6 +690,8 @@ def test_committed_eval_and_example_text_are_redacted() -> None:
 
 def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
     mod = _load_eval_module()
+    for name in mod.REQUIRED_ENV:
+        monkeypatch.delenv(name, raising=False)
     _install_fake_preview(monkeypatch)
     _director, researcher, director_text = _md_replay_payloads()
     research_text = json.dumps(researcher, ensure_ascii=False)
@@ -546,6 +721,9 @@ def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
     assert summary["endpoint"] == "https://api.example.com/v1"
     assert summary["model"] == "fake-model"
     assert summary["prompt_variant"] == "production"
+    assert summary["credentials"]["configured"] is False
+    assert summary["credentials"]["api_key_present"] is False
+    assert all(value is False for value in summary["credentials"]["env_present"].values())
     result = summary["results"][0]
     assert result["source"]["path"] == "examples/product/source_docs/ai_ops_market_report.md"
     assert result["plan"]["status"] == "passed"
@@ -622,6 +800,9 @@ def test_plan_only_status_print_and_failure_counting(tmp_path, monkeypatch, caps
     assert summary["aggregate"]["plan_passed"] == 1
     assert summary["aggregate"]["generate_skipped"] == 1
     assert summary["results"][0]["generate"]["status"] == "skipped"
+    assert summary["credentials"]["configured"] is True
+    assert summary["credentials"]["api_key_present"] is True
+    assert all(summary["credentials"]["env_present"].values())
     assert "sk-plan-only-secret-123456" not in summary_text
     markdown = (out_dir / "report.md").read_text(encoding="utf-8")
     assert "plan-only" in markdown

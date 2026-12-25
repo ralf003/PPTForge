@@ -7,8 +7,11 @@
 ## 1. 安全与产物约束
 
 - **密钥绝不入库/落盘/打印**：凭据只在运行时从本地 wrapper
-  `~/.config/pptforge/load_llm_env.sh` 读取；脚本不打印/写入 API key、
-  `Authorization`、原始 LLM 响应；错误与 summary 会按密钥值及 Bearer/API key 形态脱敏。
+  `~/.config/pptforge/load_llm_env.sh` 读取；脚本不打印/写入 API key、原始 LLM 响应；
+  错误与 summary 会按密钥值、URL userinfo、敏感 query、`Authorization`/`Proxy-Authorization`/
+  `X-Api-Key` 等完整头部值（含 Basic/Digest/Token/多 token、JSON/单引号 repr）、Bearer/API key
+  形态脱敏。`--source` 在 summary/report 中只记录 `_display_source` 的相对路径或文件名，不写
+  内部绝对路径。
 - **仅用于合成/脱敏语料**：默认素材是仓库内 `examples/product/source_docs/` 的 4 份合成素材
   （md/txt/docx/pdf）。summary 会记录模型产出的结构化摘要（brief/cards/gaps 截断片段），
   不要把 `--source` 指向私有/敏感素材。
@@ -79,7 +82,10 @@ done
   打印 `generate=skipped (plan-only)`、rc=0）、`plan_only_completed_with_failures`
   （`--no-generate` 且有 plan 失败）；凭据缺失时脚本不启动，stderr 输出 `blocked_external`，rc=3。
 - 顶层 `baseline_commit`、`started_at`/`finished_at`、`endpoint`（去掉 userinfo/query）、
-  `model`、`prompt_variant`、环境（Python/pptforge/渲染工具链/max_attempts/dpi）、`aggregate`。
+  `model`、`prompt_variant`、`credentials`（`configured`/`api_key_present`/`env_present` 按实际
+  运行时 `PPTFORGE_LLM_*` 环境或显式运行时凭据状态计算；离线/未配置为 false，真实运行按实际
+  env 状态；只记录布尔值与变量名，不记录值）、环境（Python/pptforge/渲染工具链/max_attempts/
+  dpi）、`aggregate`。
 - `results[]`：每份素材的 `source`（相对路径、格式、sha256、bytes）、`plan`、`generate`；
   交付目录按输入序号 + stem + sha256 前缀确定性唯一命名（`NN-<stem>-<sha8>-delivery`），
   重复/同 stem 输入互不覆盖：
@@ -100,6 +106,9 @@ done
 <clean-venv>/bin/python -m pytest tests/test_gen005_live_eval.py -q
 ```
 
-覆盖：凭据缺失显式 `blocked_external`（不创建输出/不连网）、密钥与端点脱敏、
-假 backend 非法 JSON/schema 失败重试与耗尽闭合、诊断包装器只改 Director prompt、
-离线全链路 summary 生成/解析/报告渲染（使用 fake preview 与本地 Replay，不连真实网络）。
+覆盖：凭据缺失显式 `blocked_external`（不创建输出/不连网）、密钥/端点/URL userinfo/
+Authorization/Proxy-Authorization/X-Api-Key 全头脱敏（Basic/Digest/Token/多 token/JSON/repr）、
+畸形端口降级、source 路径命令脱敏、凭据元数据按实际 env 计算、plan-only 状态、同 stem
+唯一交付目录、假 backend 非法 JSON/schema 失败重试与耗尽闭合、诊断包装器只改 Director prompt、
+离线全链路 summary 生成/解析/报告渲染与已提交文档/示例脱敏不变量（使用 fake preview 与本地
+Replay，不连真实网络）。

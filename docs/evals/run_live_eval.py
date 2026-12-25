@@ -58,8 +58,21 @@ SUMMARY_KIND = "gen005_live_eval"
 BLOCKED_EXIT_CODE = 3
 REDACTED = "[REDACTED]"
 
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
-_AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*)[^\s,;\"']+")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=%-]+")
+_SENSITIVE_HEADER_NAME = (
+    r"(?:proxy-authorization|proxy-authentication|authorization|authentication|"
+    r"x-api-key|x-api-token|x-auth-token|x-access-token|x-secret-key|"
+    r"x-amz-security-token|x-goog-api-key|api[-_]?key|access[-_]?token|"
+    r"private[-_]?token|cookie|set-cookie)"
+)
+_HEADER_QUOTED_VALUE_RE = re.compile(
+    rf"(?i)((?<![\w-])[\"']?{_SENSITIVE_HEADER_NAME}[\"']?[ \t]*[:=][ \t]*)"
+    r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+)
+_HEADER_UNQUOTED_VALUE_RE = re.compile(
+    rf"(?i)((?<![\w-])[\"']?{_SENSITIVE_HEADER_NAME}[\"']?[ \t]*[:=][ \t]*)"
+    r"(?![ \t]*[\"'])([^\r\n]+)"
+)
 _API_KEY_ASSIGN_RE = re.compile(
     r"(?i)((?:ppts?forge_llm_)?api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\s,;\"']+"
 )
@@ -69,6 +82,7 @@ _SENSITIVE_QUERY_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|password|passwd|secret|credential)=)"
     r"[^&#\s]+"
 )
+_SENSITIVE_HEADER_KEY_RE = re.compile(rf"(?i)^{_SENSITIVE_HEADER_NAME}$")
 _ATTEMPT_RE = re.compile(r"尝试\s*(\d+)\s*/\s*(\d+)")
 _VALIDATION_BLOCK_RE = re.compile(
     r"<validation_error>\s*(.*?)\s*</validation_error>", flags=re.DOTALL
@@ -135,8 +149,19 @@ def _clip(text: Any, limit: int) -> str:
     return value[: limit - 1] + "…"
 
 
+def _redact_quoted_header(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    quote = match.group(2)[0]
+    return f"{prefix}{quote}{REDACTED}{quote}"
+
+
 def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
-    """移除显式密钥、URL userinfo、Bearer/Authorization/API key 形态，避免落盘/进日志。"""
+    """移除显式密钥、URL userinfo、敏感头部/查询参数、Bearer/API key 形态。
+
+    Authorization / Proxy-Authorization / X-Api-Key 等头部按完整头部值脱敏：
+    支持大小写不敏感、Bearer/Basic/Digest/任意 scheme、多 token、行尾、
+    JSON 双引号、repr 单引号与转义字符；不依赖单一 token 匹配。
+    """
     if not isinstance(text, str):
         return ""
     out = text
@@ -144,8 +169,9 @@ def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
         out = out.replace(secret, REDACTED)
     out = _URL_USERINFO_RE.sub(rf"\1{REDACTED}@", out)
     out = _SENSITIVE_QUERY_RE.sub(rf"\1{REDACTED}", out)
+    out = _HEADER_QUOTED_VALUE_RE.sub(_redact_quoted_header, out)
+    out = _HEADER_UNQUOTED_VALUE_RE.sub(rf"\1{REDACTED}", out)
     out = _BEARER_RE.sub(f"Bearer {REDACTED}", out)
-    out = _AUTH_HEADER_RE.sub(rf"\1{REDACTED}", out)
     out = _API_KEY_ASSIGN_RE.sub(rf"\1{REDACTED}", out)
     out = _KEY_LIKE_RE.sub(REDACTED, out)
     return out
@@ -198,10 +224,18 @@ def sanitize_payload(value: Any, secrets: Sequence[str] = ()) -> Any:
     if isinstance(value, str):
         return redact_secrets(value, secrets)
     if isinstance(value, dict):
-        return {
-            sanitize_payload(str(key), secrets): sanitize_payload(item, secrets)
-            for key, item in value.items()
-        }
+        cleaned: dict[Any, Any] = {}
+        for key, item in value.items():
+            safe_key = sanitize_payload(str(key), secrets)
+            normalized_key = str(key).strip().strip("\"'")
+            if _SENSITIVE_HEADER_KEY_RE.fullmatch(normalized_key) and item not in (
+                None,
+                "",
+            ):
+                cleaned[safe_key] = REDACTED
+            else:
+                cleaned[safe_key] = sanitize_payload(item, secrets)
+        return cleaned
     if isinstance(value, list):
         return [sanitize_payload(item, secrets) for item in value]
     if isinstance(value, tuple):
@@ -221,6 +255,32 @@ def require_credentials(env: Mapping[str, str] | None = None) -> Credentials:
         api_key=str(source["PPTFORGE_LLM_API_KEY"]).strip(),
         model=str(source["PPTFORGE_LLM_MODEL"]).strip(),
     )
+
+
+def _credential_metadata(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """按实际运行时 env 计算凭据元数据；只记录布尔值与变量名，不记录值。"""
+    source = os.environ if env is None else env
+    present = {name: bool(str(source.get(name, "")).strip()) for name in REQUIRED_ENV}
+    return {
+        "configured": all(present.values()),
+        "api_key_present": present["PPTFORGE_LLM_API_KEY"],
+        "env_vars": list(REQUIRED_ENV),
+        "env_present": present,
+    }
+
+
+def _credential_metadata_from_credentials(credentials: Credentials) -> dict[str, Any]:
+    present = {
+        "PPTFORGE_LLM_BASE_URL": bool(credentials.base_url.strip()),
+        "PPTFORGE_LLM_API_KEY": bool(credentials.api_key.strip()),
+        "PPTFORGE_LLM_MODEL": bool(credentials.model.strip()),
+    }
+    return {
+        "configured": all(present.values()),
+        "api_key_present": present["PPTFORGE_LLM_API_KEY"],
+        "env_vars": list(REQUIRED_ENV),
+        "env_present": present,
+    }
 
 
 def _prompt_stage(prompt: str) -> str:
@@ -1057,8 +1117,23 @@ def run_eval(
     command: str = "",
     run_generate: bool = True,
     prompt_variant: str = "production",
+    credential_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     out_root.mkdir(parents=True, exist_ok=True)
+    raw_credentials = (
+        dict(credential_state)
+        if credential_state is not None
+        else _credential_metadata(os.environ)
+    )
+    credentials_meta = {
+        "configured": bool(raw_credentials.get("configured", False)),
+        "api_key_present": bool(raw_credentials.get("api_key_present", False)),
+        "env_vars": list(REQUIRED_ENV),
+        "env_present": {
+            name: bool(raw_credentials.get("env_present", {}).get(name, False))
+            for name in REQUIRED_ENV
+        },
+    }
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     started = time.perf_counter()
     results = []
@@ -1089,11 +1164,7 @@ def run_eval(
         "prompt_variant": prompt_variant,
         "endpoint": sanitize_endpoint(endpoint, secrets),
         "model": model,
-        "credentials": {
-            "configured": True,
-            "api_key_present": True,
-            "env_vars": list(REQUIRED_ENV),
-        },
+        "credentials": credentials_meta,
         "environment": {
             "python": platform.python_version(),
             "pptforge_version": pptforge_version,
@@ -1466,10 +1537,19 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _sanitized_command(args: argparse.Namespace, secrets: Sequence[str]) -> str:
+def _sanitized_command(
+    args: argparse.Namespace,
+    secrets: Sequence[str],
+    sources: Sequence[Path] | None = None,
+) -> str:
     parts = ["python", "docs/evals/run_live_eval.py", "--out-dir", "<eval-out>"]
-    for source in args.source or ():
-        parts.extend(["--source", str(source)])
+    if args.source:
+        if sources is not None:
+            labels = [_display_source(path) for path in sources]
+        else:
+            labels = [_display_source(Path(raw)) for raw in args.source]
+        for label in labels:
+            parts.extend(["--source", label])
     if args.markdown_out is not None:
         parts.extend(["--markdown-out", "<eval-markdown-out>"])
     if args.max_attempts != DEFAULT_MAX_ATTEMPTS:
@@ -1563,13 +1643,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_attempts=args.max_attempts,
             dpi=args.dpi,
             baseline_commit=args.baseline_commit,
-            command=_sanitized_command(args, secrets),
+            command=_sanitized_command(args, secrets, sources),
             run_generate=not args.no_generate,
             prompt_variant=(
                 "diagnostic_constrained_skeletons"
                 if args.diagnostic_constrain_skeletons
                 else "production"
             ),
+            credential_state=_credential_metadata_from_credentials(credentials),
         )
         summary = sanitize_payload(summary, secrets)
         summary_text = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
