@@ -1563,6 +1563,36 @@ def test_cli_review_no_render_outputs_report_markdown_json_and_no_path_leaks(
     assert _sha(deck) == before
 
 
+def test_cli_review_json_stdout_and_error_contract_without_implicit_files(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    deck = _native_deck(tmp_path, name="contract-deck.pptx")
+    before = sorted(path.name for path in tmp_path.iterdir())
+    rc, out, err = _run_cli(
+        capsys, ["review", str(deck), "--no-render", "--json"]
+    )
+    assert rc == 2
+    assert err == ""
+    assert out.strip().startswith("{") and out.strip().endswith("}")
+    payload = json.loads(out)
+    assert payload["verdict"] == "needs_human"
+    assert payload["appendix"]["render"]["rendered"] is False
+    after = sorted(path.name for path in tmp_path.iterdir())
+    assert after == before
+    assert not (tmp_path / "design-review.json").exists()
+    assert not (tmp_path / "critique.md").exists()
+
+    rc, out, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--no-render", "--profile", "unknown-profile"],
+    )
+    assert rc == 2
+    assert out == ""
+    assert err.startswith("错误：")
+    assert "Traceback" not in err
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
 def test_cli_review_pass_via_replay_exit_zero_and_binding(tmp_path: Path, capsys) -> None:
     deck = _native_deck(tmp_path, name="replay-deck.pptx")
     replay = tmp_path / "replay.json"

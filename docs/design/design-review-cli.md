@@ -105,6 +105,28 @@ pptforge review deck.pptx --no-render --native-mode          # 0.85 + 要求逐�
 - `review_json_schema()` 增加可选 `appendix` 属性（`object`/`null`），`required` 列表不变，因此为向后兼容的增量字段。
 - 评审完成但结论为 `fail`/`needs_human` 时仍写出真实报告（负结论本身是评审结果）；执行错误（输入/渲染/VLM/写入）不写、不覆盖任何报告。
 
+### 2.2 CLI 自检与错误契约示例
+
+```bash
+# 1) 只打印纯 JSON 到 stdout（不隐式创建 design-review.json / critique.md）
+pptforge review deck.pptx --no-render --json
+# -> rc=2（heuristic/needs_human 属于非 pass 的正常评审结论），stdout 可被 json.loads 解析；
+#    无日志/无额外文本；目录不产生隐式报告文件
+
+# 2) 原子落盘报告与 markdown
+pptforge review deck.pptx --no-render \
+  --report design-review.json --markdown critique.md
+
+# 3) 参数/配置/输入错误：rc=2，stdout 为空，stderr 以「错误：」开头，无 traceback，
+#    不覆盖既有报告、不残留 .tmp（如未知 profile / 非法 --dpi / 渲染工具缺失）
+pptforge review deck.pptx --no-render --profile unknown-profile
+# stderr: 错误：...
+```
+
+- `--json` 输出即 `DeckDesignReview.to_dict()`（含可选 `appendix`），可直接 `json.loads`；不会在 stdout 混入进度/警告文本。
+- 未显式给 `--report` / `--markdown` 时命令不写任何报告文件；给了报告路径后，非 `pass` 的真实评审结论（`fail`/`needs_human`）仍写出真实结论，而执行错误不写/不覆盖既有文件。
+- 参数错误（包括 argparse 阶段与入口校验阶段，如非整数/越界 `--dpi`、未知 profile）统一走 `错误：` 前缀，无 Python traceback。
+
 ## 3. 真实渲染与 Contact Sheet
 
 库 API：
@@ -212,5 +234,5 @@ report.to_json()  # 确定性 JSON，无时间戳/绝对路径
 
 ## 7. 验证与局限
 
-- 回归测试：`tests/test_aesth002_render_review.py`（无 skip/skipif），覆盖真实渲染/无工具环境分支、contact sheet 标签/边距/确定性/错误、单页与 12 页数值页序/缺页重复校验/DPI 转发、输出目录限制与失败保留、语义门 0% 原生图片稿/SVG-only/PNG fallback/notes/字体/有效字号继承（master/layout/default/无法确定）/外部关系/确定性/roundtrip、adapter hook 字体/逐页 notes/默认策略不可绕过/畸形数值校验、VLM 本地 mock 成功/超时/重试/非法 JSON/缺字段/未知规则/响应大小/截断/输入绑定/图片压缩/summary+metadata 契约/全字段脱敏/同源与跨源重定向拒绝/非 loopback http 拒绝与 loopback 允许、CLI 参数/退出码/无渲染与非整数 DPI 错误路径/JSON/报告与 markdown/相对 contact sheet/原子写回滚/不覆盖源与既有报告/语义门阻断/legacy spec review 兼容。
+- 回归测试：`tests/test_aesth002_render_review.py`（无 skip/skipif），覆盖真实渲染/无工具环境分支、contact sheet 标签/边距/确定性/错误、单页与 12 页数值页序/缺页重复校验/DPI 转发、输出目录限制与失败保留、语义门 0% 原生图片稿/SVG-only/PNG fallback/notes/字体/有效字号继承（master/layout/default/无法确定）/外部关系/确定性/roundtrip、adapter hook 字体/逐页 notes/默认策略不可绕过/畸形数值校验、VLM 本地 mock 成功/超时/重试/非法 JSON/缺字段/未知规则/响应大小/截断/输入绑定/图片压缩/summary+metadata 契约/全字段脱敏/同源与跨源重定向拒绝/非 loopback http 拒绝与 loopback 允许、CLI 参数/退出码/无渲染与非整数 DPI 错误路径/纯 JSON stdout 不产生隐式文件/未知 profile 错误契约/JSON/报告与 markdown/相对 contact sheet/原子写回滚/不覆盖源与既有报告/语义门阻断/legacy spec review 兼容。
 - 局限：真实渲染质量依赖本机 LibreOffice 与中文字体（CI 核心质量 job 不安装 soffice，测试走环境分支断言显式 `PreviewUnavailableError`，render-preview job 负责真实渲染）；VLM 未在 CI 调用真实服务（GEN-005 live 评测另行处理）；VLM 请求/响应格式面向 OpenAI-compatible Chat Completions，不覆盖 Responses API 或厂商专有 SDK；视觉美学最终交付保留人工确认位。
