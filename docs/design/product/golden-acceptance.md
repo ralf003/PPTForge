@@ -1,8 +1,8 @@
 # Golden 验收：双场景交付级 A/B（SV-001）
 
-状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-25 11:32 CST，基线 `origin/main=9851dcc`：含 RF-022/RF-025/WIP-001 与 `examples/**→R1`；为绕过上游 collector 401（issue #1297）临时恢复旧 inline workflows；`4020a89`/`7e20ea5`/`902297b`/`7a9589e` 为基线祖先，代码行为未变）。
+状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-25，基线 `origin/main=fed75d5`：含 SV-001/RF-022/RF-025/WIP-001；SV-002 仅在 Golden A 语料中补充 1 份脱敏真实案例等价合成丑稿，不改变验收结论；RF-023 的 p:style 保真/optimize 尚未合并，Golden A 待其合并后真实运行与人工评分；旧 inline workflows 为绕过上游 collector 401（issue #1297）临时恢复）。
 关联：`docs/design/product/README.md`、`requirements.md`、`solution-design.md`、`delivery-plan.md`；
-实现卡：RF-022（已合并）/ RF-023（场景 A）、RF-025（字体别名+诊断，并行）、GEN-001 / GEN-002 / GEN-003 / GEN-004（场景 B）。
+实现卡：SV-001（Golden A/B 语料，已合并）/ SV-002（脱敏真实案例等价 fixture，仅补语料）/ RF-022（已合并）/ RF-023（场景 A 待合并）/ RF-025（字体别名+诊断，已合并）、GEN-001 / GEN-002 / GEN-003 / GEN-004（场景 B）。
 
 > 诚实声明：本文件只把**当前 main 已具备**的能力写成可用命令；依赖 RF-023/GEN-001/GEN-002/GEN-003
 > 的步骤明确标注"待实现"，不把目标命令写成当前可运行能力，也不把语料本身当作验收通过证据。
@@ -17,15 +17,16 @@ python3 examples/product/generate_fixtures.py
 python3 examples/product/generate_fixtures.py --out-dir /tmp/golden-corpus
 ```
 
-### 1.1 Golden A 语料：`examples/product/ugly_decks/`（3 份真实丑稿）
+### 1.1 Golden A 语料：`examples/product/ugly_decks/`（3 份通用丑稿 + 1 份脱敏真实案例等价合成丑稿）
 
 | 文件 | 页序 | 刻意保留的"丑"与覆盖面 |
 | --- | --- | --- |
 | `quarterly_review_ugly.pptx` | 6 页 | 封面+混乱文本+原生表格+原生柱状图+裁切/旋转图片与溢出重叠文本+稀疏结论；Comic Sans MS/Arial 混用，8–16pt 乱字号 |
 | `market_insight_ugly.pptx` | 6 页 | 封面+混乱文本+合并单元格表格+原生折线图+裁切/旋转图片与溢出重叠文本+稀疏结论；Times New Roman/Verdana/SimSun 混用 |
 | `product_launch_ugly.pptx` | 6 页 | 封面+混乱文本+合并单元格表格+原生饼图+裁切/旋转图片与溢出重叠文本+稀疏结论；Calibri/Georgia/Comic Sans MS 混用 |
+| `theme_card_audit_ugly.pptx` | 4 页 | **SV-002 脱敏真实案例等价合成丑稿（纯合成占位，不含私有业务词/数据/方案名）**：封面+多栏卡片内容页+原生表格/柱状图内容页+结论；`shapes.add_shape` 生成保留 `<p:style>` 主题样式引用的 AUTO_SHAPE 卡片/色块/背景带（带文本与纯装饰均有）；run 使用中文名“微软雅黑”并混少量 Consolas 标签；9–13pt 密集注释标签（触发 ST002）；用于复现 RF-023 前 p:style AUTO_SHAPE 降级/丢形状与 optimize 缺位 |
 
-每份 6 页的统一结构（坐标/文本可在生成脚本 `DECKS` 中审阅）：
+前 3 份通用丑稿每份 6 页的统一结构（坐标/文本可在生成脚本 `DECKS` 中审阅）：
 
 1. `cover`：14pt 左右小标题 + 10pt/8pt 副标题，大片空白。
 2. `content`（混乱文本，**RF-021 optimize 当前唯一可重排类型**）：16–17pt 标题 + 4 个 10pt 散落文本框，
@@ -38,6 +39,13 @@ python3 examples/product/generate_fixtures.py --out-dir /tmp/golden-corpus
 6. `summary`：仅 10–12pt 两行文本，大片空白。
 
 每页均挂 notes，用于验证备注迁移。三份丑稿的预设病理都可由现有 `diagnose` 检出（见 §6）。
+
+SV-002 新增的 `theme_card_audit_ugly.pptx` 为 4 页（封面 / 多栏卡片内容 / 原生表格+柱状图内容 / 结论），内容由
+`generate_fixtures.py` 的 `THEME_DECK` 与 `_build_theme_card_audit_deck` 确定性生成，全部为通用虚构占位
+（如“指标 A / 阶段 1 / 说明文本”），不含任何私有稿内容、名称、路径或截图。当前基线（`fed75d5`，RF-023 合并前）
+实测：22 个 AUTO_SHAPE 均保留 `<p:style>` 主题样式引用（6 个带文本 + 16 个纯装饰背景带/色块/强调条），
+run 字体含中文名“微软雅黑”与少量 Consolas，字号覆盖 9/10/11/12/13/14/16/18pt 且 9–13pt 密集标签触发 ST002，
+另含 1 个原生表格与 1 个原生柱状图；无内嵌媒体/外部关系。该 fixture 只是补足 RF-023 回归语料，**不表示 Golden A 已通过**。
 
 ### 1.2 Golden B 语料：`examples/product/source_docs/`（4 份真实素材）
 
@@ -119,11 +127,12 @@ PY
 
 ### 3.2 验收通过标准（RF-022 已合并；RF-023 完成后要求全项通过）
 
-对 3 份丑稿，每份必须同时满足：
+对 Golden A 语料 4 份丑稿（3 份通用 + 1 份 SV-002 脱敏真实案例等价合成），每份必须同时满足：
 
 1. **内容与对象保真**：文本、数字（如 `12.5%`/`96%`/`7,430`）、表格（列宽/合并/样式）、图表（类型/系列/分类）、
    图片（裁切/旋转/alt）、备注不静默丢失；`report.json` coverage 中 `unsupported=0`，`needs_user` 若有必须显式接受。
-2. **优化覆盖**：RF-023 完成后，表格/图表/图片/不规则文本页也应按确定性策略重排或明确 needs_user；
+2. **优化覆盖**：RF-023 完成后，表格/图表/图片/不规则文本页以及带 `p:style` 主题样式引用的
+   AUTO_SHAPE/多栏卡片页也应按确定性策略保真重建并重排或明确 needs_user；
    不能只重排第 2 页而把其余丑页原样保留（当前正是如此，故尚未通过）。
 3. **静态门**：产物 `run_gates` issues=0，OOXML `validate_pptx_package` ok=True。
 4. **视觉门**：按页型分档逐页通过 `check-visual`；当前基线仅第 2 页（redesign 后）与部分表格页通过，未达标。
@@ -137,6 +146,10 @@ RF-022 已合并（`7a9589e`）：`refine transform --verify-quality` 会在 sta
 写入 `report.json.quality`，硬门失败抛错并阻断交付（CLI rc=2、不产出交付目录）；渲染工具缺失显式
 `quality.render=unavailable`。**默认不启用**该开关，旧兼容行为无 `quality` 段；Golden A 验收必须显式使用
 `--verify-quality`。当前丑稿基线实测正是被该门阻断（§6），这是正确行为，不代表验收通过。
+
+> SV-002 状态（2026-12-25，基线 `fed75d5`）：`theme_card_audit_ugly.pptx` 仅补齐脱敏等价语料与回归测试；
+> RF-023（p:style AUTO_SHAPE 保真与多栏卡片/表格/图表/图片 optimize）尚未合并。**Golden A 仍尚未通过**，
+> 待 RF-023 合并后按本节清单对 4 份丑稿真实运行、渲染回看与人工评分，当前不宣称任何通过结论。
 
 ## 4. Golden B：文档素材生成验收入口
 
@@ -225,5 +238,18 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 - 缺口归属：p:style AUTO_SHAPE/卡片/色块/多栏/图示页 → RF-023（Worker A）；字体别名
   `微软雅黑 ≡ Microsoft YaHei` 与 ST002 分级策略 → RF-025（Worker D，并行）；
   脱敏合成等价 fixture → SV-002（SV-001 合并后由 Worker C 按 docs 路径推进）。
+
+### 6.2 SV-002 脱敏等价合成 fixture 本地校验（2026-12-25，基线 `fed75d5`，仅语料不改变验收结论）
+
+- 新 fixture `theme_card_audit_ugly.pptx`（4 页）由纯合成占位内容生成；两次生成字节一致（固定 zip 时间戳与
+  核心属性），旧 3 份丑稿与 4 份素材生成结果保持不变。生成规则见 `examples/product/generate_fixtures.py`
+  的 `THEME_DECK` / `_build_theme_card_audit_deck`。
+- 结构实测：22 个 `AUTO_SHAPE` 均含 `<p:style>`（6 个带文本 + 16 个纯装饰背景带/色块/强调条）；
+  run 字体为中文名“微软雅黑”并混少量 Consolas；9–13pt 密集标注覆盖 9/10/11/12/13pt（9–12pt 触发 ST002）；
+  含 1 个原生表格与 1 个原生柱状图；无内嵌媒体与外部关系。
+- 当前基线行为（**RF-023 合并前**）：`refine diagnose` 报 ST002×33、ST001×10、RD002×22、RD004×3；
+  `extract` 将 6 个带文本 p:style shape 降级为 text（degradation_note）、16 个纯装饰归为 other（unsupported）。
+  上述降级/缺位归因 RF-023，本卡不改 `src/**`。
+- 结论：SV-002 仅补语料与测试；**Golden A 仍尚未通过**，待 RF-023 合并后真实运行与人工评分。
 
 本轮不宣称任何"可直接交付"结论；人评签收位与逐页回看留待实现卡合并后按上述模板补充证据。
