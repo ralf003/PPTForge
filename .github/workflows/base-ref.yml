@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   base-ref:
-    uses: Agentic-Harness-Stack/change-harness/.github/workflows/base-ref.yml@445234dc75296eb0bc2217aaffbc0dab1f9143b8
+    uses: Agentic-Harness-Stack/change-harness/.github/workflows/base-ref.yml@fd04317bcb30d2259fc7f57f97016eb709f87780
     with:
       base-ref: ${{ github.event.pull_request.base.sha }}
       head-sha: ${{ github.event.pull_request.head.sha }}
