@@ -350,6 +350,8 @@ class ProvenanceEntry:
             )
         if not self.source_refs and not any(gap.strip() for gap in self.gaps):
             problems.append("无来源引用时必须在 gaps 显式标注缺口，禁止无依据主张")
+        if not self.source_refs and self.status != "unsupported":
+            problems.append("无来源引用时 status 必须为 unsupported")
         if self.status == "supported" and self.gaps:
             problems.append("status=supported 与 gaps 非空矛盾，请标为 gap")
         if self.status == "gap" and not any(gap.strip() for gap in self.gaps):
