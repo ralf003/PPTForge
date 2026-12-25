@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Sequence
@@ -167,6 +168,33 @@ def _safe_preview(source: Path, work_dir: Path, dpi: int) -> list[Path]:
             redact_report_text(f"渲染预览失败：{exc}")
         ) from None
     return list(pngs)
+
+
+def _map_rendered_pages(rendered: Sequence[str | Path], slide_count: int) -> dict[int, Path]:
+    mapping: dict[int, Path] = {}
+    for item in rendered:
+        path = Path(item)
+        match = re.search(r"(\d+)$", path.stem)
+        if match is None:
+            raise PreviewUnavailableError("无法从渲染文件名解析页码")
+        page_no = int(match.group(1))
+        if page_no < 1:
+            raise PreviewUnavailableError("渲染输出包含非法页码")
+        if page_no in mapping:
+            raise PreviewUnavailableError(f"渲染输出包含重复页码：{page_no}")
+        mapping[page_no] = path
+    expected = set(range(1, slide_count + 1))
+    missing = sorted(expected - set(mapping))
+    if missing:
+        raise PreviewUnavailableError(
+            "渲染输出缺少页码：" + ", ".join(str(page) for page in missing)
+        )
+    extra = sorted(set(mapping) - expected)
+    if extra:
+        raise PreviewUnavailableError(
+            "渲染输出包含越界页码：" + ", ".join(str(page) for page in extra)
+        )
+    return mapping
 
 
 def _load_font() -> Any:
@@ -383,10 +411,7 @@ def render_deck(
     stage_dir: Path | None = None
     try:
         rendered = _safe_preview(source, work_dir, resolved_dpi)
-        if len(rendered) != slide_count:
-            raise PreviewUnavailableError(
-                f"渲染页数 {len(rendered)} 与幻灯片数 {slide_count} 不一致"
-            )
+        rendered_by_page = _map_rendered_pages(rendered, slide_count)
         stage_parent.mkdir(parents=True, exist_ok=True)
         stage_dir = Path(
             tempfile.mkdtemp(prefix=".render-stage-", dir=str(stage_parent))
@@ -394,7 +419,7 @@ def render_deck(
         staged: dict[str, Path] = {}
         selected_images: list[Path] = []
         for page_no in selected_pages:
-            source_png = rendered[page_no - 1]
+            source_png = rendered_by_page[page_no]
             name = f"slide-{page_no}.png"
             destination = stage_dir / name
             shutil.copyfile(source_png, destination)

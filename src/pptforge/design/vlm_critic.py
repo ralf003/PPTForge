@@ -42,6 +42,7 @@ from pptforge.design.models import (
     BackendInfo,
     CriticResult,
     DesignProfile,
+    ReviewFinding,
     ReviewRequest,
 )
 from pptforge.design.rules import RULE_CATALOG
@@ -60,6 +61,9 @@ DEFAULT_MAX_IMAGE_BYTES = 2_000_000
 DEFAULT_MAX_TOKENS = 2048
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|api[_-]?key|authorization|credential|bearer)"
+)
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _VLM_RULE_IDS = tuple(
     rule_id
@@ -310,6 +314,12 @@ def _normalize_review_payload(payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("confidence", "dimension_scores", "findings"):
         if key not in normalized:
             raise CriticError("vlm_missing_field", f"VLM 响应缺少字段 {key}")
+    summary = normalized.get("summary")
+    if summary is not None and not isinstance(summary, str):
+        raise CriticError("vlm_invalid_response", "VLM 响应 summary 必须是字符串")
+    if "metadata" in normalized and normalized["metadata"] is not None:
+        if not isinstance(normalized["metadata"], Mapping):
+            raise CriticError("vlm_invalid_response", "VLM 响应 metadata 必须是对象")
     return normalized
 
 
@@ -462,7 +472,9 @@ def _build_prompts(
             "3. 自由文本中禁止出现绝对路径、内部 URL、API key 或凭据。",
             "4. confidence 为 0..1 有限数；capabilities 至少包含 visual_aesthetics。",
             "5. 不得输出 verdict 字段替代评分；评审结论由确定性聚合器根据分数/findings/红线计算。",
-            f"6. 若提供 input_sha256（{input_sha256 or '未提供'}），原样回写到响应 input_sha256。",
+            "6. summary 为可选字符串、metadata 为可选对象；其余未列顶层字段会被忽略，"
+            "findings/自由文本禁止包含绝对路径、用户名路径、密钥或 token。",
+            f"7. 若提供 input_sha256（{input_sha256 or '未提供'}），原样回写到响应 input_sha256。",
             "",
             "=== Profile rubric ===",
             _profile_prompt(request),
@@ -602,6 +614,12 @@ class VLMVisualCritic(VisualCritic):
                 "vlm_not_configured",
                 "PPTFORGE_VISION_BASE_URL 必须是 http(s) 端点 URL",
             )
+        if parsed.scheme == "http" and not _looks_local(resolved_base):
+            raise CriticError(
+                "vlm_not_configured",
+                "非本机 VLM 端点必须使用 https（拒绝明文 http 以保护 API key）；"
+                "仅 127.0.0.1/localhost/::1 允许 http 本地测试",
+            )
         if any(ch.isspace() for ch in resolved_base):
             raise CriticError(
                 "vlm_not_configured", "PPTFORGE_VISION_BASE_URL 不能包含空白字符"
@@ -638,13 +656,43 @@ class VLMVisualCritic(VisualCritic):
     def name(self) -> str:
         return "vlm_visual"
 
-    def _sanitize_error(self, text: str) -> str:
+    def _redact_text(self, text: str) -> str:
         result = text
         if self._api_key:
             result = result.replace(self._api_key, "<redacted-secret>")
+        endpoint = self._endpoint()
+        if endpoint:
+            result = result.replace(endpoint, "<redacted-endpoint>")
         if self._base_url:
             result = result.replace(self._base_url, "<redacted-endpoint>")
         return redact_report_text(result)
+
+    def _redact_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._redact_text(value)
+        if isinstance(value, list):
+            return [self._redact_value(item) for item in value]
+        if isinstance(value, tuple):
+            return [self._redact_value(item) for item in value]
+        if isinstance(value, Mapping):
+            cleaned: dict[Any, Any] = {}
+            for key, item in value.items():
+                redacted_key = (
+                    self._redact_text(key) if isinstance(key, str) else key
+                )
+                if isinstance(key, str) and _SENSITIVE_KEY_RE.search(key):
+                    cleaned[redacted_key] = (
+                        item
+                        if item is None or item == ""
+                        else "<redacted-secret>"
+                    )
+                else:
+                    cleaned[redacted_key] = self._redact_value(item)
+            return cleaned
+        return value
+
+    def _sanitize_error(self, text: str) -> str:
+        return self._redact_text(text)
 
     def _critic_error(self, code: str, message: str) -> CriticError:
         return CriticError(code, self._sanitize_error(message))
@@ -838,7 +886,7 @@ class VLMVisualCritic(VisualCritic):
 
         response_sha = hashlib.sha256(response_body).hexdigest()
         metadata: dict[str, Any] = {
-            "model": self._sanitize_error(self._model),
+            "model": self._redact_text(self._model),
             "images": len(encoded),
             "attempts": attempts,
             "prompt_version": VLM_PROMPT_VERSION,
@@ -847,6 +895,30 @@ class VLMVisualCritic(VisualCritic):
         }
         if request.input_sha256:
             metadata["input_sha256"] = request.input_sha256
+        replay_metadata = dict(replayed.backend.metadata)
+        if "summary" in replay_metadata:
+            metadata["summary"] = self._redact_text(str(replay_metadata["summary"]))
+        if "replay_metadata" in replay_metadata:
+            metadata["response_metadata"] = self._redact_value(
+                replay_metadata["replay_metadata"]
+            )
+        sanitized_findings = [
+            ReviewFinding(
+                severity=finding.severity,
+                dimension=finding.dimension,
+                rule_id=finding.rule_id,
+                message=self._redact_text(finding.message),
+                actionable_fix=self._redact_text(finding.actionable_fix),
+                page=finding.page,
+                element=(
+                    None
+                    if finding.element is None
+                    else self._redact_text(finding.element)
+                ),
+                evidence=self._redact_text(finding.evidence),
+            )
+            for finding in replayed.findings
+        ]
         backend = BackendInfo(
             name="vlm_visual",
             version=VLM_CRITIC_VERSION,
@@ -855,16 +927,20 @@ class VLMVisualCritic(VisualCritic):
         )
         return CriticResult(
             backend=backend,
-            findings=list(replayed.findings),
+            findings=sanitized_findings,
             dimension_scores=dict(replayed.dimension_scores),
             confidence=replayed.confidence,
-            coverage=list(replayed.coverage),
-            capabilities=list(replayed.capabilities),
+            coverage=[self._redact_text(item) for item in replayed.coverage],
+            capabilities=[self._redact_text(item) for item in replayed.capabilities],
             needs_human=replayed.needs_human,
-            needs_human_reasons=list(replayed.needs_human_reasons),
+            needs_human_reasons=[
+                self._redact_text(reason) for reason in replayed.needs_human_reasons
+            ],
             capability_notes=[
-                "VLM 视觉评审基于逐页渲染图与 profile rubric 生成；"
-                "结论为模型判断，视觉美学最终交付仍需人工确认位。"
+                self._redact_text(
+                    "VLM 视觉评审基于逐页渲染图与 profile rubric 生成；"
+                    "结论为模型判断，视觉美学最终交付仍需人工确认位。"
+                )
             ],
             errors=[],
             truncated=False,

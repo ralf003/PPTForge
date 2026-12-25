@@ -25,6 +25,7 @@ from pptforge.design import (
     DIMENSIONS,
     CriticError,
     DesignInputError,
+    DesignValidationError,
     EditabilityReport,
     GatePolicy,
     PreviewUnavailableError,
@@ -727,6 +728,74 @@ def test_render_failure_preserves_existing_outputs(tmp_path: Path, monkeypatch) 
     ]
 
 
+
+def test_render_sorts_numeric_pages_and_rejects_missing_or_duplicate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    prs = Presentation()
+    for _ in range(12):
+        prs.slides.add_slide(prs.slide_layouts[6])
+    deck = tmp_path / "twelve.pptx"
+    prs.save(str(deck))
+    colors: dict[int, tuple[int, int, int]] = {}
+
+    def fake_preview(pptx, out_dir=None, *, dpi=110):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for page in range(1, 13):
+            color = ((page * 19) % 256, (page * 37) % 256, (page * 53) % 256)
+            colors[page] = color
+            path = out / f"slide-{page}.png"
+            Image.new("RGB", (40, 30), color).save(path)
+            paths.append(path)
+        return sorted(paths, key=lambda item: item.name)
+
+    monkeypatch.setattr(render_module, "preview_pptx", fake_preview)
+    single = render_deck(deck, tmp_path / "render-single-10", pages=[10])
+    assert single.pages == (10,)
+    assert single.pngs[0].name == "slide-10.png"
+    with Image.open(single.pngs[0]) as image:
+        assert image.convert("RGB").getpixel((5, 5)) == colors[10]
+
+    all_pages = render_deck(deck, tmp_path / "render-all-12")
+    assert all_pages.pages == tuple(range(1, 13))
+    assert [path.name for path in all_pages.pngs] == [
+        f"slide-{page}.png" for page in range(1, 13)
+    ]
+    with Image.open(all_pages.pngs[9]) as image:
+        assert image.convert("RGB").getpixel((5, 5)) == colors[10]
+
+    def missing_preview(pptx, out_dir=None, *, dpi=110):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        return [
+            _good_png(out / f"slide-{page}.png") for page in range(1, 12)
+        ]
+
+    monkeypatch.setattr(render_module, "preview_pptx", missing_preview)
+    missing_out = tmp_path / "render-missing"
+    with pytest.raises(PreviewUnavailableError) as missing:
+        render_deck(deck, missing_out)
+    assert "缺少页码" in str(missing.value)
+    assert "12" in str(missing.value)
+    assert not missing_out.exists()
+
+    def duplicate_preview(pptx, out_dir=None, *, dpi=110):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        paths = [
+            _good_png(out / f"slide-{page}.png") for page in range(1, 13)
+        ]
+        return paths + [paths[0]]
+
+    monkeypatch.setattr(render_module, "preview_pptx", duplicate_preview)
+    duplicate_out = tmp_path / "render-duplicate"
+    with pytest.raises(PreviewUnavailableError) as duplicate:
+        render_deck(deck, duplicate_out)
+    assert "重复页码" in str(duplicate.value)
+    assert not duplicate_out.exists()
+
 def test_contact_sheet_labels_margins_determinism_and_errors(tmp_path: Path) -> None:
     good = [_good_png(tmp_path / f"p{idx}.png") for idx in range(1, 4)]
     out1 = tmp_path / "sheet1.png"
@@ -1280,6 +1349,164 @@ def test_vlm_without_credentials_fails_before_network() -> None:
     assert local_no_key.name == "vlm_visual"
 
 
+
+def test_vlm_https_enforced_for_non_loopback_and_loopback_http_allowed(
+    tmp_path: Path,
+) -> None:
+    secret = "sk-test-vlm-secret-1234567890"
+    calls: list[tuple[str, str | None]] = []
+
+    def transport(
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> tuple[int, bytes]:
+        calls.append((url, headers.get("Authorization")))
+        return 200, _envelope(json.dumps(_vlm_payload()))
+
+    with pytest.raises(CriticError) as exc_http:
+        VLMVisualCritic(
+            base_url="http://api.example.com/v1",
+            api_key=secret,
+            model="mock",
+            transport=transport,
+        )
+    assert exc_http.value.code == "vlm_not_configured"
+    assert "https" in str(exc_http.value)
+    assert secret not in str(exc_http.value)
+    assert calls == []
+
+    with pytest.raises(CriticError) as exc_env_http:
+        VLMVisualCritic.from_env(
+            env={
+                "PPTFORGE_VISION_BASE_URL": "http://api.example.com/v1",
+                "PPTFORGE_VISION_API_KEY": secret,
+                "PPTFORGE_VISION_MODEL": "mock",
+            }
+        )
+    assert exc_env_http.value.code == "vlm_not_configured"
+    assert "https" in str(exc_env_http.value)
+
+    request, _ = _vlm_request(tmp_path)
+    https = VLMVisualCritic(
+        base_url="https://api.example.com/v1",
+        api_key=secret,
+        model="mock",
+        transport=transport,
+    )
+    result = https.critique(request)
+    assert result.dimension_scores == dict(VALID_PAYLOAD_DIMS)
+    assert calls and calls[0][0].startswith("https://api.example.com/v1/")
+    assert calls[0][1] == f"Bearer {secret}"
+
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        calls.clear()
+        local = VLMVisualCritic(
+            base_url=f"http://{host}:9/v1",
+            api_key=secret,
+            model="mock",
+            max_retries=0,
+            retry_backoff=0.0,
+            transport=transport,
+        )
+        local_result = local.critique(request)
+        assert calls and calls[0][0].startswith(f"http://{host}:9/v1/")
+        assert calls[0][1] == f"Bearer {secret}"
+        assert local_result.dimension_scores == dict(VALID_PAYLOAD_DIMS)
+
+
+def test_vlm_summary_metadata_contract_and_normalize(tmp_path: Path) -> None:
+    request, _ = _vlm_request(tmp_path)
+    calls: list[bytes] = []
+    payload = _vlm_payload(
+        summary="一句话结论",
+        metadata={"source": "mock", "nested": {"ok": True}},
+    )
+    result = _make_critic(
+        json.dumps(payload, ensure_ascii=False), calls=calls
+    ).critique(request)
+    assert result.backend.metadata["summary"] == "一句话结论"
+    assert result.backend.metadata["response_metadata"]["source"] == "mock"
+    assert result.backend.metadata["response_metadata"]["nested"]["ok"] is True
+    sent = json.loads(calls[0].decode("utf-8"))
+    system_text = sent["messages"][0]["content"]
+    assert '"summary"' in system_text
+    assert '"metadata"' in system_text
+
+    for bad_payload in (
+        _vlm_payload(summary=123),
+        _vlm_payload(metadata=["not-object"]),
+    ):
+        with pytest.raises(CriticError) as bad:
+            _make_critic(json.dumps(bad_payload)).critique(request)
+        assert bad.value.code == "vlm_invalid_response"
+
+
+def test_vlm_redacts_all_free_text_output_fields(tmp_path: Path) -> None:
+    request, _ = _vlm_request(tmp_path)
+    secret = "sk-test-vlm-secret-1234567890"
+    payload = _vlm_payload(
+        findings=[
+            _vlm_finding(
+                message=f"问题 /home/alice/private.txt token=supersecret123456 {secret}",
+                evidence="C:\\Users\\alice\\evidence.txt Bearer abcdefghijklmnopqrstuv",
+                actionable_fix="清理 ~/.ssh/id_rsa 与 token=fixsecret123456",
+                element="p1-/home/alice/element",
+            )
+        ],
+        needs_human=True,
+        needs_human_reasons=["人工确认 /home/alice/needs.md token=reasonsecret123456"],
+        summary=f"总结 /home/alice/summary.md {secret}",
+        metadata={
+            "trace": "/home/alice/trace.json",
+            "nested": {"token": "metasecret123456"},
+            "api_key": "plainkeyvalue",
+        },
+    )
+    result = _make_critic(
+        json.dumps(payload, ensure_ascii=False)
+    ).critique(request)
+    leaked_values = (
+        "/home/alice",
+        "C:\\Users\\alice",
+        "alice",
+        "supersecret123456",
+        secret,
+        "id_rsa",
+        "reasonsecret123456",
+        "metasecret123456",
+        "plainkeyvalue",
+        "fixsecret123456",
+    )
+    blob = json.dumps(result.to_dict(), ensure_ascii=False)
+    for leaked in leaked_values:
+        assert leaked not in blob
+    assert "<redacted-path>" in result.findings[0].message
+    assert "<redacted-secret>" in result.findings[0].message
+    assert result.findings[0].element is not None
+    assert "alice" not in result.findings[0].element
+    assert result.needs_human_reasons
+    assert "<redacted-path>" in result.needs_human_reasons[0]
+    assert result.backend.metadata["summary"].startswith("总结 <redacted-path>")
+    assert result.backend.metadata["response_metadata"]["nested"]["token"] == (
+        "<redacted-secret>"
+    )
+
+    deck = _native_deck(tmp_path, name="vlm-redact.pptx")
+    good = _good_png(tmp_path / "vlm-redact.png")
+    review = review_deck(
+        deck,
+        renders=[good, good],
+        critic=_make_critic(json.dumps(payload, ensure_ascii=False)),
+    )
+    assert review.verdict == "needs_human"
+    emitted = review.to_json() + render_critique_markdown(review)
+    for leaked in leaked_values:
+        assert leaked not in emitted
+
 def test_cli_legacy_review_spec_unchanged(capsys) -> None:
     rc, out, err = _run_cli(capsys, ["review", str(SAMPLE_SPEC), "--json"])
     assert rc == 0, err
@@ -1449,7 +1676,21 @@ def test_cli_review_vlm_mock_success_and_secret_redaction(
 
     monkeypatch.setattr(render_module, "preview_pptx", fake_preview)
     with _VLMServer() as server:
-        server.content = json.dumps(_vlm_payload(), ensure_ascii=False)
+        server.content = json.dumps(
+            _vlm_payload(
+                findings=[
+                    _vlm_finding(
+                        message=f"见 /home/alice/secret.txt token=supersecret123456 {secret}",
+                        evidence="C:\\Users\\alice\\evidence.txt",
+                        actionable_fix="清理 /home/alice/fix.txt token=fixsecret123456",
+                        element="p1-/home/alice/element",
+                    )
+                ],
+                summary="总结 /home/alice/summary.md token=summarysecret123456",
+                metadata={"trace": "/home/alice/trace.json", "token": "metasecret123456"},
+            ),
+            ensure_ascii=False,
+        )
         monkeypatch.setenv("PPTFORGE_VISION_BASE_URL", server.base_url)
         monkeypatch.setenv("PPTFORGE_VISION_API_KEY", secret)
         monkeypatch.setenv("PPTFORGE_VISION_MODEL", "mock-vision")
@@ -1476,8 +1717,22 @@ def test_cli_review_vlm_mock_success_and_secret_redaction(
         assert payload["appendix"]["critic"] == "vlm"
         assert len(server.requests) == 1
         assert server.requests[0]["headers"]["authorization"] == f"Bearer {secret}"
-        text = report.read_text(encoding="utf-8") + markdown.read_text(encoding="utf-8")
-        assert secret not in text
+        text = (
+            out
+            + report.read_text(encoding="utf-8")
+            + markdown.read_text(encoding="utf-8")
+        )
+        for leaked in (
+            secret,
+            "/home/alice",
+            "C:\\Users\\alice",
+            "alice",
+            "supersecret123456",
+            "fixsecret123456",
+            "summarysecret123456",
+            "metasecret123456",
+        ):
+            assert leaked not in text
         assert server.base_url not in text
         assert str(tmp_path) not in text
 
@@ -1761,6 +2016,66 @@ def test_editability_adapter_hook_fonts_and_notes_pages() -> None:
     mixed_report = editability_from_adapter_report(mixed)
     assert not mixed_report.checks["require_font_family"]["ok"]
 
+    zero_native = dict(
+        base,
+        native_object_count=0,
+        total_object_count=10,
+        native_object_ratio=0.0,
+        min_native_object_ratio=0.0,
+    )
+    zero_report = editability_from_adapter_report(zero_native)
+    assert zero_report.policy["min_native_object_ratio"] == 0.8
+    assert not zero_report.checks["min_native_object_ratio"]["ok"]
+    assert not zero_report.ok
+
+    low_ratio = dict(
+        base,
+        native_object_count=5,
+        total_object_count=10,
+        native_object_ratio=0.5,
+        min_native_object_ratio=0.1,
+    )
+    low_ratio_report = editability_from_adapter_report(low_ratio)
+    assert low_ratio_report.policy["min_native_object_ratio"] == 0.8
+    assert not low_ratio_report.checks["min_native_object_ratio"]["ok"]
+    assert not low_ratio_report.ok
+
+    low_font = dict(base, min_font_pt=9.0, min_font_policy=9.0)
+    low_font_report = editability_from_adapter_report(low_font)
+    assert low_font_report.policy["min_font_pt"] == 13.0
+    assert low_font_report.min_font_pt == 9.0
+    assert not low_font_report.checks["min_font_pt"]["ok"]
+    assert not low_font_report.ok
+
+    explicit = editability_from_adapter_report(
+        low_font, GatePolicy(min_font_pt=9.0)
+    )
+    assert explicit.checks["min_font_pt"]["ok"]
+    assert explicit.ok
+
+    malformed_cases: list[tuple[str, Any]] = [
+        ("native_object_ratio", "not-a-number"),
+        ("native_object_ratio", float("nan")),
+        ("native_object_ratio", True),
+        ("min_font_pt", "18"),
+        ("font_runs", "10"),
+        ("notes_page_count", True),
+        ("notes_chars", {"bad": 1}),
+        ("text_shape_count", "many"),
+        ("picture_area_ratio", []),
+        ("picture_count", "1"),
+        ("svg_media_count", "2"),
+        ("table_count", 1.5),
+        ("theme_style_refs", -1),
+        ("external_relationships", "0"),
+        ("noncompliant_font_runs", "x"),
+    ]
+    for key, value in malformed_cases:
+        bad = dict(base)
+        bad[key] = value
+        with pytest.raises(DesignValidationError):
+            editability_from_adapter_report(bad)
+
 
 def test_vlm_rejects_redirects_without_forwarding_authorization(
     tmp_path: Path,
@@ -1830,7 +2145,7 @@ def test_cli_review_validates_dpi_even_without_render(
     markdown = tmp_path / "critique.md"
     report.write_text("OLD-REPORT", encoding="utf-8")
     markdown.write_text("OLD-MD", encoding="utf-8")
-    for bad in ("71", "0", "301"):
+    for bad in ("71", "0", "301", "-5"):
         rc, _, err = _run_cli(
             capsys,
             [
@@ -1848,8 +2163,33 @@ def test_cli_review_validates_dpi_even_without_render(
         assert rc == 2
         assert err.startswith("错误：")
         assert "DPI" in err and ("72" in err or "300" in err)
+        assert "Traceback" not in err
         assert report.read_text(encoding="utf-8") == "OLD-REPORT"
         assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+
+    for bad in ("abc", "150.5", ""):
+        rc, out, err = _run_cli(
+            capsys,
+            [
+                "review",
+                str(deck),
+                "--no-render",
+                "--dpi",
+                bad,
+                "--report",
+                str(report),
+                "--markdown",
+                str(markdown),
+            ],
+        )
+        assert rc == 2
+        assert out == ""
+        assert err.startswith("错误：")
+        assert "--dpi" in err or "DPI" in err
+        assert "Traceback" not in err
+        assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+        assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp")] == []
 
     rc, _, err = _run_cli(
         capsys, ["review", str(deck), "--critic", "replay", "--dpi", "10"]

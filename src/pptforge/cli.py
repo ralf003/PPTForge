@@ -278,7 +278,11 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
     critic: VisualCritic
     render_result: Any = None
     try:
-        validate_dpi(args.dpi)
+        raw_dpi: Any = getattr(args, "dpi", None)
+        try:
+            validate_dpi(raw_dpi)
+        except DesignInputError as exc:
+            raise ValueError(f"参数错误：{exc}") from exc
         if not deck_path.is_file():
             raise DesignInputError("PPTX 文件不存在", code="pptx_missing")
         _close_output_paths(deck_path, report_path, markdown_path)
@@ -455,8 +459,14 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
     except PreviewUnavailableError as exc:
         print(f"错误：{redact_report_text(str(exc))}", file=sys.stderr)
         return 2
-    except (DesignInputError, DesignValidationError, CriticError, ValueError) as exc:
-        print(f"错误：{exc}", file=sys.stderr)
+    except (
+        DesignInputError,
+        DesignValidationError,
+        CriticError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        print(f"错误：{redact_report_text(str(exc))}", file=sys.stderr)
         return 2
     except Exception as exc:  # 兜底：任何异常都显式失败，避免留下假报告
         print(f"错误：设计评审失败：{redact_report_text(str(exc))}", file=sys.stderr)

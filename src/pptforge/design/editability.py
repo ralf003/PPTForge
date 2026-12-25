@@ -1513,6 +1513,22 @@ def _adapter_font_names(source: Mapping[str, Any]) -> list[str]:
                     names.add(item.strip())
     return sorted(names)
 
+
+def _adapter_optional_int(
+    source: Mapping[str, Any], key: str, *, default: int = 0
+) -> int:
+    if key not in source or source[key] is None:
+        return default
+    return ensure_int(source[key], key, minimum=0)
+
+
+def _adapter_optional_float(
+    source: Mapping[str, Any], key: str, *, default: float = 0.0
+) -> float:
+    if key not in source or source[key] is None:
+        return default
+    return ensure_float(source[key], key, minimum=0.0)
+
 def editability_from_adapter_report(
     adapter_report: Mapping[str, Any],
     policy: GatePolicy | Mapping[str, Any] | None = None,
@@ -1546,37 +1562,7 @@ def editability_from_adapter_report(
             code="invalid_adapter_report",
         )
     if policy is None:
-        normalized_policy: dict[str, Any] = {}
-        for key in (
-            "min_native_object_ratio",
-            "require_all_text_editable",
-            "require_notes",
-            "require_font_family",
-            "require_ea_font",
-            "min_font_pt",
-            "forbid_svg_only_blip",
-            "forbid_external_relationships",
-        ):
-            if key not in source:
-                continue
-            value = source[key]
-            if value is None:
-                continue
-            if key in (
-                "require_all_text_editable",
-                "require_notes",
-                "require_ea_font",
-                "forbid_svg_only_blip",
-                "forbid_external_relationships",
-            ) and isinstance(value, bool):
-                normalized_policy[key] = value
-            elif key == "require_font_family" and isinstance(value, str) and value.strip():
-                normalized_policy[key] = value
-            elif key in ("min_native_object_ratio", "min_font_pt") and not isinstance(
-                value, bool
-            ) and isinstance(value, (int, float)):
-                normalized_policy[key] = float(value)
-        resolved_policy = GatePolicy.from_dict(normalized_policy)
+        resolved_policy = GatePolicy()
     elif isinstance(policy, GatePolicy):
         resolved_policy = policy
     elif isinstance(policy, Mapping):
@@ -1602,12 +1588,12 @@ def editability_from_adapter_report(
         if min_font_raw is None
         else ensure_float(min_font_raw, "min_font_pt", minimum=0.0)
     )
-    picture = (
-        source.get("picture_count", source.get("image_object_count", 0))
-        if source.get("picture_count", source.get("image_object_count", 0)) is not None
-        else 0
+    picture_raw = source.get("picture_count", source.get("image_object_count"))
+    picture_count = (
+        0
+        if picture_raw is None
+        else ensure_int(picture_raw, "picture_count", minimum=0)
     )
-    picture_count = ensure_int(picture, "picture_count", minimum=0)
     total_raw = source.get("total_object_count")
     native_count_raw = source.get("native_object_count")
     total_objects = (
@@ -1683,14 +1669,14 @@ def editability_from_adapter_report(
         "image_object_count": picture_count,
         "total_object_count": total_objects,
         "native_object_ratio": round(native_ratio, 6),
-        "picture_area_ratio": float(source.get("picture_area_ratio", 0.0) or 0.0),
-        "text_shape_count": int(source.get("text_shape_count", 0) or 0),
-        "table_count": int(source.get("table_count", 0) or 0),
+        "picture_area_ratio": _adapter_optional_float(source, "picture_area_ratio"),
+        "text_shape_count": _adapter_optional_int(source, "text_shape_count"),
+        "table_count": _adapter_optional_int(source, "table_count"),
         "editable_text_chars": editable_chars,
         "editable_text_ratio": 1.0 if editable_chars > 0 else 0.0,
         "non_editable_text_pages": [],
         "notes_page_count": notes_page_count,
-        "notes_chars": int(source.get("notes_chars", 0) or 0),
+        "notes_chars": _adapter_optional_int(source, "notes_chars"),
         "missing_notes_pages": missing_notes_pages,
         "font_family": font_family_value,
         "fonts": font_names,
@@ -1701,12 +1687,12 @@ def editability_from_adapter_report(
         "font_runs_missing_size": font_runs_missing_size,
         "min_font_pt": min_font,
         "below_min_font_runs": below_min_font_runs,
-        "svg_media_count": int(source.get("svg_media_count", 0) or 0),
-        "svg_only_blip_count": int(source.get("svg_only_blip_count", 0) or 0),
+        "svg_media_count": _adapter_optional_int(source, "svg_media_count"),
+        "svg_only_blip_count": _adapter_optional_int(source, "svg_only_blip_count"),
         "svg_only_blip_pages": [],
         "external_relationships": external,
         "external_relationship_targets": [],
-        "theme_style_refs": int(source.get("theme_style_refs", 0) or 0),
+        "theme_style_refs": _adapter_optional_int(source, "theme_style_refs"),
     }
     checks, issues = _evaluate_checks(resolved_policy, mapped_metrics)
     return EditabilityReport(
