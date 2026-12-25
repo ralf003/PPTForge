@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -52,20 +53,33 @@ def preview_pptx(
         workdir = Path(tempfile.mkdtemp(prefix="pptforge-preview-"))
     workdir.mkdir(parents=True, exist_ok=True)
 
-    proc = subprocess.run(
-        [
-            soffice,
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            str(workdir),
-            str(source),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # LibreOffice 默认复用统一用户配置并可能尝试连接 X11（DISPLAY）；
+    # 并行转换时会相互抢配置/窗口导致 BadWindow 或“无输出”。每次转换使用
+    # 独立临时 UserInstallation，并强制无头 VCL 后端、移除 DISPLAY。
+    profile_dir = Path(tempfile.mkdtemp(prefix="pptforge-lo-profile-"))
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    env["SAL_USE_VCLPLUGIN"] = "svp"
+    try:
+        proc = subprocess.run(
+            [
+                soffice,
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(workdir),
+                f"-env:UserInstallation={profile_dir.resolve().as_uri()}",
+                str(source),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
     pdf = workdir / f"{source.stem}.pdf"
     if proc.returncode != 0 or not pdf.exists():
         detail = (proc.stderr or proc.stdout or "").strip()[-400:]
