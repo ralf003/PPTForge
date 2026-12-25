@@ -3,7 +3,8 @@
 覆盖：--template 优先级与安全回退（配色/字体/画布/母版版式）、模板错误路径
 （无假产物/原模板只读/不覆盖旧交付）、四类页型（含 section Replay 路径）、
 多画布（4:3 / 16:10 / 自定义 12×7）静态与视觉门、原生表格/图表、真实渲染
-双分支（有/无 soffice）与无模板默认行为兼容。
+双分支（有/无 soffice）与无模板默认行为兼容。外部工具依赖（soffice/pdftoppm/
+pdftotext）全部用环境分支断言，不 skip/skipif。
 """
 
 from __future__ import annotations
@@ -57,6 +58,7 @@ PDF_FIXTURE = SOURCE_DIR / "data_governance_policy_note.pdf"
 HAS_RENDER_TOOLS = (
     shutil.which("soffice") is not None and shutil.which("pdftoppm") is not None
 )
+HAS_PDFTOTEXT = shutil.which("pdftotext") is not None
 
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -1062,9 +1064,10 @@ def test_multi_canvas_templates_keep_structure_text_notes_and_gates(
     assert all(item["notes"] == structures[0]["notes"] for item in structures)
     assert all(item["table"] == structures[0]["table"] for item in structures)
 
-    # 低于 16:9 的自定义 12×7 画布同样要保住 stat/track 文本容量
+    # 低于 16:9 的自定义 12×7 画布同样要保住 stat/track 文本容量；
+    # md/txt/docx 不依赖外部工具始终完整验证，PDF 依赖 pdftotext 走环境分支。
     custom_template = tmp_path / "tpl-custom.pptx"
-    for fixture in (DOCX_FIXTURE, TXT_FIXTURE, PDF_FIXTURE):
+    for fixture in (DOCX_FIXTURE, TXT_FIXTURE):
         out_dir = tmp_path / f"custom-{fixture.stem}"
         rc, _, err = _run_cli(
             capsys,
@@ -1082,6 +1085,45 @@ def test_multi_canvas_templates_keep_structure_text_notes_and_gates(
         report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
         assert report["quality"]["static"]["status"] == "passed"
         assert report["quality"]["visual"]["status"] == "passed"
+        prs = Presentation(str(out_dir / "deck.pptx"))
+        assert len(prs.slides) == report["plan"]["pages"]
+        notes = [slide.notes_slide.notes_text_frame.text for slide in prs.slides]
+        assert all(note.strip() for note in notes)
+
+    pdf_out = tmp_path / "custom-pdf"
+    pdf_rc, _, pdf_err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(PDF_FIXTURE),
+            "--out",
+            str(pdf_out),
+            "--template",
+            str(custom_template),
+        ],
+    )
+    if HAS_PDFTOTEXT:
+        assert pdf_rc == 0, pdf_err
+        pdf_report = json.loads(
+            (pdf_out / "report.json").read_text(encoding="utf-8")
+        )
+        assert pdf_report["quality"]["static"]["status"] == "passed"
+        assert pdf_report["quality"]["ooxml"]["status"] == "passed"
+        assert pdf_report["quality"]["visual"]["status"] == "passed"
+        assert pdf_report["plan"]["pages"] >= 3
+        pdf_prs = Presentation(str(pdf_out / "deck.pptx"))
+        assert len(pdf_prs.slides) == pdf_report["plan"]["pages"]
+        pdf_notes = [
+            slide.notes_slide.notes_text_frame.text for slide in pdf_prs.slides
+        ]
+        assert all(note.strip() for note in pdf_notes)
+    else:
+        assert pdf_rc == 2, (PDF_FIXTURE.name, pdf_err)
+        assert pdf_err.startswith("错误：")
+        assert "pdftotext" in pdf_err and "poppler-utils" in pdf_err
+        assert not pdf_out.exists()
+        assert not (tmp_path / "custom-pdf.pptx").exists()
 
 
 def test_section_role_generation_render_gates_and_report(
@@ -1365,6 +1407,7 @@ def test_template_real_render_dual_branch_visual_gates(tmp_path, capsys) -> None
             ],
         )
         assert rc == 2
-        assert err.startswith("错误：") and "soffice" in err
+        assert err.startswith("错误：") and "渲染" in err
+        assert "soffice" in err or "pdftoppm" in err
         assert not out_dir.exists()
         assert _sha(template_43) == before_43

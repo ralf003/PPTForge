@@ -175,9 +175,10 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
   避免 13pt 保底后多折一行压到相邻元素/结论带。
 - 验证结果：4:3（10×7.5）、16:10（13.333×8.333）、自定义 12×7（12×7）对
   `ai_ops_market_report.md` / `quarterly_review_2026Q3.docx` /
-  `manufacturing_upgrade_brief.txt` / `data_governance_policy_note.pdf` 均通过静态门与
-  视觉门（真实/模拟渲染分支）；跨画布页数、页型顺序、版式名、文本、notes、表格内容
-  一致，字号/骨架容量不越界、不重叠。
+  `manufacturing_upgrade_brief.txt` 以及（环境存在 `pdftotext` 时）
+  `data_governance_policy_note.pdf` 均通过静态门与视觉门（真实/模拟渲染分支）；
+  跨画布页数、页型顺序、版式名、文本、notes、表格内容一致，字号/骨架容量不越界、不重叠。
+  无 `pdftotext` 的环境按显式 rc=2 错误契约验证，不静默跳过或伪装成功。
 - 边界：极端小画布/非横向比例在 13pt 投影下限下可能无法通过静态门，此时按契约
   rc=2 显式阻断而非降字号/静默溢出；未承诺任意自定义尺寸均能出片。
 
@@ -240,13 +241,17 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 9. 模板路径渲染失败：rc=2、不覆盖旧交付、无残留。
 10. 模板路径视觉门失败（空白 PNG）：rc=2、不覆盖旧交付。
 11. 多画布 4:3/16:10/自定义 12×7：画布/token/页型/版式/文本/notes/表格一致、
-    静态/OOXML/视觉门通过；docx/txt/pdf 自定义 12×7 容量静态门通过。
+    静态/OOXML/视觉门通过；md/txt/docx 始终验证自定义 12×7 容量/notes/门禁；
+    PDF 走 `HAS_PDFTOTEXT` 环境分支：有 `pdftotext` 时追加完整生成与门禁验证，
+    无 `pdftotext` 时断言 rc=2、错误信息明确指出缺少 `pdftotext`/`poppler-utils`、
+    不产出交付目录/假产物（非 skip）。
 12. `section` Replay 全链路：brief/报告/模板版式（Section Header）/panel 底色/notes/
     Reviewer/静态/视觉门/`limits_for` 一致。
 13. 模板主题下 table/chart 原生可编辑（含图表系列/分类值）。
 14. 无模板默认 report 兼容（无 `template` 键、默认 16:9）。
 15. 真实渲染双分支：有 soffice/pdftoppm 时 4:3 与 16:9 模板真实出片 + 预览 PNG +
-    视觉门全过；无工具时 rc=2 无产物。分支用 `if HAS_RENDER_TOOLS` 断言，不 skip。
+    视觉门全过；无工具时 rc=2、渲染不可用错误（缺少 soffice 或 pdftoppm）、无产物。
+    分支用 `if HAS_RENDER_TOOLS` 断言，不 skip。
 
 ### 9.2 干净 venv 验证
 
@@ -257,8 +262,19 @@ VIRTUAL_ENV=/home/10053917/civenv-gen004 uv pip install -e '.[dev]'
 /home/10053917/civenv-gen004/bin/python -m ruff check src tests  # All checks passed
 /home/10053917/civenv-gen004/bin/python -m mypy src              # 52 files, no issues
 TMPDIR=/home/10053917/tmp-gen004 /home/10053917/civenv-gen004/bin/python -m pytest
-# 609 passed, 1 warning in 79.53s（其中 GEN-004 15 passed；旧测试全部原样通过）
+# 609 passed, 1 warning（其中 GEN-004 15 passed；旧测试全部原样通过）
+
+# 模拟无 pdftotext / 无 soffice 环境分支（PATH 清空，绝对路径解释器）：
+PATH=/nonexistent /home/10053917/civenv-gen004/bin/python -m pytest \
+  tests/test_gen004_template_delivery.py -o addopts= -q
+# 15 passed（PDF 分支断言 rc=2 + 缺少 pdftotext 提示 + 无产物；
+#           真实渲染分支断言 rc=2 + 渲染不可用错误 + 无产物）
 ```
+
+CI 兼容说明：quality job 未安装 `poppler-utils`（无 `pdftotext`）与 LibreOffice，
+render-preview job 有 `soffice/pdftoppm` 但 tests 仍在 quality 跑。因此新增测试所有
+外部工具依赖均为环境分支断言：md/txt/docx 路径不依赖任何外部 binary 始终完整验证；
+PDF 与真实渲染在工具缺失时验证显式 rc=2 错误契约与无假产物，绝不 `skip/skipif`。
 
 另执行 AGENTS 要求的 `pptforge build examples/sample_spec.yaml` → soffice→pdftoppm →
 `check-visual` 与逐页多模态回看：6 页全部通过，内容页 P3 墨迹 30.5% / 最大空白 17.1%、
