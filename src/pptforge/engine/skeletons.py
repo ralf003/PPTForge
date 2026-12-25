@@ -361,6 +361,50 @@ SUMMARY_LAYOUT: dict[str, float] = {
 }
 
 
+NATIVE_LAYOUT: dict[str, float] = {
+    "header_bar_x": 0.75,
+    "header_bar_y": 0.55,
+    "header_bar_w": 0.12,
+    "header_bar_h": 0.72,
+    "title_x": 1.0,
+    "title_y": 0.45,
+    "title_w": 11.4,
+    "title_h": 0.95,
+    "content_x": 0.85,
+    "content_w": 11.63,
+    "content_top": 1.65,
+    "content_bottom": 7.05,
+    "gap": 0.18,
+    "footer_gap": 0.22,
+    "footer_max_h": 1.30,
+    "footer_min_row_h": 0.56,
+    "footer_stack_gap": 0.08,
+    "panel_pad": 0.14,
+    "text_box_pad": 0.12,
+    "grid_gap_x": 0.30,
+    "grid_gap_y": 0.25,
+    "media_picture_x": 0.85,
+    "media_picture_y": 1.82,
+    "media_picture_w": 5.00,
+    "media_picture_h": 3.10,
+    "media_caption_y": 5.80,
+    "media_caption_h": 1.25,
+    "media_caption_w": 5.45,
+    "media_caption_gap": 0.10,
+    "media_caption_min_h": 0.50,
+    "media_caption_bottom_margin": 0.25,
+    "media_body_x": 6.70,
+    "media_body_w": 5.55,
+    "media_key_h": 0.72,
+    "media_key_gap": 0.16,
+    "media_body_gap": 0.20,
+    "media_panel_x": 6.45,
+    "media_panel_y": 1.60,
+    "media_panel_w": 6.03,
+    "media_panel_h": 4.00,
+}
+
+
 def summary_row_geometry(
     count: int, *, has_subtitle: bool = False, has_claim: bool = False
 ) -> tuple[float, float, float, float]:

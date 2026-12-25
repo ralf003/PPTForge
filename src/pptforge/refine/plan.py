@@ -46,12 +46,24 @@ def _layout_mapping_reason(entry: dict[str, Any]) -> str:
         "card": "卡片/色块形状保留布局",
         "text": "文本框保留布局",
         "decoration": "装饰/背景形状保留",
+        "title": "标题→标题区",
+        "body": "正文→正文区",
+        "key": "要点→要点区",
+        "caption": "图注→图注区",
+        "note": "注释→注释区",
+        "native_table": "原生表格保真重建",
+        "native_chart": "原生图表保真重建",
+        "native_picture": "原生图片保真重建",
     }
     parts = [role_labels.get(str(entry.get("role")), str(entry.get("role")))]
     actions = entry.get("actions")
     action_set = set(actions) if isinstance(actions, list) else set()
     if "detach_text" in action_set:
         parts.append("卡片文本移至安全区域避免重叠")
+    if "preserve_native" in action_set:
+        parts.append("原生对象保真保留（类型/数据/样式/外观不降级）")
+    if "theme_normalize" in action_set:
+        parts.append("统一主题配色与投影级字体")
     if "font_normalize" in action_set:
         parts.append("字体统一 Microsoft YaHei")
     if "size_projection" in action_set:
@@ -62,7 +74,10 @@ def _layout_mapping_reason(entry: dict[str, Any]) -> str:
         parts.append("行距/段距规范化")
     if "contrast_fix" in action_set:
         parts.append("对比度修复")
-    if "detach_text" not in action_set:
+    if (
+        "detach_text" not in action_set
+        and "preserve_native" not in action_set
+    ):
         parts.append("保留原几何/填充/线条")
     parts.append("内容保留")
     return "；".join(parts)

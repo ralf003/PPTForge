@@ -39,14 +39,15 @@ from typing import Any
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.chart import XL_CHART_TYPE
+from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
 from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import PP_ALIGN
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
-from pptforge.engine.fonts import set_run_font
+from pptforge.engine.fonts import set_chart_font, set_run_font
+from pptforge.engine.ooxml_fix import fix_chart_axis_ids
 from pptforge.engine.shapes import strip_theme_style
 from pptforge.refine.diagnose import diagnose_ir
 from pptforge.refine.extract import extract_deck
@@ -57,6 +58,7 @@ from pptforge.refine.ir import (
     TextRun,
     _theme_style_problem,
 )
+from pptforge.refine.native import chart_font_pt, fit_table_font_size
 from pptforge.refine.normalize import NormalizeReport, apply_normalize_report
 from pptforge.refine.ooxml import (
     LayoutInfo,
@@ -70,8 +72,11 @@ from pptforge.refine.ooxml import (
 )
 from pptforge.refine.optimize import (
     LAYOUT_OPTIMIZE_SKELETON,
+    NATIVE_OPTIMIZE_MODE,
     OPTIMIZE_STRATEGIES,
+    _contrast_safe_color,
     build_layout_optimized_placements,
+    build_native_optimized_placements,
     build_optimized_page,
     layout_placements_fit,
     map_layout_placements,
@@ -81,6 +86,7 @@ from pptforge.refine.optimize import (
 from pptforge.refine.plan import PLAN_SCHEMA_VERSION, PlanElement, PlanPage, RefinePlan, build_plan
 from pptforge.refine.quality import verify_delivery_quality
 from pptforge.refine.template import load_template_profile
+from pptforge.theme import FONT_FAMILY, Theme
 
 TRANSFORM_SCHEMA_VERSION = 2
 _DEFAULT_SOURCE_W = 13.333
@@ -623,7 +629,14 @@ def _fit_lengths(values: list[float], total: float, count: int) -> list[float]:
     return [value * factor for value in scaled]
 
 
-def _add_table(slide, element: SourceElement, box: tuple[float, float, float, float]) -> None:
+def _add_table(
+    slide,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    *,
+    optimize: bool = False,
+    theme: Theme | None = None,
+) -> None:
     rows = element.table_rows
     left, top, width, height = box
     nrows = len(rows)
@@ -676,6 +689,8 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
     shape = slide.shapes.add_table(
         nrows, ncols, Inches(left), Inches(top), Inches(width), Inches(height)
     )
+    if optimize and element.name:
+        shape.name = element.name
     try:
         table = shape.table
         widths = _fit_lengths(element.table_col_widths_in, width, ncols)
@@ -713,9 +728,246 @@ def _add_table(slide, element: SourceElement, box: tuple[float, float, float, fl
             style_el.text = element.table_style_id
         elif style_el is not None:
             tbl_pr.remove(style_el)
+        if optimize:
+            _style_optimized_table(
+                table,
+                element,
+                box,
+                nrows=nrows,
+                ncols=ncols,
+                spanned=spanned,
+                theme=theme or Theme(),
+            )
     except Exception:
         slide.shapes._spTree.remove(shape._element)
         raise
+
+
+def _style_optimized_table(
+    table,
+    element: SourceElement,
+    box: tuple[float, float, float, float],
+    *,
+    nrows: int,
+    ncols: int,
+    spanned: set[tuple[int, int]],
+    theme: Theme,
+) -> None:
+    min_pt = max(13, int(theme.layout.min_font_pt))
+    fitted = fit_table_font_size(
+        element,
+        box,
+        min_pt=min_pt,
+        base_pt=float(theme.scale.body),
+    )
+    font_pt = fitted if fitted is not None else min_pt
+    palette = theme.palette
+    styles = element.table_cell_styles
+    style_grid_ok = (
+        isinstance(styles, list)
+        and len(styles) == nrows
+        and all(isinstance(row, list) and len(row) == ncols for row in styles)
+    )
+    for row_idx in range(nrows):
+        for col_idx in range(ncols):
+            if (row_idx, col_idx) in spanned:
+                continue
+            cell = table.cell(row_idx, col_idx)
+            style = (
+                styles[row_idx][col_idx]
+                if style_grid_ok
+                else None
+            )
+            fill_hex = (
+                style.fill_hex
+                if style is not None and style.fill_hex
+                else (
+                    palette.dark
+                    if row_idx == 0
+                    else (palette.white if row_idx % 2 == 1 else palette.tint)
+                )
+            )
+            try:
+                cell.fill.solid()
+                cell.fill.fore_color.rgb = RGBColor.from_string(fill_hex)
+            except Exception:
+                pass
+            cell.margin_left = Inches(0.08)
+            cell.margin_right = Inches(0.08)
+            cell.margin_top = Inches(0.04)
+            cell.margin_bottom = Inches(0.04)
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            base_color = (
+                style.color_hex
+                if style is not None and style.color_hex
+                else (palette.white if row_idx == 0 else palette.dark)
+            )
+            bold = (
+                bool(style.bold)
+                if style is not None and style.bold is not None
+                else row_idx == 0
+            )
+            safe_color, _changed = _contrast_safe_color(
+                base_color.upper(),
+                fill_hex.upper(),
+                size_pt=float(font_pt),
+                bold=bold,
+            )
+            italic = bool(style.italic) if style is not None and style.italic else False
+            alignment = (
+                _ALIGNMENTS_MAP.get(style.alignment)
+                if style is not None and style.alignment
+                else None
+            )
+            for para in cell.text_frame.paragraphs:
+                para.alignment = alignment or PP_ALIGN.LEFT
+                for run in para.runs:
+                    set_run_font(run, FONT_FAMILY)
+                    run.font.size = Pt(font_pt)
+                    run.font.bold = bold
+                    run.font.italic = italic
+                    run.font.color.rgb = RGBColor.from_string(safe_color)
+
+
+def _ensure_chart_script_fonts(rpr, family: str) -> None:
+    order = (
+        "a:latin",
+        "a:ea",
+        "a:cs",
+        "a:sym",
+        "a:hlinkClick",
+        "a:hlinkMouseOver",
+        "a:rtl",
+        "a:extLst",
+    )
+    for index, tag in enumerate(("a:latin", "a:ea", "a:cs")):
+        node = rpr.find(qn(tag))
+        if node is None:
+            node = rpr.makeelement(qn(tag), {})
+            inserted = False
+            for successor in order[index + 1 :]:
+                following = rpr.find(qn(successor))
+                if following is not None:
+                    following.addprevious(node)
+                    inserted = True
+                    break
+            if not inserted:
+                rpr.append(node)
+        node.set("typeface", family)
+
+
+def _normalize_chart_text_xml(
+    chart, *, family: str, font_pt: float, color_hex: str
+) -> None:
+    chart_space = getattr(chart, "_chartSpace", None)
+    if chart_space is None:
+        return
+    for tag in ("a:defRPr", "a:rPr"):
+        for rpr in list(chart_space.iter(qn(tag))):
+            raw = rpr.get("sz")
+            try:
+                existing = int(raw) if raw is not None else 0
+            except ValueError:
+                existing = 0
+            if existing < int(round(font_pt * 100)):
+                rpr.set("sz", str(int(round(font_pt * 100))))
+            has_fill = any(
+                rpr.find(qn(fill_tag)) is not None
+                for fill_tag in (
+                    "a:noFill",
+                    "a:solidFill",
+                    "a:gradFill",
+                    "a:pattFill",
+                    "a:blipFill",
+                    "a:grpFill",
+                )
+            )
+            if not has_fill:
+                fill = rpr.makeelement(qn("a:solidFill"), {})
+                clr = rpr.makeelement(qn("a:srgbClr"), {"val": color_hex})
+                fill.append(clr)
+                ln = rpr.find(qn("a:ln"))
+                if ln is not None:
+                    ln.addnext(fill)
+                else:
+                    rpr.insert(0, fill)
+            _ensure_chart_script_fonts(rpr, family)
+
+
+def _style_optimized_chart(chart, theme: Theme, *, font_pt: float) -> None:
+    palette = theme.palette
+    family = theme.font_family
+    dark = palette.dark
+    try:
+        set_chart_font(chart, family)
+        chart.font.size = Pt(font_pt)
+        chart.font.color.rgb = RGBColor.from_string(dark)
+    except Exception:
+        pass
+    try:
+        if chart.has_title and chart.chart_title is not None:
+            title_pt = max(font_pt + 2, 15.0)
+            for para in chart.chart_title.text_frame.paragraphs:
+                para.alignment = PP_ALIGN.CENTER
+                for run in para.runs:
+                    set_run_font(run, family)
+                    run.font.size = Pt(title_pt)
+                    run.font.bold = True
+                    run.font.color.rgb = RGBColor.from_string(dark)
+    except Exception:
+        pass
+    try:
+        chart.has_legend = len(chart.series) > 1 or chart.chart_type in (
+            XL_CHART_TYPE.PIE,
+            XL_CHART_TYPE.PIE_EXPLODED,
+            XL_CHART_TYPE.DOUGHNUT,
+        )
+        if chart.has_legend and chart.legend is not None:
+            chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+            chart.legend.include_in_layout = False
+    except Exception:
+        pass
+    for axis_name in ("category_axis", "value_axis"):
+        try:
+            axis = getattr(chart, axis_name)
+            axis.tick_labels.font.size = Pt(font_pt)
+            axis.tick_labels.font.name = family
+            axis.tick_labels.font.color.rgb = RGBColor.from_string(dark)
+        except Exception:
+            continue
+    chart_type = chart.chart_type
+    series_colors = [palette.blue, palette.cyan, palette.amber, palette.red, palette.tint_alt]
+    try:
+        if chart_type in (XL_CHART_TYPE.PIE, XL_CHART_TYPE.PIE_EXPLODED) and chart.series:
+            for idx, point in enumerate(chart.series[0].points):
+                point.format.fill.solid()
+                point.format.fill.fore_color.rgb = RGBColor.from_string(
+                    series_colors[idx % len(series_colors)]
+                )
+        else:
+            for idx, series in enumerate(chart.series):
+                color = RGBColor.from_string(series_colors[idx % len(series_colors)])
+                if chart_type in (
+                    XL_CHART_TYPE.LINE,
+                    XL_CHART_TYPE.LINE_MARKERS,
+                    XL_CHART_TYPE.LINE_STACKED,
+                    XL_CHART_TYPE.LINE_MARKERS_STACKED,
+                    XL_CHART_TYPE.LINE_STACKED_100,
+                    XL_CHART_TYPE.LINE_MARKERS_STACKED_100,
+                ):
+                    series.format.line.color.rgb = color
+                    series.format.line.width = Pt(2.25)
+                else:
+                    series.format.fill.solid()
+                    series.format.fill.fore_color.rgb = color
+    except Exception:
+        pass
+    _normalize_chart_text_xml(
+        chart,
+        family=family,
+        font_pt=font_pt,
+        color_hex=dark,
+    )
 
 
 def _add_chart(
@@ -723,6 +975,9 @@ def _add_chart(
     element: SourceElement,
     box: tuple[float, float, float, float],
     chart_kind: Any,
+    *,
+    optimize: bool = False,
+    theme: Theme | None = None,
 ) -> None:
     left, top, width, height = box
     data = CategoryChartData()
@@ -737,8 +992,17 @@ def _add_chart(
         Inches(height),
         data,
     )
+    if optimize and element.name:
+        frame.name = element.name
     title = (element.chart_title or "").strip()
-    if title:
+    if optimize:
+        frame.chart.has_title = bool(title)
+        if title:
+            frame.chart.chart_title.text_frame.text = title
+        resolved_theme = theme or Theme()
+        font_pt = float(chart_font_pt(resolved_theme, box))
+        _style_optimized_chart(frame.chart, resolved_theme, font_pt=font_pt)
+    elif title:
         chart = frame.chart
         chart.has_title = True
         chart.chart_title.text_frame.text = title
@@ -977,12 +1241,105 @@ def _render_preserve_fallback_page(
     return statuses
 
 
-def _render_layout_optimized_page(slide, placements) -> dict[str, tuple[str, str]]:
+def _render_optimized_native(
+    slide,
+    placement,
+    media: dict[str, bytes],
+    media_by_sha: dict[str, str],
+    theme: Theme,
+) -> tuple[str, str]:
+    element = placement.shape
+    if element is None:
+        return "needs_user", "原生对象缺失"
+    if element.kind == "table":
+        if (
+            not element.table_rows
+            or max((len(row) for row in element.table_rows), default=0) == 0
+        ):
+            return "needs_user", "表格无数据"
+        try:
+            _add_table(slide, element, placement.box, optimize=True, theme=theme)
+        except Exception as exc:
+            return "needs_user", f"表格重建失败：{exc}"
+        return (
+            "preserved",
+            "原生表格保留（列宽/行高比例、合并单元格、样式引用与单元格数据）；"
+            "字体统一 Microsoft YaHei 与投影级字号",
+        )
+    if element.kind == "chart":
+        if not element.chart_series:
+            return "needs_user", "图表缺少系列数据"
+        if not element.chart_categories:
+            return "needs_user", "图表缺少分类数据"
+        chart_kind = _xl_chart_type(element.chart_type)
+        if chart_kind is None:
+            return "needs_user", f"不支持的图表类型：{element.chart_type!r}"
+        expected = len(element.chart_categories)
+        if any(len(series.values) != expected for series in element.chart_series):
+            return "needs_user", "图表系列数值数量与分类数量不一致"
+        try:
+            _add_chart(
+                slide,
+                element,
+                placement.box,
+                chart_kind,
+                optimize=True,
+                theme=theme,
+            )
+        except Exception as exc:
+            return "needs_user", f"图表重建失败：{exc}"
+        return (
+            "preserved",
+            "原生图表保留（类型/系列/分类/数据/标题）；"
+            "字体统一 Microsoft YaHei 与投影级字号",
+        )
+    if element.kind == "picture":
+        try:
+            status, note = _place_element(
+                slide,
+                element,
+                placement.box,
+                media,
+                media_by_sha,
+                rich_text=True,
+            )
+        except Exception as exc:
+            return "needs_user", f"图片重建失败：{exc}"
+        if status == "preserved":
+            extra = "原生图片保留（媒体字节/裁切/旋转/alt/名称）"
+            note = f"{note}；{extra}" if note else extra
+        return status, note
+    return "needs_user", f"未支持的原生对象：{element.kind}"
+
+
+def _render_layout_optimized_page(
+    slide,
+    placements,
+    *,
+    media: dict[str, bytes] | None = None,
+    media_by_sha: dict[str, str] | None = None,
+    theme: Theme | None = None,
+) -> dict[str, tuple[str, str]]:
     """Place optimized card/multi-column elements preserving original z-order."""
     statuses: dict[str, tuple[str, str]] = {}
+    resolved_media = media if media is not None else {}
+    resolved_media_sha = media_by_sha if media_by_sha is not None else {}
+    resolved_theme = theme if theme is not None else Theme()
     for placement in placements:
         status = "preserved"
         notes: list[str] = []
+        if placement.kind in ("table", "chart", "picture"):
+            place_status, place_note = _render_optimized_native(
+                slide,
+                placement,
+                resolved_media,
+                resolved_media_sha,
+                resolved_theme,
+            )
+            if place_note:
+                notes.append(place_note)
+            statuses[placement.source_id] = (place_status, "；".join(notes))
+            continue
         if placement.shape is not None:
             try:
                 place_status, place_note = _add_autoshape(
@@ -1453,22 +1810,37 @@ def transform_deck(
                 placement_statuses: dict[str, tuple[str, str]] = {}
                 layout_fallback_error: str | None = None
                 slide = None
+                layout_theme = theme_from_profile(profile, target_w, target_h)
                 if page.optimized_page.get("skeleton") == LAYOUT_OPTIMIZE_SKELETON:
-                    def _mapper(box: tuple[float, float, float, float]):
-                        return _map_box_values(
-                            box, source_w, source_h, target_w, target_h
+                    if page.optimized_page.get("mode") == NATIVE_OPTIMIZE_MODE:
+                        placements, layout_error = build_native_optimized_placements(
+                            source_slide,
+                            target_w,
+                            target_h,
+                            source_width_in=source_w,
+                            source_height_in=source_h,
+                            theme=layout_theme,
                         )
+                        mapped_placements = placements
+                    else:
+                        def _mapper(box: tuple[float, float, float, float]):
+                            return _map_box_values(
+                                box, source_w, source_h, target_w, target_h
+                            )
 
-                    placements, layout_error = build_layout_optimized_placements(
-                        source_slide
-                    )
+                        placements, layout_error = build_layout_optimized_placements(
+                            source_slide,
+                            allow_native=preserve_theme_shapes,
+                        )
+                        if layout_error:
+                            mapped_placements = []
+                        else:
+                            mapped_placements = map_layout_placements(
+                                placements, _mapper
+                            )
                     if layout_error:
-                        mapped_placements = []
                         layout_fallback_error = layout_error
                     else:
-                        mapped_placements = map_layout_placements(
-                            placements, _mapper
-                        )
                         fits, fit_error = layout_placements_fit(mapped_placements)
                         if not fits:
                             layout_fallback_error = fit_error
@@ -1477,7 +1849,11 @@ def transform_deck(
                     _copy_source_background(slide, page.source_page)
                     if layout_fallback_error is None:
                         placement_statuses = _render_layout_optimized_page(
-                            slide, mapped_placements
+                            slide,
+                            mapped_placements,
+                            media=media,
+                            media_by_sha=media_by_sha,
+                            theme=layout_theme,
                         )
                     else:
                         placement_statuses = _render_preserve_fallback_page(
@@ -1574,6 +1950,8 @@ def transform_deck(
                         note=mapping_note,
                         fragment_index=item.fragment_index,
                     )
+                    if mapping_status == "preserved" and element.kind == "picture":
+                        media_reused += 1
                 continue
             assigned = [
                 item
@@ -1735,6 +2113,8 @@ def transform_deck(
         for index in range(1, slides_written + 1)
     ]
     quality: dict[str, Any] | None = None
+    if strategy == "optimize":
+        fix_chart_axis_ids(prs)
     if verify_quality:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         staging_dir = Path(

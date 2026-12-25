@@ -107,6 +107,19 @@ class ChartSeriesData:
 
 
 @dataclass
+class TableCellStyle:
+    """Per-cell visual attributes extracted for fidelity-preserving rebuilds."""
+
+    fill_hex: str | None = None
+    color_hex: str | None = None
+    font_name: str | None = None
+    font_size_pt: float | None = None
+    bold: bool | None = None
+    italic: bool | None = None
+    alignment: str | None = None
+
+
+@dataclass
 class SourceElement:
     """One source object with a stable source-scoped ID (`p{page}:s{path}`)."""
 
@@ -153,6 +166,9 @@ class SourceElement:
     text_margin_right_in: float | None = None
     text_margin_top_in: float | None = None
     text_margin_bottom_in: float | None = None
+    table_cell_styles: list[list[TableCellStyle]] = field(default_factory=list)
+    chart_font_name: str | None = None
+    chart_font_size_pt: float | None = None
 
     def all_text(self) -> str:
         """Return plain text of this element (including group children)."""
@@ -592,6 +608,74 @@ class ContentIR:
                         for key, value in flags.items()
                     ):
                         problems.append(f"element {element.id} table_style_flags 非法")
+                    cell_styles = element.table_cell_styles
+                    if not isinstance(cell_styles, list):
+                        problems.append(
+                            f"element {element.id} table_cell_styles 非法"
+                        )
+                    elif cell_styles:
+                        if len(cell_styles) != nrows or any(
+                            not isinstance(row, list) or len(row) != ncols
+                            for row in cell_styles
+                        ):
+                            problems.append(
+                                f"element {element.id} table_cell_styles 数量与行列数不一致"
+                            )
+                        else:
+                            for row_styles in cell_styles:
+                                for cell_style in row_styles:
+                                    if not isinstance(cell_style, TableCellStyle):
+                                        problems.append(
+                                            f"element {element.id} table_cell_styles 条目非法"
+                                        )
+                                        continue
+                                    for color_label, color_value in (
+                                        ("fill_hex", cell_style.fill_hex),
+                                        ("color_hex", cell_style.color_hex),
+                                    ):
+                                        if color_value is not None and (
+                                            not isinstance(color_value, str)
+                                            or not _HEX_COLOR_RE.fullmatch(color_value)
+                                        ):
+                                            problems.append(
+                                                f"element {element.id} table_cell_styles "
+                                                f"{color_label} 非法：{color_value!r}"
+                                            )
+                                    if cell_style.font_name is not None and (
+                                        not isinstance(cell_style.font_name, str)
+                                        or not cell_style.font_name.strip()
+                                    ):
+                                        problems.append(
+                                            f"element {element.id} table_cell_styles font_name 非法"
+                                        )
+                                    if cell_style.font_size_pt is not None and (
+                                        not _is_number(cell_style.font_size_pt)
+                                        or not math.isfinite(
+                                            float(cell_style.font_size_pt)
+                                        )
+                                        or float(cell_style.font_size_pt) <= 0
+                                    ):
+                                        problems.append(
+                                            f"element {element.id} table_cell_styles "
+                                            f"font_size_pt 非法：{cell_style.font_size_pt!r}"
+                                        )
+                                    for flag_label in ("bold", "italic"):
+                                        flag_value = getattr(cell_style, flag_label)
+                                        if flag_value is not None and not isinstance(
+                                            flag_value, bool
+                                        ):
+                                            problems.append(
+                                                f"element {element.id} table_cell_styles "
+                                                f"{flag_label} 必须是布尔值"
+                                            )
+                                    if (
+                                        cell_style.alignment is not None
+                                        and cell_style.alignment not in _ALIGNMENTS
+                                    ):
+                                        problems.append(
+                                            f"element {element.id} table_cell_styles "
+                                            f"alignment 非法：{cell_style.alignment!r}"
+                                        )
                 if element.kind == "picture":
                     for label, value in (
                         ("crop_left", element.crop_left),
@@ -620,6 +704,19 @@ class ContentIR:
                                 f"element {element.id} chart 系列 {series.label!r} 数值数"
                                 f"与 categories 数不一致"
                             )
+                    if element.chart_font_name is not None and (
+                        not isinstance(element.chart_font_name, str)
+                        or not element.chart_font_name.strip()
+                    ):
+                        problems.append(f"element {element.id} chart_font_name 非法")
+                    if element.chart_font_size_pt is not None and (
+                        not _is_number(element.chart_font_size_pt)
+                        or not math.isfinite(float(element.chart_font_size_pt))
+                        or float(element.chart_font_size_pt) <= 0
+                    ):
+                        problems.append(
+                            f"element {element.id} chart_font_size_pt 非法"
+                        )
                 if element.kind == "autoshape":
                     shape_type = element.auto_shape_type
                     if (

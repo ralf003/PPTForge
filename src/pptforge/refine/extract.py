@@ -31,6 +31,7 @@ from pptforge.refine.ir import (
     MediaAsset,
     SourceElement,
     SourceSlide,
+    TableCellStyle,
     TextParagraph,
     TextRun,
     _theme_style_problem,
@@ -512,6 +513,50 @@ def _extract_table(shape) -> list[list[str]]:
     return rows
 
 
+def _table_cell_styles(
+    shape, theme_colors: dict[str, str] | None = None
+) -> list[list[TableCellStyle]]:
+    colors = theme_colors or {}
+    table = shape.table
+    styles: list[list[TableCellStyle]] = []
+    for row_idx in range(len(table.rows)):
+        row_styles: list[TableCellStyle] = []
+        for col_idx in range(len(table.columns)):
+            cell = table.cell(row_idx, col_idx)
+            style = TableCellStyle()
+            tc = cell._tc
+            tc_pr = tc.find(qn("a:tcPr"))
+            if tc_pr is not None:
+                solid = tc_pr.find(qn("a:solidFill"))
+                if solid is not None and len(solid) == 1:
+                    fill_hex, reason = _parse_color_xml(solid[0], colors)
+                    if reason is None and fill_hex:
+                        style.fill_hex = fill_hex.upper()
+            frame = cell.text_frame
+            paras = list(frame.paragraphs)
+            if paras:
+                para = paras[0]
+                p_pr = para._p.pPr
+                if p_pr is not None:
+                    alignment = p_pr.get("algn")
+                    if alignment in _ALIGNMENTS:
+                        style.alignment = alignment
+                runs = list(para.runs)
+                if runs:
+                    run = runs[0]
+                    style.font_name = run.font.name
+                    if run.font.size is not None:
+                        style.font_size_pt = round(float(run.font.size.pt), 2)
+                    style.bold = run.font.bold
+                    style.italic = run.font.italic
+                    color_hex, _reason = _run_color_result(run, colors)
+                    if color_hex:
+                        style.color_hex = color_hex.upper()
+            row_styles.append(style)
+        styles.append(row_styles)
+    return styles
+
+
 def _table_meta(shape) -> dict[str, Any]:
     table = shape.table
     col_widths = [
@@ -589,11 +634,47 @@ def _extract_chart(shape) -> dict:
         except Exception:
             values = []
         series.append(ChartSeriesData(label=label, values=values))
+    chart_font_name: str | None = None
+    chart_font_size_pt: float | None = None
+    try:
+        tx_pr = chart._chartSpace.find(qn("c:txPr"))
+        if tx_pr is not None:
+            def_rpr = tx_pr.find(".//" + qn("a:defRPr"))
+            if def_rpr is not None:
+                raw_sz = def_rpr.get("sz")
+                if raw_sz is not None:
+                    try:
+                        parsed = float(raw_sz) / 100.0
+                    except ValueError:
+                        parsed = 0.0
+                    if math.isfinite(parsed) and parsed > 0:
+                        chart_font_size_pt = round(parsed, 2)
+                latin = def_rpr.find(qn("a:latin"))
+                if latin is not None:
+                    typeface = latin.get("typeface")
+                    if typeface and typeface.strip():
+                        chart_font_name = typeface.strip()
+    except Exception:
+        pass
+    if chart_font_name is None:
+        try:
+            chart_font_name = chart.font.name
+        except Exception:
+            chart_font_name = None
+    if chart_font_size_pt is None:
+        try:
+            size = chart.font.size
+            if size is not None:
+                chart_font_size_pt = round(float(size.pt), 2)
+        except Exception:
+            chart_font_size_pt = None
     return {
         "chart_type": chart_type,
         "chart_title": _chart_title(chart),
         "chart_categories": categories,
         "chart_series": series,
+        "chart_font_name": chart_font_name,
+        "chart_font_size_pt": chart_font_size_pt,
     }
 
 
@@ -1013,6 +1094,7 @@ def _extract_shape(
         return SourceElement(
             kind="table",
             table_rows=_extract_table(shape),
+            table_cell_styles=_table_cell_styles(shape, theme_colors),
             **_table_meta(shape),
             **base,
         )

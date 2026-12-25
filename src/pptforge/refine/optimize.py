@@ -1,10 +1,14 @@
-"""Refine optimize strategy (RF-021): deterministic redesign of messy text slides.
+"""Refine optimize strategy (RF-021/RF-023/RF-026/RF-027): deterministic redesign.
 
-策略：仅对 ``role_hint == "content"`` 且全部为普通文本框的页面，把源文本重排到
-PPTForge 确定性 ``track`` 骨架（统一微软雅黑字体、主题配色、网格间距与层次），
-内容不丢字、不改写数字/引用/专有名词；不满足条件（非文本对象、标题/正文层次
-不清、结论条目缺少底部位置线索、超过骨架容量、降级/不支持对象）时显式返回
-原因，由计划层记录非阻塞 fallback（页面保留原版式）或 needs_user，不静默改写。
+策略：
+- 纯文本框内容页重排到确定性 ``track`` 骨架；
+- ``preserve_theme_shapes`` opt-in 下，稀疏封面/结论页走语义 ``cover``/``summary``
+  骨架，卡片/多栏页走原地 ``layout-optimize-v1``（支持原生 table/chart/picture
+  保真重建），无卡片/多栏的原生对象内容页走确定性 ``native-content-v1``；
+- 统一微软雅黑字体、主题配色、投影级字号与间距，内容不丢字、不改写数字/引用/
+  专有名词；不满足条件（未 opt-in 的非文本对象、标题/正文层次不清、结论条目缺少
+  底部位置线索、超过容量、降级/不支持对象、非纯色背景等）时显式返回原因，由计划层
+  记录非阻塞 fallback（页面保留原版式）或 needs_user，不静默改写或丢弃原生对象。
 """
 
 from __future__ import annotations
@@ -26,6 +30,17 @@ from pptforge.engine.skeletons import (
 )
 from pptforge.models import Item, Page
 from pptforge.refine.ir import SourceElement, SourceSlide
+from pptforge.refine.native import (
+    box_within_canvas,
+    chart_font_pt,
+    fit_rotated_box,
+    fit_table_font_size,
+    fit_text_lines,
+    inset_box,
+    min_font_pt,
+    native_layout_value,
+    scaled_font_pt,
+)
 from pptforge.refine.template import TemplateProfile
 from pptforge.theme import (
     FONT_FAMILY,
@@ -33,6 +48,7 @@ from pptforge.theme import (
     SLIDE_WIDTH_IN,
     Palette,
     Theme,
+    is_font_family_allowed,
 )
 
 OPTIMIZE_STRATEGIES = ("preserve", "optimize")
@@ -42,6 +58,7 @@ SUMMARY_OPTIMIZE_SKELETON = "summary"
 LAYOUT_OPTIMIZE_SKELETON = "preserve-layout"
 LAYOUT_OPTIMIZE_MODE = "layout-optimize-v1"
 SPARSE_OPTIMIZE_MODE = "sparse-page-v1"
+NATIVE_OPTIMIZE_MODE = "native-content-v1"
 OPTIMIZE_REASON = "optimize：文本页按 track 骨架重排（统一字体/配色/间距）"
 LAYOUT_OPTIMIZE_REASON = (
     "optimize：保留卡片/色块/多栏布局，确定性优化字体/投影字号/对比度/重叠与间距"
@@ -49,6 +66,10 @@ LAYOUT_OPTIMIZE_REASON = (
 SPARSE_OPTIMIZE_REASON = (
     "optimize：稀疏封面/结论页按语义重排（复用 cover/summary 骨架，"
     "统一字体/投影字号/主题配色）"
+)
+NATIVE_OPTIMIZE_REASON = (
+    "optimize：含原生表格/图表/图片的内容页按确定性语义分区重排"
+    "（原生对象保真保留，统一字体/投影字号/对比度）"
 )
 _MIN_CONTRAST = 4.5
 _UNKNOWN_FONT_PT = 18.0
@@ -553,6 +574,8 @@ def _compute_layout_optimization(
     *,
     box_mapper: Any = None,
     margin_scale: float = 1.0,
+    allow_native: bool = False,
+    theme: Theme | None = None,
 ) -> tuple[dict[str, Any] | None, list[LayoutPlacement], str]:
     elements = list(slide.elements)
     if not elements:
@@ -560,7 +583,12 @@ def _compute_layout_optimization(
     if slide.role_hint not in ("content", "cover", "summary"):
         return None, [], "仅 content/cover/summary 页参与布局优化"
     for element in elements:
-        if element.kind not in ("text", "autoshape"):
+        allowed_kinds: tuple[str, ...] = (
+            ("text", "autoshape", "table", "chart", "picture")
+            if allow_native
+            else ("text", "autoshape")
+        )
+        if element.kind not in allowed_kinds:
             return None, [], f"含非文本对象（{element.kind}）"
         if element.unsupported_reason or element.degradation_note:
             return None, [], "含不支持/降级对象"
@@ -588,13 +616,16 @@ def _compute_layout_optimization(
                 or other.fill_in_style
                 or other.line_in_style
                 or other.theme_style_xml is not None
+                or other.kind in ("table", "chart", "picture")
                 or other.all_text().strip()
             )
             if visible:
                 return other.id
         return None
     text_elements = [
-        element for element in elements if element.all_text().strip()
+        element
+        for element in elements
+        if element.kind in ("text", "autoshape") and element.all_text().strip()
     ]
     if not text_elements:
         return None, [], "无有效文本"
@@ -661,6 +692,72 @@ def _compute_layout_optimization(
         source_box = source_boxes[element.id]
         assert source_box is not None
         target_box = mapped(source_box)
+        if element.kind in ("table", "chart", "picture"):
+            placements.append(
+                LayoutPlacement(
+                    source_id=element.id,
+                    kind=element.kind,
+                    shape=deepcopy(element),
+                    text=None,
+                    detach_text=False,
+                    box=target_box,
+                )
+            )
+            role = f"native_{element.kind}"
+            roles[element.id] = role
+            stats.setdefault("native_objects", 0)
+            stats["native_objects"] += 1
+            resolved_layout_theme = theme if theme is not None else Theme()
+            native_actions = ["preserve_native"]
+            before_sizes = _native_font_sizes_before(element)
+            after_sizes: list[float] = []
+            font_normalized = element.kind in ("table", "chart")
+            size_changed = False
+            if element.kind == "table":
+                fitted = fit_table_font_size(
+                    element,
+                    target_box,
+                    min_pt=min_font_pt(resolved_layout_theme),
+                    base_pt=scaled_font_pt(
+                        resolved_layout_theme.scale.body, 1.0,
+                        min_font_pt(resolved_layout_theme),
+                    ),
+                )
+                font_pt = float(
+                    fitted
+                    if fitted is not None
+                    else min_font_pt(resolved_layout_theme)
+                )
+                after_sizes = [font_pt]
+                size_changed = before_sizes != after_sizes
+            elif element.kind == "chart":
+                font_pt = float(chart_font_pt(resolved_layout_theme, target_box))
+                after_sizes = [font_pt]
+                size_changed = before_sizes != after_sizes
+            if font_normalized:
+                native_actions.append("theme_normalize")
+                native_actions.append("font_normalize")
+                stats["font_normalized"] += 1
+            if size_changed:
+                native_actions.append("size_projection")
+                stats["size_changed"] += 1
+            entries.append(
+                {
+                    "source_id": element.id,
+                    "kind": element.kind,
+                    "role": role,
+                    "detach_text": False,
+                    "text_box": None,
+                    "font_normalized": font_normalized,
+                    "size_changed": size_changed,
+                    "spacing_normalized": False,
+                    "contrast_fixed": False,
+                    "sizes_before_pt": before_sizes,
+                    "sizes_after_pt": after_sizes,
+                    "actions": native_actions,
+                }
+            )
+            continue
         if element.id in detach_ids and element.kind == "autoshape":
             obstacles: list[Box] = []
             for other in elements:
@@ -903,9 +1000,14 @@ def _compute_layout_optimization(
 
 def build_layout_optimized_page(
     slide: SourceSlide,
+    *,
+    allow_native: bool = False,
+    theme: Theme | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Build deterministic in-place optimize spec for card/multi-column pages."""
-    spec, _, reason = _compute_layout_optimization(slide)
+    spec, _, reason = _compute_layout_optimization(
+        slide, allow_native=allow_native, theme=theme
+    )
     return spec, reason
 
 
@@ -914,10 +1016,14 @@ def build_layout_optimized_placements(
     *,
     box_mapper: Any = None,
     margin_scale: float = 1.0,
+    allow_native: bool = False,
 ) -> tuple[list[LayoutPlacement], str]:
     """Recompute optimized placements (source or target canvas) for transform."""
     _, placements, reason = _compute_layout_optimization(
-        slide, box_mapper=box_mapper, margin_scale=margin_scale
+        slide,
+        box_mapper=box_mapper,
+        margin_scale=margin_scale,
+        allow_native=allow_native,
     )
     return placements, reason
 
@@ -1437,6 +1543,997 @@ def _build_sparse_page_spec(
     return base_spec, ""
 
 
+def _native_font_sizes_before(element: SourceElement) -> list[float]:
+    sizes: set[float] = set()
+    if element.kind == "table":
+        for row in element.table_cell_styles:
+            for style in row:
+                if style.font_size_pt is not None:
+                    sizes.add(round(float(style.font_size_pt), 2))
+    elif element.kind == "chart" and element.chart_font_size_pt is not None:
+        sizes.add(round(float(element.chart_font_size_pt), 2))
+    return sorted(sizes)
+
+
+def _native_page_needs_optimization(slide: SourceSlide) -> bool:
+    elements = slide.flat_elements()
+    native = [
+        element
+        for element in elements
+        if element.kind in ("table", "chart", "picture")
+    ]
+    if not native:
+        return False
+    for element in elements:
+        if element.kind in ("text", "autoshape"):
+            for para in element.paragraphs:
+                for run in para.runs:
+                    if not run.text.strip():
+                        continue
+                    if run.font_name is None or not is_font_family_allowed(run.font_name):
+                        return True
+                    if run.size_pt is None or run.size_pt < 13:
+                        return True
+        elif element.kind == "table":
+            for row in element.table_cell_styles:
+                for style in row:
+                    if style.font_name is not None and not is_font_family_allowed(
+                        style.font_name
+                    ):
+                        return True
+                    if style.font_size_pt is not None and style.font_size_pt < 13:
+                        return True
+                    if any(
+                        value is not None
+                        for value in (
+                            style.fill_hex,
+                            style.color_hex,
+                            style.font_name,
+                            style.font_size_pt,
+                            style.bold,
+                            style.italic,
+                            style.alignment,
+                        )
+                    ):
+                        return True
+        elif element.kind in ("chart", "picture"):
+            return True
+    text_elements = [
+        element
+        for element in elements
+        if element.kind in ("text", "autoshape") and element.all_text().strip()
+    ]
+    boxes: dict[str, Box] = {}
+    for element in text_elements:
+        box = _element_box(element)
+        if box is None:
+            continue
+        boxes[element.id] = box
+        usable_w = max(0.05, box[2] - 0.10)
+        need = 0.0
+        for para in element.paragraphs:
+            if not para.runs:
+                continue
+            size = max(
+                (run.size_pt for run in para.runs if run.size_pt is not None),
+                default=_UNKNOWN_FONT_PT,
+            )
+            em_width = sum(_char_em(ch) * size / 72.0 for ch in para.text)
+            lines = max(1, math.ceil(em_width / usable_w))
+            need += lines * size * 1.28 / 72.0
+        if need > box[3] + 0.10:
+            return True
+    ids = list(boxes)
+    for index, first_id in enumerate(ids):
+        for second_id in ids[index + 1 :]:
+            if _intersection_area(boxes[first_id], boxes[second_id]) > _OVERLAP_MIN_AREA:
+                return True
+    return False
+
+
+def _lines_need_height(lines: list[str], size_pt: float, box_w: float) -> float:
+    usable_w = max(0.05, box_w - 0.10)
+    need = 0.0
+    for line in lines:
+        if not line.strip():
+            continue
+        em_width = sum(_char_em(ch) * size_pt / 72.0 for ch in line)
+        count = max(1, math.ceil(em_width / usable_w))
+        need += count * size_pt * 1.28 / 72.0
+    return need
+
+
+def _semantic_text_copy(
+    element: SourceElement,
+    box: Box,
+    *,
+    base_pt: float,
+    min_pt: int,
+    color_hex: str,
+    background_hex: str,
+    prefer_single_line: bool = False,
+    force_bold: bool | None = None,
+) -> tuple[SourceElement | None, dict[str, Any], str]:
+    lines = _semantic_lines(element)
+    if not lines:
+        return None, {}, f"文本无有效内容：{element.id}"
+    chosen, fits = fit_text_lines(
+        lines,
+        box,
+        base_pt=base_pt,
+        min_pt=min_pt,
+        prefer_single_line=prefer_single_line,
+    )
+    if not fits:
+        return None, {}, f"文本超出安全区域容量：{element.id}"
+    copy = deepcopy(element)
+    before_sizes = sorted(
+        {
+            round(float(run.size_pt), 2)
+            for para in element.paragraphs
+            for run in para.runs
+            if run.size_pt is not None
+        }
+    )
+    font_normalized = False
+    spacing_normalized = False
+    contrast_fixed = False
+    after_sizes: set[float] = set()
+    copy.text_margin_left_in = 0.0
+    copy.text_margin_right_in = 0.0
+    copy.text_margin_top_in = 0.0
+    copy.text_margin_bottom_in = 0.0
+    copy.text_anchor = "t"
+    for para in copy.paragraphs:
+        if para.line_spacing_pct != 100.0 or para.line_spacing_pt is not None:
+            spacing_normalized = True
+        para.line_spacing_pct = 100.0
+        para.line_spacing_pt = None
+        if para.space_before_pt != 0.0 or para.space_before_pct is not None:
+            spacing_normalized = True
+        para.space_before_pt = 0.0
+        para.space_before_pct = None
+        if para.space_after_pt != 0.0 or para.space_after_pct is not None:
+            spacing_normalized = True
+        para.space_after_pt = 0.0
+        para.space_after_pct = None
+        para.alignment = "l"
+        for run in para.runs:
+            if run.font_name != FONT_FAMILY:
+                font_normalized = True
+            run.font_name = FONT_FAMILY
+            run.size_pt = float(chosen)
+            after_sizes.add(float(chosen))
+            if force_bold is not None:
+                run.bold = force_bold
+            original_color = run.color_hex.upper() if run.color_hex else None
+            safe, changed = _contrast_safe_color(
+                color_hex.upper(),
+                background_hex.upper(),
+                size_pt=float(chosen),
+                bold=bool(run.bold),
+            )
+            if original_color is not None and original_color != safe.upper():
+                contrast_fixed = True
+            elif changed:
+                contrast_fixed = True
+            run.color_hex = safe.upper()
+    meta = {
+        "sizes_before_pt": before_sizes,
+        "sizes_after_pt": sorted(after_sizes),
+        "font_normalized": font_normalized,
+        "size_changed": before_sizes != sorted(after_sizes),
+        "spacing_normalized": spacing_normalized,
+        "contrast_fixed": contrast_fixed,
+    }
+    return copy, meta, ""
+
+
+def _compute_native_content_optimization(
+    slide: SourceSlide,
+    canvas_w: float,
+    canvas_h: float,
+    *,
+    source_width_in: float | None = None,
+    source_height_in: float | None = None,
+    theme: Theme | None = None,
+) -> tuple[dict[str, Any] | None, list[LayoutPlacement], str]:
+    resolved_theme = theme if theme is not None else Theme()
+    scale = resolved_theme.scale
+    palette = resolved_theme.palette
+    min_pt = min_font_pt(resolved_theme)
+    sx = canvas_w / SLIDE_WIDTH_IN
+    sy = canvas_h / SLIDE_HEIGHT_IN
+    font_scale = min(sx, sy)
+    source_w = source_width_in if source_width_in and source_width_in > 0 else canvas_w
+    source_h = source_height_in if source_height_in and source_height_in > 0 else canvas_h
+
+    def lx(key: str) -> float:
+        return native_layout_value(key) * sx
+
+    def ly(key: str) -> float:
+        return native_layout_value(key) * sy
+
+    elements = slide.flat_elements()
+    if not elements:
+        return None, [], "页面无元素"
+    if slide.role_hint != "content":
+        return None, [], "原生内容语义重排仅支持 content 角色"
+    native_elements = [
+        element
+        for element in elements
+        if element.kind in ("table", "chart", "picture")
+    ]
+    if not native_elements:
+        return None, [], "无原生表格/图表/图片对象"
+    for element in elements:
+        if element.kind not in ("text", "table", "chart", "picture"):
+            return None, [], f"含其他对象（{element.kind}），保留原版式"
+        if element.unsupported_reason or element.degradation_note:
+            return None, [], "含不支持/降级对象"
+        if _element_box(element) is None:
+            return None, [], f"元素缺少几何信息：{element.id}"
+
+    background_state = getattr(slide, "background_state", "absent")
+    if background_state not in ("absent", "solid"):
+        return None, [], (
+            f"源页背景为 {background_state}，跳过原生语义重排以保留原背景"
+        )
+    background_hex = (slide.background_hex or "FFFFFF").upper()
+    if _luminance(background_hex) < 0.35:
+        return None, [], "深色背景页暂不自动语义重排（保留原版式）"
+
+    mapped_boxes: dict[str, Box] = {}
+    for element in elements:
+        box = _element_box(element)
+        assert box is not None
+        mapped_boxes[element.id] = _map_sparse_box(
+            box, source_w, source_h, canvas_w, canvas_h
+        )
+    text_elements = [
+        element
+        for element in elements
+        if element.kind == "text" and element.all_text().strip()
+    ]
+    if not text_elements:
+        return None, [], "缺少标题文本，无法语义重排"
+    ordered_texts = sorted(
+        text_elements,
+        key=lambda element: (
+            mapped_boxes[element.id][1],
+            mapped_boxes[element.id][0],
+            -_max_font_size(element),
+            element.id,
+        ),
+    )
+    title_element = ordered_texts[0]
+    other_texts = [
+        element for element in text_elements if element.id != title_element.id
+    ]
+    empty_texts = [
+        element
+        for element in elements
+        if element.kind == "text" and not element.all_text().strip()
+    ]
+
+    decos: list[LayoutPlacement] = []
+    panels: list[LayoutPlacement] = []
+    natives: list[LayoutPlacement] = []
+    texts: list[LayoutPlacement] = []
+    roles: dict[str, str] = {}
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    stats: dict[str, int] = {
+        "elements": len(elements),
+        "text_elements": len(text_elements),
+        "font_normalized": 0,
+        "size_changed": 0,
+        "spacing_normalized": 0,
+        "contrast_fixed": 0,
+        "detached_text": 0,
+        "decorations": 0,
+        "native_objects": len(native_elements),
+    }
+
+    def add_decoration(
+        key: str,
+        box: Box,
+        shape_type: str,
+        fill_hex: str,
+        *,
+        target: list[LayoutPlacement],
+        adjustments: list[float] | None = None,
+    ) -> None:
+        deco = SourceElement(
+            id=f"__deco__:{key}",
+            kind="autoshape",
+            name=key,
+            left_in=round(box[0], 4),
+            top_in=round(box[1], 4),
+            width_in=round(box[2], 4),
+            height_in=round(box[3], 4),
+            auto_shape_type=shape_type,
+            fill_color=fill_hex.upper(),
+            line_color=None,
+            effect_none=True,
+            adjustments=list(adjustments or []),
+        )
+        target.append(
+            LayoutPlacement(
+                source_id=deco.id,
+                kind="autoshape",
+                shape=deco,
+                text=None,
+                detach_text=False,
+                box=box,
+            )
+        )
+
+    def register_text(
+        element: SourceElement,
+        role: str,
+        box: Box,
+        *,
+        base_pt: float,
+        color_hex: str,
+        background_hex: str,
+        prefer_single_line: bool = False,
+        force_bold: bool | None = None,
+        target: list[LayoutPlacement] | None = None,
+    ) -> str:
+        copy, meta, error = _semantic_text_copy(
+            element,
+            box,
+            base_pt=base_pt,
+            min_pt=min_pt,
+            color_hex=color_hex,
+            background_hex=background_hex,
+            prefer_single_line=prefer_single_line,
+            force_bold=force_bold,
+        )
+        if copy is None:
+            return error
+        actions: list[str] = []
+        if meta["font_normalized"]:
+            actions.append("font_normalize")
+            stats["font_normalized"] += 1
+        if meta["size_changed"]:
+            actions.append("size_projection")
+            stats["size_changed"] += 1
+        if meta["spacing_normalized"]:
+            actions.append("spacing_normalize")
+            stats["spacing_normalized"] += 1
+        if meta["contrast_fixed"]:
+            actions.append("contrast_fix")
+            stats["contrast_fixed"] += 1
+        roles[element.id] = role
+        entries_by_id[element.id] = {
+            "source_id": element.id,
+            "kind": element.kind,
+            "role": role,
+            "detach_text": False,
+            "text_box": None,
+            "font_normalized": meta["font_normalized"],
+            "size_changed": meta["size_changed"],
+            "spacing_normalized": meta["spacing_normalized"],
+            "contrast_fixed": meta["contrast_fixed"],
+            "sizes_before_pt": meta["sizes_before_pt"],
+            "sizes_after_pt": meta["sizes_after_pt"],
+            "actions": actions,
+        }
+        (target if target is not None else texts).append(
+            LayoutPlacement(
+                source_id=element.id,
+                kind=element.kind,
+                shape=None,
+                text=copy,
+                detach_text=False,
+                box=box,
+            )
+        )
+        return ""
+
+    def register_table(element: SourceElement, box: Box) -> str:
+        base_pt = scaled_font_pt(scale.body, font_scale, min_pt)
+        fitted = fit_table_font_size(
+            element, box, min_pt=min_pt, base_pt=base_pt
+        )
+        if fitted is None:
+            return f"表格内容超出安全区域，无法保持投影级字号：{element.id}"
+        font_pt = float(fitted)
+        style_items = [
+            style
+            for row in element.table_cell_styles
+            for style in row
+        ]
+        source_fonts = [
+            style.font_name
+            for style in style_items
+            if style.font_name is not None
+        ]
+        font_normalized = not source_fonts or any(
+            name != FONT_FAMILY or not is_font_family_allowed(name)
+            for name in source_fonts
+        )
+        before_sizes = _native_font_sizes_before(element)
+        size_changed = before_sizes != [font_pt]
+        actions = ["preserve_native", "theme_normalize"]
+        if font_normalized:
+            actions.append("font_normalize")
+            stats["font_normalized"] += 1
+        if size_changed:
+            actions.append("size_projection")
+            stats["size_changed"] += 1
+        roles[element.id] = "native_table"
+        entries_by_id[element.id] = {
+            "source_id": element.id,
+            "kind": "table",
+            "role": "native_table",
+            "detach_text": False,
+            "text_box": None,
+            "font_normalized": font_normalized,
+            "size_changed": size_changed,
+            "spacing_normalized": False,
+            "contrast_fixed": False,
+            "sizes_before_pt": before_sizes,
+            "sizes_after_pt": [font_pt],
+            "actions": actions,
+        }
+        natives.append(
+            LayoutPlacement(
+                source_id=element.id,
+                kind="table",
+                shape=deepcopy(element),
+                text=None,
+                detach_text=False,
+                box=box,
+            )
+        )
+        return ""
+
+    def register_chart(element: SourceElement, box: Box) -> str:
+        if box[2] < 2.0 or box[3] < 1.6:
+            return f"图表可用区域过小：{element.id}"
+        font_pt = float(chart_font_pt(resolved_theme, box))
+        before_sizes = _native_font_sizes_before(element)
+        font_normalized = (
+            element.chart_font_name is None
+            or element.chart_font_name != FONT_FAMILY
+            or not is_font_family_allowed(element.chart_font_name)
+        )
+        size_changed = before_sizes != [font_pt]
+        actions = ["preserve_native", "theme_normalize"]
+        if font_normalized:
+            actions.append("font_normalize")
+            stats["font_normalized"] += 1
+        if size_changed:
+            actions.append("size_projection")
+            stats["size_changed"] += 1
+        roles[element.id] = "native_chart"
+        entries_by_id[element.id] = {
+            "source_id": element.id,
+            "kind": "chart",
+            "role": "native_chart",
+            "detach_text": False,
+            "text_box": None,
+            "font_normalized": font_normalized,
+            "size_changed": size_changed,
+            "spacing_normalized": False,
+            "contrast_fixed": False,
+            "sizes_before_pt": before_sizes,
+            "sizes_after_pt": [font_pt],
+            "actions": actions,
+        }
+        natives.append(
+            LayoutPlacement(
+                source_id=element.id,
+                kind="chart",
+                shape=deepcopy(element),
+                text=None,
+                detach_text=False,
+                box=box,
+            )
+        )
+        return ""
+
+    def register_picture(element: SourceElement, box: Box) -> str:
+        rotated_box = fit_rotated_box(
+            box, float(element.rotation_deg or 0.0), canvas_w, canvas_h
+        )
+        roles[element.id] = "native_picture"
+        entries_by_id[element.id] = {
+            "source_id": element.id,
+            "kind": "picture",
+            "role": "native_picture",
+            "detach_text": False,
+            "text_box": None,
+            "font_normalized": False,
+            "size_changed": False,
+            "spacing_normalized": False,
+            "contrast_fixed": False,
+            "sizes_before_pt": [],
+            "sizes_after_pt": [],
+            "actions": ["preserve_native"],
+        }
+        natives.append(
+            LayoutPlacement(
+                source_id=element.id,
+                kind="picture",
+                shape=deepcopy(element),
+                text=None,
+                detach_text=False,
+                box=rotated_box,
+            )
+        )
+        return ""
+
+    # Shared page header: accent bar + semantic title.
+    add_decoration(
+        "header-bar",
+        (
+            lx("header_bar_x"),
+            ly("header_bar_y"),
+            lx("header_bar_w"),
+            ly("header_bar_h"),
+        ),
+        "RECTANGLE",
+        palette.blue,
+        target=decos,
+    )
+    title_box = (
+        lx("title_x"),
+        ly("title_y"),
+        lx("title_w"),
+        ly("title_h"),
+    )
+    title_error = register_text(
+        title_element,
+        "title",
+        title_box,
+        base_pt=scaled_font_pt(scale.page_title, font_scale, min_pt),
+        color_hex=palette.dark,
+        background_hex=background_hex,
+        prefer_single_line=True,
+        force_bold=True,
+    )
+    if title_error:
+        return None, [], f"标题无法安全放置：{title_error}"
+
+    layout_kind = "table-chart-grid"
+    media_mode = (
+        len(native_elements) == 1 and native_elements[0].kind == "picture"
+    )
+    if media_mode:
+        layout_kind = "picture-text"
+        picture = native_elements[0]
+        picture_box = (
+            lx("media_picture_x"),
+            ly("media_picture_y"),
+            lx("media_picture_w"),
+            ly("media_picture_h"),
+        )
+        threshold = (
+            mapped_boxes[picture.id][1] + mapped_boxes[picture.id][3] - 0.20
+        )
+        caption_candidates = [
+            element
+            for element in other_texts
+            if mapped_boxes[element.id][1] >= threshold
+        ]
+        caption_ids = {element.id for element in caption_candidates}
+        right_candidates = [
+            element for element in other_texts if element.id not in caption_ids
+        ]
+        body_element: SourceElement | None = None
+        key_elements: list[SourceElement] = []
+        caption_elements = sorted(
+            caption_candidates,
+            key=lambda element: (
+                mapped_boxes[element.id][1],
+                mapped_boxes[element.id][0],
+                element.id,
+            ),
+        )
+        if right_candidates:
+            ordered_right = sorted(
+                right_candidates,
+                key=lambda element: (
+                    -len(element.all_text()),
+                    mapped_boxes[element.id][1],
+                    mapped_boxes[element.id][0],
+                    element.id,
+                ),
+            )
+            body_element = ordered_right[0]
+            key_elements = sorted(
+                ordered_right[1:],
+                key=lambda element: (
+                    mapped_boxes[element.id][1],
+                    mapped_boxes[element.id][0],
+                    element.id,
+                ),
+            )
+        if body_element is not None or key_elements:
+            panel_box = (
+                lx("media_panel_x"),
+                ly("media_panel_y"),
+                lx("media_panel_w"),
+                ly("media_panel_h"),
+            )
+            add_decoration(
+                "media-panel",
+                panel_box,
+                "ROUNDED_RECTANGLE",
+                palette.tint,
+                target=panels,
+                adjustments=[0.06],
+            )
+            inner_left = lx("media_body_x")
+            inner_w = lx("media_body_w")
+            inner_top = panel_box[1] + ly("panel_pad")
+            inner_bottom = panel_box[1] + panel_box[3] - ly("panel_pad")
+            cursor_y = inner_top
+            key_gap = ly("media_key_gap")
+            base_key = scaled_font_pt(scale.item_name, font_scale, min_pt)
+            for key_element in key_elements:
+                lines = _semantic_lines(key_element)
+                if not lines:
+                    return None, [], f"要点无有效文本：{key_element.id}"
+                key_h = ly("media_key_h")
+                available = inner_bottom - cursor_y
+                if available <= 0.2:
+                    return None, [], "要点区域超出可用高度"
+                key_box = (inner_left, cursor_y, inner_w, min(key_h, available))
+                chosen, fits = fit_text_lines(
+                    lines,
+                    key_box,
+                    base_pt=base_key,
+                    min_pt=min_pt,
+                    prefer_single_line=True,
+                )
+                if not fits:
+                    needed = (
+                        _lines_need_height(lines, min_pt, inner_w)
+                        + ly("text_box_pad")
+                    )
+                    key_h = min(max(key_h, needed), available)
+                    key_box = (inner_left, cursor_y, inner_w, key_h)
+                    chosen, fits = fit_text_lines(
+                        lines,
+                        key_box,
+                        base_pt=base_key,
+                        min_pt=min_pt,
+                        prefer_single_line=True,
+                    )
+                if not fits:
+                    return None, [], f"要点文本超出安全区域容量：{key_element.id}"
+                error = register_text(
+                    key_element,
+                    "key",
+                    key_box,
+                    base_pt=base_key,
+                    color_hex=palette.dark,
+                    background_hex=palette.tint,
+                    prefer_single_line=True,
+                    force_bold=True,
+                )
+                if error:
+                    return None, [], error
+                cursor_y += key_box[3] + key_gap
+            if body_element is not None:
+                body_top = cursor_y + (
+                    ly("media_body_gap") if key_elements else 0.0
+                )
+                body_bottom = inner_bottom
+                body_h = body_bottom - body_top
+                if body_h <= 0.35:
+                    return None, [], "正文区域可用高度不足"
+                body_box = (inner_left, body_top, inner_w, body_h)
+                base_body = scaled_font_pt(scale.body, font_scale, min_pt)
+                chosen, fits = fit_text_lines(
+                    _semantic_lines(body_element),
+                    body_box,
+                    base_pt=base_body,
+                    min_pt=min_pt,
+                )
+                if not fits:
+                    return None, [], (
+                        f"正文文本超出安全区域容量，需拆页或人工确认："
+                        f"{body_element.id}"
+                    )
+                error = register_text(
+                    body_element,
+                    "body",
+                    body_box,
+                    base_pt=base_body,
+                    color_hex=palette.dark,
+                    background_hex=palette.tint,
+                )
+                if error:
+                    return None, [], error
+        if caption_elements:
+            caption_left = lx("media_picture_x")
+            caption_w = lx("media_caption_w")
+            caption_top = ly("media_caption_y")
+            caption_bottom = min(
+                canvas_h - ly("media_caption_bottom_margin"),
+                caption_top + ly("media_caption_h"),
+            )
+            cursor_y = caption_top
+            caption_gap = ly("media_caption_gap")
+            base_caption = scaled_font_pt(scale.caption, font_scale, min_pt)
+            for caption_element in caption_elements:
+                lines = _semantic_lines(caption_element)
+                if not lines:
+                    return None, [], f"图注无有效文本：{caption_element.id}"
+                remaining = caption_bottom - cursor_y
+                if remaining <= 0.15:
+                    return None, [], "图注区域超出可用高度"
+                probe_box = (caption_left, cursor_y, caption_w, remaining)
+                chosen, fits = fit_text_lines(
+                    lines,
+                    probe_box,
+                    base_pt=base_caption,
+                    min_pt=min_pt,
+                )
+                if not fits:
+                    return None, [], f"图注文本超出安全区域容量：{caption_element.id}"
+                needed = (
+                    _lines_need_height(lines, chosen, caption_w)
+                    + ly("text_box_pad")
+                )
+                box_h = min(remaining, max(needed, ly("media_caption_min_h")))
+                caption_box = (caption_left, cursor_y, caption_w, box_h)
+                error = register_text(
+                    caption_element,
+                    "caption",
+                    caption_box,
+                    base_pt=base_caption,
+                    color_hex=palette.mute,
+                    background_hex=background_hex,
+                )
+                if error:
+                    return None, [], error
+                cursor_y += box_h + caption_gap
+        error = register_picture(picture, picture_box)
+        if error:
+            return None, [], error
+    else:
+        content_x = lx("content_x")
+        content_w = lx("content_w")
+        content_top = ly("content_top")
+        content_bottom = ly("content_bottom")
+        gap = lx("gap")
+        annotations = list(other_texts)
+        footer_items: list[tuple[SourceElement, Box]] = []
+        footer_pt = 0
+        footer_top = content_bottom
+        if annotations:
+            max_footer_h = ly("footer_max_h")
+            base_annot = scaled_font_pt(scale.section_label, font_scale, min_pt)
+            count = len(annotations)
+            row_w = (content_w - gap * (count - 1)) / count
+            chosen_horizontal: (
+                tuple[int, list[tuple[SourceElement, Box]], float] | None
+            ) = None
+            if row_w >= 0.8:
+                for size in range(base_annot, min_pt - 1, -1):
+                    needs = [
+                        _lines_need_height(
+                            _semantic_lines(element), float(size), row_w
+                        )
+                        for element in annotations
+                    ]
+                    max_need = max(needs)
+                    row_h = max(
+                        max_need + ly("text_box_pad"),
+                        ly("footer_min_row_h"),
+                    )
+                    if row_h <= max_footer_h:
+                        y = content_bottom - row_h
+                        boxes = [
+                            (
+                                content_x + idx * (row_w + gap),
+                                y,
+                                row_w,
+                                row_h,
+                            )
+                            for idx in range(count)
+                        ]
+                        chosen_horizontal = (
+                            size,
+                            list(zip(annotations, boxes, strict=True)),
+                            y - ly("footer_gap"),
+                        )
+                        break
+            if chosen_horizontal is not None:
+                footer_pt, footer_items, footer_top = chosen_horizontal
+            else:
+                full_w = content_w
+                chosen_vertical: (
+                    tuple[int, list[tuple[SourceElement, Box]], float] | None
+                ) = None
+                for size in range(base_annot, min_pt - 1, -1):
+                    needs = [
+                        _lines_need_height(
+                            _semantic_lines(element), float(size), full_w
+                        )
+                        + ly("text_box_pad")
+                        for element in annotations
+                    ]
+                    stack_gap = ly("footer_stack_gap")
+                    total = sum(needs) + stack_gap * (count - 1)
+                    if total <= max_footer_h:
+                        y = content_bottom - total
+                        vertical_boxes: list[tuple[SourceElement, Box]] = []
+                        cursor = y
+                        for need, element in zip(needs, annotations, strict=True):
+                            vertical_boxes.append(
+                                (element, (content_x, cursor, full_w, need))
+                            )
+                            cursor += need + stack_gap
+                        chosen_vertical = (
+                            size,
+                            vertical_boxes,
+                            y - ly("footer_gap"),
+                        )
+                        break
+                if chosen_vertical is None:
+                    return None, [], "注释文本超出页脚安全容量"
+                footer_pt, footer_items, footer_top = chosen_vertical
+        area_top = content_top
+        area_bottom = footer_top if footer_items else content_bottom
+        area_h = area_bottom - area_top
+        if area_h <= 0.6:
+            return None, [], "原生对象可用区域高度不足"
+        area = (content_x, area_top, content_w, area_h)
+        native_count = len(native_elements)
+        if native_count == 1:
+            cell_boxes = [area]
+        else:
+            grid_cols = 2
+            grid_rows = math.ceil(native_count / grid_cols)
+            gap_x = lx("grid_gap_x")
+            gap_y = ly("grid_gap_y")
+            cell_w = (area[2] - gap_x * (grid_cols - 1)) / grid_cols
+            cell_h = (area[3] - gap_y * (grid_rows - 1)) / grid_rows
+            if cell_w <= 0.5 or cell_h <= 0.5:
+                return None, [], "多原生对象网格可用尺寸不足"
+            cell_boxes = []
+            for idx in range(native_count):
+                row = idx // grid_cols
+                col = idx % grid_cols
+                cell_boxes.append(
+                    (
+                        area[0] + col * (cell_w + gap_x),
+                        area[1] + row * (cell_h + gap_y),
+                        cell_w,
+                        cell_h,
+                    )
+                )
+        for element, cell_box in zip(native_elements, cell_boxes, strict=True):
+            if element.kind == "table":
+                error = register_table(element, cell_box)
+                if error:
+                    return None, [], error
+            elif element.kind == "chart":
+                pad_x = lx("panel_pad")
+                pad_y = ly("panel_pad")
+                panel_box = cell_box
+                chart_box = inset_box(panel_box, pad_x, pad_y)
+                add_decoration(
+                    f"chart-panel-{element.id}",
+                    panel_box,
+                    "ROUNDED_RECTANGLE",
+                    palette.tint,
+                    target=panels,
+                    adjustments=[0.04],
+                )
+                error = register_chart(element, chart_box)
+                if error:
+                    return None, [], error
+            else:
+                error = register_picture(element, cell_box)
+                if error:
+                    return None, [], error
+        for element, box in footer_items:
+            error = register_text(
+                element,
+                "note",
+                box,
+                base_pt=float(footer_pt),
+                color_hex=palette.mute,
+                background_hex=background_hex,
+            )
+            if error:
+                return None, [], error
+
+    for element in empty_texts:
+        roles[element.id] = "empty"
+        entries_by_id[element.id] = {
+            "source_id": element.id,
+            "kind": element.kind,
+            "role": "empty",
+            "detach_text": False,
+            "text_box": None,
+            "font_normalized": False,
+            "size_changed": False,
+            "spacing_normalized": False,
+            "contrast_fixed": False,
+            "sizes_before_pt": [],
+            "sizes_after_pt": [],
+            "actions": [],
+        }
+
+    missing = [element.id for element in elements if element.id not in entries_by_id]
+    if missing:
+        return None, [], f"语义重排遗漏元素：{', '.join(missing)}"
+    placements = decos + panels + natives + texts
+    for placement in placements:
+        if not box_within_canvas(placement.box, canvas_w, canvas_h):
+            return None, [], f"布局元素越界：{placement.source_id}"
+    text_placements = [placement for placement in placements if placement.text is not None]
+    for index, first in enumerate(text_placements):
+        for second in text_placements[index + 1 :]:
+            if _intersection_area(first.box, second.box) > _OVERLAP_MIN_AREA:
+                return None, [], (
+                    f"文本区域重叠无法安全消除：{first.source_id}/{second.source_id}"
+                )
+    stats["decorations"] = len(decos) + len(panels)
+    entries = [entries_by_id[element.id] for element in elements]
+    role_map = {element.id: roles.get(element.id, "empty") for element in elements}
+    spec = {
+        "skeleton": LAYOUT_OPTIMIZE_SKELETON,
+        "mode": NATIVE_OPTIMIZE_MODE,
+        "roles": role_map,
+        "elements": entries,
+        "stats": stats,
+        "reason": f"{NATIVE_OPTIMIZE_REASON}（{layout_kind}）",
+    }
+    return spec, placements, ""
+
+
+def _build_native_content_spec(
+    slide: SourceSlide,
+    canvas_w: float,
+    canvas_h: float,
+    *,
+    source_width_in: float | None = None,
+    source_height_in: float | None = None,
+    theme: Theme | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    spec, _, reason = _compute_native_content_optimization(
+        slide,
+        canvas_w,
+        canvas_h,
+        source_width_in=source_width_in,
+        source_height_in=source_height_in,
+        theme=theme,
+    )
+    return spec, reason
+
+
+def build_native_optimized_placements(
+    slide: SourceSlide,
+    canvas_w: float,
+    canvas_h: float,
+    *,
+    source_width_in: float | None = None,
+    source_height_in: float | None = None,
+    theme: Theme | None = None,
+) -> tuple[list[LayoutPlacement], str]:
+    _, placements, reason = _compute_native_content_optimization(
+        slide,
+        canvas_w,
+        canvas_h,
+        source_width_in=source_width_in,
+        source_height_in=source_height_in,
+        theme=theme,
+    )
+    if reason:
+        return [], reason
+    return placements, ""
+
+
 def build_optimized_page(
     slide: SourceSlide,
     slide_width_in: float | None = None,
@@ -1471,16 +2568,47 @@ def build_optimized_page(
     elements = slide.flat_elements()
     if not elements:
         return None, "页面无元素"
+    native_kinds = ("table", "chart", "picture")
     for element in elements:
+        if element.kind in native_kinds:
+            if preserve_theme_shapes and slide.role_hint == "content":
+                if element.unsupported_reason or element.degradation_note:
+                    return None, "含不支持/降级对象"
+                continue
+            return None, f"含非文本对象（{element.kind}）"
         if element.kind not in ("text", "autoshape"):
             return None, f"含非文本对象（{element.kind}）"
         if not preserve_theme_shapes and element.kind != "text":
             return None, f"含非文本对象（{element.kind}）"
         if element.unsupported_reason or element.degradation_note:
             return None, "含不支持/降级对象"
+    native_elements = [
+        element for element in elements if element.kind in native_kinds
+    ]
     has_autoshape = any(element.kind == "autoshape" for element in elements)
     multicolumn = _is_multicolumn_text_layout(elements)
     all_text_only = all(element.kind == "text" for element in elements)
+    if preserve_theme_shapes and slide.role_hint == "content" and native_elements:
+        if has_autoshape or multicolumn:
+            layout_spec, layout_reason = build_layout_optimized_page(
+                slide, allow_native=True, theme=resolved_theme
+            )
+            if layout_spec is not None:
+                return layout_spec, ""
+            return None, layout_reason
+        if _native_page_needs_optimization(slide):
+            native_spec, native_reason = _build_native_content_spec(
+                slide,
+                width,
+                height,
+                source_width_in=source_width_in,
+                source_height_in=source_height_in,
+                theme=resolved_theme,
+            )
+            if native_spec is not None:
+                return native_spec, ""
+            return None, native_reason
+        return None, f"含非文本对象（{native_elements[0].kind}）"
     if (
         preserve_theme_shapes
         and slide.role_hint in ("cover", "summary")

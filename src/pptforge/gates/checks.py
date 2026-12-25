@@ -203,6 +203,112 @@ def _check_fonts(slide_idx: int, slide, issues: list[str]) -> None:
                             f"P{slide_idx} 字号 {size_pt}pt 低于下限"
                             f" {MIN_RUN_SIZE}：{run.text[:20]!r}"
                         )
+    _check_table_fonts(slide_idx, slide, issues)
+    _check_chart_fonts(slide_idx, slide, issues)
+
+
+def _check_table_fonts(slide_idx: int, slide, issues: list[str]) -> None:
+    for shape in slide.shapes:
+        if not getattr(shape, "has_table", False):
+            continue
+        for row in shape.table.rows:
+            for cell in row.cells:
+                fill_hex: str | None = None
+                try:
+                    fill_hex = _valid_hex(str(cell.fill.fore_color.rgb))
+                except Exception:
+                    fill_hex = None
+                for para in cell.text_frame.paragraphs:
+                    for run in para.runs:
+                        if not run.text.strip():
+                            continue
+                        names = _run_font_names(run)
+                        if names and not all(
+                            is_font_family_allowed(name) for name in names
+                        ):
+                            issues.append(
+                                f"P{slide_idx} 表格字体非{FONT_FAMILY}："
+                                f"{run.text[:20]!r} -> {names}"
+                            )
+                        if run.font.size is not None:
+                            size_pt = run.font.size.pt
+                            if size_pt < MIN_RUN_SIZE:
+                                issues.append(
+                                    f"P{slide_idx} 表格字号 {size_pt}pt 低于下限"
+                                    f" {MIN_RUN_SIZE}：{run.text[:20]!r}"
+                                )
+                        if fill_hex is None:
+                            continue
+                        try:
+                            fg_hex = _valid_hex(str(run.font.color.rgb))
+                        except Exception:
+                            fg_hex = None
+                        if fg_hex is None:
+                            continue
+                        ratio = _contrast_ratio(fg_hex, fill_hex)
+                        size_pt = (
+                            run.font.size.pt if run.font.size is not None else 0
+                        )
+                        is_bold = bool(run.font.bold)
+                        is_large = size_pt >= LARGE_TEXT_PT or (
+                            is_bold and size_pt >= BOLD_LARGE_TEXT_PT
+                        )
+                        threshold = CONTRAST_LARGE if is_large else CONTRAST_BODY
+                        if ratio < threshold:
+                            issues.append(
+                                f"P{slide_idx} 表格对比度 {ratio:.2f} 低于 "
+                                f"{threshold}：{run.text[:20]!r}"
+                                f"（{fg_hex} 对 {fill_hex}）"
+                            )
+
+
+def _check_chart_fonts(slide_idx: int, slide, issues: list[str]) -> None:
+    for shape in slide.shapes:
+        if not getattr(shape, "has_chart", False):
+            continue
+        chart = shape.chart
+        try:
+            root = chart._chartSpace
+        except Exception:
+            continue
+        label = "图表"
+        try:
+            if chart.has_title and chart.chart_title is not None:
+                title = str(chart.chart_title.text_frame.text).strip()
+                if title:
+                    label = f"图表『{title[:16]}』"
+        except Exception:
+            pass
+        bad_fonts: set[str] = set()
+        bad_sizes: set[float] = set()
+        for tag in ("a:defRPr", "a:rPr"):
+            for rpr in root.iter(qn(tag)):
+                raw = rpr.get("sz")
+                if raw is not None:
+                    try:
+                        size_pt = float(raw) / 100.0
+                    except ValueError:
+                        size_pt = None
+                    if size_pt is not None and size_pt < MIN_RUN_SIZE:
+                        bad_sizes.add(round(size_pt, 2))
+                names: set[str] = set()
+                for font_tag in ("a:latin", "a:ea", "a:cs"):
+                    node = rpr.find(qn(font_tag))
+                    if node is not None:
+                        typeface = node.get("typeface")
+                        if typeface:
+                            names.add(typeface)
+                bad_fonts.update(
+                    name for name in names if not is_font_family_allowed(name)
+                )
+        for size_pt in sorted(bad_sizes):
+            issues.append(
+                f"P{slide_idx} {label}字号 {size_pt}pt 低于下限 {MIN_RUN_SIZE}"
+            )
+        if bad_fonts:
+            issues.append(
+                f"P{slide_idx} {label}字体非{FONT_FAMILY} -> {bad_fonts}"
+            )
 
 
 def _check_bounds(
