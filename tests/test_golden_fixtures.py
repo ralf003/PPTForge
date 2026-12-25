@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -319,6 +320,14 @@ def test_source_docs_are_valid_and_reusable() -> None:
     raw = pdf.read_bytes()
     assert raw.startswith(b"%PDF-1.4")
     assert raw.rstrip().endswith(b"%%EOF")
+    length_match = re.search(rb"/Length (\d+)", raw)
+    assert length_match is not None
+    stream_start = raw.index(b"stream\n") + len(b"stream\n")
+    stream_end = raw.index(b"endstream", stream_start)
+    assert stream_end - stream_start == int(length_match.group(1)) == 1043
+    startxref = int(raw.split(b"startxref\n")[1].split(b"\n")[0])
+    assert startxref == 1432
+    assert raw[startxref : startxref + 5] == b"xref\n"
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
         proc = subprocess.run(

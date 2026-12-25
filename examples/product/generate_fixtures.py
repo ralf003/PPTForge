@@ -1071,7 +1071,7 @@ def _generate_pdf(path: Path) -> None:
             content_lines.append("T*")
         content_lines.append(f"({esc(line)}) Tj")
     content_lines.append("ET")
-    stream = ("\n".join(content_lines) + "\n").encode("ascii")
+    stream = ("\n".join(content_lines) + "\n\n").encode("ascii")
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
