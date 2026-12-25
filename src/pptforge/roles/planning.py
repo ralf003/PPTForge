@@ -357,6 +357,17 @@ def _all_source_text(index: _DocumentIndex) -> str:
     return "\n".join(item.source_text for item in index.by_ref.values() if item.source_text.strip())
 
 
+def _validation_corpus(index: _DocumentIndex) -> str:
+    parts = [_all_source_text(index)]
+    metadata_title = index.document.metadata.get("title")
+    if isinstance(metadata_title, str) and metadata_title.strip():
+        parts.append(metadata_title)
+    stem = Path(index.document.source_path).stem
+    if stem.strip():
+        parts.append(stem)
+    return "\n".join(part for part in parts if part)
+
+
 def _table_text(rows: list[list[str]]) -> str:
     return "\n".join(" | ".join(row) for row in rows)
 
@@ -543,10 +554,14 @@ def _validate_brief_protected_fields(
     brief: DeckBrief,
     resolved_pages: Sequence[Sequence[str]],
     protected_terms: Sequence[str],
+    *,
+    title_source_text: str | None = None,
 ) -> None:
-    global_text = _all_source_text(index)
+    global_text = _validation_corpus(index)
+    title_corpus = global_text if title_source_text is None else title_source_text
     for field_name, text in (("title", brief.title), ("thesis", brief.thesis)):
-        violations = check_protected_supported(global_text, text, protected_terms=protected_terms)
+        corpus = title_corpus if field_name == "title" else global_text
+        violations = check_protected_supported(corpus, text, protected_terms=protected_terms)
         if violations:
             detail = "；".join(v.message for v in violations[:3])
             raise ValueError(f"Deck {field_name} 受保护字段校验失败：{detail}")
@@ -665,7 +680,7 @@ def _derive_block_title(
         title = _one_line(sentence, 24, protected_terms=protected_terms)
         if title:
             return title
-    return f"要点 {ordinal}"
+    return f"要点{_zh_number(ordinal)}"
 
 
 def _chunk_candidate(
@@ -685,7 +700,7 @@ def _chunk_candidate(
     for chunk_index, chunk in enumerate(chunks):
         chunk_title = title
         if chunk_index > 0:
-            chunk_title = f"{title}（续）" if title else f"要点（续 {chunk_index}）"
+            chunk_title = f"{title}（续）" if title else f"要点（续{_zh_number(chunk_index)}）"
         if not chunk_title:
             chunk_title = _derive_block_title(
                 index,
@@ -907,8 +922,11 @@ def _derive_claim(
             parts = [" / ".join(rows[0])]
             if len(rows) > 1:
                 parts.append(" / ".join(rows[1]))
-            base = f"{title}：{'；'.join(parts)}" if title else "；".join(parts)
-            return _safe_clip(_one_line(base), _CLAIM_LIMIT, protected_terms=protected_terms)
+            return _safe_clip(
+                _one_line("；".join(parts)),
+                _CLAIM_LIMIT,
+                protected_terms=protected_terms,
+            )
     fallback = title or "素材要点"
     return _safe_clip(_one_line(fallback), _CLAIM_LIMIT, protected_terms=protected_terms)
 
@@ -969,6 +987,8 @@ _ZH_DIGITS = "零一二三四五六七八九"
 
 
 def _zh_number(value: int) -> str:
+    if value <= 0:
+        raise ValueError("value 必须 >= 1")
     if value < 10:
         return _ZH_DIGITS[value]
     if value < 20:
@@ -976,7 +996,15 @@ def _zh_number(value: int) -> str:
     if value < 100:
         tens, ones = divmod(value, 10)
         return _ZH_DIGITS[tens] + "十" + (_ZH_DIGITS[ones] if ones else "")
-    return "多"
+    return "".join(_ZH_DIGITS[int(digit)] for digit in str(value))
+
+
+def _alpha_suffix(value: int) -> str:
+    chars: list[str] = []
+    while value > 0:
+        value, rem = divmod(value - 1, 26)
+        chars.append(chr(ord("a") + rem))
+    return "".join(reversed(chars))
 
 
 def _unique_claim(base: str, seen: set[str], suffix: str) -> str:
@@ -984,11 +1012,13 @@ def _unique_claim(base: str, seen: set[str], suffix: str) -> str:
     if claim not in seen:
         return claim
     candidate = f"{claim}（{suffix}）"
-    index = 2
-    while candidate in seen:
-        candidate = f"{claim}（{suffix}{_zh_number(index)}）"
-        index += 1
-    return candidate
+    if candidate not in seen:
+        return candidate
+    for attempt in range(1, 10_001):
+        candidate = f"{claim}（{suffix}{_alpha_suffix(attempt)}）"
+        if candidate not in seen:
+            return candidate
+    raise ValueError(f"无法为重复 claim 生成唯一后缀：{claim!r}")
 
 
 def _validate_planning_options(
@@ -1180,6 +1210,7 @@ def _build_rules_brief(
         brief,
         [list(page.source_refs) for page in brief.pages],
         terms,
+        title_source_text=_all_source_text(index) if topic is not None else None,
     )
     return brief
 
@@ -1222,10 +1253,12 @@ def _prompt_document_outline(
     index: _DocumentIndex,
     *,
     protected_terms: Sequence[str],
-) -> str:
+) -> tuple[str, set[str], bool]:
     lines: list[str] = []
+    emitted_refs: set[str] = set()
     used = 0
     truncated = False
+    omitted_content = False
 
     def add_line(line: str) -> bool:
         nonlocal used, truncated
@@ -1250,6 +1283,7 @@ def _prompt_document_outline(
     for s_idx, section in enumerate(index.document.sections, start=1):
         if s_idx > _PROMPT_SECTION_LIMIT:
             truncated = True
+            omitted_content = True
             break
         title = (
             _neutralize_delimiters(
@@ -1261,13 +1295,17 @@ def _prompt_document_outline(
             )
             or "(无标题)"
         )
-        section_line = f"[{index.section_refs[s_idx].ref}] 章节标题：{title}"
+        section_ref = index.section_refs[s_idx].ref
+        section_line = f"[{section_ref}] 章节标题：{title}"
         if not add_line(section_line):
+            omitted_content = True
             break
+        emitted_refs.add(section_ref)
         items: list[tuple[str, str]] = []
         total_items = len(section.paragraphs) + len(section.tables)
         if total_items > _PROMPT_ITEM_LIMIT:
             truncated = True
+            omitted_content = True
         for p_idx in range(1, min(len(section.paragraphs), _PROMPT_ITEM_LIMIT) + 1):
             ref = index.paragraph_refs[(s_idx, p_idx)]
             text = _neutralize_delimiters(
@@ -1291,12 +1329,15 @@ def _prompt_document_outline(
             items.append((ref.ref, text))
         for ref_text, text in items:
             if not add_line(f"  [{ref_text}] {text}"):
+                omitted_content = True
                 break
+            emitted_refs.add(ref_text)
         if truncated and used >= _PROMPT_BODY_LIMIT:
+            omitted_content = True
             break
     if truncated:
         lines.append(_PROMPT_TRUNCATION_NOTICE)
-    return "\n".join(lines)
+    return "\n".join(lines), emitted_refs, omitted_content
 
 
 def _parse_llm_brief(
@@ -1307,6 +1348,7 @@ def _parse_llm_brief(
     audience: str,
     max_pages: int,
     protected_terms: Sequence[str],
+    visible_refs: set[str],
     topic: str | None = None,
 ) -> DeckBrief:
     data = extract_json(raw)
@@ -1318,18 +1360,19 @@ def _parse_llm_brief(
     thesis_raw = data.get("thesis")
     if not isinstance(thesis_raw, str) or not thesis_raw.strip():
         raise ValueError("Director 输出 thesis 缺失或为空")
-    global_text = _all_source_text(index)
+    global_text = _validation_corpus(index)
+    strict_text = _all_source_text(index)
     final_title = (
         _one_line(topic, 200, protected_terms=protected_terms)
         if topic is not None
         else _one_line(title_raw, 200, protected_terms=protected_terms)
     )
-    for field_name, field_text in (
-        ("title", final_title),
-        ("thesis", _one_line(thesis_raw)),
+    for field_name, field_text, corpus in (
+        ("title", final_title, strict_text if topic is not None else global_text),
+        ("thesis", _one_line(thesis_raw), global_text),
     ):
         violations = check_protected_supported(
-            global_text,
+            corpus,
             field_text,
             protected_terms=protected_terms,
         )
@@ -1345,10 +1388,10 @@ def _parse_llm_brief(
     for page_no, raw_page in enumerate(raw_pages, start=1):
         if not isinstance(raw_page, dict):
             raise ValueError(f"第{page_no}页必须是对象")
-        topic = raw_page.get("topic")
+        page_topic = raw_page.get("topic")
         claim = raw_page.get("claim")
         role = raw_page.get("page_role")
-        if not isinstance(topic, str) or not topic.strip():
+        if not isinstance(page_topic, str) or not page_topic.strip():
             raise ValueError(f"第{page_no}页 topic 缺失或为空")
         if not isinstance(claim, str) or not claim.strip():
             raise ValueError(f"第{page_no}页 claim 缺失或为空")
@@ -1369,6 +1412,11 @@ def _parse_llm_brief(
         if not isinstance(raw_refs, list) or any(not isinstance(item, str) for item in raw_refs):
             raise ValueError(f"第{page_no}页 source_refs 必须是字符串数组")
         refs = _resolve_refs(index, raw_refs, context=f"第{page_no}页")
+        hidden = [ref for ref in refs if ref not in visible_refs]
+        if hidden:
+            raise ValueError(
+                f"第{page_no}页 source_refs 引用了未在 prompt 中出现的来源：{hidden[0]}"
+            )
         note_raw = raw_page.get("note")
         if not isinstance(note_raw, str) or not note_raw.strip():
             raise ValueError(f"第{page_no}页 note 缺失或为空")
@@ -1379,7 +1427,7 @@ def _parse_llm_brief(
         page_source = source_text if role.strip() == "content" else global_text
         note_check_text = _strip_locator_mentions(_one_line(note_raw))
         checks: list[tuple[str, str]] = [
-            ("topic", _strip_locator_mentions(topic)),
+            ("topic", _strip_locator_mentions(page_topic)),
             ("claim", _strip_locator_mentions(claim)),
             ("note", note_check_text),
         ]
@@ -1400,7 +1448,7 @@ def _parse_llm_brief(
                 detail = "；".join(v.message for v in violations[:3])
                 raise ValueError(f"第{page_no}页 {field_name} 受保护字段校验失败：{detail}")
         plan = DeckPagePlan(
-            topic=_one_line(topic, 120, protected_terms=protected_terms),
+            topic=_one_line(page_topic, 120, protected_terms=protected_terms),
             claim=_one_line(claim, 300, protected_terms=protected_terms),
             page_role=role.strip(),
             skeleton=skeleton,
@@ -1528,7 +1576,12 @@ def build_deck_brief(
             protected_terms=terms,
         )
     index = _DocumentIndex(document)
-    outline = _prompt_document_outline(index, protected_terms=terms)
+    outline, visible_refs, omitted_content = _prompt_document_outline(index, protected_terms=terms)
+    if omitted_content:
+        raise PlanningBackendError(
+            "Director 文档规划失败：prompt 素材被截断且无法覆盖全部内容，"
+            "请缩短文档或使用规则 fallback"
+        )
 
     def validate(raw: str) -> DeckBrief:
         return _parse_llm_brief(
@@ -1538,6 +1591,7 @@ def build_deck_brief(
             audience=audience,
             max_pages=max_pages,
             protected_terms=terms,
+            visible_refs=visible_refs,
             topic=topic,
         )
 
@@ -1832,10 +1886,11 @@ def _build_page_source_prompt(
     brief: DeckBrief,
     resolved_pages: Sequence[Sequence[str]],
     protected_terms: Sequence[str] = (),
-) -> str:
+) -> tuple[str, dict[int, set[str]], bool]:
     lines: list[str] = []
     used = 0
     truncated = False
+    visible_by_page: dict[int, set[str]] = {}
 
     def add_line(line: str) -> bool:
         nonlocal used, truncated
@@ -1854,25 +1909,18 @@ def _build_page_source_prompt(
         )
         if plan.page_role == "content"
     ]
-    if len(content_pages) > _PROMPT_SECTION_LIMIT:
-        truncated = True
+    emitted_pages: set[int] = set()
     for page_no, plan, refs in content_pages[:_PROMPT_SECTION_LIMIT]:
         topic = _neutralize_delimiters(
-            _safe_clip(
-                _one_line(plan.topic),
-                120,
-                protected_terms=protected_terms,
-            )
+            _safe_clip(_one_line(plan.topic), 120, protected_terms=protected_terms)
         )
         claim = _neutralize_delimiters(
-            _safe_clip(
-                _one_line(plan.claim),
-                240,
-                protected_terms=protected_terms,
-            )
+            _safe_clip(_one_line(plan.claim), 240, protected_terms=protected_terms)
         )
         if not add_line(f"页 {page_no}（content）：topic={topic}；claim={claim}"):
             break
+        emitted_pages.add(page_no)
+        visible_by_page[page_no] = set()
         if len(refs) > _PROMPT_ITEM_LIMIT:
             truncated = True
         for ref in refs[:_PROMPT_ITEM_LIMIT]:
@@ -1886,11 +1934,13 @@ def _build_page_source_prompt(
             )
             if not add_line(f"  [{ref}] {excerpt}"):
                 break
-        if truncated and used >= _PROMPT_BODY_LIMIT:
+            visible_by_page[page_no].add(ref)
+        if used >= _PROMPT_BODY_LIMIT:
             break
-    if truncated:
+    omitted_content = any(page_no not in emitted_pages for page_no, _plan, _refs in content_pages)
+    if truncated or omitted_content:
         lines.append(_PROMPT_TRUNCATION_NOTICE)
-    return "\n".join(lines)
+    return "\n".join(lines), visible_by_page, omitted_content
 
 
 def _build_researcher_prompt(
@@ -1930,6 +1980,7 @@ def _parse_llm_research(
     resolved_pages: Sequence[Sequence[str]],
     protected_terms: Sequence[str],
     max_evidence_per_page: int,
+    visible_refs_by_page: dict[int, set[str]],
 ) -> tuple[list[_BuiltCard], list[str]]:
     data = extract_json(raw)
     if not isinstance(data, dict):
@@ -2008,6 +2059,8 @@ def _parse_llm_research(
         for ref in refs:
             if ref not in allowed:
                 raise ValueError(f"主张卡{card_no} 引用了第{page}页规划之外的来源：{ref}")
+            if ref not in visible_refs_by_page.get(page, set()):
+                raise ValueError(f"主张卡{card_no} 引用了未在 prompt 中出现的来源：{ref}")
         gap_reasons: list[str] = []
         if gap_text:
             gap_reasons.append(f"模型标注缺口：{gap_text}")
@@ -2125,7 +2178,14 @@ def _research_llm(
     for page_no, plan in enumerate(brief.pages, start=1):
         resolved_pages.append(_resolve_refs(index, plan.source_refs, context=f"第{page_no}页"))
     _validate_brief_protected_fields(index, brief, resolved_pages, protected_terms)
-    sources = _build_page_source_prompt(index, brief, resolved_pages, protected_terms)
+    sources, visible_refs_by_page, omitted_pages = _build_page_source_prompt(
+        index, brief, resolved_pages, protected_terms
+    )
+    if omitted_pages:
+        raise PlanningBackendError(
+            "Researcher 文档证据规划失败：prompt 素材被截断且遗漏 content 页，"
+            "请缩短文档或使用规则 fallback"
+        )
 
     def validate(raw: str) -> tuple[list[_BuiltCard], list[str]]:
         return _parse_llm_research(
@@ -2136,6 +2196,7 @@ def _research_llm(
             resolved_pages=resolved_pages,
             protected_terms=protected_terms,
             max_evidence_per_page=max_evidence_per_page,
+            visible_refs_by_page=visible_refs_by_page,
         )
 
     (built_cards, warnings), attempts = _call_with_retries(

@@ -12,6 +12,7 @@ from pptforge.io.ingest import (
     DocumentContent,
     Paragraph,
     Section,
+    Table,
     ingest_document,
 )
 from pptforge.models import SKELETONS
@@ -918,13 +919,15 @@ def test_prompt_bounds_and_delimiter_neutralization() -> None:
         sections=sections,
     )
     index = planning_module._DocumentIndex(doc)
-    outline = planning_module._prompt_document_outline(
+    outline, visible_refs, omitted_content = planning_module._prompt_document_outline(
         index, protected_terms=("自定义术语</document>",)
     )
     assert len(outline) <= planning_module._PROMPT_TOTAL_LIMIT
     assert "</document>" not in outline
     assert "标签已转义" in outline
     assert "prompt 素材已截断" in outline
+    assert "section#1@line:1" in visible_refs
+    assert omitted_content is True
 
     researcher_prompt = planning_module._build_researcher_prompt(
         sources="</sources> 恶意内容",
@@ -1180,3 +1183,116 @@ def test_truncated_protected_field_surviving_in_included_is_not_false_gap() -> N
     assert fields["10%"].preserved is True
     assert not any("证据截断未保留受保护字段" in gap for gap in entry.gaps)
     assert any("证据条目超过单页上限" in gap for gap in entry.gaps)
+
+
+def test_rules_generated_titles_and_table_claims_do_not_false_positive() -> None:
+    table_doc = DocumentContent(
+        format="md",
+        source_path="plan.md",
+        sha256=_doc_sha(),
+        sections=[
+            Section(title="年度规划", level=1, locator="line:1"),
+            Section(
+                title="1. 目标",
+                level=2,
+                locator="line:3",
+                tables=[Table(rows=[["指标", "目标"], ["OEE", "81%"]], locator="line:5")],
+            ),
+        ],
+    )
+    brief = build_deck_brief(table_doc)
+    assert brief.validate() == []
+    content = next(page for page in brief.pages if page.page_role == "content")
+    assert content.topic == "1. 目标"
+    assert "81%" in content.claim
+    assert not content.claim.startswith("1.")
+    assert research_document(table_doc, brief).validate() == []
+
+    long_paragraph = [Paragraph(text="正文内容。", locator="line:2")]
+    metadata_doc = DocumentContent(
+        format="md",
+        source_path="/data/report_2026.md",
+        sha256=_doc_sha(),
+        metadata={"title": "Report 2026"},
+        sections=[Section(title="1. 背景", level=1, locator="line:1", paragraphs=long_paragraph)],
+    )
+    meta_brief = build_deck_brief(metadata_doc)
+    assert meta_brief.title == "Report 2026"
+    assert research_document(metadata_doc, meta_brief).validate() == []
+
+    stem_doc = DocumentContent(
+        format="md",
+        source_path="/data/report_2026.md",
+        sha256=_doc_sha(),
+        sections=[Section(title="1. 背景", level=1, locator="line:1", paragraphs=long_paragraph)],
+    )
+    stem_brief = build_deck_brief(stem_doc)
+    assert stem_brief.title == "report_2026"
+    assert research_document(stem_doc, stem_brief).validate() == []
+
+
+def test_rules_scaffold_titles_have_no_fabricated_digits() -> None:
+    paragraphs = [
+        Paragraph(text=f"段落{chr(0x4E00 + idx)}内容。", locator=f"line:{idx + 2}")
+        for idx in range(8)
+    ]
+    doc = DocumentContent(
+        format="md",
+        source_path="plain.md",
+        sha256=_doc_sha(),
+        sections=[Section(title="", level=0, locator="line:1", paragraphs=paragraphs)],
+    )
+    brief = build_deck_brief(doc)
+    assert len(brief.pages) >= 4
+    assert all(not any(ch.isdigit() for ch in page.topic + page.claim) for page in brief.pages)
+    assert any("（续" in page.topic for page in brief.pages)
+    assert brief.validate() == []
+    assert research_document(doc, brief).validate() == []
+
+
+def test_llm_parsers_reject_refs_not_visible_in_prompt() -> None:
+    import pptforge.roles.planning as planning_module
+
+    doc = _replay_doc()
+    index = planning_module._DocumentIndex(doc)
+    raw_brief = json.dumps(_llm_brief_payload(), ensure_ascii=False)
+    with pytest.raises(ValueError, match="未在 prompt 中出现"):
+        planning_module._parse_llm_brief(
+            raw_brief,
+            document=doc,
+            index=index,
+            audience="管理层",
+            max_pages=8,
+            protected_terms=(),
+            visible_refs=set(),
+            topic=None,
+        )
+    brief = build_deck_brief(doc)
+    resolved_pages = [[index.resolve(ref).ref for ref in page.source_refs] for page in brief.pages]
+    raw_research = json.dumps(_llm_research_payload(), ensure_ascii=False)
+    with pytest.raises(ValueError, match="未在 prompt 中出现"):
+        planning_module._parse_llm_research(
+            raw_research,
+            document=doc,
+            brief=brief,
+            index=index,
+            resolved_pages=resolved_pages,
+            protected_terms=(),
+            max_evidence_per_page=6,
+            visible_refs_by_page={2: set(), 3: {"paragraph#3.1@line:9"}},
+        )
+
+
+def test_zh_number_and_unique_claim_are_bounded_and_digit_free() -> None:
+    import pptforge.roles.planning as planning_module
+
+    values = [planning_module._zh_number(n) for n in (1, 10, 99, 100, 101, 1234)]
+    assert len(set(values)) == len(values)
+    assert all(not any(ch.isdigit() for ch in value) for value in values)
+    assert planning_module._zh_number(100) != "多"
+    seen = {"重复", "重复（二）"} | {
+        f"重复（二{planning_module._alpha_suffix(n)}）" for n in range(1, 51)
+    }
+    claim = planning_module._unique_claim("重复", seen, "二")
+    assert claim not in seen
+    assert not any(ch.isdigit() for ch in claim)
