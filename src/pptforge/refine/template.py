@@ -26,9 +26,9 @@ _THEME_REL_SUFFIX = "/theme"
 
 _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "cover": ("title slide", "cover", "封面"),
-    "section": ("section", "divider", "分隔"),
-    "content": ("title and content", "content", "正文"),
-    "summary": ("summary", "conclusion", "结论", "title and content", "content"),
+    "section": ("section", "divider", "分隔", "章节", "目录"),
+    "content": ("title and content", "content", "正文", "内容"),
+    "summary": ("summary", "conclusion", "结论", "总结", "title and content", "content"),
 }
 
 
@@ -72,7 +72,7 @@ class TemplateProfile:
     sha256: str | None
     slide_width_in: float | None
     slide_height_in: float | None
-    aspect: str  # "16:9" | "4:3" | "custom"
+    aspect: str  # "16:9" | "16:10" | "4:3" | "custom"
     master_count: int
     layouts: list[LayoutInfo] = field(default_factory=list)
     theme: ThemeProfile = field(
@@ -250,6 +250,8 @@ def _aspect(width_in: float | None, height_in: float | None) -> str:
     ratio = width_in / height_in
     if abs(ratio - 16 / 9) <= 0.02:
         return "16:9"
+    if abs(ratio - 16 / 10) <= 0.02:
+        return "16:10"
     if abs(ratio - 4 / 3) <= 0.02:
         return "4:3"
     return "custom"

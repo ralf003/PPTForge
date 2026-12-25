@@ -9,6 +9,7 @@ agent 不写坐标；本模块按页型与内容量计算位置，保证投影�
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +27,21 @@ from pptforge.engine.theme_xml import apply_theme_xml
 from pptforge.models import Deck, Item, Page
 from pptforge.theme import SLIDE_HEIGHT_IN, SLIDE_WIDTH_IN, Theme
 
+# 与静态门（gates/checks.py）相同的文本容量估算口径：缩放画布下若骨架选的
+# 字号在真实渲染框中超容量，_add_text 在不低于投影下限的前提下收缩字号；
+# 默认 16:9 已通过静态门的文本框不会触发收缩（保持既有输出）。
+_TEXT_FIT_INSET_IN = 0.10
+_TEXT_FIT_LINE_FACTOR = 1.28
+_TEXT_FIT_TOL_IN = 0.10
+
 
 class Renderer:
-    def __init__(self, theme: Theme | None = None) -> None:
+    def __init__(
+        self, theme: Theme | None = None, *, use_slide_background: bool = False
+    ) -> None:
         self.theme = theme or Theme()
+        # 模板基底模式：用 slide 级背景填充代替全幅底矩形，保留母版/版式装饰
+        self.use_slide_background = use_slide_background
         t = self.theme
         self.prs = Presentation()
         self.prs.slide_width = Inches(t.slide_width_in)
@@ -49,17 +61,21 @@ class Renderer:
 
     def _add_slide(self, bg_color: str):
         slide = self.prs.slides.add_slide(self._blank_layout)
-        rect = slide.shapes.add_shape(
-            MSO_SHAPE.RECTANGLE,
-            Inches(0),
-            Inches(0),
-            self.prs.slide_width,
-            self.prs.slide_height,
-        )
-        rect.fill.solid()
-        rect.fill.fore_color.rgb = _rgb(bg_color)
-        rect.line.fill.background()
-        strip_theme_style(rect)
+        if self.use_slide_background:
+            slide.background.fill.solid()
+            slide.background.fill.fore_color.rgb = _rgb(bg_color)
+        else:
+            rect = slide.shapes.add_shape(
+                MSO_SHAPE.RECTANGLE,
+                Inches(0),
+                Inches(0),
+                self.prs.slide_width,
+                self.prs.slide_height,
+            )
+            rect.fill.solid()
+            rect.fill.fore_color.rgb = _rgb(bg_color)
+            rect.line.fill.background()
+            strip_theme_style(rect)
         # 供骨架层按同一画布映射绘制形状/图片
         slide._pptforge_scale = (self._sx, self._sy)
         return slide
@@ -84,6 +100,47 @@ class Renderer:
         strip_theme_style(s)
         return s
 
+    def _text_fit_sizes(
+        self,
+        lines: list[tuple[str, int, str, bool]],
+        box_w: float,
+        box_h: float,
+    ) -> list[int]:
+        sizes = [self._font_pt(size) for _text, size, _color, _bold in lines]
+        # 基准 16:9 画布保持既有字号决策（骨架适配 + 静态门已覆盖），
+        # 缩放/非基准画布才按真实框容量兜底收缩，避免破坏默认行为。
+        if (
+            self.theme.slide_width_in == SLIDE_WIDTH_IN
+            and self.theme.slide_height_in == SLIDE_HEIGHT_IN
+        ):
+            return sizes
+        floor = self.theme.layout.min_font_pt
+        usable_w = max(0.2, box_w - _TEXT_FIT_INSET_IN)
+
+        def needed_checks(candidate_sizes: list[int]) -> float:
+            total = 0.0
+            for (text, _size, _color, _bold), size in zip(
+                lines, candidate_sizes, strict=True
+            ):
+                em_width = sum(
+                    0.55 if ord(ch) < 128 else 1.0 for ch in text
+                ) * size / 72.0
+                line_count = max(1, math.ceil(em_width / usable_w))
+                total += line_count * size * _TEXT_FIT_LINE_FACTOR / 72.0
+            return total
+
+        if needed_checks(sizes) <= box_h + _TEXT_FIT_TOL_IN:
+            return sizes
+        while needed_checks(sizes) > box_h + _TEXT_FIT_TOL_IN:
+            changed = False
+            for idx, size in enumerate(sizes):
+                if size > floor:
+                    sizes[idx] = size - 1
+                    changed = True
+            if not changed:
+                break
+        return sizes
+
     def _add_text(
         self,
         slide,
@@ -96,16 +153,17 @@ class Renderer:
         align: PP_ALIGN = PP_ALIGN.LEFT,
     ):
         bx, by, bw, bh = self._box(x, y, w, h)
+        fitted_sizes = self._text_fit_sizes(lines, bw, bh)
         box = slide.shapes.add_textbox(Inches(bx), Inches(by), Inches(bw), Inches(bh))
         tf = box.text_frame
         tf.word_wrap = True
         tf.vertical_anchor = anchor
-        for i, (text, size, color, bold) in enumerate(lines):
+        for i, (text, _size, color, bold) in enumerate(lines):
             para = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
             para.alignment = align
             run = para.add_run()
             run.text = text
-            run.font.size = Pt(self._font_pt(size))
+            run.font.size = Pt(fitted_sizes[i])
             run.font.bold = bold
             run.font.color.rgb = _rgb(color)
             apply_paragraph_font(para, self.theme.font_family)
