@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import math
 import shutil
 import socket
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.oxml.ns import qn
 from pptx.util import Inches
@@ -27,8 +30,10 @@ from pptforge.adapters import (
     AdapterInputError,
     AdapterOutputError,
     AdapterQualityError,
+    BlueprintValidationError,
     DesignInputKind,
     EditableMap,
+    GatePolicy,
     NativeChart,
     NativeChartSeries,
     NativeDeckBlueprint,
@@ -46,6 +51,9 @@ from pptforge.adapters import (
     build_from_blueprint,
     slideforge_native,
 )
+from pptforge.adapters import (
+    blueprint as blueprint_module,
+)
 from pptforge.adapters._vendor.slideforge import (
     LICENSE_SPDX,
     SOURCE_COMMIT,
@@ -56,6 +64,7 @@ from pptforge.engine.preview import PreviewUnavailableError, preview_pptx
 from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.gates.visual import run_visual_gates
+from pptforge.theme import DEFAULT_THEME
 
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -74,6 +83,20 @@ def _make_asset(path: Path, size: tuple[int, int] = (320, 240)) -> Path:
             for y in range(size[1] // 4, size[1] // 2):
                 image.putpixel((x, y), (245, 158, 11))
     image.save(path)
+    return path
+
+
+def _make_jpeg(path: Path, size: tuple[int, int] = (800, 400)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", size, (31, 111, 235))
+    draw = ImageDraw.Draw(image)
+    for index in range(0, size[0], 24):
+        color = ((index * 3) % 256, (index * 5) % 256, (index * 7) % 256)
+        draw.rectangle([index, 0, index + 11, size[1]], fill=color)
+    for index in range(0, size[1], 18):
+        color = ((index * 2) % 256, 120, (255 - index) % 200)
+        draw.line([(0, index), (size[0], index)], fill=color, width=4)
+    image.save(path, format="JPEG", quality=88)
     return path
 
 
@@ -167,7 +190,7 @@ def _rich_blueprint(asset: Path) -> NativeDeckBlueprint:
         ],
         images=[
             NativeImage(
-                path=str(asset),
+                path=f"{asset.parent.name}/{asset.name}",
                 rect=NativeRect(0.31, 0.51, 0.14, 0.17),
                 fit="contain",
                 alt="演示图片",
@@ -253,6 +276,7 @@ def _geometry_page() -> NativePageBlueprint:
                 color="#1F2937",
             )
         ],
+        notes="几何测试备注",
     )
 
 
@@ -1098,20 +1122,20 @@ def test_table_is_native_editable_and_image_fits(tmp_path: Path) -> None:
         ],
         images=[
             NativeImage(
-                path=str(asset),
+                path="assets/wide.png",
                 rect=NativeRect(0.08, 0.84, 0.26, 0.10),
                 fit="contain",
                 source_ref="img-contain",
                 alt="contain alt",
             ),
             NativeImage(
-                path=str(asset),
+                path="assets/wide.png",
                 rect=NativeRect(0.38, 0.84, 0.26, 0.10),
                 fit="stretch",
                 source_ref="img-stretch",
             ),
             NativeImage(
-                path=str(asset),
+                path="assets/wide.png",
                 rect=NativeRect(0.68, 0.84, 0.14, 0.10),
                 fit="cover",
                 source_ref="img-cover",
@@ -1120,7 +1144,9 @@ def test_table_is_native_editable_and_image_fits(tmp_path: Path) -> None:
         notes="表格与图片备注",
     )
     output = build_from_blueprint(
-        NativeDeckBlueprint(title="表格与图片", pages=[page]), tmp_path / "out"
+        NativeDeckBlueprint(title="表格与图片", pages=[page]),
+        tmp_path / "out",
+        policy=GatePolicy(min_native_object_ratio=0.5),
     )
     assert output.success is True
     assert output.report is not None
@@ -1185,8 +1211,13 @@ def test_table_is_native_editable_and_image_fits(tmp_path: Path) -> None:
     )
     slide_area = (prs.slide_width or 0) * (prs.slide_height or 0)
     assert report.picture_area_ratio == pytest.approx(picture_area / slide_area, abs=1e-4)
-    assert len(output.assets) == 1
-    assert output.assets[0].sha256 == hashlib.sha256(asset.read_bytes()).hexdigest()
+    source_sha = hashlib.sha256(asset.read_bytes()).hexdigest()
+    asset_shas = {record.sha256 for record in output.assets}
+    assert len(output.assets) == len(report.media_sha256s) == 2
+    assert asset_shas == set(report.media_sha256s)
+    assert source_sha in asset_shas
+    assert any(record.note == "embedded media" for record in output.assets)
+    assert any("cover crop" in record.note for record in output.assets)
 
 
 def test_chart_is_skipped_with_report_warning_and_map_entry(tmp_path: Path) -> None:
@@ -1296,7 +1327,7 @@ def test_missing_and_corrupt_images_raise_value_error_without_residue(tmp_path: 
         ],
         images=[
             NativeImage(
-                path=str(corrupt),
+                path="corrupt.png",
                 rect=NativeRect(0.1, 0.6, 0.2, 0.2),
                 source_ref="corrupt",
             )
@@ -1507,3 +1538,682 @@ def test_convert_api_atomic_outputs_and_errors(tmp_path: Path) -> None:
     invalid_output.mkdir()
     with pytest.raises(AdapterOutputError, match="已存在"):
         build_from_blueprint(blueprint, invalid_output)
+
+
+def _embedded_media(pptx_path: Path) -> list[tuple[str, bytes]]:
+    with zipfile.ZipFile(pptx_path) as archive:
+        return [
+            (info.filename, archive.read(info.filename))
+            for info in archive.infolist()
+            if info.filename.startswith("ppt/media/")
+        ]
+
+
+def _photo_page(path: str, rect: NativeRect) -> NativeDeckBlueprint:
+    page = NativePageBlueprint(
+        title="照片",
+        background="#F4F6FA",
+        shapes=[
+            NativeShape(rect=NativeRect(0.55, 0.30, 0.15, 0.10), fill="#0B1F3A"),
+            NativeShape(rect=NativeRect(0.55, 0.45, 0.15, 0.10), fill="#1F6FEB"),
+            NativeShape(rect=NativeRect(0.55, 0.60, 0.15, 0.10), fill="#DCE6F5"),
+        ],
+        images=[NativeImage(path=path, rect=rect, fit="cover", source_ref="photo")],
+        notes="照片测试备注",
+    )
+    return NativeDeckBlueprint(title="照片", pages=[page])
+
+
+# ---------------------------------------------------------------------------
+# Review regression: OOXML tcPr order / image confinement / charts / defaults
+# ---------------------------------------------------------------------------
+
+
+def test_table_cell_properties_border_order_and_ooxml_gate(tmp_path: Path) -> None:
+    page = NativePageBlueprint(
+        role="content",
+        title="表格顺序",
+        background="#F4F6FA",
+        tables=[
+            NativeTable(
+                rect=NativeRect(0.08, 0.35, 0.84, 0.40),
+                headers=["A", "B"],
+                rows=[["1", "2"], ["3", "4"]],
+                source_ref="tbl-order",
+            )
+        ],
+        notes="表格边框顺序测试",
+    )
+    blueprint = NativeDeckBlueprint(title="tcPr", pages=[page])
+    first = build_from_blueprint(blueprint, tmp_path / "first")
+    second = build_from_blueprint(blueprint, tmp_path / "second")
+    assert first.success is True and second.success is True
+    assert first.report is not None and second.report is not None
+    assert first.report.gate_results["policy"]["ok"] is True
+    assert first.pptx_path is not None and second.pptx_path is not None
+    assert first.pptx_path.read_bytes() == second.pptx_path.read_bytes()
+    assert run_gates(Presentation(str(first.pptx_path))).ok
+    assert validate_pptx_package(first.pptx_path).ok
+    with zipfile.ZipFile(first.pptx_path) as archive:
+        root = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+    tcprs = list(root.iter(f"{{{A_NS}}}tcPr"))
+    assert len(tcprs) == 6
+    for tcpr in tcprs:
+        names = [child.tag.split("}")[-1] for child in tcpr]
+        assert names[:4] == ["lnL", "lnR", "lnT", "lnB"]
+        assert "solidFill" in names
+        fill_index = names.index("solidFill")
+        for side in ("lnL", "lnR", "lnT", "lnB"):
+            assert names.index(side) < fill_index
+
+
+def test_image_paths_must_stay_inside_base_dir(tmp_path: Path) -> None:
+    base = tmp_path / "workspace"
+    nested = base / "assets" / "nested"
+    nested.mkdir(parents=True)
+    ok_asset = _make_asset(nested / "ok.png")
+    outside = _make_asset(tmp_path / "outside.png")
+    escape = base / "assets" / "escape.png"
+    escape.symlink_to(outside)
+    link_inside = base / "assets" / "link_ok.png"
+    link_inside.symlink_to(ok_asset)
+
+    def image_blueprint(raw_path: str) -> NativeDeckBlueprint:
+        page = NativePageBlueprint(
+            title="路径安全",
+            background="#F4F6FA",
+            shapes=[
+                NativeShape(rect=NativeRect(0.05, 0.32, 0.90, 0.50), fill="#0B1F3A")
+            ],
+            images=[
+                NativeImage(
+                    path=raw_path,
+                    rect=NativeRect(0.60, 0.40, 0.20, 0.20),
+                    fit="contain",
+                    source_ref="img",
+                )
+            ],
+            text_blocks=[
+                NativeTextBlock(
+                    text="路径测试",
+                    rect=NativeRect(0.08, 0.40, 0.40, 0.12),
+                    font_size_pt=18.0,
+                    color="#FFFFFF",
+                )
+            ],
+            notes="路径安全备注",
+        )
+        return NativeDeckBlueprint(title="路径", pages=[page])
+
+    failures = [
+        (str(outside), "绝对路径"),
+        (str(ok_asset), "绝对路径"),
+        ("../outside.png", "越出 base_dir"),
+        ("assets/../../outside.png", "越出 base_dir"),
+        ("assets/escape.png", "越出 base_dir"),
+    ]
+    for index, (raw_path, pattern) in enumerate(failures):
+        out_dir = tmp_path / f"bad_{index}"
+        with pytest.raises(BlueprintValidationError, match=pattern) as exc_info:
+            build_from_blueprint(image_blueprint(raw_path), out_dir, base_dir=base)
+        message = str(exc_info.value)
+        assert str(tmp_path) not in message
+        assert "outside.png" not in message
+        assert "escape.png" not in message
+        assert not out_dir.exists()
+    missing_out = tmp_path / "missing_inside"
+    with pytest.raises(BlueprintValidationError, match="图片文件不存在") as exc_info:
+        build_from_blueprint(
+            image_blueprint("assets/missing.png"), missing_out, base_dir=base
+        )
+    assert str(base) not in str(exc_info.value)
+    assert not missing_out.exists()
+    assert [p for p in tmp_path.iterdir() if ".stage-" in p.name] == []
+
+    ok_out = build_from_blueprint(
+        image_blueprint("assets/nested/ok.png"), tmp_path / "ok_out", base_dir=base
+    )
+    assert ok_out.success is True
+    assert ok_out.report is not None
+    assert ok_out.assets
+    assert ok_out.assets[0].path == str(ok_asset.resolve())
+    assert Path(ok_out.assets[0].path).is_relative_to(base.resolve())
+
+    link_out = build_from_blueprint(
+        image_blueprint("assets/link_ok.png"), tmp_path / "link_out", base_dir=base
+    )
+    assert link_out.success is True
+    assert link_out.assets[0].path == str(ok_asset.resolve())
+
+    normalized_out = build_from_blueprint(
+        image_blueprint("assets/nested/../nested/ok.png"),
+        tmp_path / "normalized_out",
+        base_dir=base,
+    )
+    assert normalized_out.success is True
+    assert normalized_out.assets[0].path == str(ok_asset.resolve())
+
+
+@pytest.mark.parametrize(
+    "bad_values",
+    [
+        None,
+        3.14,
+        "1,2",
+        (1.0, 2.0),
+        {"a": 1},
+        [],
+        [None],
+        [1.0, "x"],
+        [1.0, [2.0]],
+        [1.0, float("nan")],
+    ],
+)
+def test_chart_values_validation_avoids_type_error(
+    tmp_path: Path, bad_values: object
+) -> None:
+    chart = NativeChart(
+        kind="column",
+        categories=["Q1", "Q2"],
+        series=[NativeChartSeries(label="S", values=bad_values)],  # type: ignore[arg-type]
+    )
+    page = NativePageBlueprint(background="#F4F6FA", charts=[chart])
+    blueprint = NativeDeckBlueprint(title="图表校验", pages=[page])
+    problems = blueprint.validate()
+    assert problems
+    assert any("series[0].values" in item for item in problems)
+    out_dir = tmp_path / "out"
+    with pytest.raises(BlueprintValidationError) as exc_info:
+        build_from_blueprint(blueprint, out_dir)
+    assert "series[0].values" in str(exc_info.value)
+    assert not out_dir.exists()
+
+
+def test_pie_chart_invalid_values_collects_problems_without_crash() -> None:
+    chart = NativeChart(
+        kind="pie",
+        categories=["Q1"],
+        series=[NativeChartSeries(label="S", values=None)],  # type: ignore[arg-type]
+    )
+    problems = chart.validate()
+    assert any("series[0].values" in item for item in problems)
+    assert not any("饼图不接受负值" in item for item in problems)
+
+
+@pytest.mark.parametrize(
+    "raw_values",
+    [None, 1, "x", [], [1, None], [1, [2]], {"a": 1}],
+)
+def test_chart_from_dict_rejects_invalid_values(raw_values: object) -> None:
+    payload = {
+        "title": "t",
+        "pages": [
+            {
+                "charts": [
+                    {
+                        "categories": ["Q1"],
+                        "series": [{"label": "S", "values": raw_values}],
+                    }
+                ]
+            }
+        ],
+    }
+    with pytest.raises(BlueprintValidationError):
+        NativeDeckBlueprint.from_dict(payload)
+
+
+def test_blueprint_from_dict_defaults_and_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rect = NativeRect(0.1, 0.2, 0.3, 0.4)
+    pairs: list[tuple[object, object]] = [
+        (
+            NativeTextBlock(text="t", rect=rect),
+            NativeTextBlock.from_dict({"text": "t", "rect": rect.to_dict()}),
+        ),
+        (NativeShape(rect=rect), NativeShape.from_dict({"rect": rect.to_dict()})),
+        (
+            NativeLine(x1=0.1, y1=0.2, x2=0.5, y2=0.6),
+            NativeLine.from_dict({"x1": 0.1, "y1": 0.2, "x2": 0.5, "y2": 0.6}),
+        ),
+        (
+            NativeImage(path="assets/a.png", rect=rect),
+            NativeImage.from_dict({"path": "assets/a.png", "rect": rect.to_dict()}),
+        ),
+        (
+            NativeTable(rect=rect, headers=["A"], rows=[["1"]]),
+            NativeTable.from_dict(
+                {"rect": rect.to_dict(), "headers": ["A"], "rows": [["1"]]}
+            ),
+        ),
+        (
+            NativeChartSeries(label="S", values=[1.0]),
+            NativeChartSeries.from_dict({"label": "S", "values": [1.0]}),
+        ),
+        (NativeChart(), NativeChart.from_dict({})),
+        (NativePageBlueprint(), NativePageBlueprint.from_dict({})),
+        (
+            NativeDeckBlueprint(title="D", pages=[NativePageBlueprint()]),
+            NativeDeckBlueprint.from_dict({"title": "D", "pages": [{}]}),
+        ),
+    ]
+    for expected, actual in pairs:
+        assert actual == expected
+        roundtripped = type(expected).from_dict(expected.to_dict())  # type: ignore[attr-defined]
+        assert roundtripped == expected
+
+    table_default = NativeTable(rect=rect, headers=["A"], rows=[["1"]])
+    assert table_default.header_size_pt == blueprint_module._DEFAULT_HEADER_PT
+    assert blueprint_module._DEFAULT_HEADER_PT == float(DEFAULT_THEME.scale.section_label)
+
+    override = NativeTable(
+        rect=rect,
+        headers=["A"],
+        rows=[["1"]],
+        header_size_pt=18.5,
+        font_size_pt=15.5,
+        header_fill="#0B1F3A",
+        stripe_fill="#DCE6F5",
+        col_ratios=[1.0],
+        source_ref="tbl",
+    )
+    assert NativeTable.from_dict(override.to_dict()) == override
+
+    monkeypatch.setattr(blueprint_module, "_DEFAULT_HEADER_PT", 19.5)
+    changed = NativeTable.from_dict(
+        {"rect": rect.to_dict(), "headers": ["A"], "rows": [["1"]]}
+    )
+    assert changed.header_size_pt == 19.5
+
+    asset = _make_asset(tmp_path / "assets" / "panel.png")
+    rich = _rich_blueprint(asset)
+    assert NativeDeckBlueprint.from_json(rich.to_json()) == rich
+    table_blueprint = NativeDeckBlueprint(
+        title="表",
+        pages=[
+            NativePageBlueprint(
+                background="#F4F6FA", tables=[override], notes="表备注"
+            )
+        ],
+    )
+    assert NativeDeckBlueprint.from_json(table_blueprint.to_json()) == table_blueprint
+
+
+# ---------------------------------------------------------------------------
+# Review regression: JPEG cover / policy gate / atomic no-replace / tiny bbox
+# ---------------------------------------------------------------------------
+
+
+def test_jpeg_cover_keeps_jpeg_and_assets_match_embedded_media(
+    tmp_path: Path,
+) -> None:
+    photo = _make_jpeg(tmp_path / "assets" / "photo.jpg", size=(800, 400))
+    source_bytes = photo.read_bytes()
+    rect = NativeRect(0.15, 0.25, 0.25, 0.40)
+    output = build_from_blueprint(
+        _photo_page("assets/photo.jpg", rect), tmp_path / "out", base_dir=tmp_path
+    )
+    assert output.success is True
+    assert output.report is not None
+    assert output.pptx_path is not None
+    media = _embedded_media(output.pptx_path)
+    assert len(media) == 1
+    name, blob = media[0]
+    assert name.endswith(".jpg") or name.endswith(".jpeg")
+    with Image.open(io.BytesIO(blob)) as embedded:
+        assert embedded.format == "JPEG"
+        assert embedded.size[1] == 400
+        assert embedded.size[0] < 800
+    assert len(blob) < len(source_bytes)
+
+    with Image.open(photo) as source_image:
+        iw, ih = source_image.size
+        rect_in = rect.to_inches()
+        target_ratio = rect_in[2] / rect_in[3]
+        new_w = max(1, int(round(ih * target_ratio)))
+        left = (iw - new_w) // 2
+        cropped = source_image.crop((left, 0, left + new_w, ih))
+        png_buffer = io.BytesIO()
+        cropped.save(png_buffer, format="PNG")
+    assert len(blob) < len(png_buffer.getvalue())
+
+    blob_sha = hashlib.sha256(blob).hexdigest()
+    assert len(output.assets) == 1
+    assert output.assets[0].sha256 == blob_sha
+    assert "cover crop" in output.assets[0].note
+    assert output.report.media_sha256s == [blob_sha]
+    assert output.report.gate_results["policy"]["ok"] is True
+
+    exact = _make_jpeg(tmp_path / "assets" / "exact.jpg", size=(400, 200))
+    exact_bytes = exact.read_bytes()
+    no_crop = build_from_blueprint(
+        _photo_page("assets/exact.jpg", NativeRect(0.15, 0.30, 0.225, 0.20)),
+        tmp_path / "no_crop",
+        base_dir=tmp_path,
+    )
+    assert no_crop.success is True and no_crop.report is not None
+    no_crop_media = _embedded_media(no_crop.pptx_path)
+    assert len(no_crop_media) == 1
+    assert no_crop_media[0][1] == exact_bytes
+    exact_sha = hashlib.sha256(exact_bytes).hexdigest()
+    assert no_crop.assets[0].sha256 == exact_sha
+    assert no_crop.assets[0].note == "embedded media"
+    assert no_crop.report.media_sha256s == [exact_sha]
+
+    alpha = Image.new("RGBA", (200, 100), (31, 111, 235, 120))
+    ImageDraw.Draw(alpha).rectangle((40, 20, 160, 80), fill=(245, 158, 11, 180))
+    alpha_path = tmp_path / "assets" / "alpha.png"
+    alpha.save(alpha_path, format="PNG")
+    transparent = build_from_blueprint(
+        _photo_page("assets/alpha.png", NativeRect(0.15, 0.25, 0.20, 0.30)),
+        tmp_path / "transparent",
+        base_dir=tmp_path,
+    )
+    assert transparent.success is True and transparent.report is not None
+    transparent_media = _embedded_media(transparent.pptx_path)
+    assert len(transparent_media) == 1
+    with Image.open(io.BytesIO(transparent_media[0][1])) as alpha_media:
+        assert alpha_media.format == "PNG"
+    alpha_sha = hashlib.sha256(transparent_media[0][1]).hexdigest()
+    assert transparent.assets[0].sha256 == alpha_sha
+    assert transparent.report.media_sha256s == [alpha_sha]
+
+
+def test_gate_policy_is_evaluated_and_failures_do_not_publish(tmp_path: Path) -> None:
+    asset = _make_asset(tmp_path / "assets" / "panel.png")
+    blueprint = _rich_blueprint(asset)
+    passed = build_from_blueprint(blueprint, tmp_path / "pass_out")
+    assert passed.success is True
+    assert passed.report is not None
+    policy_result = passed.report.gate_results["policy"]
+    expected_checks = {
+        "min_native_object_ratio",
+        "require_all_text_editable",
+        "require_notes",
+        "require_font_family",
+        "require_ea_font",
+        "min_font_pt",
+        "forbid_svg_only_blip",
+        "forbid_external_relationships",
+        "max_picture_area_ratio",
+        "run_pptforge_static_gate",
+        "run_pptforge_ooxml_gate",
+        "run_pptforge_visual_gate",
+    }
+    assert set(policy_result["checks"]) == expected_checks
+    assert policy_result["ok"] is True
+    assert all(check["ok"] for check in policy_result["checks"].values())
+    assert policy_result["checks"]["run_pptforge_visual_gate"]["status"] == (
+        "delegated_to_caller"
+    )
+    assert policy_result["policy"]["require_notes"] is True
+    assert policy_result["policy"]["min_native_object_ratio"] == 0.8
+    assert passed.report.gate_results["static"]["ok"] is True
+    assert passed.report.gate_results["ooxml"]["ok"] is True
+
+    no_notes_page = NativePageBlueprint(
+        background="#F4F6FA",
+        text_blocks=[
+            NativeTextBlock(
+                text="无备注页",
+                rect=NativeRect(0.10, 0.40, 0.50, 0.12),
+                font_size_pt=18.0,
+                color="#1F2937",
+            )
+        ],
+    )
+    no_notes = NativeDeckBlueprint(title="无备注", pages=[no_notes_page])
+    notes_fail_dir = tmp_path / "notes_fail"
+    failed = build_from_blueprint(no_notes, notes_fail_dir)
+    assert failed.success is False
+    assert failed.pptx_path is None
+    assert failed.editable_map_path is None
+    assert failed.report_path is None
+    assert not notes_fail_dir.exists()
+    assert [p for p in tmp_path.iterdir() if ".stage-" in p.name] == []
+    assert failed.report is not None
+    failed_report = failed.report
+    assert failed_report.error is not None
+    assert "policy_failed" in failed_report.error
+    assert "require_notes" in failed_report.error
+    assert failed_report.output_path == ""
+    assert failed_report.output_sha256 == ""
+    assert failed_report.gate_results["policy"]["ok"] is False
+    assert failed_report.gate_results["policy"]["checks"]["require_notes"]["ok"] is False
+    assert any("策略门" in warning for warning in failed_report.warnings)
+
+    relaxed = build_from_blueprint(
+        no_notes, tmp_path / "notes_ok", policy=GatePolicy(require_notes=False)
+    )
+    assert relaxed.success is True
+    assert relaxed.report is not None
+    assert relaxed.report.gate_results["policy"]["ok"] is True
+    assert relaxed.report.gate_results["policy"]["checks"]["require_notes"]["ok"] is True
+
+    _make_asset(tmp_path / "assets" / "cover.png", size=(400, 300))
+    picture_page = NativePageBlueprint(
+        background="#F4F6FA",
+        images=[
+            NativeImage(
+                path="assets/cover.png",
+                rect=NativeRect(0.02, 0.10, 0.96, 0.85),
+                fit="stretch",
+            )
+        ],
+        notes="图片策略备注",
+    )
+    picture_bp = NativeDeckBlueprint(title="图片", pages=[picture_page])
+    area_fail = build_from_blueprint(
+        picture_bp,
+        tmp_path / "area_fail",
+        policy=GatePolicy(min_native_object_ratio=0.0),
+    )
+    assert area_fail.success is False
+    assert area_fail.report is not None
+    area_checks = area_fail.report.gate_results["policy"]["checks"]
+    assert area_checks["max_picture_area_ratio"]["ok"] is False
+    assert area_checks["min_native_object_ratio"]["ok"] is True
+    assert not (tmp_path / "area_fail").exists()
+    assert "max_picture_area_ratio" in (area_fail.report.error or "")
+
+    native_fail = build_from_blueprint(
+        picture_bp,
+        tmp_path / "native_fail",
+        policy=GatePolicy(max_picture_area_ratio=None),
+    )
+    assert native_fail.success is False
+    assert native_fail.report is not None
+    native_checks = native_fail.report.gate_results["policy"]["checks"]
+    assert native_checks["min_native_object_ratio"]["ok"] is False
+    assert native_checks["max_picture_area_ratio"]["ok"] is True
+    assert not (tmp_path / "native_fail").exists()
+
+    font_fail = build_from_blueprint(
+        blueprint,
+        tmp_path / "font_fail",
+        options={"policy": {"require_font_family": "Arial"}},
+    )
+    assert font_fail.success is False
+    assert font_fail.report is not None
+    assert (
+        font_fail.report.gate_results["policy"]["checks"]["require_font_family"]["ok"]
+        is False
+    )
+    assert not (tmp_path / "font_fail").exists()
+
+    min_font_fail = build_from_blueprint(
+        blueprint,
+        tmp_path / "min_font_fail",
+        policy=GatePolicy(min_font_pt=20.0),
+    )
+    assert min_font_fail.success is False
+    assert min_font_fail.report is not None
+    assert (
+        min_font_fail.report.gate_results["policy"]["checks"]["min_font_pt"]["ok"]
+        is False
+    )
+    assert not (tmp_path / "min_font_fail").exists()
+
+    with pytest.raises(AdapterInputError, match="GatePolicy"):
+        build_from_blueprint(
+            blueprint, tmp_path / "bad_policy", policy={"unknown": True}
+        )
+    with pytest.raises(AdapterInputError, match="policy"):
+        build_from_blueprint(
+            blueprint, tmp_path / "bad_policy2", policy="not-a-policy"  # type: ignore[arg-type]
+        )
+
+
+def test_output_no_overwrite_symlink_race_and_rename_noreplace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asset = _make_asset(tmp_path / "assets" / "panel.png")
+    blueprint = _rich_blueprint(asset)
+
+    target_dir = tmp_path / "symlink_target"
+    target_dir.mkdir()
+    marker = target_dir / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    link = tmp_path / "symlink_out"
+    link.symlink_to(target_dir, target_is_directory=True)
+    with pytest.raises(AdapterOutputError, match="已存在"):
+        build_from_blueprint(blueprint, link)
+    assert link.is_symlink()
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert [p for p in tmp_path.iterdir() if ".stage-" in p.name] == []
+
+    race_dir = tmp_path / "race_out"
+    original_render = slideforge_native._render_deck
+
+    def render_then_create_race_dir(
+        bp: NativeDeckBlueprint,
+        image_paths: dict[tuple[int, int], Path],
+        destination: Path,
+    ) -> tuple[
+        list[EditableMap], list[dict[str, object]], list[str], list[dict[str, object]]
+    ]:
+        result = original_render(bp, image_paths, destination)
+        race_dir.mkdir()
+        return result
+
+    monkeypatch.setattr(slideforge_native, "_render_deck", render_then_create_race_dir)
+    with pytest.raises(AdapterOutputError, match="拒绝覆盖"):
+        build_from_blueprint(blueprint, race_dir)
+    assert race_dir.is_dir()
+    assert list(race_dir.iterdir()) == []
+    assert [p for p in tmp_path.iterdir() if ".stage-" in p.name] == []
+    monkeypatch.setattr(slideforge_native, "_render_deck", original_render)
+
+    src_a = tmp_path / "src_a"
+    src_a.mkdir()
+    (src_a / "a.txt").write_text("a", encoding="utf-8")
+    src_b = tmp_path / "src_b"
+    src_b.mkdir()
+    (src_b / "b.txt").write_text("b", encoding="utf-8")
+    winner = tmp_path / "winner"
+    barrier = threading.Barrier(2)
+
+    def attempt(src: Path) -> str:
+        barrier.wait(timeout=5)
+        try:
+            slideforge_native._rename_noreplace(src, winner)
+            return "moved"
+        except FileExistsError:
+            return "exists"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, [src_a, src_b]))
+    assert sorted(results) == ["exists", "moved"]
+    assert winner.is_dir()
+    assert len(list(winner.iterdir())) == 1
+    assert (src_a.exists()) != (src_b.exists())
+
+    fb_src = tmp_path / "fb_src"
+    fb_src.mkdir()
+    (fb_src / "x.txt").write_text("x", encoding="utf-8")
+    fb_dst = tmp_path / "fb_dst"
+    slideforge_native._rename_noreplace_fallback(fb_src, fb_dst)
+    assert (fb_dst / "x.txt").read_text(encoding="utf-8") == "x"
+    assert not fb_src.exists()
+    fb_more = tmp_path / "fb_src2"
+    fb_more.mkdir()
+    (fb_more / "y.txt").write_text("y", encoding="utf-8")
+    fb_existing = tmp_path / "fb_existing"
+    fb_existing.mkdir()
+    (fb_existing / "keep.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        slideforge_native._rename_noreplace_fallback(fb_more, fb_existing)
+    assert (fb_existing / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (fb_more / "y.txt").exists()
+
+
+def test_tiny_image_bbox_and_add_image_slot_clamp(tmp_path: Path) -> None:
+    asset = _make_asset(tmp_path / "assets" / "tiny.png", size=(320, 240))
+    rect = NativeRect(0.10, 0.50, 0.40, 0.01)
+    page = NativePageBlueprint(
+        background="#F4F6FA",
+        images=[
+            NativeImage(
+                path="assets/tiny.png", rect=rect, fit="cover", source_ref="tiny"
+            )
+        ],
+        notes="小高度图片备注",
+    )
+    output = build_from_blueprint(
+        NativeDeckBlueprint(title="小图", pages=[page]),
+        tmp_path / "out",
+        base_dir=tmp_path,
+        policy=GatePolicy(min_native_object_ratio=0.0),
+    )
+    assert output.success is True
+    assert output.pptx_path is not None
+    rect_in = rect.to_inches()
+    element = next(
+        item for item in output.editable_map[0].elements if item.source_ref == "tiny"
+    )
+    assert element.bbox_in == pytest.approx(rect_in, abs=2e-3)
+    prs = Presentation(str(output.pptx_path))
+    picture = next(shape for shape in prs.slides[0].shapes if shape.name == "tiny")
+    p_x = float(picture.left or 0) / 914400
+    p_y = float(picture.top or 0) / 914400
+    p_w = float(picture.width or 0) / 914400
+    p_h = float(picture.height or 0) / 914400
+    assert p_x >= rect_in[0] - 2e-3
+    assert p_y >= rect_in[1] - 2e-3
+    assert p_x + p_w <= rect_in[0] + rect_in[2] + 2e-3
+    assert p_y + p_h <= rect_in[1] + rect_in[3] + 2e-3
+    assert p_h == pytest.approx(rect_in[3], abs=2e-3)
+
+    deck = pptx_kit.create_deck(13.333, 7.5)
+    slide = pptx_kit.add_blank_slide(deck)
+    slot_picture = pptx_kit.add_image_slot(
+        slide,
+        1.0,
+        1.0,
+        2.0,
+        0.2,
+        img_path=asset,
+        fit="cover",
+        shape="rect",
+        border_color=None,
+        shadow=False,
+    )
+    slot_y = float(slot_picture.top or 0) / 914400
+    slot_h = float(slot_picture.height or 0) / 914400
+    assert slot_y == pytest.approx(1.0, abs=1e-4)
+    assert slot_h <= 0.2 + 1e-4
+    assert slot_y + slot_h <= 1.2 + 1e-4
+    with pytest.raises(ValueError, match="too small"):
+        pptx_kit.add_image_slot(
+            slide,
+            1.0,
+            1.0,
+            2.0,
+            0.2,
+            img_path=asset,
+            fit="cover",
+            shape="rect",
+            border_color=None,
+            shadow=False,
+            caption="caption",
+        )

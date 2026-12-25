@@ -626,59 +626,108 @@ def add_picture_fit(
     )
 
 
+def _image_has_alpha(im: Image.Image) -> bool:
+    if im.mode in ("RGBA", "LA"):
+        return True
+    return im.mode == "P" and "transparency" in im.info
+
+
+def _slot_output_format(source_format: str, shape: str, has_alpha: bool) -> str:
+    if has_alpha or shape != "rect":
+        return "PNG"
+    if source_format in ("JPEG", "MPO"):
+        return "JPEG"
+    if source_format == "PNG":
+        return "PNG"
+    return "JPEG"
+
+
+def prepare_slot_image(
+    img_path: str | Path,
+    target_ratio: float,
+    fit: str = "cover",
+    shape: str = "rect",
+    radius_ratio: float = 0.055,
+) -> tuple[Path | io.BytesIO, tuple[int, int], str]:
+    """Prepare a slot image, preserving original bytes when no crop/mask is needed.
+
+    Returns ``(source, (width, height), format)``. An unmodified rectangle returns
+    the original path so python-pptx embeds the source bytes/format unchanged.
+    Cropped JPEG sources stay JPEG; alpha/mask sources are encoded as PNG.
+    """
+    p = Path(img_path)
+    with Image.open(p) as raw:
+        source_format = (raw.format or "").upper()
+        has_alpha = _image_has_alpha(raw)
+        exif_image = ImageOps.exif_transpose(raw)
+        iw, ih = exif_image.size
+        crop_box: tuple[int, int, int, int] | None = None
+        if fit == "cover" and iw > 0 and ih > 0 and target_ratio > 0:
+            src_ratio = iw / ih
+            if src_ratio > target_ratio:
+                new_w = max(1, int(round(ih * target_ratio)))
+                if new_w < iw:
+                    left = (iw - new_w) // 2
+                    crop_box = (left, 0, left + new_w, ih)
+            elif src_ratio < target_ratio:
+                new_h = max(1, int(round(iw / target_ratio)))
+                if new_h < ih:
+                    top = (ih - new_h) // 2
+                    crop_box = (0, top, iw, top + new_h)
+        needs_mask = shape in ("rounded", "circle")
+        if not needs_mask and crop_box is None:
+            return p, (iw, ih), source_format or "PNG"
+        im = exif_image.crop(crop_box) if crop_box is not None else exif_image
+        if needs_mask:
+            im = im.convert("RGBA")
+        cw, ch = im.size
+        if shape == "circle":
+            side = min(cw, ch)
+            left = (cw - side) // 2
+            top = (ch - side) // 2
+            im = im.crop((left, top, left + side, top + side))
+            cw = ch = side
+            ss = 2
+            mask = Image.new("L", (cw * ss, ch * ss), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, cw * ss - 1, ch * ss - 1), fill=255)
+            mask = mask.resize((cw, ch), Image.Resampling.LANCZOS)
+            r, g, b, a = im.split()
+            im.putalpha(Image.composite(a, Image.new("L", (cw, ch), 0), mask))
+        elif shape == "rounded":
+            radius = max(4, int(round(min(cw, ch) * radius_ratio)))
+            ss = 2
+            mask = Image.new("L", (cw * ss, ch * ss), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (0, 0, cw * ss - 1, ch * ss - 1),
+                radius=radius * ss,
+                fill=255,
+            )
+            mask = mask.resize((cw, ch), Image.Resampling.LANCZOS)
+            r, g, b, a = im.split()
+            im.putalpha(Image.composite(a, Image.new("L", (cw, ch), 0), mask))
+        out_format = _slot_output_format(source_format, shape, has_alpha)
+        buf = io.BytesIO()
+        if out_format == "JPEG":
+            im.convert("RGB").save(buf, format="JPEG", quality=95)
+        else:
+            if needs_mask or has_alpha:
+                im = im.convert("RGBA")
+            else:
+                im = im.convert("RGB")
+            im.save(buf, format="PNG")
+        buf.seek(0)
+        return buf, (cw, ch), out_format
+
+
 def _render_slot_image_bytes(
     img_path: Path,
     target_ratio: float,
     fit: str = "cover",
     shape: str = "rounded",
     radius_ratio: float = 0.055,
-) -> tuple[io.BytesIO, tuple[int, int]]:
-    """Center-crop (cover) and apply optional supersampled rounded/circle alpha mask in memory."""
-    with Image.open(img_path) as raw:
-        im = ImageOps.exif_transpose(raw).convert("RGBA")
-
-    iw, ih = im.size
-    if fit == "cover" and iw > 0 and ih > 0 and target_ratio > 0:
-        src_ratio = iw / ih
-        if src_ratio > target_ratio:
-            new_w = max(1, int(round(ih * target_ratio)))
-            left = (iw - new_w) // 2
-            im = im.crop((left, 0, left + new_w, ih))
-        elif src_ratio < target_ratio:
-            new_h = max(1, int(round(iw / target_ratio)))
-            top = (ih - new_h) // 2
-            im = im.crop((0, top, iw, top + new_h))
-
-    cw, ch = im.size
-    if shape == "circle":
-        side = min(cw, ch)
-        left = (cw - side) // 2
-        top = (ch - side) // 2
-        im = im.crop((left, top, left + side, top + side))
-        cw = ch = side
-        ss = 2
-        mask = Image.new("L", (cw * ss, ch * ss), 0)
-        ImageDraw.Draw(mask).ellipse((0, 0, cw * ss - 1, ch * ss - 1), fill=255)
-        mask = mask.resize((cw, ch), Image.Resampling.LANCZOS)
-        r, g, b, a = im.split()
-        im.putalpha(Image.composite(a, Image.new("L", (cw, ch), 0), mask))
-    elif shape == "rounded":
-        radius = max(4, int(round(min(cw, ch) * radius_ratio)))
-        ss = 2
-        mask = Image.new("L", (cw * ss, ch * ss), 0)
-        ImageDraw.Draw(mask).rounded_rectangle(
-            (0, 0, cw * ss - 1, ch * ss - 1),
-            radius=radius * ss,
-            fill=255,
-        )
-        mask = mask.resize((cw, ch), Image.Resampling.LANCZOS)
-        r, g, b, a = im.split()
-        im.putalpha(Image.composite(a, Image.new("L", (cw, ch), 0), mask))
-
-    buf = io.BytesIO()
-    im.save(buf, format="PNG")
-    buf.seek(0)
-    return buf, (cw, ch)
+) -> tuple[Path | io.BytesIO, tuple[int, int], str]:
+    """Prepare slot image bytes/path (compatibility wrapper)."""
+    return prepare_slot_image(img_path, target_ratio, fit, shape, radius_ratio)
 
 
 def add_image_slot(
@@ -706,7 +755,11 @@ def add_image_slot(
     - Placeholder mode (no image): native editable dashed slot with guidance text.
     """
     cap_h = 0.28 if caption else 0.0
-    img_h = max(0.3, h - cap_h)
+    if caption and h <= cap_h + 0.04:
+        raise ValueError("image slot height is too small for caption")
+    img_h = h - cap_h
+    if img_h <= 0:
+        raise ValueError("image slot height must be positive")
 
     if img_path is not None and str(img_path).strip():
         p = Path(img_path)
@@ -714,7 +767,7 @@ def add_image_slot(
             raise FileNotFoundError(f"Image slot file not found: {p}")
 
         target_ratio = (w / img_h) if img_h > 0 else 1.0
-        buf, (cw, ch) = _render_slot_image_bytes(
+        source, (cw, ch), _fmt = _render_slot_image_bytes(
             p,
             target_ratio=target_ratio,
             fit=fit,
@@ -764,7 +817,11 @@ def add_image_slot(
                 clear_shadow(frame_shape)
 
         pic = slide.shapes.add_picture(
-            buf, Inches(px), Inches(py), width=Inches(pw), height=Inches(ph)
+            str(source) if isinstance(source, Path) else source,
+            Inches(px),
+            Inches(py),
+            width=Inches(pw),
+            height=Inches(ph),
         )
         primary_obj = pic
     else:
@@ -814,6 +871,7 @@ def _set_cell_borders(cell, bottom_hex: str = "E6E9EF", bottom_pt: float = 0.75)
     for side in ("lnL", "lnR", "lnT", "lnB"):
         for old in tcPr.findall(qn(f"a:{side}")):
             tcPr.remove(old)
+    for offset, side in enumerate(("lnL", "lnR", "lnT", "lnB")):
         ln = OxmlElement(f"a:{side}")
         if side == "lnB" and bottom_hex:
             ln.set("w", str(int(bottom_pt * 12700)))
@@ -824,7 +882,7 @@ def _set_cell_borders(cell, bottom_hex: str = "E6E9EF", bottom_pt: float = 0.75)
             ln.append(solid)
         else:
             ln.append(OxmlElement("a:noFill"))
-        tcPr.append(ln)
+        tcPr.insert(offset, ln)
 
 
 def add_table_matrix(

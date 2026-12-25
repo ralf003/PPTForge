@@ -10,11 +10,14 @@ report/editable map as skipped rather than silently dropped.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
 import platform
 import shutil
+import sys
 import tempfile
 import time
 import zipfile
@@ -46,6 +49,7 @@ from pptforge.adapters.blueprint import (
     NativeRect,
 )
 from pptforge.adapters.contract import (
+    DEFAULT_POLICY,
     AdapterCapabilities,
     AdapterInput,
     AdapterOutput,
@@ -55,6 +59,7 @@ from pptforge.adapters.contract import (
     DesignInputKind,
     EditableElement,
     EditableMap,
+    GatePolicy,
     LicenseInfo,
     NativeEditability,
 )
@@ -85,8 +90,79 @@ _CORE_FIXED_DATETIME = datetime(2000, 1, 1, 0, 0, 0)
 _NOTES_FONT_SIZE_PT = float(DEFAULT_THEME.scale.footnote)
 _NOTES_FONT_COLOR = "#" + DEFAULT_THEME.palette.ink
 _CHART_SKIP_REASON = "pptx_kit 无原生图表构造器，NativeChart 本轮显式跳过"
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
 
 ElementKind = Literal["text", "shape", "line", "table", "image", "chart"]
+
+
+def _load_renameat2() -> Any:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return None
+    function = getattr(libc, "renameat2", None)
+    if function is None:
+        return None
+    function.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    function.restype = ctypes.c_int
+    return function
+
+
+_RENAMEAT2 = _load_renameat2()
+
+
+def _rename_noreplace_fallback(src: Path, dst: Path) -> None:
+    try:
+        dst.mkdir()
+    except FileExistsError as exc:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst)) from exc
+    moved: list[Path] = []
+    try:
+        for entry in src.iterdir():
+            target = dst / entry.name
+            os.replace(entry, target)
+            moved.append(target)
+        src.rmdir()
+    except BaseException:
+        for target in moved:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        try:
+            dst.rmdir()
+        except OSError:
+            pass
+        raise
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    if _RENAMEAT2 is not None:
+        ctypes.set_errno(0)
+        result = _RENAMEAT2(
+            _AT_FDCWD,
+            os.fsencode(str(src)),
+            _AT_FDCWD,
+            os.fsencode(str(dst)),
+            _RENAME_NOREPLACE,
+        )
+        if result == 0:
+            return
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
+        if error not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise OSError(error, os.strerror(error), str(dst))
+    _rename_noreplace_fallback(src, dst)
 
 
 def _map_align(value: str) -> PP_ALIGN:
@@ -242,10 +318,23 @@ def _source_ref(element: Any, default: str) -> str:
 
 
 def _resolve_image_path(raw: str, base_dir: Path) -> Path:
-    path = Path(raw)
-    if not path.is_absolute():
-        path = base_dir / path
-    return path.resolve()
+    base = base_dir.resolve()
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        raise BlueprintValidationError(
+            "图片路径不允许使用绝对路径；请提供 base_dir 内的相对路径"
+        )
+    try:
+        resolved = (base / candidate).resolve()
+    except (OSError, ValueError) as exc:
+        raise BlueprintValidationError("图片路径无效或不可解析") from exc
+    try:
+        resolved.relative_to(base)
+    except ValueError as exc:
+        raise BlueprintValidationError(
+            "图片路径越出 base_dir，拒绝访问"
+        ) from exc
+    return resolved
 
 
 def _resolve_and_check_images(
@@ -258,7 +347,7 @@ def _resolve_and_check_images(
             path = _resolve_image_path(image.path, base_dir)
             if not path.is_file():
                 raise BlueprintValidationError(
-                    f"图片文件不存在或不是普通文件：{image.path}（解析为 {path}）"
+                    f"图片文件不存在或不是普通文件：{image.path}"
                 )
             if path not in checked:
                 try:
@@ -266,33 +355,34 @@ def _resolve_and_check_images(
                         im.verify()
                 except (OSError, ValueError, UnidentifiedImageError) as exc:
                     raise BlueprintValidationError(
-                        f"图片无法读取或格式不受支持：{image.path}（解析为 {path}）：{exc}"
+                        f"图片无法读取或格式不受支持：{image.path}"
                     ) from exc
                 checked[path] = None
             resolved[(page_index, image_index)] = path
     return resolved
 
 
-def _collect_assets(
-    blueprint: NativeDeckBlueprint, image_paths: dict[tuple[int, int], Path]
-) -> list[AssetRecord]:
-    seen: set[Path] = set()
+def _collect_assets(media_records: list[dict[str, Any]]) -> list[AssetRecord]:
+    seen: set[tuple[str, str]] = set()
     records: list[AssetRecord] = []
-    for page_index, page in enumerate(blueprint.pages, start=1):
-        for image_index in range(len(page.images)):
-            path = image_paths[(page_index, image_index)]
-            if path in seen:
-                continue
-            seen.add(path)
-            records.append(
-                AssetRecord(
-                    path=str(path),
-                    sha256=_sha256_file(path),
-                    origin="local",
-                    license="UNKNOWN",
-                    note="blueprint local image",
-                )
+    for record in media_records:
+        source_path = str(record["source_path"])
+        embedded_sha = str(record["embedded_sha256"])
+        key = (source_path, embedded_sha)
+        if key in seen:
+            continue
+        seen.add(key)
+        same = embedded_sha == str(record["source_sha256"])
+        notes = "embedded media" if same else "cover crop/re-encode embedded media"
+        records.append(
+            AssetRecord(
+                path=source_path,
+                sha256=embedded_sha,
+                origin="local",
+                license="UNKNOWN",
+                note=notes,
             )
+        )
     return records
 
 
@@ -302,7 +392,7 @@ def _build_page(
     page: NativePageBlueprint,
     page_index: int,
     image_paths: dict[tuple[int, int], Path],
-) -> tuple[EditableMap, list[dict[str, Any]], list[str]]:
+) -> tuple[EditableMap, list[dict[str, Any]], list[str], list[dict[str, Any]]]:
     width_in = float(blueprint.width_in)
     height_in = float(blueprint.height_in)
     elements: list[EditableElement] = []
@@ -410,27 +500,44 @@ def _build_page(
         _name_shape(obj, ref)
         elements.append(_element_from_shape(ref, "line", obj))
 
+    media_records: list[dict[str, Any]] = []
     for index, image in enumerate(page.images):
         ref = _source_ref(image, f"p{page_index}.image[{index}]")
         x, y, w, h = rect_in(image.rect)
         image_path = image_paths[(page_index, index)]
+        source_sha = _sha256_file(image_path)
         if image.fit == "cover":
-            obj = K.add_image_slot(
-                slide,
-                x,
-                y,
-                w,
-                h,
-                img_path=image_path,
-                fit="cover",
-                shape="rect",
-                border_color=None,
-                shadow=False,
+            source, (_cw, _ch), media_format = K.prepare_slot_image(
+                image_path, target_ratio=w / h, fit="cover", shape="rect"
+            )
+            if isinstance(source, Path):
+                embedded_sha = _sha256_file(source)
+                picture_source: Any = str(source)
+            else:
+                embedded_sha = hashlib.sha256(source.getvalue()).hexdigest()
+                source.seek(0)
+                picture_source = source
+            obj = slide.shapes.add_picture(
+                picture_source,
+                Inches(x),
+                Inches(y),
+                width=Inches(w),
+                height=Inches(h),
             )
         else:
-            obj = K.add_picture_fit(
-                slide, image_path, x, y, w, h, fit=image.fit
-            )
+            obj = K.add_picture_fit(slide, image_path, x, y, w, h, fit=image.fit)
+            embedded_sha = source_sha
+            media_format = ""
+        media_records.append(
+            {
+                "page_index": page_index,
+                "image_index": index,
+                "source_path": str(image_path),
+                "source_sha256": source_sha,
+                "embedded_sha256": embedded_sha,
+                "format": media_format,
+            }
+        )
         _name_shape(obj, ref, alt=image.alt)
         elements.append(
             _element_from_shape(ref, "image", obj, native_editable=False)
@@ -569,6 +676,7 @@ def _build_page(
         EditableMap(slide_index=page_index, elements=elements),
         skipped,
         warnings,
+        media_records,
     )
 
 
@@ -576,16 +684,19 @@ def _render_deck(
     blueprint: NativeDeckBlueprint,
     image_paths: dict[tuple[int, int], Path],
     destination: Path,
-) -> tuple[list[EditableMap], list[dict[str, Any]], list[str]]:
+) -> tuple[
+    list[EditableMap], list[dict[str, Any]], list[str], list[dict[str, Any]]
+]:
     K.set_default_font(FONT_FAMILY)
     prs = K.create_deck(float(blueprint.width_in), float(blueprint.height_in))
     maps: list[EditableMap] = []
     skipped: list[dict[str, Any]] = []
     warnings: list[str] = []
+    media_records: list[dict[str, Any]] = []
     for page_index, page in enumerate(blueprint.pages, start=1):
         slide = K.add_blank_slide(prs)
         try:
-            page_map, page_skipped, page_warnings = _build_page(
+            page_map, page_skipped, page_warnings, page_media = _build_page(
                 slide, blueprint, page, page_index, image_paths
             )
         except (OSError, UnidentifiedImageError) as exc:
@@ -595,6 +706,7 @@ def _render_deck(
         maps.append(page_map)
         skipped.extend(page_skipped)
         warnings.extend(page_warnings)
+        media_records.extend(page_media)
     for slide in prs.slides:
         for shape in slide.shapes:
             _strip_theme_style(shape)
@@ -607,7 +719,7 @@ def _render_deck(
     properties.created = _CORE_FIXED_DATETIME
     properties.modified = _CORE_FIXED_DATETIME
     prs.save(str(destination))
-    return maps, skipped, warnings
+    return maps, skipped, warnings, media_records
 
 
 def _normalize_pptx_zip(path: Path) -> None:
@@ -641,22 +753,28 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _package_stats(path: Path) -> tuple[int, int]:
+def _package_stats(path: Path) -> tuple[int, int, list[str], int]:
     media_count = 0
     external_relationships = 0
+    media_sha256s: list[str] = []
+    svg_media_count = 0
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             if info.filename.startswith("ppt/media/"):
                 media_count += 1
+                media_sha256s.append(
+                    hashlib.sha256(archive.read(info.filename)).hexdigest()
+                )
+                if info.filename.lower().endswith(".svg"):
+                    svg_media_count += 1
             if info.filename.endswith(".rels"):
                 text = archive.read(info.filename).decode("utf-8", "ignore")
                 external_relationships += text.count('TargetMode="External"')
-    return external_relationships, media_count
+    media_sha256s.sort()
+    return external_relationships, media_count, media_sha256s, svg_media_count
 
 
-def _analyze_deck(
-    prs: PptxPresentation, pptx_path: Path
-) -> dict[str, Any]:
+def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
     slide_count = len(prs.slides)
     slide_width = float(prs.slide_width or 0)
     slide_height = float(prs.slide_height or 0)
@@ -673,6 +791,7 @@ def _analyze_deck(
     theme_style_refs = 0
     font_runs = 0
     missing_font_runs = 0
+    min_font_size: float | None = None
 
     for slide in prs.slides:
         for shape in slide.shapes:
@@ -697,6 +816,10 @@ def _analyze_deck(
                 font_runs += 1
                 if not _run_font_ok(run):
                     missing_font_runs += 1
+                if run.font.size is not None:
+                    size_pt = float(run.font.size.pt)
+                    if min_font_size is None or size_pt < min_font_size:
+                        min_font_size = size_pt
         if slide.has_notes_slide:
             notes_frame = slide.notes_slide.notes_text_frame
             note_text = notes_frame.text.strip()
@@ -708,8 +831,14 @@ def _analyze_deck(
                     font_runs += 1
                     if not _run_font_ok(run):
                         missing_font_runs += 1
+                    if run.font.size is not None:
+                        size_pt = float(run.font.size.pt)
+                        if min_font_size is None or size_pt < min_font_size:
+                            min_font_size = size_pt
 
-    external_relationships, media_count = _package_stats(pptx_path)
+    external_relationships, media_count, media_sha256s, svg_media_count = _package_stats(
+        pptx_path
+    )
     native_ratio = native_objects / total_objects if total_objects else 0.0
     picture_area_ratio = picture_area / total_slide_area if total_slide_area else 0.0
     return {
@@ -724,13 +853,183 @@ def _analyze_deck(
         "picture_count": picture_count,
         "picture_area_ratio": round(picture_area_ratio, 6),
         "media_count": media_count,
+        "media_sha256s": media_sha256s,
+        "svg_media_count": svg_media_count,
         "notes_page_count": notes_page_count,
         "notes_chars": notes_chars,
         "theme_style_refs": theme_style_refs,
         "external_relationships": external_relationships,
+        "font_family": FONT_FAMILY,
         "font_runs": font_runs,
         "fonts_missing_ea_cs": missing_font_runs,
+        "min_font_pt": round(min_font_size, 2) if min_font_size is not None else None,
     }
+
+
+def _evaluate_policy(
+    policy: GatePolicy,
+    metrics: dict[str, Any],
+    editable_maps: list[EditableMap],
+    *,
+    static_ok: bool,
+    ooxml_ok: bool,
+) -> dict[str, Any]:
+    checks: dict[str, Any] = {}
+    issues: list[str] = []
+
+    def record(name: str, ok: bool, details: dict[str, Any], message: str) -> None:
+        checks[name] = {"ok": bool(ok), **details}
+        if not ok:
+            issues.append(f"{name}: {message}")
+
+    ratio = float(metrics["native_object_ratio"])
+    record(
+        "min_native_object_ratio",
+        ratio >= float(policy.min_native_object_ratio),
+        {"actual": ratio, "limit": policy.min_native_object_ratio},
+        f"native_object_ratio {ratio:.4f} < {float(policy.min_native_object_ratio):.4f}",
+    )
+
+    text_elements = [
+        element
+        for item in editable_maps
+        for element in item.elements
+        if element.kind == "text"
+        or (element.kind in ("shape", "table", "line") and element.text_chars > 0)
+    ]
+    non_editable_refs = [
+        element.source_ref for element in text_elements if not element.native_editable
+    ]
+    editable_ratio = float(metrics["editable_text_ratio"])
+    text_ok = editable_ratio >= 1.0 and not non_editable_refs
+    record(
+        "require_all_text_editable",
+        (not policy.require_all_text_editable) or text_ok,
+        {
+            "required": policy.require_all_text_editable,
+            "editable_text_ratio": editable_ratio,
+            "non_editable_text_refs": non_editable_refs,
+        },
+        f"存在不可编辑文本 {len(non_editable_refs)} 个或比例 {editable_ratio:.4f} < 1.0",
+    )
+
+    notes_page_count = int(metrics["notes_page_count"])
+    slide_count = int(metrics["slide_count"])
+    notes_ok = notes_page_count >= slide_count
+    record(
+        "require_notes",
+        (not policy.require_notes) or notes_ok,
+        {
+            "required": policy.require_notes,
+            "notes_page_count": notes_page_count,
+            "slide_count": slide_count,
+        },
+        f"notes 覆盖 {notes_page_count}/{slide_count} 页",
+    )
+
+    actual_family = str(metrics["font_family"])
+    record(
+        "require_font_family",
+        actual_family == policy.require_font_family,
+        {"expected": policy.require_font_family, "actual": actual_family},
+        f"字体族 {actual_family!r} != {policy.require_font_family!r}",
+    )
+
+    missing_ea = int(metrics["fonts_missing_ea_cs"])
+    record(
+        "require_ea_font",
+        (not policy.require_ea_font) or missing_ea == 0,
+        {
+            "required": policy.require_ea_font,
+            "fonts_missing_ea_cs": missing_ea,
+            "font_runs": int(metrics["font_runs"]),
+        },
+        f"{missing_ea} 个 run 缺少 ea/cs 字体标签",
+    )
+
+    actual_min_font = metrics["min_font_pt"]
+    has_runs = int(metrics["font_runs"]) > 0
+    min_font_ok = (not has_runs) or (
+        actual_min_font is not None
+        and float(actual_min_font) >= float(policy.min_font_pt)
+    )
+    record(
+        "min_font_pt",
+        min_font_ok,
+        {"actual": actual_min_font, "limit": policy.min_font_pt},
+        f"最小字号 {actual_min_font}pt < {float(policy.min_font_pt):g}pt",
+    )
+
+    svg_count = int(metrics["svg_media_count"])
+    record(
+        "forbid_svg_only_blip",
+        (not policy.forbid_svg_only_blip) or svg_count == 0,
+        {"required": policy.forbid_svg_only_blip, "svg_media_count": svg_count},
+        f"存在 {svg_count} 个 SVG-only blip/媒体",
+    )
+
+    external = int(metrics["external_relationships"])
+    record(
+        "forbid_external_relationships",
+        (not policy.forbid_external_relationships) or external == 0,
+        {
+            "required": policy.forbid_external_relationships,
+            "external_relationships": external,
+        },
+        f"存在 {external} 个外部关系",
+    )
+
+    picture_area_ratio = float(metrics["picture_area_ratio"])
+    area_limit = policy.max_picture_area_ratio
+    area_ok = area_limit is None or picture_area_ratio <= float(area_limit) + 1e-9
+    record(
+        "max_picture_area_ratio",
+        area_ok,
+        {"actual": picture_area_ratio, "limit": area_limit},
+        f"图片面积占比 {picture_area_ratio:.4f} > {area_limit}",
+    )
+
+    record(
+        "run_pptforge_static_gate",
+        (not policy.run_pptforge_static_gate) or static_ok,
+        {"required": policy.run_pptforge_static_gate, "static_ok": static_ok},
+        "static gate 未通过",
+    )
+    record(
+        "run_pptforge_ooxml_gate",
+        (not policy.run_pptforge_ooxml_gate) or ooxml_ok,
+        {"required": policy.run_pptforge_ooxml_gate, "ooxml_ok": ooxml_ok},
+        "OOXML gate 未通过",
+    )
+    record(
+        "run_pptforge_visual_gate",
+        True,
+        {
+            "required": policy.run_pptforge_visual_gate,
+            "evaluated": False,
+            "status": "delegated_to_caller",
+        },
+        "",
+    )
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "policy": policy.to_dict(),
+        "checks": checks,
+    }
+
+
+def _resolve_policy(value: Any) -> GatePolicy:
+    if value is None:
+        return DEFAULT_POLICY
+    if isinstance(value, GatePolicy):
+        return value
+    if isinstance(value, Mapping):
+        try:
+            return GatePolicy.from_dict(dict(value))
+        except ValueError as exc:
+            raise AdapterInputError(f"非法 GatePolicy：{exc}") from exc
+    raise AdapterInputError(f"不支持的 policy 类型：{type(value).__name__}")
 
 
 def _missing_parents(directory: Path) -> list[Path]:
@@ -828,7 +1127,7 @@ class SlideForgeNativeAdapter:
             provenance_notes=(
                 "受控 vendor 仅 scripts/pptx_kit.py；不含 render_pptx.py（PyMuPDF AGPL）、"
                 "generate_components.py（外部图像 API）与任何品牌/模板资产；"
-                "仅做 lint/typing 格式化与等价常量替换。"
+                "改动含 lint/typing、表格 tcPr 边框顺序与图片 slot 字节/尺寸修复，详见 NOTICE。"
             ),
             redistribution_ok=True,
         ),
@@ -913,17 +1212,20 @@ class SlideForgeNativeAdapter:
         *,
         base_dir: str | Path | None = None,
         options: Mapping[str, Any] | None = None,
+        policy: GatePolicy | Mapping[str, Any] | None = None,
     ) -> AdapterOutput:
         started = time.monotonic()
         if base_dir is None and options is not None and options.get("base_dir") is not None:
             base_dir = Path(str(options["base_dir"]))
+        if policy is None and options is not None:
+            policy = options.get("policy")
+        resolved_policy = _resolve_policy(policy)
         out = _prepare_output_dir(output_dir)
         bp, resolved_base = _normalize_blueprint(blueprint, base_dir, out)
         problems = bp.validate()
         if problems:
             raise BlueprintValidationError("Blueprint 校验失败：" + "；".join(problems))
         image_paths = _resolve_and_check_images(bp, resolved_base)
-        assets = _collect_assets(bp, image_paths)
 
         parent = out.parent
         missing_parents = _missing_parents(parent)
@@ -934,12 +1236,20 @@ class SlideForgeNativeAdapter:
 
         stage: Path | None = None
         committed = False
+        policy_ok = False
+        report: AdapterReport | None = None
+        editable_maps: list[EditableMap] = []
+        assets: list[AssetRecord] = []
         try:
-            stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.stage-", dir=str(parent)))
+            try:
+                stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.stage-", dir=str(parent)))
+            except OSError as exc:
+                raise AdapterOutputError(f"无法创建 staging 目录：{parent}：{exc}") from exc
             deck_stage = stage / "deck.pptx"
-            editable_maps, skipped, warnings = _render_deck(
+            editable_maps, skipped, warnings, media_records = _render_deck(
                 bp, image_paths, deck_stage
             )
+            assets = _collect_assets(media_records)
             _normalize_pptx_zip(deck_stage)
             deck_sha = _sha256_file(deck_stage)
 
@@ -994,19 +1304,23 @@ class SlideForgeNativeAdapter:
                     "SlideForge 原生适配器输出未通过质量门", blocking
                 )
 
+            policy_result = _evaluate_policy(
+                resolved_policy,
+                metrics,
+                editable_maps,
+                static_ok=static_report.ok,
+                ooxml_ok=ooxml_report.ok,
+            )
+            gate_results["policy"] = policy_result
+            policy_ok = bool(policy_result["ok"])
+            policy_issues = [str(item) for item in policy_result["issues"]]
+            report_warnings = list(warnings)
+            if not policy_ok:
+                report_warnings.extend(f"策略门：{issue}" for issue in policy_issues)
+
             final_pptx = out / "deck.pptx"
             final_map = out / "editable_map.json"
             final_report = out / "report.json"
-            editable_map_payload = {
-                "schema_version": _EDMAP_SCHEMA_VERSION,
-                "adapter": ADAPTER_NAME,
-                "adapter_version": ADAPTER_VERSION,
-                "slides": [item.to_dict() for item in editable_maps],
-            }
-            (stage / "editable_map.json").write_text(
-                _json_text(editable_map_payload), encoding="utf-8"
-            )
-
             elapsed = round(time.monotonic() - started, 4)
             report = AdapterReport(
                 adapter=ADAPTER_NAME,
@@ -1027,6 +1341,7 @@ class SlideForgeNativeAdapter:
                 picture_count=metrics["picture_count"],
                 picture_area_ratio=metrics["picture_area_ratio"],
                 media_count=metrics["media_count"],
+                media_sha256s=list(metrics["media_sha256s"]),
                 notes_page_count=metrics["notes_page_count"],
                 notes_chars=metrics["notes_chars"],
                 theme_style_refs=metrics["theme_style_refs"],
@@ -1035,24 +1350,38 @@ class SlideForgeNativeAdapter:
                 font_runs=metrics["font_runs"],
                 fonts_missing_ea_cs=metrics["fonts_missing_ea_cs"],
                 fonts_compliant=metrics["fonts_missing_ea_cs"] == 0,
+                min_font_pt=metrics["min_font_pt"],
                 skipped=list(skipped),
-                output_path=str(final_pptx),
-                output_sha256=deck_sha,
-                editable_map_path=str(final_map),
-                report_path=str(final_report),
+                output_path=str(final_pptx) if policy_ok else "",
+                output_sha256=deck_sha if policy_ok else "",
+                editable_map_path=str(final_map) if policy_ok else "",
+                report_path=str(final_report) if policy_ok else "",
                 gate_results=gate_results,
                 fallback_used=None,
-                warnings=list(warnings),
-                error=None,
+                warnings=report_warnings,
+                error=None if policy_ok else "policy_failed：" + "；".join(policy_issues),
             )
-            (stage / "report.json").write_text(
-                _json_text(report.to_dict()), encoding="utf-8"
-            )
-            if out.exists() or out.is_symlink():
-                raise AdapterOutputError(f"输出目录在构建期间被创建，拒绝覆盖：{out}")
-            os.rename(stage, out)
-            stage = None
-            committed = True
+            if policy_ok:
+                editable_map_payload = {
+                    "schema_version": _EDMAP_SCHEMA_VERSION,
+                    "adapter": ADAPTER_NAME,
+                    "adapter_version": ADAPTER_VERSION,
+                    "slides": [item.to_dict() for item in editable_maps],
+                }
+                (stage / "editable_map.json").write_text(
+                    _json_text(editable_map_payload), encoding="utf-8"
+                )
+                (stage / "report.json").write_text(
+                    _json_text(report.to_dict()), encoding="utf-8"
+                )
+                try:
+                    _rename_noreplace(stage, out)
+                except FileExistsError as exc:
+                    raise AdapterOutputError(
+                        f"输出目录在构建期间被创建，拒绝覆盖：{out}"
+                    ) from exc
+                stage = None
+                committed = True
         finally:
             if stage is not None and stage.exists():
                 shutil.rmtree(stage, ignore_errors=True)
@@ -1062,6 +1391,18 @@ class SlideForgeNativeAdapter:
                         directory.rmdir()
                     except OSError:
                         break
+        if not policy_ok:
+            assert report is not None
+            return AdapterOutput(
+                pptx_path=None,
+                editable_map_path=None,
+                editable_map=editable_maps,
+                assets=assets,
+                report=report,
+                success=False,
+                report_path=None,
+            )
+        assert report is not None
         return AdapterOutput(
             pptx_path=out / "deck.pptx",
             editable_map_path=out / "editable_map.json",
@@ -1111,7 +1452,7 @@ class SlideForgeNativeAdapter:
                 target = work / "slideforge_native"
             else:
                 target = work
-        return self.build(raw_blueprint, target, base_dir=base_dir)
+        return self.build(raw_blueprint, target, base_dir=base_dir, options=options)
 
     def cleanup(self, request: AdapterInput, output: AdapterOutput) -> None:
         """No-op: the adapter keeps no scratch state and never deletes delivered output."""
@@ -1124,8 +1465,13 @@ def build_from_blueprint(
     *,
     base_dir: str | Path | None = None,
     options: Mapping[str, Any] | None = None,
+    policy: GatePolicy | Mapping[str, Any] | None = None,
 ) -> AdapterOutput:
     """Build a native deck atomically from a blueprint (module-level convenience)."""
     return SlideForgeNativeAdapter().build(
-        blueprint, output_dir, base_dir=base_dir, options=options
+        blueprint,
+        output_dir,
+        base_dir=base_dir,
+        options=options,
+        policy=policy,
     )

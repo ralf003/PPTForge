@@ -921,7 +921,8 @@ class NativeTable:
                 mapping.get("font_size_pt", _DEFAULT_CAPTION_PT), f"{context}.font_size_pt"
             ),
             header_size_pt=_as_number(
-                mapping.get("header_size_pt", 15.0), f"{context}.header_size_pt"
+                mapping.get("header_size_pt", _DEFAULT_HEADER_PT),
+                f"{context}.header_size_pt",
             ),
         )
 
@@ -935,7 +936,9 @@ class NativeChartSeries:
         problems: list[str] = []
         if not isinstance(self.label, str) or not self.label.strip():
             problems.append(f"{context}.label 不能为空")
-        if not isinstance(self.values, list) or not self.values:
+        if not isinstance(self.values, list):
+            problems.append(f"{context}.values 必须是数值数组，收到 {type(self.values).__name__}")
+        elif not self.values:
             problems.append(f"{context}.values 至少需要一个数值")
         else:
             for index, value in enumerate(self.values):
@@ -994,16 +997,18 @@ class NativeChart:
                     problems.append(f"{series_context} 必须是 NativeChartSeries")
                     continue
                 problems.extend(series.validate(series_context))
+                values = series.values if isinstance(series.values, list) else None
                 if (
                     isinstance(self.categories, list)
-                    and len(series.values) != len(self.categories)
+                    and values is not None
+                    and len(values) != len(self.categories)
                 ):
                     problems.append(
-                        f"{series_context} 数值个数 {len(series.values)} 与 categories 数 "
+                        f"{series_context} 数值个数 {len(values)} 与 categories 数 "
                         f"{len(self.categories)} 不一致"
                     )
-                if self.kind == "pie" and any(
-                    _is_number(value) and float(value) < 0 for value in series.values
+                if self.kind == "pie" and values is not None and any(
+                    _is_number(value) and float(value) < 0 for value in values
                 ):
                     problems.append(f"{series_context} 饼图不接受负值")
             if self.kind == "pie" and len(self.series) != 1:
@@ -1032,9 +1037,9 @@ class NativeChart:
                 f"{context}.kind 未知图表 {kind!r}，可选 {_CHART_KINDS}"
             )
         categories = _as_str_list(
-            _required(mapping, "categories", context), f"{context}.categories"
+            mapping.get("categories", []), f"{context}.categories"
         )
-        series_raw = _as_list(_required(mapping, "series", context), f"{context}.series")
+        series_raw = _as_list(mapping.get("series", []), f"{context}.series")
         series = [
             NativeChartSeries.from_dict(item, f"{context}.series[{index}]")
             for index, item in enumerate(series_raw)
@@ -1450,7 +1455,7 @@ class NativeDeckBlueprint:
         pages = [
             NativePageBlueprint.from_dict(item, f"deck.pages[{index}]")
             for index, item in enumerate(
-                _as_list(_required(mapping, "pages", "deck"), "deck.pages")
+                _as_list(mapping.get("pages", []), "deck.pages")
             )
         ]
         units = _as_str(mapping.get("units", "normalized"), "deck.units")

@@ -8,6 +8,7 @@ orchestration tier can wire engines without importing unmerged design modules.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -184,6 +185,75 @@ class GatePolicy:
     def to_dict(self) -> dict[str, Any]:
         return jsonable(self)
 
+    @classmethod
+    def from_dict(cls, data: Any) -> GatePolicy:
+        if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
+            raise ValueError("GatePolicy 必须是 JSON 对象")
+        allowed = {
+            "min_native_object_ratio",
+            "require_all_text_editable",
+            "require_notes",
+            "require_font_family",
+            "require_ea_font",
+            "min_font_pt",
+            "forbid_svg_only_blip",
+            "forbid_external_relationships",
+            "max_picture_area_ratio",
+            "run_pptforge_static_gate",
+            "run_pptforge_ooxml_gate",
+            "run_pptforge_visual_gate",
+        }
+        unknown = sorted(set(data) - allowed)
+        if unknown:
+            raise ValueError(f"GatePolicy 存在未知字段：{', '.join(unknown)}")
+        float_fields = ("min_native_object_ratio", "min_font_pt")
+        bool_fields = (
+            "require_all_text_editable",
+            "require_notes",
+            "require_ea_font",
+            "forbid_svg_only_blip",
+            "forbid_external_relationships",
+            "run_pptforge_static_gate",
+            "run_pptforge_ooxml_gate",
+            "run_pptforge_visual_gate",
+        )
+        kwargs: dict[str, Any] = {}
+        for name in float_fields:
+            if name not in data:
+                continue
+            value = data[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"GatePolicy.{name} 必须是数值")
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError(f"GatePolicy.{name} 必须为有限数")
+            if number < 0:
+                raise ValueError(f"GatePolicy.{name} 不能为负数")
+            kwargs[name] = number
+        for name in bool_fields:
+            if name not in data:
+                continue
+            if not isinstance(data[name], bool):
+                raise ValueError(f"GatePolicy.{name} 必须是布尔值")
+            kwargs[name] = data[name]
+        if "require_font_family" in data:
+            family = data["require_font_family"]
+            if not isinstance(family, str) or not family.strip():
+                raise ValueError("GatePolicy.require_font_family 必须是非空字符串")
+            kwargs["require_font_family"] = family
+        if "max_picture_area_ratio" in data:
+            raw = data["max_picture_area_ratio"]
+            if raw is None:
+                kwargs["max_picture_area_ratio"] = None
+            else:
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    raise ValueError("GatePolicy.max_picture_area_ratio 必须是数值或 null")
+                number = float(raw)
+                if not math.isfinite(number) or number < 0:
+                    raise ValueError("GatePolicy.max_picture_area_ratio 必须是非负有限数")
+                kwargs["max_picture_area_ratio"] = number
+        return cls(**kwargs)
+
 
 @dataclass
 class AdapterReport:
@@ -217,6 +287,8 @@ class AdapterReport:
     font_runs: int = 0
     fonts_missing_ea_cs: int = 0
     fonts_compliant: bool = True
+    min_font_pt: float | None = None
+    media_sha256s: list[str] = field(default_factory=list)
     skipped: list[dict[str, Any]] = field(default_factory=list)
     output_path: str = ""
     output_sha256: str = ""

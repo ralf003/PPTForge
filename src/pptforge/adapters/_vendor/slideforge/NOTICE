@@ -30,12 +30,19 @@ and Pillow. Upstream requirements.txt lists numpy/requests/python-dotenv for
 other scripts, but pptx_kit.py does not import them. No new dependency was added
 to pyproject.toml; no AGPL component is pulled in.
 
-Modifications to the vendored file (behavior preserving)
---------------------------------------------------------
+Modifications to the vendored file
+----------------------------------
 - Added a provenance header comment.
 - Formatting/typing updates to satisfy PPTForge ruff/mypy rules (modern type
-  annotations, line wrapping within 100 columns).
+  annotations, line wrapping within 100 columns, Presentation class alias for
+  return/parameter annotations).
 - Moved three RGBColor(...) default-argument calls to module-level constants
   with identical values (ruff B008).
-No OOXML construction logic, palette values, or public function signatures were
-changed in a behavior-altering way.
+- _set_cell_borders inserts lnL/lnR/lnT/lnB at the start of a:tcPr in schema
+  order (before fill/cell3D/headers/extLst) to fix OOXML CT_TableCellProperties
+  child ordering for add_table_matrix (review AESTH-003 #1).
+- Added prepare_slot_image and updated add_image_slot: preserve source bytes
+  and format when no crop/mask is needed; keep JPEG as JPEG for opaque cropped
+  images; use PNG only for alpha/mask; clamp image slot height to the declared
+  bounding box instead of forcing min 0.3in (review AESTH-003 #5/#8).
+OOXML construction intent and palette values are otherwise unchanged.
