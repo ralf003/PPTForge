@@ -9,6 +9,9 @@ jobs:
   # 核心质量门：确定性强、不依赖重型系统包，作为合并阻断（required check）
   quality:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +38,31 @@ jobs:
           report = run_gates(Presentation('/tmp/sample.pptx'))
           assert report.ok, report.issues
           print('质量门通过')
+          PY
+      # 权威 Open XML SDK schema 校验只在一个矩阵版本执行，避免三份重复下载/运行。
+      # ooxml-validate 版本固定 0.0.6，首次运行会校验 SHA256 与 GitHub 构建 provenance；
+      # 校验器不可用/输出异常一律失败闭合，不把未检查当作通过。
+      - name: Setup Node（OOXML schema 校验器）
+        if: matrix.python-version == '3.11'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: 安装固定版本 ooxml-validate 并校验可用性
+        if: matrix.python-version == '3.11'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm install --global --no-fund --no-audit ooxml-validate@0.0.6
+          ooxml-validate --version
+      - name: Open XML SDK schema 校验
+        if: matrix.python-version == '3.11'
+        run: |
+          python - <<'PY'
+          from pptforge.gates.ooxml_schema import validate_pptx_schema, validator_available
+          assert validator_available(), '未找到 ooxml-validate（schema 检查不可跳过）'
+          report = validate_pptx_schema('/tmp/sample.pptx')
+          assert report.ok, report.issues
+          print('Open XML SDK schema 校验通过')
           PY
       - name: 私有泄漏扫描
         run: |
@@ -70,7 +98,13 @@ jobs:
             -o Acquire::Retries=3 -o Acquire::http::Timeout=30
           sudo apt-get install -y -qq --no-install-recommends \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-            libreoffice-impress poppler-utils
+            libreoffice-impress poppler-utils fonts-noto-cjk
+          # CJK 字体缺失会让渲染出现豆腐块/假视觉结果：安装后显式验证中文字体可用。
+          fc-match "Microsoft YaHei"
+          if ! fc-list :lang=zh family | grep -qi "Noto"; then
+            echo "错误：未检测到 Noto CJK 中文字体，拒绝继续渲染视觉门" >&2
+            exit 1
+          fi
           pptforge build examples/sample_spec.yaml -o /tmp/sample.pptx
           soffice --headless --convert-to pdf --outdir /tmp /tmp/sample.pptx
           pdftoppm -png -r 90 /tmp/sample.pdf /tmp/slide
