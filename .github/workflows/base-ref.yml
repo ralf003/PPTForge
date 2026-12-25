@@ -2,13 +2,12 @@ name: base-ref
 on:
   pull_request:
     branches: ["main"]
-    types: [opened, synchronize, reopened]
 permissions:
   contents: read
 jobs:
   base-ref:
-    uses: Agentic-Harness-Stack/change-harness/.github/workflows/base-ref.yml@445234dc75296eb0bc2217aaffbc0dab1f9143b8
+    uses: ./.github/workflows/base-ref-reusable.yml
     with:
       base-ref: ${{ github.event.pull_request.base.sha }}
       head-sha: ${{ github.event.pull_request.head.sha }}
-      test-command: python -m pytest
+      test-command: "python -m pytest"
