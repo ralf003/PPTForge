@@ -5,30 +5,52 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import xml.etree.ElementTree as ET
+import zipfile
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from pptx import Presentation
+from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
 
 from pptforge.engine.preview import preview_pptx
-from pptforge.gates.checks import run_gates
+from pptforge.engine.renderer import render_deck
+from pptforge.engine.skeletons import COVER_LAYOUT, SUMMARY_LAYOUT
+from pptforge.gates.checks import _contrast_ratio, run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.gates.visual import run_visual_gates
+from pptforge.models import Deck, Item, Page
 from pptforge.refine.extract import extract_deck
+from pptforge.refine.ir import (
+    ChartSeriesData,
+    SourceElement,
+    SourceSlide,
+    TextParagraph,
+    TextRun,
+)
 from pptforge.refine.optimize import (
     COVER_OPTIMIZE_SKELETON,
+    LAYOUT_OPTIMIZE_MODE,
     LAYOUT_OPTIMIZE_SKELETON,
     SPARSE_OPTIMIZE_MODE,
     SUMMARY_OPTIMIZE_SKELETON,
+    _build_sparse_page_spec,
+    build_layout_optimized_placements,
     build_optimized_page,
     optimized_page_model,
+    theme_from_profile,
 )
 from pptforge.refine.plan import plan_deck
+from pptforge.refine.template import load_template_profile
 from pptforge.refine.transform import transform_deck
+from pptforge.theme import Palette, Theme
 
 HAS_RENDER_TOOLS = (
     shutil.which("soffice") is not None and shutil.which("pdftoppm") is not None
@@ -151,6 +173,7 @@ def _cover_with_meta_lines(tmp_path: Path, count: int) -> Path:
             f"元信息 {idx + 1}",
             size=8,
         )
+    cover.notes_slide.notes_text_frame.text = "元信息回退备注"
     path = tmp_path / f"cover_meta_{count}.pptx"
     prs.save(str(path))
     return path
@@ -190,6 +213,229 @@ def _texts_by_slide(path: Path) -> list[list[str]]:
                     paragraphs.append(text)
         result.append(paragraphs)
     return result
+
+
+def _tiny_png(path: Path) -> Path:
+    if not path.exists():
+        Image.new("RGB", (32, 32), (31, 111, 235)).save(path)
+    return path
+
+
+def _add_non_text(slide, kind: str, png: Path) -> None:
+    if kind in ("picture", "mixed"):
+        slide.shapes.add_picture(
+            str(png), Inches(0.8), Inches(2.5), Inches(2.0), Inches(2.0)
+        )
+    if kind in ("table", "mixed"):
+        left = 3.1 if kind == "mixed" else 0.8
+        table = slide.shapes.add_table(
+            2, 2, Inches(left), Inches(2.5), Inches(4.0), Inches(1.8)
+        ).table
+        table.cell(0, 0).text = "指标"
+        table.cell(0, 1).text = "值"
+        table.cell(1, 0).text = "达成率"
+        table.cell(1, 1).text = "104.8%"
+    if kind in ("chart", "mixed"):
+        left = 7.5 if kind == "mixed" else 0.8
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2"]
+        data.add_series("收入", (12.5, 18.0))
+        slide.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED,
+            Inches(left),
+            Inches(2.5),
+            Inches(4.5),
+            Inches(3.0),
+            data,
+        )
+
+
+def _non_text_cover_source(tmp_path: Path, kind: str) -> Path:
+    png = _tiny_png(tmp_path / "tiny.png")
+    prs = _blank_deck()
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(
+        cover,
+        0.8,
+        0.4,
+        11.0,
+        0.8,
+        "带非文本对象的封面",
+        font="Microsoft YaHei",
+        size=24,
+        color="0B1F3A",
+        bold=True,
+    )
+    _text(
+        cover,
+        0.8,
+        1.3,
+        11.0,
+        0.5,
+        "副标题 104.8%",
+        font="Microsoft YaHei",
+        size=14,
+        color="4B5563",
+    )
+    _add_non_text(cover, kind, png)
+    cover.notes_slide.notes_text_frame.text = f"非文本回归备注 {kind}"
+    path = tmp_path / f"non_text_{kind}.pptx"
+    prs.save(str(path))
+    return path
+
+
+def _cover_with_long_subtitle(tmp_path: Path) -> Path:
+    long_text = "长副标题" * 60
+    prs = _blank_deck()
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(cover, 0.8, 0.8, 8.0, 0.8, "封面标题", size=28, bold=True)
+    _text(cover, 0.8, 1.9, 11.0, 2.5, long_text, size=10)
+    _text(cover, 0.8, 6.9, 6.0, 0.35, "2026-10-08", size=8)
+    cover.notes_slide.notes_text_frame.text = "长副标题回退备注"
+    path = tmp_path / "cover_long_subtitle.pptx"
+    prs.save(str(path))
+    return path
+
+
+def _text_element(eid: str, text: str, *, top: float = 0.5) -> SourceElement:
+    run = TextRun(
+        text=text,
+        font_name="Microsoft YaHei",
+        size_pt=16,
+        color_hex="0F766E",
+    )
+    return SourceElement(
+        id=eid,
+        kind="text",
+        name=eid,
+        left_in=0.8,
+        top_in=top,
+        width_in=8.0,
+        height_in=0.5,
+        paragraphs=[TextParagraph(text=text, runs=[run])],
+    )
+
+
+def _non_text_element(kind: str, eid: str = "p2:s9") -> SourceElement:
+    if kind == "table":
+        return SourceElement(
+            id=eid,
+            kind="table",
+            name="数据表",
+            left_in=1.0,
+            top_in=2.0,
+            width_in=4.0,
+            height_in=2.0,
+            table_rows=[["指标", "值"], ["达成率", "104.8%"]],
+        )
+    if kind == "picture":
+        return SourceElement(
+            id=eid,
+            kind="picture",
+            name="图片",
+            left_in=1.0,
+            top_in=2.0,
+            width_in=2.0,
+            height_in=2.0,
+        )
+    return SourceElement(
+        id=eid,
+        kind="chart",
+        name="图表",
+        left_in=1.0,
+        top_in=2.0,
+        width_in=4.0,
+        height_in=3.0,
+        chart_title="收入趋势",
+        chart_categories=["Q1"],
+        chart_series=[ChartSeriesData(label="收入", values=[12.5])],
+    )
+
+
+def _shared_layout_sparse_source(tmp_path: Path, layout_name: str) -> Path:
+    prs = _blank_deck()
+    prs.slide_layouts[5].name = layout_name
+    layout = prs.slide_layouts[5]
+    cover = prs.slides.add_slide(layout)
+    for shape in list(cover.shapes):
+        if shape.is_placeholder:
+            sp = shape._element
+            sp.getparent().remove(sp)
+    _text(cover, 0.8, 0.9, 8.0, 0.7, "自定义版式封面", size=15, bold=True)
+    _text(cover, 0.8, 1.6, 8.0, 0.4, "副标题 12.5%", size=10)
+    _text(cover, 0.8, 6.9, 6.0, 0.35, "2026-10-08", size=8)
+    cover.notes_slide.notes_text_frame.text = "自定义版式封面备注"
+    summary = prs.slides.add_slide(layout)
+    for shape in list(summary.shapes):
+        if shape.is_placeholder:
+            sp = shape._element
+            sp.getparent().remove(sp)
+    _text(summary, 0.8, 0.6, 7.5, 0.5, "结论", size=11)
+    _text(summary, 0.9, 6.4, 7.0, 0.6, "达成目标 104.8%", size=10)
+    summary.notes_slide.notes_text_frame.text = "自定义版式结论备注"
+    path = tmp_path / f"layout_{layout_name.replace(' ', '_')}.pptx"
+    prs.save(str(path))
+    return path
+
+
+def _rewrite_theme_colors(pptx: Path, colors: dict[str, str]) -> None:
+    a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    with zipfile.ZipFile(pptx) as zf:
+        infos = zf.infolist()
+        payload = {info.filename: zf.read(info.filename) for info in infos}
+    theme_names = [
+        name
+        for name in payload
+        if name.startswith("ppt/theme/theme") and name.endswith(".xml")
+    ]
+    assert theme_names
+    root = ET.fromstring(payload[theme_names[0]])
+    ns = {"a": a_ns}
+    clr = root.find(".//a:clrScheme", ns)
+    assert clr is not None
+    for slot_name, value in colors.items():
+        slot = clr.find(f"a:{slot_name}", ns)
+        assert slot is not None
+        for child in list(slot):
+            slot.remove(child)
+        srgb = ET.SubElement(slot, f"{{{a_ns}}}srgbClr")
+        srgb.set("val", value)
+    payload[theme_names[0]] = ET.tostring(
+        root, xml_declaration=True, encoding="UTF-8"
+    )
+    tmp = pptx.with_suffix(".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+        for info in infos:
+            out.writestr(info, payload[info.filename])
+    tmp.replace(pptx)
+
+
+def _full_bleed_bg_hex(prs: Presentation, slide) -> str:
+    for shape in slide.shapes:
+        if shape.width == prs.slide_width and shape.height == prs.slide_height:
+            return str(shape.fill.fore_color.rgb)
+    raise AssertionError("缺少满版背景形状")
+
+
+def _assert_slide_contrast(
+    prs: Presentation, slide, *, min_ratio: float = 4.5
+) -> str:
+    bg_hex = _full_bleed_bg_hex(prs, slide)
+    seen = 0
+    for shape in slide.shapes:
+        if not shape.has_text_frame:
+            continue
+        for para in shape.text_frame.paragraphs:
+            for run in para.runs:
+                if not run.text.strip():
+                    continue
+                seen += 1
+                ratio = _contrast_ratio(str(run.font.color.rgb), bg_hex)
+                assert ratio >= min_ratio, (
+                    f"对比度不足：fg={run.font.color.rgb} bg={bg_hex} ratio={ratio:.2f}"
+                )
+    assert seen > 0
+    return bg_hex
 
 
 def test_sparse_plan_is_opt_in_deterministic_and_preserves_defaults(
@@ -491,28 +737,131 @@ def test_sparse_transform_rejects_tampered_spec_without_artifact(
     assert not out.exists()
 
 
-@pytest.mark.parametrize(
-    "builder,count,expected_reason",
-    [
-        (_cover_with_meta_lines, 4, "cover 元信息超过骨架容量"),
-        (_summary_with_long_claim, 4, "summary 要点文本超出骨架容量"),
-    ],
-)
-def test_sparse_capacity_overflow_explicitly_falls_back(
-    tmp_path: Path, builder, count: int, expected_reason: str
+def test_sparse_cover_meta_overflow_falls_back_to_layout_optimize(
+    tmp_path: Path,
 ) -> None:
-    src = builder(tmp_path, count)
+    src = _cover_with_meta_lines(tmp_path, 4)
     plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
-    page = plan.pages[-1]
-    assert page.action != "redesign"
-    assert page.optimized_page is None
-    assert plan.needs_user == []
-    assert any(
-        item.get("code") == "OPT-001"
-        and "未应用 optimize 重排" in str(item.get("message"))
-        and expected_reason in str(item.get("message"))
-        for item in plan.fallbacks
+    page = plan.pages[0]
+    assert page.action == "redesign"
+    assert page.skeleton == LAYOUT_OPTIMIZE_SKELETON
+    assert page.optimized_page is not None
+    assert page.optimized_page["mode"] == LAYOUT_OPTIMIZE_MODE
+    assert not any(
+        item.get("code") == "OPT-001" for item in plan.fallbacks
     ), plan.fallbacks
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    source_ids = {element.id for element in ir.slides[0].flat_elements()}
+    assert set(page.optimized_page["roles"]) == source_ids
+    out = tmp_path / "out" / "cover_meta_fallback.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage == {
+        "total": 5,
+        "preserved": 5,
+        "unsupported": 0,
+        "needs_user": 0,
+    }
+    assert report.notes_migrated == 1
+    assert report.fallbacks == []
+    assert _texts_by_slide(out) == [
+        ["封面标题", "元信息 1", "元信息 2", "元信息 3", "元信息 4"]
+    ]
+    assert run_gates(Presentation(str(out))).ok
+
+
+def test_sparse_long_subtitle_falls_back_to_layout_optimize(tmp_path: Path) -> None:
+    src = _cover_with_long_subtitle(tmp_path)
+    long_text = "长副标题" * 60
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    sparse_spec, sparse_reason = _build_sparse_page_spec(
+        ir.slides[0], ir.slide_width_in, ir.slide_height_in
+    )
+    assert sparse_spec is None
+    assert "cover 副标题超出骨架容量" in sparse_reason
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    page = plan.pages[0]
+    assert page.action == "redesign"
+    assert page.skeleton == LAYOUT_OPTIMIZE_SKELETON
+    assert page.optimized_page is not None
+    assert page.optimized_page["mode"] == LAYOUT_OPTIMIZE_MODE
+    assert not any(
+        item.get("code") == "OPT-001" for item in plan.fallbacks
+    ), plan.fallbacks
+    out = tmp_path / "out" / "long_subtitle_fallback.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage["preserved"] == 3
+    assert report.notes_migrated == 1
+    paragraphs = _texts_by_slide(out)[0]
+    assert "封面标题" in paragraphs
+    assert long_text in paragraphs
+    assert "2026-10-08" in paragraphs
+    assert run_gates(Presentation(str(out))).ok
+
+
+def test_sparse_summary_points_overflow_falls_back_to_layout_optimize() -> None:
+    elements = [_text_element("p2:s1", "结论")]
+    for idx in range(5):
+        elements.append(
+            _text_element(f"p2:s{idx + 2}", f"结论要点 {idx + 1}", top=1.2 + idx * 0.7)
+        )
+    slide = SourceSlide(
+        index=2, layout_name="Blank", role_hint="summary", elements=elements
+    )
+    sparse_spec, sparse_reason = _build_sparse_page_spec(slide, 13.333, 7.5)
+    assert sparse_spec is None
+    assert "summary 要点超过骨架容量" in sparse_reason
+    spec, reason = build_optimized_page(
+        slide, 13.333, 7.5, preserve_theme_shapes=True
+    )
+    assert spec is not None, reason
+    assert spec["skeleton"] == LAYOUT_OPTIMIZE_SKELETON
+    assert spec["mode"] == LAYOUT_OPTIMIZE_MODE
+    assert set(spec["roles"]) == {element.id for element in elements}
+    placements, layout_reason = build_layout_optimized_placements(slide)
+    assert layout_reason == ""
+    assert {placement.source_id for placement in placements} == {
+        element.id for element in elements
+    }
+    source_texts = {
+        element.id: element.all_text() for element in elements
+    }
+    for placement in placements:
+        payload = placement.text or placement.shape
+        assert payload is not None
+        assert payload.id in source_texts
+        assert payload.all_text() in source_texts[payload.id]
+
+
+def test_sparse_layout_overflow_reports_combined_reason_when_both_fail(
+    tmp_path: Path,
+) -> None:
+    # 稀疏骨架与原布局安全容量都失败时才 OPT-001，并保留两段合并原因。
+    src = _summary_with_long_claim(tmp_path, 4)
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    spec, reason = build_optimized_page(
+        ir.slides[1],
+        ir.slide_width_in,
+        ir.slide_height_in,
+        preserve_theme_shapes=True,
+    )
+    assert spec is None
+    assert "summary 要点文本超出骨架容量" in reason
+    assert "；" in reason
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    fallback_messages = [
+        str(item.get("message"))
+        for item in plan.fallbacks
+        if item.get("code") == "OPT-001"
+    ]
+    assert any(
+        "summary 要点文本超出骨架容量" in message
+        for message in fallback_messages
+    )
+    assert plan.needs_user == []
 
 
 def test_sparse_unfittable_text_explicitly_falls_back(tmp_path: Path) -> None:
@@ -530,6 +879,7 @@ def test_sparse_unfittable_text_explicitly_falls_back(tmp_path: Path) -> None:
     )
     assert spec is None
     assert "cover 标题超出骨架容量" in reason
+    assert "；" in reason
     plan = plan_deck(path, strategy="optimize", preserve_theme_shapes=True)
     assert plan.pages[0].action != "redesign"
     assert any(item.get("code") == "OPT-001" for item in plan.fallbacks)
@@ -642,6 +992,268 @@ def test_sparse_notes_use_theme_skeleton_and_static_gate_zero_issues(
     report = run_gates(prs)
     assert report.issues == []
     assert all(slide.has_notes_slide for slide in prs.slides)
+
+
+@pytest.mark.parametrize(
+    "kind,expected_kind",
+    [
+        ("picture", "picture"),
+        ("table", "table"),
+        ("chart", "chart"),
+        ("mixed", "picture"),
+    ],
+)
+def test_sparse_never_enters_on_non_text_cover(
+    tmp_path: Path, kind: str, expected_kind: str
+) -> None:
+    src = _non_text_cover_source(tmp_path, kind)
+    ir = extract_deck(src, preserve_theme_shapes=True)
+    spec, reason = build_optimized_page(
+        ir.slides[0],
+        ir.slide_width_in,
+        ir.slide_height_in,
+        preserve_theme_shapes=True,
+    )
+    assert spec is None
+    assert "含非文本对象" in reason
+    assert expected_kind in reason
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    page = plan.pages[0]
+    assert page.action != "redesign"
+    assert page.optimized_page is None
+    assert plan.needs_user == []
+    assert any(
+        item.get("code") == "OPT-001"
+        and "含非文本对象" in str(item.get("message"))
+        for item in plan.fallbacks
+    ), plan.fallbacks
+    out = tmp_path / "out" / f"non_text_{kind}.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    total = report.coverage["total"]
+    assert report.coverage["preserved"] == total
+    assert report.coverage["unsupported"] == 0
+    assert report.notes_migrated == 1
+    assert all(mapping.status == "preserved" for mapping in report.mappings)
+    out_ir = extract_deck(out, preserve_theme_shapes=True)
+    out_kinds = {element.kind for element in out_ir.slides[0].flat_elements()}
+    expected_kinds = (
+        {"picture", "table", "chart"} if kind == "mixed" else {kind}
+    )
+    assert expected_kinds <= out_kinds
+    texts = _texts_by_slide(out)[0]
+    assert "带非文本对象的封面" in texts
+    assert "副标题 104.8%" in texts
+
+
+@pytest.mark.parametrize("role_hint", ["cover", "summary"])
+@pytest.mark.parametrize("kind", ["picture", "table", "chart", "mixed"])
+def test_sparse_builder_rejects_non_text_without_roles_keyerror(
+    role_hint: str, kind: str
+) -> None:
+    elements = [_text_element("p2:s1", "标题文本")]
+    kinds = ["picture", "table", "chart"] if kind == "mixed" else [kind]
+    for idx, item_kind in enumerate(kinds, start=2):
+        elements.append(_non_text_element(item_kind, eid=f"p2:s{idx}"))
+    slide = SourceSlide(
+        index=2,
+        layout_name="Blank",
+        role_hint=role_hint,
+        elements=elements,
+    )
+    sparse_spec, sparse_reason = _build_sparse_page_spec(slide, 13.333, 7.5)
+    assert sparse_spec is None
+    assert "非文本对象" in sparse_reason
+    spec, reason = build_optimized_page(
+        slide, 13.333, 7.5, preserve_theme_shapes=True
+    )
+    assert spec is None
+    assert "含非文本对象" in reason
+
+
+def test_sparse_optimize_inherits_non_blank_source_layout(tmp_path: Path) -> None:
+    layout_name = "RF026 Source Layout"
+    src = _shared_layout_sparse_source(tmp_path, layout_name)
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    assert plan.pages[0].layout_name == layout_name
+    assert plan.pages[0].layout_matched_by == "name"
+    assert plan.pages[0].skeleton == COVER_OPTIMIZE_SKELETON
+    assert plan.pages[1].layout_name == layout_name
+    assert plan.pages[1].skeleton == SUMMARY_OPTIMIZE_SKELETON
+    out = tmp_path / "out" / "custom_source_layout.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage["preserved"] == 5
+    assert report.notes_migrated == 2
+    rebuilt = Presentation(str(out))
+    assert [slide.slide_layout.name for slide in rebuilt.slides] == [
+        layout_name,
+        layout_name,
+    ]
+    assert run_gates(rebuilt).ok
+
+
+def test_sparse_optimize_inherits_non_blank_template_layout(
+    tmp_path: Path,
+) -> None:
+    layout_name = "RF026 Shared Layout"
+    src = _shared_layout_sparse_source(tmp_path, layout_name)
+    template = _blank_deck()
+    template.slide_width = Inches(10)
+    template.slide_height = Inches(7.5)
+    template.slide_layouts[5].name = layout_name
+    template_path = tmp_path / "custom_layout_template.pptx"
+    template.save(str(template_path))
+    plan = plan_deck(
+        src,
+        template=template_path,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert plan.pages[0].layout_name == layout_name
+    assert plan.pages[0].layout_matched_by == "name"
+    assert plan.pages[0].skeleton == COVER_OPTIMIZE_SKELETON
+    assert plan.pages[1].layout_name == layout_name
+    assert plan.pages[1].skeleton == SUMMARY_OPTIMIZE_SKELETON
+    out = tmp_path / "out" / "custom_template_layout.pptx"
+    report = transform_deck(
+        src,
+        out,
+        template=template_path,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 5
+    assert report.notes_migrated == 2
+    rebuilt = Presentation(str(out))
+    assert rebuilt.slide_width == Inches(10)
+    assert rebuilt.slide_height == Inches(7.5)
+    assert [slide.slide_layout.name for slide in rebuilt.slides] == [
+        layout_name,
+        layout_name,
+    ]
+    assert run_gates(rebuilt).ok
+
+
+def test_sparse_output_background_is_gate_visible_and_contrast_safe(
+    tmp_path: Path,
+) -> None:
+    src = _sparse_source(tmp_path)
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    out = tmp_path / "out" / "sparse_contrast.pptx"
+    transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    rebuilt = Presentation(str(out))
+    assert run_gates(rebuilt).issues == []
+    for slide in rebuilt.slides:
+        bg_hex = _assert_slide_contrast(rebuilt, slide)
+        assert bg_hex == Palette().dark
+
+
+def test_sparse_skeleton_low_contrast_theme_fails_static_gate(
+    tmp_path: Path,
+) -> None:
+    unsafe_palette = replace(
+        Palette(),
+        dark="F5F5F5",
+        panel="F0F0F0",
+        blue="F0F0F0",
+        cyan="F0F0F0",
+        white="FFFFFF",
+    )
+    unsafe_theme = replace(Theme(), palette=unsafe_palette)
+    deck = Deck(
+        title="低对比度回归",
+        pages=[
+            Page(
+                role="cover",
+                skeleton="cover",
+                title="低对比度封面",
+                subtitle="副标题文字",
+                items=[Item(name="2026-10-08")],
+                note="低对比度测试",
+            )
+        ],
+    )
+    out = render_deck(
+        deck, tmp_path / "low_contrast_skeleton.pptx", theme=unsafe_theme
+    )
+    report = run_gates(Presentation(str(out)))
+    assert not report.ok
+    assert any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_sparse_low_contrast_light_template_falls_back_to_safe_palette(
+    tmp_path: Path,
+) -> None:
+    src = _sparse_source(tmp_path)
+    template = _blank_deck()
+    template.slide_width = Inches(10)
+    template.slide_height = Inches(7.5)
+    template_path = tmp_path / "light_low_contrast_template.pptx"
+    template.save(str(template_path))
+    _rewrite_theme_colors(
+        template_path,
+        {
+            "dk1": "F5F5F5",
+            "lt1": "FFFFFF",
+            "lt2": "FFFFFF",
+            "dk2": "F8F8F8",
+            "accent1": "F0F0F0",
+            "accent2": "EEEEEE",
+            "accent3": "F1F1F1",
+            "accent4": "F2F2F2",
+            "accent5": "F3F3F3",
+            "accent6": "F4F4F4",
+        },
+    )
+    profile = load_template_profile(src, template=template_path)
+    assert profile.theme.colors.get("dk1") == "F5F5F5"
+    safe_theme = theme_from_profile(profile, 10.0, 7.5)
+    assert safe_theme.palette.dark == Palette().dark
+    plan = plan_deck(
+        src,
+        template=template_path,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert plan.pages[0].skeleton == COVER_OPTIMIZE_SKELETON
+    out = tmp_path / "out" / "low_contrast_template.pptx"
+    report = transform_deck(
+        src,
+        out,
+        template=template_path,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 5
+    assert report.notes_migrated == 2
+    rebuilt = Presentation(str(out))
+    assert run_gates(rebuilt).issues == []
+    for slide in rebuilt.slides:
+        bg_hex = _assert_slide_contrast(rebuilt, slide)
+        assert bg_hex == Palette().dark
+
+
+def test_sparse_skeleton_geometry_is_declared_in_layout_tokens() -> None:
+    assert {
+        "rule_x",
+        "rule_y",
+        "rule_w",
+        "rule_h",
+    } <= set(COVER_LAYOUT)
+    assert {
+        "desc_gap",
+        "empty_rule_x",
+        "empty_rule_y",
+        "empty_rule_w",
+        "empty_rule_h",
+    } <= set(SUMMARY_LAYOUT)
 
 
 @pytest.mark.skipif(

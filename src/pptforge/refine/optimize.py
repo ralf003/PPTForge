@@ -1112,11 +1112,18 @@ def _build_sparse_page_spec(
     min_pt = theme.layout.min_font_pt
     sx = canvas_w / SLIDE_WIDTH_IN
     sy = canvas_h / SLIDE_HEIGHT_IN
-    elements = list(slide.elements)
+    elements = slide.flat_elements()
+    non_text = [element for element in elements if element.kind != "text"]
+    if non_text:
+        return None, (
+            f"含非文本对象（{non_text[0].kind}），不能进入稀疏语义重排"
+        )
+    if any(element.unsupported_reason or element.degradation_note for element in elements):
+        return None, "含不支持/降级对象，不能进入稀疏语义重排"
     nonempty = [
         element
         for element in elements
-        if element.kind == "text" and element.all_text().strip()
+        if element.all_text().strip()
     ]
     if not nonempty:
         return None, "无有效文本"
@@ -1298,7 +1305,7 @@ def _build_sparse_page_spec(
                 return None, "summary 要点文本超出骨架容量"
             sizes_after = [float(_rendered_pt(name_base, sx, sy, min_pt))]
             if desc:
-                desc_h = row_h - SUMMARY_LAYOUT["name_h"] - 0.04
+                desc_h = row_h - SUMMARY_LAYOUT["name_h"] - SUMMARY_LAYOUT["desc_gap"]
                 if desc_h < SUMMARY_LAYOUT["desc_h_min"]:
                     return None, "summary 要点与说明超出骨架容量"
                 desc_lines = split_text_lines(desc)
@@ -1381,16 +1388,25 @@ def build_optimized_page(
             return None, "含不支持/降级对象"
     has_autoshape = any(element.kind == "autoshape" for element in elements)
     multicolumn = _is_multicolumn_text_layout(elements)
+    all_text_only = all(element.kind == "text" for element in elements)
     if (
         preserve_theme_shapes
         and slide.role_hint in ("cover", "summary")
-        and not has_autoshape
+        and all_text_only
         and not multicolumn
     ):
         sparse_spec, sparse_reason = _build_sparse_page_spec(slide, width, height)
         if sparse_spec is not None:
             return sparse_spec, ""
-        return None, sparse_reason
+        layout_spec, layout_reason = build_layout_optimized_page(slide)
+        if layout_spec is not None:
+            return layout_spec, ""
+        combined = sparse_reason
+        if layout_reason and layout_reason not in combined:
+            combined = (
+                f"{combined}；{layout_reason}" if combined else layout_reason
+            )
+        return None, combined
     if preserve_theme_shapes and (
         has_autoshape or multicolumn or slide.role_hint in ("cover", "summary")
     ):

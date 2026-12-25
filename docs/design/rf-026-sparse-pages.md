@@ -28,10 +28,12 @@
 采用“**显式语义规格 + 复用 Renderer/骨架体系**”路线，而不是在 `refine/optimize.py` 里散落坐标做
 in-place 挪动：
 
-1. **语义规格**：`build_optimized_page()` 在 opt-in 条件下为纯文本（无 autoshape、非多栏）的
-   cover/summary 产出 `mode = "sparse-page-v1"`、`skeleton = "cover" | "summary"` 的语义 spec；
+1. **语义规格**：`build_optimized_page()` 在 opt-in 条件下，仅当页面**全部元素均为 `kind == "text"`**
+   （无 autoshape/图片/表格/图表/不可安全重建对象）、无 unsupported/degradation、非多栏布局时，
+   为 cover/summary 产出 `mode = "sparse-page-v1"`、`skeleton = "cover" | "summary"` 的语义 spec；
    `optimized_page_model()` 将 spec 转成 `Page(role=cover|summary, skeleton=cover|summary)`，
-   经既有 `_render_redesign_page()` 走 Renderer 骨架渲染。
+   经既有 `_render_redesign_page()` 走 Renderer 骨架渲染。`_build_sparse_page_spec()` 内另有
+   同样的纯文本/无降级防御检查，避免任何非文本对象进入语义 spec 或被误标 empty / 触发 roles KeyError。
 2. **新增两个确定性骨架**（按 AGENTS 骨架铁律三处同步）：
    - `engine/skeletons.py`：`_cover` / `_summary` 注册进 `REGISTRY`，布局 token 集中在
      `COVER_LAYOUT` / `SUMMARY_LAYOUT`，不散落坐标；
@@ -40,15 +42,19 @@ in-place 挪动：
    - 两骨架复用现有 `theme.scale`、`theme.palette`、`Renderer._add_text` / `fit_font_size` 体系与
      `theme_from_profile()` 配色（模板/源主题配色可用则沿用，对比度不足按现有规则回退默认色板），
      字体统一 `Microsoft YaHei`（latin/ea/cs），投影级字号 ≥13pt。
-3. **视觉形态**：沿用 Renderer 标准 cover/summary 的深底全幅设计（主题 `palette.dark`），
+3. **视觉形态与背景门禁**：沿用 Renderer 标准 cover/summary 的深底全幅设计（主题 `palette.dark`），
    封面为强调竖条 + 单行优先的大标题 + 副标题 + 底部元信息行；结论页为强调竖条 + 标题 +
-   逐行结论要点（每次要点带强调条，多要点分隔线）。背景通过 slide 级 `p:bg` 主题纯色设置，
-   主题色来自 `theme_from_profile()`，与模板/源主题基底兼容；版式继承仍走既有
-   `_render_redesign_page()` + `add_slide_with_layout()`；备注走既有 redesign 备注迁移，数量、
-   文本与顺序保持不变。
+   逐行结论要点（每次要点带强调条，多要点分隔线）。两骨架统一调用既有 `Renderer._add_slide(p.dark)`
+   生成**满版背景形状**并完成 per-slide setup（不再自建 `_background_slide` 或重赋私有缩放属性）；
+   主题色来自 `theme_from_profile()`，与模板/源主题基底兼容，且静态门 `gates/checks.py` 的对比度检查
+   能真实看到该背景（浅色/低对比模板会触发 `theme_from_profile()` 安全回退默认色板；直接低对比渲染
+   会被静态门报错）。版式继承经既有 `_render_redesign_page()` → `get_layout()` / `Renderer.append_page()`
+   → `_blank_layout` → `_add_slide()` 链路；备注走既有 redesign 备注迁移，数量、文本与顺序保持不变。
 4. **触发边界**：仅 `strategy=optimize` 且显式 `preserve_theme_shapes=True`，且页面
-   `role_hint in ("cover", "summary")`、全为文本元素、无 autoshape、非多栏布局时触发。
-   带形状/色块的封面与多栏页面仍走原 `preserve-layout`（`layout-optimize-v1`），
+   `role_hint in ("cover", "summary")`、全部元素均为纯文本、非多栏布局时触发。
+   含 picture/table/chart/other 或 unsupported/degradation 的页面在进入稀疏重建前即被拒绝，
+   走原 preserve/fallback 语义（显式 OPT-001，不丢对象、不假 preserved、无 KeyError）；
+   带 autoshape/色块的封面与多栏页面仍走原 `preserve-layout`（`layout-optimize-v1`），
    默认 `preserve` 与未传 `--preserve-theme-shapes` 的旧行为/旧契约完全不变。
 
 ## 语义提取与内容保真
@@ -59,9 +65,11 @@ in-place 挪动：
   其余段为说明，全部段落原样进入 spec 并以独立段落渲染。
 - 段落文本以 `\n` 在 spec 中无损连接，渲染时按段落拆分，不拼接、不改写、不截断；空文本框标记
   `role="empty"` 并记录“无内容损失”（沿用既有 optimize 语义）。数字、引用、专有名词均原样保留。
-- 容量/适配校验在 spec 生成阶段完成（沿用 `fit_rendered_lines` 与静态门口径，并考虑主题缩放）；
-  无法安全容纳时返回明确原因并走既有 `OPT-001` 显式回退保留原版式，不静默截断、不假成功；
-  `report.json` 的 coverage / needs_user / fallback 语义与既有路径一致。
+- 容量/适配校验在 spec 生成阶段完成（沿用 `fit_rendered_lines` 与静态门口径，并考虑主题缩放）。
+  稀疏骨架不可用（如 >3 行 cover 元信息、>4 条 summary 要点、长副标题/超长文本）时**先回退尝试既有
+  `build_layout_optimized_page()`**，可容纳则继续走 `layout-optimize-v1`（内容与 notes 保留）；
+  仅当稀疏骨架与原布局优化都失败时，才返回合并后的明确原因并走 `OPT-001` 显式回退保留原版式，
+  不静默截断、不假成功；`report.json` 的 coverage / needs_user / fallback 语义与既有路径一致。
 - 标题单行优先：在保留单行可读的前提下比多行更宽容字号（约 0.90 安全余量以吸收 LibreOffice/
   PowerPoint CJK 字体替换差异）；若单行字号低于基准 75% 则回退多行适配。正文/副标题/元信息/
   结论要点均按角色最大字号降档拟合，保证静态门无溢出。
@@ -87,12 +95,14 @@ in-place 挪动：
 兼容点：plan JSON 仅在 `strategy=optimize` 且稀疏重建生效时出现上述字段；transform 仍用
 `build_optimized_page()` 对源页重算 spec 做防篡改一致性校验，改动/未知骨架仍在写文件前抛错，
 staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `role_hint` 输出 quality roles；
-`template` 4:3/画布缩放与 layout 继承已纳入回归测试。
+`template` 4:3/画布缩放、非默认 source/template layout 继承（输出 slide 保留自定义 layout 名称与
+模板画布）均已纳入回归测试。
 
 ## 本地验收结果（部分验收）
 
 环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
-`pytest` 548 passed；渲染环境 LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。
+`pytest` 568 passed（含新增 33 项稀疏/非文本/回退/布局继承/对比度回归测试）；渲染环境
+LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。
 
 命令（每份 fixture）：
 
@@ -127,16 +137,36 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
 `quarterly_review_ugly` / `market_insight_ugly` / `product_launch_ugly` 的 P3–P6（table/chart/picture
 及拆分页）仍存在旧的字体/字号/溢出/视觉问题，属于 RF-027 范围，Golden A 整体仍待 RF-027 关闭。
 
+## 评审修订对应（round 2）
+
+1. **非文本对象零静默丢失**：稀疏触发条件收紧为“全部元素 `kind == "text"`”，并在
+   `_build_sparse_page_spec()` 内再次拒绝非文本/降级对象；新增 picture/table/chart/混合对象在
+   cover 实提取 + summary 直接 `SourceSlide` 的回归用例，验证不进入 sparse、无 KeyError、coverage
+   真实保留输出对象（图片/表格/图表仍在重建稿中），notes 迁移正常。
+2. **稀疏失败回退 `layout-optimize-v1`**：稀疏 spec 不可用时先调用 `build_layout_optimized_page()`；
+   仅两者都失败才返回合并原因并 `OPT-001`。新增 4 行 cover 元信息、超长副标题、>4 条 summary 要点
+   用例，验证仍走 `preserve-layout` / `layout-optimize-v1`、roles/元素完整保留且输出内容与 notes 无损；
+   超长标题/超长 summary 文本双失败用例验证合并原因与显式回退。
+3. **layout 继承契约**：移除自建 `_background_slide()` 与私有 `_pptforge_scale` 赋值，改走与其它骨架
+   一致的 `Renderer._add_slide()`；版式继承走 `get_layout()` / `append_page()` / `_blank_layout` 既有链路。
+   新增自定义非 Blank layout 的 source 与 template 双回归测试，断言输出 slide 继承自定义 layout 名称
+   与模板画布尺寸且静态门通过。
+4. **几何 token 化**：`_cover` 底部规则线与 `_summary` 标题-only 规则线、要点说明间距全部移入
+   `COVER_LAYOUT` / `SUMMARY_LAYOUT` 并统一引用，无散落坐标常量。
+5. **静态对比度门真实生效**：满版背景形状使 `gates/checks.py` 对比度检查可见；新增输出对比度
+   WCAG 断言（全文本 ≥4.5）、低对比骨架直接被静态门报错用例、浅色/低对比模板经 `theme_from_profile()`
+   安全回退默认色板并通过静态门/视觉门用例；未削弱任何现有检查。
+
 ## 已知边界与遗留项
 
 - 仅处理 opt-in optimize 下纯文本 cover/summary；带 autoshape/多栏的页面仍保留原 `preserve-layout`
   几何优化语义，不会自动改成深底封面/结论页。
-- cover 元信息行上限 3 行、summary 要点上限 4 条；超出或最小字号仍无法容纳时显式 `OPT-001`
-  回退原版式（不截断）。多段文本按首段/其余段拆分；极端长文本可能触发回退。
-- 新骨架背景使用 slide 级 `p:bg` 主题纯色（非满版形状），既保证形状树“文本优先”与既有测试契约
-  兼容，也让视觉渲染稳定为深底满版；当前 `gates/checks.py` 只从满版形状识别背景，因此这两类新页的
-  静态对比度检查不触发。配色均通过 `theme_from_profile()` 的对比度配对校验（dark/white、dark/cyan
-  ≥4.5），真实渲染视觉门通过；若后续需要静态门显式覆盖 `p:bg` 背景，可在门禁层扩展识别（本次范围外）。
+- cover 元信息行上限 3 行、summary 要点上限 4 条；超出时先回退 `layout-optimize-v1`，两者都无法
+  安全容纳时才显式 `OPT-001`（不截断）。多段文本按首段/其余段拆分；极端长文本可能触发回退。
+- 新骨架背景为满版主题形状（`Renderer._add_slide`），静态门对比度真实生效：低对比/浅色模板会由
+  `theme_from_profile()` 安全回退默认色板；直接用低对比 palette 渲染骨架会被 `run_gates` 报对比度问题
+  （均有回归测试覆盖）。两处既有 opt-in 对比度断言已改为按文本元素定位（不再假设 elements[0] 是文本），
+  原白色文本断言保持不变。
 - 本地视觉复核基于 LibreOffice 7.3.3.2 渲染，字体替换与 PowerPoint 存在细微字宽差异；单行标题已留
   90% 安全余量，最终交付仍保留人工/视觉确认位。
 - 本次未改 README / docs/status / 依赖 / `.github` / `scripts` / `examples`；未改 `theme.py` 公共契约。

@@ -12,7 +12,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from pptx.chart.data import CategoryChartData
-from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
@@ -122,14 +121,6 @@ def _box(slide, x: float, y: float, w: float, h: float) -> tuple[float, float, f
     sx, sy = _scale_for(slide)
     return x * sx, y * sy, w * sx, h * sy
 
-
-def _background_slide(r: Renderer, color: str):
-    """Create a slide with solid background via p:bg (keeps shape z-order text-first)."""
-    slide = r.prs.slides.add_slide(r._blank_layout)
-    slide.background.fill.solid()
-    slide.background.fill.fore_color.rgb = RGBColor.from_string(color)
-    slide._pptforge_scale = (r._sx, r._sy)
-    return slide
 
 
 def _no_shadow(shape) -> None:
@@ -311,6 +302,10 @@ COVER_LAYOUT: dict[str, float] = {
     "meta_w": 11.00,
     "meta_h": 0.85,
     "meta_max_lines": 3.0,
+    "rule_x": 1.25,
+    "rule_y": 5.92,
+    "rule_w": 11.0,
+    "rule_h": 0.04,
 }
 
 SUMMARY_LAYOUT: dict[str, float] = {
@@ -344,6 +339,7 @@ SUMMARY_LAYOUT: dict[str, float] = {
     "text_w": 10.85,
     "name_h": 0.52,
     "desc_h_min": 0.34,
+    "desc_gap": 0.04,
     "gap_short": 0.28,
     "gap_many": 0.18,
     "gap_short_max_items": 3.0,
@@ -351,6 +347,10 @@ SUMMARY_LAYOUT: dict[str, float] = {
     "row_min_h": 0.58,
     "divider_h": 0.012,
     "items_max": 4.0,
+    "empty_rule_x": 0.0,
+    "empty_rule_y": 1.70,
+    "empty_rule_w": SLIDE_WIDTH_IN,
+    "empty_rule_h": 0.10,
 }
 
 
@@ -1295,7 +1295,7 @@ def _cover(r: Renderer, page: Page) -> None:
             f"收到 {len(meta_lines)} 行；超出内容不得静默截断"
         )
     subtitle_lines = split_text_lines(page.subtitle) if page.subtitle else []
-    slide = _background_slide(r, p.dark)
+    slide = r._add_slide(p.dark)
     title_size = _render_lines_size(
         r,
         title_lines,
@@ -1356,7 +1356,14 @@ def _cover(r: Renderer, page: Page) -> None:
         COVER_LAYOUT["bar_h"],
         p.cyan,
     )
-    _rect(slide, 1.25, 5.92, 11.0, 0.04, p.blue)
+    _rect(
+        slide,
+        COVER_LAYOUT["rule_x"],
+        COVER_LAYOUT["rule_y"],
+        COVER_LAYOUT["rule_w"],
+        COVER_LAYOUT["rule_h"],
+        p.blue,
+    )
     _notes(slide, page)
 
 
@@ -1376,7 +1383,7 @@ def _summary(r: Renderer, page: Page) -> None:
         raise ValueError("summary 骨架缺少标题")
     subtitle_lines = split_text_lines(page.subtitle) if page.subtitle else []
     claim_lines = split_text_lines(page.claim) if page.claim else []
-    slide = _background_slide(r, p.dark)
+    slide = r._add_slide(p.dark)
     title_size = _render_lines_size(
         r,
         title_lines,
@@ -1452,7 +1459,7 @@ def _summary(r: Renderer, page: Page) -> None:
             )
             name_h = SUMMARY_LAYOUT["name_h"]
             if desc_lines:
-                desc_h = row_h - name_h - 0.04
+                desc_h = row_h - name_h - SUMMARY_LAYOUT["desc_gap"]
                 if desc_h < SUMMARY_LAYOUT["desc_h_min"]:
                     raise ValueError(
                         "summary 骨架要点与说明超出当前行高容量，需精简或拆页"
@@ -1527,7 +1534,13 @@ def _summary(r: Renderer, page: Page) -> None:
         )
     if not items and not claim_lines:
         row_decorations.append(
-            (0.0, 1.70, SLIDE_WIDTH_IN, 0.10, p.cyan)
+            (
+                SUMMARY_LAYOUT["empty_rule_x"],
+                SUMMARY_LAYOUT["empty_rule_y"],
+                SUMMARY_LAYOUT["empty_rule_w"],
+                SUMMARY_LAYOUT["empty_rule_h"],
+                p.cyan,
+            )
         )
     _rect(
         slide,
