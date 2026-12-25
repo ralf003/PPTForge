@@ -1,0 +1,419 @@
+{
+  "schema_version": 1,
+  "profile_id": "executive",
+  "version": "1.0.0",
+  "display_name": "Executive · 高管汇报",
+  "description": "高管决策汇报风：一页一个结论、少字大数、强对比、极简版式；任何装饰与细节都必须让位于决策信息。",
+  "dimensions": [
+    {
+      "id": "hierarchy",
+      "name": "视觉层级与焦点",
+      "description": "能否在 3 秒内抓住唯一主张，主次关系是否一眼可辨。"
+    },
+    {
+      "id": "layout",
+      "name": "版式与留白",
+      "description": "构图、对齐、留白分布与视觉节奏是否服务内容。"
+    },
+    {
+      "id": "typography",
+      "name": "字体与排版",
+      "description": "字体选择、字号阶梯、字重对比、行距与换行是否易读。"
+    },
+    {
+      "id": "color",
+      "name": "色彩与对比",
+      "description": "主色/辅色/强调色角色、对比度与色彩语义是否克制一致。"
+    },
+    {
+      "id": "content",
+      "name": "信息密度与内容保真",
+      "description": "单页信息量、主张-证据结构、受保护字段与备注留痕。"
+    },
+    {
+      "id": "consistency",
+      "name": "跨页一致性",
+      "description": "跨页视觉语言、标题位置、组件语法与节奏是否统一。"
+    },
+    {
+      "id": "craft",
+      "name": "细节工艺与反 AI-slop",
+      "description": "是否避免标题下装饰线、无意义色条、默认字体、空圆角卡片与 emoji。"
+    }
+  ],
+  "weights": {
+    "hierarchy": 0.24,
+    "layout": 0.18,
+    "typography": 0.16,
+    "color": 0.1,
+    "content": 0.16,
+    "consistency": 0.06,
+    "craft": 0.1
+  },
+  "criteria": [
+    {
+      "id": "EX-HIER-01",
+      "dimension": "hierarchy",
+      "name": "一页一个决策结论",
+      "description": "标题即决策判断，页面只服务一个结论，主次极其分明。",
+      "positive_rule": "标题一句话给结论，关键数字/主张一目了然。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "标题一句话给结论，关键数字/主张一目了然。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "有标题与重点，但结论不够直接或焦点偏多。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "标题空泛、焦点分散，读者无法快速决策。"
+        }
+      ],
+      "redline_rule_ids": [
+        "HIER001",
+        "HIER003"
+      ]
+    },
+    {
+      "id": "EX-LAYO-01",
+      "dimension": "layout",
+      "name": "极简版式与大留白",
+      "description": "少量元素占据关键位置，用留白托住结论与数字。",
+      "positive_rule": "构图干净、元素少而准，留白有呼吸感。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "构图干净、元素少而准，留白有呼吸感。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "版式基本清楚，但局部元素偏多或对齐松散。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "满版堆叠、留白失衡或越界重叠。"
+        }
+      ],
+      "redline_rule_ids": [
+        "LAYOUT001",
+        "LAYOUT002",
+        "LAYOUT003",
+        "LAYOUT005",
+        "VISUAL001",
+        "VISUAL002"
+      ]
+    },
+    {
+      "id": "EX-TYPO-01",
+      "dimension": "typography",
+      "name": "大标题与大字数字",
+      "description": "标题醒目、关键数字大而克制，正文字号投影可读。",
+      "positive_rule": "标题/数字/正文层级鲜明，字号阶梯简洁。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "标题/数字/正文层级鲜明，字号阶梯简洁。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "字号可读，但标题或数字张力不足。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "默认字体、小字号或层级扁平。"
+        }
+      ],
+      "redline_rule_ids": [
+        "TYPO001",
+        "TYPO002"
+      ]
+    },
+    {
+      "id": "EX-COLO-01",
+      "dimension": "color",
+      "name": "高对比与单一强调",
+      "description": "深/浅高对比底 + 单一强调色，语义跨页一致。",
+      "positive_rule": "对比强烈、强调色克制、读图无歧义。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "对比强烈、强调色克制、读图无歧义。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "配色可用，但强调色偏多或对比一般。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "色彩杂乱或对比不足，影响投影。"
+        }
+      ],
+      "redline_rule_ids": [
+        "COLOR001"
+      ]
+    },
+    {
+      "id": "EX-CONT-01",
+      "dimension": "content",
+      "name": "少字高信息量与保真",
+      "description": "只保留结论、关键数字与必要证据，细节进备注。",
+      "positive_rule": "每页信息精炼，数字/引用保真且可追溯。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "每页信息精炼，数字/引用保真且可追溯。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "信息完整但略多，备注基本齐全。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "文字过载、满屏小字或关键字段丢失。"
+        }
+      ],
+      "redline_rule_ids": [
+        "CONTENT001",
+        "CONTENT002",
+        "DENSITY001"
+      ]
+    },
+    {
+      "id": "EX-CONS-01",
+      "dimension": "consistency",
+      "name": "跨页简洁一致",
+      "description": "标题位置、数字风格、色彩语义跨页一致，不靠重复版式凑数。",
+      "positive_rule": "跨页像同一份决策简报，简洁一致。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "跨页像同一份决策简报，简洁一致。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "整体统一，但局部字号/对齐有漂移。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "风格割裂或连续页面机械同构。"
+        }
+      ],
+      "redline_rule_ids": []
+    },
+    {
+      "id": "EX-CRAF-01",
+      "dimension": "craft",
+      "name": "决策稿的极致克制",
+      "description": "零装饰噪音：无标题下装饰线、无孤立色条、无空卡片、无 emoji。",
+      "positive_rule": "每个元素都在服务决策信息，画面干净高级。",
+      "scoring_anchors": [
+        {
+          "score": 100.0,
+          "descriptor": "每个元素都在服务决策信息，画面干净高级。"
+        },
+        {
+          "score": 75.0,
+          "descriptor": "偶有多余装饰，但未干扰结论。"
+        },
+        {
+          "score": 50.0,
+          "descriptor": "典型 AI-slop 套壳或默认字体敷衍。"
+        }
+      ],
+      "redline_rule_ids": [
+        "SLOP001",
+        "SLOP002",
+        "SLOP003",
+        "SLOP004",
+        "SLOP005"
+      ]
+    }
+  ],
+  "positive_rules": [
+    "一页一个结论：标题即决策判断，全页只支撑这个判断。",
+    "少字大数：关键数字/结论最大，解释进备注。",
+    "强对比 + 单一强调色，跨页语义一致。",
+    "极简版式：元素少而准，用留白建立高级感。",
+    "零装饰噪音：禁用色条、装饰线、空卡片与 emoji。"
+  ],
+  "ai_slop_banned": [
+    {
+      "rule_id": "SLOP001",
+      "name": "标题下装饰线",
+      "description": "标题下方紧贴一条细横线/色条，属于典型 AI-slop 装饰；高管稿的层级靠大标题与留白，标题下装饰线只会显得廉价。",
+      "severity": "redline",
+      "heuristic_check": true
+    },
+    {
+      "rule_id": "SLOP002",
+      "name": "无意义色条",
+      "description": "存在与内容无关联的孤立细色条/色块，承担不了信息角色；孤立色条不传递决策信息，必须删除。",
+      "severity": "redline",
+      "heuristic_check": true
+    },
+    {
+      "rule_id": "SLOP003",
+      "name": "默认字体敷衍",
+      "description": "显式使用系统默认字体（如 Calibri/Arial/等线），缺少字体设计意图；默认字体削弱决策稿的专业感，必须显式使用约定字体。",
+      "severity": "redline",
+      "heuristic_check": true
+    },
+    {
+      "rule_id": "SLOP004",
+      "name": "堆叠圆角空卡片",
+      "description": "同一页出现多个不含任何文本的圆角卡片容器；空圆角卡片浪费投影空间，决策页不需要空壳容器。",
+      "severity": "redline",
+      "heuristic_check": true
+    },
+    {
+      "rule_id": "SLOP005",
+      "name": "emoji 图标",
+      "description": "页面文本中包含 emoji 表情/图标字符，风格不专业且跨端渲染不稳；emoji 与高管汇报语境不符，改用数字/文字标签。",
+      "severity": "redline",
+      "heuristic_check": true
+    }
+  ],
+  "redlines": [
+    {
+      "rule_id": "TYPO001",
+      "name": "字体不合规",
+      "description": "字体不在风格允许清单内（非 Microsoft YaHei / 微软雅黑及其别名）"
+    },
+    {
+      "rule_id": "TYPO002",
+      "name": "字号低于下限",
+      "description": "字号低于投影级下限（全稿下限 13pt）"
+    },
+    {
+      "rule_id": "LAYOUT001",
+      "name": "元素越界",
+      "description": "元素几何超出画布边界"
+    },
+    {
+      "rule_id": "LAYOUT002",
+      "name": "文本溢出",
+      "description": "估算文本所需高度超出文本框容量，易出现字压字"
+    },
+    {
+      "rule_id": "LAYOUT003",
+      "name": "文本框重叠",
+      "description": "两个含文字的文本框区域相交，版面排挤"
+    },
+    {
+      "rule_id": "COLOR001",
+      "name": "对比度不足",
+      "description": "前景/背景对比度低于 WCAG AA 阈值"
+    },
+    {
+      "rule_id": "HIER001",
+      "name": "缺少标题",
+      "description": "页面缺少可识别的标题，或标题文本为空"
+    },
+    {
+      "rule_id": "LAYOUT005",
+      "name": "页面近乎空白",
+      "description": "页面既无文本内容也无图片/表格/图表等视觉元素"
+    },
+    {
+      "rule_id": "VISUAL001",
+      "name": "疑似空页（渲染）",
+      "description": "渲染后非背景像素占比低于该页型下限，疑似空页/内容丢失"
+    },
+    {
+      "rule_id": "VISUAL002",
+      "name": "大片留白（渲染）",
+      "description": "渲染后最大空白块占画布比例超过该页型上限"
+    },
+    {
+      "rule_id": "CONTENT001",
+      "name": "受保护字段缺失",
+      "description": "输入约定的受保护字段（数字/引用/专有名词）未在页面文本中保真出现"
+    },
+    {
+      "rule_id": "CONTENT002",
+      "name": "期望备注缺失",
+      "description": "输入约定的页面备注内容缺失"
+    },
+    {
+      "rule_id": "SLOP001",
+      "name": "标题下装饰线",
+      "description": "标题下方紧贴一条细横线/色条，属于典型 AI-slop 装饰"
+    },
+    {
+      "rule_id": "SLOP002",
+      "name": "无意义色条",
+      "description": "存在与内容无关联的孤立细色条/色块，承担不了信息角色"
+    },
+    {
+      "rule_id": "SLOP003",
+      "name": "默认字体敷衍",
+      "description": "显式使用系统默认字体（如 Calibri/Arial/等线），缺少字体设计意图"
+    },
+    {
+      "rule_id": "SLOP004",
+      "name": "堆叠圆角空卡片",
+      "description": "同一页出现多个不含任何文本的圆角卡片容器"
+    },
+    {
+      "rule_id": "SLOP005",
+      "name": "emoji 图标",
+      "description": "页面文本中包含 emoji 表情/图标字符，风格不专业且跨端渲染不稳"
+    },
+    {
+      "rule_id": "HIER003",
+      "name": "标题与正文层级比不足",
+      "description": "标题字号相对正文中位数偏小，缺少清晰层级"
+    },
+    {
+      "rule_id": "DENSITY001",
+      "name": "单页文本量过载",
+      "description": "单页可见文本字数超过风格上限，形成满屏小字"
+    }
+  ],
+  "thresholds": {
+    "pass_score": 78.0,
+    "min_confidence": 0.7,
+    "disagreement_spread": 15.0,
+    "max_critical": 0
+  },
+  "layout_constraints": {
+    "max_elements_per_page": 14,
+    "max_text_chars_per_page": 260,
+    "max_title_chars": 30,
+    "max_same_layout_ratio": 0.85,
+    "allow_rounded_cards": false,
+    "allow_decorative_bars": false,
+    "allow_title_underline": false,
+    "allow_emoji_icons": false
+  },
+  "typography_constraints": {
+    "allowed_fonts": [
+      "Microsoft YaHei",
+      "Microsoft YaHei UI",
+      "微软雅黑",
+      "微软雅黑 UI"
+    ],
+    "min_font_pt": 13,
+    "min_body_pt": 18,
+    "min_title_pt": 30,
+    "min_title_body_ratio": 1.3,
+    "max_font_families": 1
+  },
+  "color_constraints": {
+    "min_contrast_body": 4.5,
+    "min_contrast_large": 3.0,
+    "max_accent_colors": 2
+  },
+  "evaluation": {
+    "rubric_version": "1.0.0",
+    "calibration": "offline_heuristic_v1_uncalibrated",
+    "human_signoff_required": true,
+    "notes": [
+      "executive 对标题/正文层级比（<1.30）与单页文本过载（>260 字）直接红线。",
+      "评分锚点供 HeuristicCritic / ReplayVisualCritic / 人工评审共用；离线阈值未经真实渲染语料统计校准，需后续校准卡用真实样张标定。",
+      "HeuristicCritic 只做确定性结构/可读性代理评分，纯视觉审美必须由 VLM/人工评审补足。"
+    ]
+  }
+}
