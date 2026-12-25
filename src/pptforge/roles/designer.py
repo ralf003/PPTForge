@@ -127,6 +127,10 @@ def _frozen_note(plan: DeckPagePlan, deck_title: str, extra: str | None = None) 
     ]
     if plan.principles:
         lines.append("图面原则：" + "；".join(plan.principles))
+    if plan.source_refs:
+        lines.append("来源引用：" + "；".join(plan.source_refs))
+    if plan.note.strip():
+        lines.append("说明：" + plan.note.strip())
     if extra:
         lines.append(extra)
     return "\n".join(lines)

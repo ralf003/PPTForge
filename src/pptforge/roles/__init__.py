@@ -14,9 +14,32 @@ from pptforge.roles.llm import (
     extract_json,
 )
 from pptforge.roles.pipeline import Delivery, Pipeline, ReviewExhaustedError
+from pptforge.roles.planning import (
+    DEFAULT_MAX_PAGES,
+    PlanningBackendError,
+    build_deck_brief,
+    check_protected_preservation,
+    check_protected_supported,
+    extract_protected_fields,
+    plan_document,
+    research_document,
+)
 from pptforge.roles.researcher import Researcher
 from pptforge.roles.reviewer import Finding, Reviewer, Verdict
-from pptforge.roles.schemas import ClaimCard, PageBrief, ResearchBrief
+from pptforge.roles.schemas import (
+    ClaimCard,
+    DeckBrief,
+    DeckPagePlan,
+    GapRecord,
+    PageBrief,
+    ProtectedField,
+    ProtectedViolation,
+    ProvenanceEntry,
+    ProvenanceMap,
+    ResearchBrief,
+    ResearchReport,
+    SourceRef,
+)
 
 __all__ = [
     "Director",
@@ -36,6 +59,23 @@ __all__ = [
     "default_backend",
     "extract_json",
     "ClaimCard",
+    "DeckBrief",
+    "DeckPagePlan",
     "PageBrief",
     "ResearchBrief",
+    "ResearchReport",
+    "ProvenanceEntry",
+    "ProvenanceMap",
+    "SourceRef",
+    "ProtectedField",
+    "ProtectedViolation",
+    "GapRecord",
+    "build_deck_brief",
+    "research_document",
+    "plan_document",
+    "extract_protected_fields",
+    "check_protected_preservation",
+    "check_protected_supported",
+    "PlanningBackendError",
+    "DEFAULT_MAX_PAGES",
 ]
