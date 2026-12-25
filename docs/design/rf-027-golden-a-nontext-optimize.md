@@ -1,8 +1,9 @@
 # RF-027：Golden A 原生对象内容页 opt-in optimize（表格/图表/图片）
 
 状态：**技术验收通过（4 份 SV 丑稿全部静态门/OOXML/真实渲染视觉门通过）；人评尚未签收**。
-分支：`agent/rf027-golden-a-nontext-20261225-1815`；基线：`origin/main = 6b32e62`
-（含 GEN-003/GEN-004/GEN-005 待合、RF-023/RF-026）。
+分支：`agent/rf027-golden-a-nontext-20261225-1815`；开发基线：`6b32e62`
+（RF-023/RF-026），并在交付前合并最新 `origin/main = 3454acd`
+（GEN-005 #150，GEN-001..005 已合）后复验全部测试与 Golden A 技术验收。
 日期：2026-12-25。
 
 范围：仅关闭 opt-in `--strategy optimize --preserve-theme-shapes` 路径下含原生
@@ -135,8 +136,8 @@ fixture SHA-256：
 - `pptforge doctor`：rc=0，环境就绪。
 - `python3 -m ruff check src tests`：All checks passed。
 - `python3 -m mypy src`：Success，no issues in 54 source files。
-- `python3 -m pytest`：**699 passed**（含既有测试原样通过；无 skip/skipif；
-  新文件 `tests/test_rf027_golden_nontext.py` 11 个用例通过）。
+- `python3 -m pytest`：**715 passed**（含既有测试原样通过；无 skip/skipif；
+  新文件 `tests/test_rf027_golden_nontext.py` 11 个用例通过；合并 `3454acd` 后复跑）。
 
 新增 `tests/test_rf027_golden_nontext.py` 覆盖：
 1. 表格单元格样式 / 图表默认字体提取与 IR 校验；
