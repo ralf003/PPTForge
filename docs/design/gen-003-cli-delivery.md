@@ -1,7 +1,7 @@
 # GEN-003：`plan` / `generate` CLI 与端到端交付包
 
-状态：实现完成并完成本地验证（2026-12-25；GEN-003）
-基线：`origin/main` `662d08d`（GEN-001 文档摄取、GEN-002 规划/证据已合入）
+状态：实现完成并完成本地验证（2026-12-25；GEN-003；已按首轮评审加固路径包含/目标类型/空目录清理/备份安全）
+基线：`origin/main` `11bb1b9`（GEN-001 文档摄取、GEN-002 规划/证据已合入）
 分支：`agent/gen003-cli-20261225-1440`
 
 ## 1. 目标与范围
@@ -17,7 +17,7 @@
 - `src/pptforge/generate/__init__.py`：薄接线导出。
 - `src/pptforge/generate/pages.py`：`ResearchReport` + `DocumentContent` → `Deck` 语义对象（不写坐标；复用 Designer 的封面/分隔页与引擎骨架）。
 - `src/pptforge/generate/delivery.py`：交付编排、Replay 加载、质量门调用、交付包打包、事务式 staging/回滚、PPTX zip 时间戳归一。
-- `tests/test_gen003_cli.py`：44 个 GEN-003 回归用例（含 CLI/错误路径/门禁阻断/原子回滚/确定性/Replay/真实渲染条件路径）。
+- `tests/test_gen003_cli.py`：56 个 GEN-003 回归用例（含 CLI/错误路径/门禁阻断/原子回滚/确定性/Replay/真实渲染条件路径/源包含与目标类型安全加固）。
 - `docs/design/gen-003-cli-delivery.md`：本设计 + 验证证据。
 - `README.md`：仅同步 `plan/generate` CLI 用法与能力状态。
 
@@ -191,12 +191,19 @@ GEN-002 规则 fallback 的 `ResearchReport` 是「每 content 页 1 张主张�
 泛化自 `refine transform` 的 `staging + 备份/回滚 + _commit_delivery` 模式（`generate/delivery.py`）：
 
 1. 规划、页面构建、评审、渲染、静态/OOXML/视觉门全部在系统临时工作目录完成，**任何硬门失败都不会触碰 `--out`/`--preview-dir`/`--report`**；
-2. 全部通过后，把交付文件复制到目标同文件系统的隐藏 staging 目录，再事务式提交；
-3. 目标不存在：staging 目录 `os.replace` 原子改名为目标目录（失败清理 staging 与新建的空父目录）；
-4. 目标已存在：逐项把旧文件移入隐藏备份目录，再把 staging 文件移入；失败按逆序删除已放置项并恢复备份，成功清理备份；`out` 上未涉及的旧用户文件保留；
-5. 多目标（`--out`、`--preview-dir`、`--report`）同一事务：任一目标失败会逆序回滚此前已提交目标（含已有交付保留）；不在目标目录内留下 `.staging-`/`.backup-` 残留；
-6. `--preview` 关闭时重新运行会 prune 旧 `preview/`；`--preview-dir` 重新运行会 prune 旧的多余 `slide-*.png`；
-7. 源文档只读；测试覆盖提交中途 `os.replace` 失败时旧 deck/report/png 保持不变。
+2. **写入前路径/类型预检**：
+   - 源文档不得等于或位于 `--out` / `--preview-dir` 输出树内（同时按词法绝对路径与 `resolve` 后的路径检查，覆盖相对路径、符号链接、非存在父目录），也不得与 `--report` 相同/互相包含；违反直接 rc=2，无任何目录/文件副作用；
+   - `--out` / `--preview-dir` 必须是真实目录或不存在（拒绝符号链接/文件）；`--report` 必须是普通文件或不存在（拒绝目录/符号链接/非普通文件）；
+   - 已存在的固定交付文件（`deck.pptx`/`brief.json`/`evidence.json`/`report.json`）和外部预览目标 `slide-N.png` 只允许是普通文件或不存在；若被目录/符号链接/非普通文件占用则拒绝，原内容保持不变；
+   - `out/preview` 仅允许真实目录且只包含普通 `slide-*.png`，否则拒绝覆盖/清理，避免误删用户文件；`--report` 与 `--out`/`--preview-dir` 任意方向的重叠/祖先-子路径冲突在写入前拒绝；
+   - 上述校验在任何输出父目录/staging 创建**之前**执行（并在渲染后、准备暂存前再校验一次）。
+3. 全部通过后，把交付文件复制到目标同文件系统的隐藏 staging 目录，再事务式提交；
+4. 目标不存在：staging 目录 `os.replace` 原子改名为目标目录（失败清理 staging 与本次创建的空父目录）；
+5. 目标已存在：逐项把旧普通文件/受管预览目录移入隐藏备份目录，再把 staging 文件移入；失败按逆序删除已放置项并恢复备份，成功清理备份；`out` 上未涉及的旧用户文件保留；
+6. `--report` 安全备份使用同目录 `mkstemp` 生成唯一随机备份文件（O_EXCL；不拼 PID、绝不 `unlink` 预先存在的同名路径）；已有备份样式的文件/目录保持不变；目标为目录/符号链接在预检直接拒绝；
+7. 多目标（`--out`、`--preview-dir`、`--report`）同一事务：任一目标失败（含准备阶段 `ValueError`/`OSError` 或提交阶段异常）统一逆序回滚已准备/已提交目标、清理 staging/备份与本次创建的空父目录；不在目标目录内留下 `.staging-`/`.backup-` 残留；
+8. `--preview` 关闭时重新运行会 prune 旧受管 `preview/`；`--preview-dir` 重新运行会 prune 旧的多余 `slide-*.png`；
+9. 源文档只读；测试覆盖提交中途 `os.replace` 失败时旧 deck/report/png 保持不变，以及源文件位于输出树/相对路径/符号链接、`deck.pptx`/预览目标为目录、符号链接、`--report` 祖先路径、准备阶段异常清理、预存 PID 样式备份文件/目录不被删除。
 
 ### 4.4 Replay 离线路径
 
@@ -211,7 +218,11 @@ GEN-002 规则 fallback 的 `ResearchReport` 是「每 content 页 1 张主张�
 | 缺 `--from`/`--out`、未知选项、非法整数参数等 | `错误：参数错误：...`，rc=2 |
 | 源文件不存在 / 空文档 / 损坏 docx/pdf / 不支持格式 | 摄取异常转 `错误：...`，rc=2；不改已有输出/交付 |
 | `--max-pages`/`--audience`/`--topic`/`--max-attempts` 非法、Replay 篡改/缺失/非法 JSON | 规划异常转 `错误：...`，rc=2；不写 `brief.json`/`report.json`/交付 |
-| `--out` 已存在同名文件、preview-dir 与 out 相同/互相包含、`--report` 在 out 内 | 参数/路径校验 `错误：...`，rc=2 |
+| 源文档位于/等于 `--out`、`--preview-dir` 输出树内（相对路径/符号链接/非存在父目录），或与 `--report` 重叠 | 写入前路径包含校验 `错误：源文档...`，rc=2；无目录/文件副作用 |
+| `--out` 已存在同名文件/符号链接、preview-dir 与 out 相同/互相包含、`--report` 在 out/preview 内、`--report` 为 out/preview 祖先路径 | 参数/路径校验 `错误：...`，rc=2；不创建父目录/staging |
+| 已有 `deck.pptx`/`brief.json`/`evidence.json`/`report.json`/`preview`/`slide-N.png`/`--report` 目标为目录、符号链接或非普通文件，或受管 `preview/` 含非交付内容 | 写入前类型校验 `错误：...`，rc=2；原目录/文件完整不变、无 staging/backup 残留 |
+| 准备/提交阶段出现 `ValueError`/`OSError`/异常（含 `--report` 暂存失败、`os.replace` 失败） | 统一回滚已准备/已提交目标并清理 staging/备份与本次创建的空父目录；`错误：...`，rc=2 |
+| 预先存在的 `.name.backup-<pid>` 样式文件/目录 | 不读取、不 `unlink`、不覆盖；成功/失败均保持原样 |
 | 静态门 / OOXML 预检 / 视觉门失败 | `错误：静态门未通过：...` / `错误：OOXML 包预检未通过：...` / `错误：视觉门未通过：...`，rc=2；无交付/预览；已有交付不动 |
 | 渲染工具缺失或转换失败、返回 PNG 页数不符、视觉门执行异常 | `错误：真实渲染预览不可用/失败/页数...`，rc=2；无交付/预览 |
 | 页面生成失败（table 骨架缺源表、未知/不支持骨架、缺主张卡、sha 不一致、Reviewer critical） | 中文 `ValueError`/`DeliveryError` 转 `错误：...`，rc=2；无交付 |
@@ -228,11 +239,11 @@ uv venv <clean-venv>
 VIRTUAL_ENV=<clean-venv> uv pip install -e '.[dev]'
 <clean-venv>/bin/ruff check src tests     # All checks passed!
 <clean-venv>/bin/mypy src                 # Success: no issues found in 51 source files
-<clean-venv>/bin/pytest -o addopts= -q    # 577 passed, 1 warning
+<clean-venv>/bin/pytest -o addopts= -q    # 589 passed, 1 warning
 <clean-venv>/bin/pptforge doctor          # 环境就绪（Python 3.11.15 / python-pptx 1.0.2 / soffice / 微软雅黑）
 ```
 
-新增 GEN-003 测试：44 个（原基线 533 → 577），覆盖 help 可发现性、参数/路径错误、缺文件/空/损坏文档、规划选项与 Replay、`--out/--report` 原子写与确定性、交付包 schema、真实渲染条件路径（无工具时验证阻断 rc=2）、静态/OOXML/视觉门失败、渲染不可用/失败/页数不一致、table 缺数据阻断、Reviewer critical 阻断、提交回滚、preview prune、`--preview` 内嵌、`--report` 副本、source 只读、多章节 summary 布局。
+新增 GEN-003 测试：56 个（原基线 533 → 589），覆盖 help 可发现性、参数/路径错误、缺文件/空/损坏文档、规划选项与 Replay、`--out/--report` 原子写与确定性、交付包 schema、真实渲染条件路径（无工具时验证阻断 rc=2）、静态/OOXML/视觉门失败、渲染不可用/失败/页数不一致、table 缺数据阻断、Reviewer critical 阻断、提交回滚、preview prune、`--preview` 内嵌、`--report` 副本、source 只读、多章节 summary 布局，以及首轮评审加固：源文档位于 out/preview 树/相对路径/symlink 拒绝、交付目标为目录/symlink/非普通文件拒绝且保留原内容、`--report` 祖先路径无残留父目录、准备阶段 `ValueError`/`OSError` 空目录清理、PID 样式既有备份文件/目录不被删除、`--report` 事务回滚恢复旧文件。
 
 ### 6.2 真实出片 + 视觉门 + 逐页回看
 

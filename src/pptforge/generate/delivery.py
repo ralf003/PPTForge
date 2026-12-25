@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import zipfile
 from collections.abc import Sequence
@@ -205,6 +206,131 @@ def _visual_payload(
     }
 
 
+def _phase_kind(path: Path) -> str | None:
+    try:
+        mode = os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "other"
+
+
+def _describe_kind(kind: str) -> str:
+    return {
+        "symlink": "符号链接",
+        "directory": "目录",
+        "file": "普通文件",
+        "other": "非普通文件",
+    }.get(kind, kind)
+
+
+def _path_aliases(path: Path) -> tuple[Path, Path]:
+    lexical = Path(os.path.abspath(os.fspath(path)))
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"无法解析路径 {path}：{exc}") from exc
+    return lexical, resolved
+
+
+def _entry_within(child: Path, parent: Path) -> bool:
+    for child_path in _path_aliases(child):
+        for parent_path in _path_aliases(parent):
+            if child_path == parent_path or child_path.is_relative_to(parent_path):
+                return True
+    return False
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return _entry_within(first, second) or _entry_within(second, first)
+
+
+def _validate_file_slot(path: Path, label: str) -> None:
+    kind = _phase_kind(path)
+    if kind in (None, "file"):
+        return
+    raise ValueError(
+        f"{label} 已存在且为{_describe_kind(kind)}，只允许替换普通文件：{path}"
+    )
+
+
+def _validate_preview_contents(directory: Path, label: str) -> None:
+    try:
+        children = list(directory.iterdir())
+    except OSError as exc:
+        raise ValueError(f"无法读取{label}：{directory}（{exc}）") from exc
+    for child in children:
+        kind = _phase_kind(child)
+        if kind != "file" or not (
+            child.name.startswith("slide-") and child.name.endswith(".png")
+        ):
+            raise ValueError(
+                f"{label} 含非交付预览内容（{child.name}，"
+                f"{_describe_kind(kind or 'other')}），拒绝覆盖/清理：{directory}"
+            )
+
+
+def _validate_directory_slot(
+    path: Path, label: str, *, preview_contents: bool = False
+) -> None:
+    kind = _phase_kind(path)
+    if kind is None:
+        return
+    if kind != "directory":
+        raise ValueError(
+            f"{label} 必须是真实目录或不存在，但目标为{_describe_kind(kind)}：{path}"
+        )
+    if preview_contents:
+        _validate_preview_contents(path, label)
+
+
+def _validate_delivery_target(out_dir: Path) -> None:
+    kind = _phase_kind(out_dir)
+    if kind is None:
+        return
+    if kind != "directory":
+        raise ValueError(
+            f"--out 必须是真实目录或不存在，但目标为{_describe_kind(kind)}：{out_dir}"
+        )
+    for name in DELIVERY_FILES:
+        _validate_file_slot(out_dir / name, f"交付目标 {out_dir / name}")
+    _validate_directory_slot(
+        out_dir / PREVIEW_SUBDIR,
+        f"交付目标 {out_dir / PREVIEW_SUBDIR}",
+        preview_contents=True,
+    )
+
+
+def _validate_preview_target(preview_dir: Path, keep_names: Sequence[str]) -> None:
+    kind = _phase_kind(preview_dir)
+    if kind is None:
+        return
+    if kind != "directory":
+        raise ValueError(
+            f"--preview-dir 必须是真实目录或不存在，但目标为"
+            f"{_describe_kind(kind)}：{preview_dir}"
+        )
+    for child in preview_dir.iterdir():
+        if child.name.startswith("slide-") and child.name.endswith(".png"):
+            child_kind = _phase_kind(child)
+            if child_kind != "file":
+                raise ValueError(
+                    f"预览目标 {child} 已存在且为"
+                    f"{_describe_kind(child_kind or 'other')}，只允许替换普通文件"
+                )
+    for name in keep_names:
+        _validate_file_slot(preview_dir / name, f"预览目标 {preview_dir / name}")
+
+
+def _validate_report_target(report_file: Path) -> None:
+    _validate_file_slot(report_file, "--report")
+
+
 def _validate_output_location(
     *,
     source: Path,
@@ -212,60 +338,53 @@ def _validate_output_location(
     preview_dir: Path | None,
     report_file: Path | None,
 ) -> None:
-    if out_dir.exists() and not out_dir.is_dir():
-        raise ValueError(f"--out 必须是交付目录，但已存在同名文件：{out_dir}")
-    resolved_out = out_dir.resolve()
-    resolved_source = source.resolve()
-    if resolved_out == resolved_source:
-        raise ValueError("--out 不能与源文档路径相同（源文件只读）")
-    if preview_dir is not None:
-        if preview_dir.exists() and not preview_dir.is_dir():
+    for label, target in (("--out", out_dir), ("--preview-dir", preview_dir)):
+        if target is None:
+            continue
+        if _entry_within(source, target):
             raise ValueError(
-                f"--preview-dir 必须是目录，但已存在同名文件：{preview_dir}"
+                f"源文档位于 {label} 输出树内，违反源只读契约：{source}"
             )
-        resolved_preview = preview_dir.resolve()
-        if resolved_preview == resolved_source:
-            raise ValueError("--preview-dir 不能与源文档路径相同（源文件只读）")
-        if (
-            resolved_preview == resolved_out
-            or resolved_preview.is_relative_to(resolved_out)
-            or resolved_out.is_relative_to(resolved_preview)
-        ):
-            raise ValueError(
-                "--preview-dir 不能与 --out 相同或互相包含，请使用独立目录"
-            )
+    if preview_dir is not None and _paths_overlap(out_dir, preview_dir):
+        raise ValueError("--preview-dir 不能与 --out 相同或互相包含，请使用独立目录")
     if report_file is not None:
-        if report_file.exists() and report_file.is_dir():
-            raise ValueError(f"--report 必须是文件路径，不能是目录：{report_file}")
-        resolved_report = report_file.resolve()
-        if resolved_report == resolved_source:
-            raise ValueError("--report 不能与源文档路径相同（源文件只读）")
-        if resolved_report == resolved_out or resolved_report.is_relative_to(
-            resolved_out
-        ):
+        if _paths_overlap(out_dir, report_file):
             raise ValueError(
-                "--report 必须位于 --out 交付目录之外（交付包内已有 report.json）"
+                "--report 不能与 --out 相同、位于 --out 内或作为 --out 的祖先路径"
             )
-        if preview_dir is not None:
-            resolved_preview = preview_dir.resolve()
-            if resolved_report == resolved_preview or resolved_report.is_relative_to(
-                resolved_preview
-            ):
-                raise ValueError("--report 不能位于 --preview-dir 目录内")
+        if preview_dir is not None and _paths_overlap(preview_dir, report_file):
+            raise ValueError(
+                "--report 不能与 --preview-dir 相同、位于其内或作为其祖先路径"
+            )
+        if _paths_overlap(source, report_file):
+            raise ValueError(
+                "--report 不能与源文档路径相同或互相包含（源文件只读）"
+            )
+
+    _validate_delivery_target(out_dir)
+    if preview_dir is not None:
+        _validate_preview_target(preview_dir, ())
+    if report_file is not None:
+        _validate_report_target(report_file)
 
 
 def _ensure_parents(path: Path) -> list[Path]:
-    created: list[Path] = []
     missing: list[Path] = []
     cursor = path
-    while not cursor.exists():
+    while not os.path.lexists(cursor):
         missing.append(cursor)
         if cursor.parent == cursor:
             break
         cursor = cursor.parent
-    path.mkdir(parents=True, exist_ok=True)
-    created.extend(missing)
-    return created
+    created: list[Path] = []
+    try:
+        for directory in reversed(missing):
+            directory.mkdir()
+            created.append(directory)
+    except BaseException:
+        _cleanup_created_dirs(list(reversed(created)))
+        raise
+    return list(reversed(created))
 
 
 def _cleanup_created_dirs(created: Sequence[Path]) -> None:
@@ -433,30 +552,44 @@ def _prepare_dir_target(
     items: Sequence[tuple[str, Path]],
     prune: Sequence[str] = (),
 ) -> tuple[_DirTarget, list[Path]]:
+    kind = _phase_kind(target)
+    if kind not in (None, "directory"):
+        raise ValueError(
+            f"交付目标必须是真实目录或不存在，但目标为{_describe_kind(kind)}：{target}"
+        )
+    if kind == "directory":
+        for name, source in items:
+            entry_kind = _phase_kind(target / name)
+            if entry_kind is None:
+                continue
+            expected = "directory" if source.is_dir() else "file"
+            if entry_kind != expected:
+                raise ValueError(
+                    f"交付目标 {target / name} 已存在且为"
+                    f"{_describe_kind(entry_kind)}，拒绝替换"
+                )
     created = _ensure_parents(target.parent)
-    existed = target.exists()
-    if existed and not target.is_dir():
-        _cleanup_created_dirs(created)
-        raise ValueError(f"交付目标不是目录：{target}")
-    staging = Path(
-        tempfile.mkdtemp(prefix=f".{target.name}.staging-", dir=str(target.parent))
-    )
+    staging: Path | None = None
     backup: Path | None = None
     try:
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{target.name}.staging-", dir=str(target.parent))
+        )
         for name, source in items:
             destination = staging / name
             if source.is_dir():
                 shutil.copytree(source, destination)
             else:
                 shutil.copy2(source, destination)
-        if existed:
+        if kind == "directory":
             backup = Path(
                 tempfile.mkdtemp(
                     prefix=f".{target.name}.backup-", dir=str(target.parent)
                 )
             )
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
         _cleanup_created_dirs(created)
@@ -468,33 +601,39 @@ def _prepare_dir_target(
             entries=[name for name, _ in items],
             prune=list(prune),
             backup=backup,
-            existed=existed,
+            existed=kind == "directory",
         ),
         created,
     )
 
 
 def _prepare_file_target(target: Path, source: Path) -> tuple[_FileTarget, list[Path]]:
+    kind = _phase_kind(target)
+    if kind not in (None, "file"):
+        raise ValueError(
+            f"--report 已存在且为{_describe_kind(kind)}，只允许替换普通文件：{target}"
+        )
     created = _ensure_parents(target.parent)
-    existed = os.path.lexists(target)
-    if existed and target.is_dir():
-        _cleanup_created_dirs(created)
-        raise ValueError(f"--report 必须是文件路径，不能是目录：{target}")
-    fd, staging_name = tempfile.mkstemp(
-        prefix=f".{target.name}.staging-", dir=str(target.parent)
-    )
-    os.close(fd)
-    staging = Path(staging_name)
+    staging: Path | None = None
     backup: Path | None = None
     try:
+        fd, staging_name = tempfile.mkstemp(
+            prefix=f".{target.name}.staging-", dir=str(target.parent)
+        )
+        os.close(fd)
+        staging = Path(staging_name)
         shutil.copy2(source, staging)
-        if existed:
-            backup = staging.with_name(f".{target.name}.backup-{os.getpid()}")
-            if os.path.lexists(backup):
-                backup.unlink()
+        if kind == "file":
+            bfd, backup_name = tempfile.mkstemp(
+                prefix=f".{target.name}.backup-", dir=str(target.parent)
+            )
+            os.close(bfd)
+            backup = Path(backup_name)
     except BaseException:
-        if os.path.lexists(staging):
+        if staging is not None and os.path.lexists(staging):
             staging.unlink()
+        if backup is not None and os.path.lexists(backup):
+            backup.unlink()
         _cleanup_created_dirs(created)
         raise
     return (
@@ -502,7 +641,7 @@ def _prepare_file_target(target: Path, source: Path) -> tuple[_FileTarget, list[
             target=target,
             staging=staging,
             backup=backup,
-            existed=existed,
+            existed=kind == "file",
         ),
         created,
     )
@@ -731,12 +870,21 @@ def generate_delivery(
         report_text = _json_text(report_payload)
         (build / "report.json").write_text(report_text, encoding="utf-8")
 
+        _validate_delivery_target(out_path)
+        if preview_path is not None:
+            _validate_preview_target(preview_path, preview_names)
+        if report_extra_path is not None:
+            _validate_report_target(report_extra_path)
+        prune_preview_names = (
+            _prune_preview_names(preview_path, preview_names)
+            if preview_path is not None
+            else []
+        )
+
         targets: list[_DirTarget | _FileTarget] = []
         created_dirs: list[Path] = []
         try:
-            out_items = [
-                (name, build / name) for name in DELIVERY_FILES
-            ]
+            out_items = [(name, build / name) for name in DELIVERY_FILES]
             if preview:
                 out_items.append((PREVIEW_SUBDIR, delivery_preview_build))
             try:
@@ -754,12 +902,13 @@ def generate_delivery(
                 try:
                     preview_target, preview_created = _prepare_dir_target(
                         preview_path,
-                        [(name, external_preview_build / name) for name in preview_names],
-                        prune=_prune_preview_names(preview_path, preview_names),
+                        [
+                            (name, external_preview_build / name)
+                            for name in preview_names
+                        ],
+                        prune=prune_preview_names,
                     )
                 except OSError as exc:
-                    out_target.cleanup()
-                    _cleanup_created_dirs(created_dirs)
                     raise DeliveryError(f"无法准备预览暂存目录：{exc}") from exc
                 targets.append(preview_target)
                 created_dirs.extend(preview_created)
@@ -770,9 +919,6 @@ def generate_delivery(
                         report_extra_path, build / "report.json"
                     )
                 except OSError as exc:
-                    for target in reversed(targets):
-                        target.cleanup()
-                    _cleanup_created_dirs(created_dirs)
                     raise DeliveryError(f"无法准备报告暂存文件：{exc}") from exc
                 targets.append(extra_target)
                 created_dirs.extend(extra_created)
@@ -782,8 +928,9 @@ def generate_delivery(
             except OSError as exc:
                 raise DeliveryError(f"交付原子提交失败：{exc}") from exc
         except BaseException:
-            for target in targets:
+            for target in reversed(targets):
                 target.cleanup()
+            _cleanup_created_dirs(created_dirs)
             raise
 
     return DeliveryResult(

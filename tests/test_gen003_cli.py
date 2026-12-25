@@ -1076,3 +1076,471 @@ def test_deck_validation_error_from_bad_items():
     deck = Deck(title="t", pages=[page])
     assert deck.validate()
     assert page.table is None
+
+
+# ---- GEN-003 review hardening：源包含、目标类型、路径冲突清理、安全备份 ----
+
+
+def _mini_doc(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "# 素材\n\n## 一、背景\n\n内容增长 10%，风险仍待审计。\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_generate_rejects_source_inside_out_or_preview_tree(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    source = _mini_doc(out_dir / "source.md")
+    before = source.read_bytes()
+    rc, _, err = _run_cli(
+        capsys,
+        ["generate", "--from", str(source), "--out", str(out_dir)],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "源文档" in err
+    assert source.read_bytes() == before
+    assert sorted(path.name for path in out_dir.iterdir()) == ["source.md"]
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+    out2 = tmp_path / "delivery2"
+    out2.mkdir()
+    nested = _mini_doc(out2 / "preview" / "source.md")
+    before_nested = nested.read_bytes()
+    rc2, _, err2 = _run_cli(
+        capsys,
+        ["generate", "--from", str(nested), "--out", str(out2)],
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：") and "源文档" in err2
+    assert nested.read_bytes() == before_nested
+    assert not (out2 / "deck.pptx").exists()
+    assert not any(path.name.startswith(".") for path in out2.iterdir())
+
+    preview_dir = tmp_path / "previews"
+    preview_dir.mkdir()
+    in_preview = _mini_doc(preview_dir / "source.md")
+    before_preview = in_preview.read_bytes()
+    out3 = tmp_path / "delivery3"
+    rc3, _, err3 = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(in_preview),
+            "--out",
+            str(out3),
+            "--preview-dir",
+            str(preview_dir),
+        ],
+    )
+    assert rc3 == 2
+    assert err3.startswith("错误：") and "源文档" in err3
+    assert in_preview.read_bytes() == before_preview
+    assert not out3.exists()
+    assert sorted(path.name for path in preview_dir.iterdir()) == ["source.md"]
+
+
+def test_generate_rejects_source_inside_out_via_relative_path(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    out_dir = Path("delivery")
+    out_dir.mkdir()
+    source = _mini_doc(out_dir / "source.md")
+    before = source.read_bytes()
+    rc, _, err = _run_cli(
+        capsys,
+        ["generate", "--from", "delivery/source.md", "--out", "delivery"],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "源文档" in err
+    assert source.read_bytes() == before
+    assert sorted(path.name for path in out_dir.iterdir()) == ["source.md"]
+
+
+def test_generate_rejects_source_symlink_cases_inside_out(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    real = _mini_doc(out_dir / "real.md")
+    before_real = real.read_bytes()
+    link = tmp_path / "source-link.md"
+    link.symlink_to(real)
+    rc, _, err = _run_cli(
+        capsys, ["generate", "--from", str(link), "--out", str(out_dir)]
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "源文档" in err
+    assert real.read_bytes() == before_real
+    assert sorted(path.name for path in out_dir.iterdir()) == ["real.md"]
+
+    outside = tmp_path / "outside"
+    outside_source = _mini_doc(outside / "source.md")
+    before_outside = outside_source.read_bytes()
+    out2 = tmp_path / "delivery2"
+    out2.mkdir()
+    (out2 / "linked").symlink_to(outside, target_is_directory=True)
+    via_symlink = out2 / "linked" / "source.md"
+    rc2, _, err2 = _run_cli(
+        capsys, ["generate", "--from", str(via_symlink), "--out", str(out2)]
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：") and "源文档" in err2
+    assert outside_source.read_bytes() == before_outside
+    assert sorted(path.name for path in out2.iterdir()) == ["linked"]
+    assert sorted(path.name for path in outside.iterdir()) == ["source.md"]
+
+
+def test_generate_rejects_directory_and_symlink_delivery_targets(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    deck_dir = out_dir / "deck.pptx"
+    deck_dir.mkdir()
+    marker = deck_dir / "keep.txt"
+    marker.write_text("KEEP", encoding="utf-8")
+    rc, _, err = _run_cli(
+        capsys, ["generate", "--from", str(MD_FIXTURE), "--out", str(out_dir)]
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "deck.pptx" in err
+    assert marker.read_text(encoding="utf-8") == "KEEP"
+    assert sorted(path.name for path in out_dir.iterdir()) == ["deck.pptx"]
+    assert marker.parent == deck_dir
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+    out2 = tmp_path / "delivery2"
+    out2.mkdir()
+    external = tmp_path / "external.txt"
+    external.write_text("EXT", encoding="utf-8")
+    link = out2 / "brief.json"
+    link.symlink_to(external)
+    rc2, _, err2 = _run_cli(
+        capsys, ["generate", "--from", str(MD_FIXTURE), "--out", str(out2)]
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：") and "brief.json" in err2
+    assert external.read_text(encoding="utf-8") == "EXT"
+    assert link.is_symlink()
+    assert sorted(path.name for path in out2.iterdir()) == ["brief.json"]
+
+
+def test_generate_rejects_directory_preview_targets_and_keeps_user_content(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "delivery"
+    preview_dir = tmp_path / "previews"
+    preview_dir.mkdir()
+    target_dir = preview_dir / "slide-1.png"
+    target_dir.mkdir()
+    marker = target_dir / "keep.txt"
+    marker.write_text("KEEP", encoding="utf-8")
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--preview-dir",
+            str(preview_dir),
+        ],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "slide-1.png" in err
+    assert marker.read_text(encoding="utf-8") == "KEEP"
+    assert not out_dir.exists()
+    assert sorted(path.name for path in preview_dir.iterdir()) == ["slide-1.png"]
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+    out2 = tmp_path / "delivery2"
+    out2.mkdir()
+    (out2 / "preview").write_text("USER-PREVIEW", encoding="utf-8")
+    rc2, _, err2 = _run_cli(
+        capsys,
+        ["generate", "--from", str(MD_FIXTURE), "--out", str(out2), "--preview"],
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：") and "preview" in err2
+    assert (out2 / "preview").read_text(encoding="utf-8") == "USER-PREVIEW"
+    assert not (out2 / "deck.pptx").exists()
+
+    out3 = tmp_path / "delivery3"
+    out3.mkdir()
+    managed = out3 / "preview"
+    managed.mkdir()
+    user_file = managed / "notes.txt"
+    user_file.write_text("USER-NOTES", encoding="utf-8")
+    rc3, _, err3 = _run_cli(
+        capsys,
+        ["generate", "--from", str(MD_FIXTURE), "--out", str(out3), "--preview"],
+    )
+    assert rc3 == 2
+    assert err3.startswith("错误：") and "preview" in err3
+    assert user_file.read_text(encoding="utf-8") == "USER-NOTES"
+    assert not (out3 / "deck.pptx").exists()
+    assert not any(path.name.startswith(".") for path in out3.iterdir())
+
+
+def test_generate_rejects_symlink_output_dirs_and_report_target_types(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    real_out = tmp_path / "real-out"
+    real_out.mkdir()
+    link_out = tmp_path / "link-out"
+    link_out.symlink_to(real_out, target_is_directory=True)
+    rc, _, err = _run_cli(
+        capsys, ["generate", "--from", str(MD_FIXTURE), "--out", str(link_out)]
+    )
+    assert rc == 2
+    assert err.startswith("错误：")
+    assert list(real_out.iterdir()) == []
+
+    report_dir = tmp_path / "report-target"
+    report_dir.mkdir()
+    marker = report_dir / "keep.txt"
+    marker.write_text("KEEP", encoding="utf-8")
+    out_dir = tmp_path / "delivery"
+    rc2, _, err2 = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--report",
+            str(report_dir),
+        ],
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：")
+    assert marker.read_text(encoding="utf-8") == "KEEP"
+    assert not out_dir.exists()
+
+
+def test_generate_rejects_report_ancestor_without_leaving_parent_dirs(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    parent = tmp_path / "new" / "root"
+    out_dir = parent / "delivery"
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--report",
+            str(parent),
+        ],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "--report" in err
+    assert not (tmp_path / "new").exists()
+
+    parent2 = tmp_path / "new2" / "root"
+    preview_dir = parent2 / "previews"
+    out2 = tmp_path / "delivery2"
+    rc2, _, err2 = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out2),
+            "--preview-dir",
+            str(preview_dir),
+            "--report",
+            str(parent2),
+        ],
+    )
+    assert rc2 == 2
+    assert err2.startswith("错误：") and "--report" in err2
+    assert not (tmp_path / "new2").exists()
+    assert not out2.exists()
+
+
+def test_generate_cleanup_created_parent_dirs_on_prepare_failure(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    out_dir = tmp_path / "new" / "delivery"
+    preview_dir = tmp_path / "new2" / "previews"
+    report_path = tmp_path / "report-copy.json"
+
+    def fail_report_prepare(*_args, **_kwargs):
+        raise ValueError("模拟报告暂存失败")
+
+    monkeypatch.setattr(delivery_module, "_prepare_file_target", fail_report_prepare)
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--preview-dir",
+            str(preview_dir),
+            "--report",
+            str(report_path),
+        ],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "模拟报告暂存失败" in err
+    assert not (tmp_path / "new").exists()
+    assert not (tmp_path / "new2").exists()
+    assert not report_path.exists()
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+
+def test_generate_cleanup_created_parent_dirs_on_preview_oserror(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("FILE", encoding="utf-8")
+    out_dir = tmp_path / "new" / "delivery"
+    preview_dir = blocked / "previews"
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--preview-dir",
+            str(preview_dir),
+        ],
+    )
+    assert rc == 2
+    assert err.startswith("错误：")
+    assert blocked.read_text(encoding="utf-8") == "FILE"
+    assert not (tmp_path / "new").exists()
+    assert not any(path.name.startswith(".") for path in tmp_path.iterdir())
+
+
+def test_report_backup_never_unlinks_preexisting_like_paths(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    report_path = tmp_path / "report-copy.json"
+    report_path.write_text("OLD-REPORT", encoding="utf-8")
+    legacy_file = tmp_path / f".{report_path.name}.backup-{os.getpid()}"
+    legacy_file.write_text("LEGACY-FILE", encoding="utf-8")
+    out_dir = tmp_path / "delivery"
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--report",
+            str(report_path),
+        ],
+    )
+    assert rc == 0, err
+    assert legacy_file.read_text(encoding="utf-8") == "LEGACY-FILE"
+    assert report_path.read_bytes() == (out_dir / "report.json").read_bytes()
+    leftovers = [
+        path.name
+        for path in tmp_path.iterdir()
+        if path.name.startswith(".")
+        and path.name != legacy_file.name
+    ]
+    assert leftovers == []
+
+
+def test_report_backup_ignores_preexisting_like_directory(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    report_path = tmp_path / "report-copy.json"
+    report_path.write_text("OLD-REPORT", encoding="utf-8")
+    legacy_dir = tmp_path / f".{report_path.name}.backup-{os.getpid()}"
+    legacy_dir.mkdir()
+    marker = legacy_dir / "keep.txt"
+    marker.write_text("KEEP", encoding="utf-8")
+    out_dir = tmp_path / "delivery"
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--report",
+            str(report_path),
+        ],
+    )
+    assert rc == 0, err
+    assert marker.read_text(encoding="utf-8") == "KEEP"
+    assert report_path.read_bytes() == (out_dir / "report.json").read_bytes()
+    assert legacy_dir.is_dir()
+
+
+def test_report_rollback_restores_old_file_and_cleans_safe_backup(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    _install_fake_preview(monkeypatch)
+    report_path = tmp_path / "report-copy.json"
+    report_path.write_text("OLD-REPORT", encoding="utf-8")
+    out_dir = tmp_path / "delivery"
+    out_dir.mkdir()
+    old_deck = out_dir / "deck.pptx"
+    old_deck.write_text("OLD-DECK", encoding="utf-8")
+    real_replace = os.replace
+
+    def flaky(src_path, dst_path):
+        if (
+            Path(dst_path) == report_path
+            and Path(src_path).name.startswith(f".{report_path.name}.staging-")
+        ):
+            raise OSError("disk full")
+        return real_replace(src_path, dst_path)
+
+    monkeypatch.setattr(delivery_module.os, "replace", flaky)
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "generate",
+            "--from",
+            str(MD_FIXTURE),
+            "--out",
+            str(out_dir),
+            "--report",
+            str(report_path),
+        ],
+    )
+    assert rc == 2
+    assert err.startswith("错误：") and "提交失败" in err
+    assert report_path.read_text(encoding="utf-8") == "OLD-REPORT"
+    assert old_deck.read_text(encoding="utf-8") == "OLD-DECK"
+    assert not (out_dir / "brief.json").exists()
+    leftovers = [
+        path.name
+        for path in tmp_path.iterdir()
+        if path.name.startswith(".") and path.name not in {"delivery"}
+    ]
+    assert leftovers == []
