@@ -1,0 +1,289 @@
+# HTML Deck → 原生可编辑 PPTX 桥接（AESTH-005）
+
+本文件说明 `pptforge.design.html_native` 的架构、输入契约、浏览器提取前置、画布/字号策略、原生与图片层边界、CLI 用法、错误契约、CI 测试策略与已知限制，并给出与 AESTH-006 的衔接点。
+
+## 1. 架构
+
+```
+HTML deck ──(实时 DOM 提取, 可选)──┐
+DOM snapshot JSON / mapping ───────┼─→ NativeDeckBlueprint ─→ SlideForgeNativeAdapter.build ─→ deck.pptx
+NativeDeckBlueprint JSON / 对象 ───┘         │                         │
+                                             │                         ├─ editable_map.json
+                                             ├─ conversion_report.json  ├─ report.json
+                                             │  (native ratio /         └─ 可编辑语义门复验
+                                             │   text_editable / 图片层 /
+                                             │   skipped / warnings)
+                                             └─ blueprint.json
+```
+
+- 核心模块：`src/pptforge/design/html_native.py`；公开入口同时从 `pptforge.design` 导出。
+- 产物一律经 `SlideForgeNativeAdapter.build` 生成（不绕过适配器的静态门、OOXML 门、语义可编辑门与策略门），构建后额外运行默认 `evaluate_editability` 复验，再原子发布。
+- 不新增任何 Python 依赖：仅使用标准库、Pillow、python-pptx 与已合并的适配器/设计内核。浏览器提取调用的是**系统已有**的 Playwright（Python）与 Chrome/Chromium，或用户注入的外部提取器。
+- 默认标准画布 13.333×7.5in；支持 `wide`（20×11.25in，NATIVE-001 等比口径）与任意保持 16:9 比例的自定义画布。
+
+### 公开 API
+
+```python
+from pptforge.design.html_native import (
+    HtmlToNativeError,
+    HtmlNativeResult,
+    convert_html_to_native,
+    extract_html_snapshot,
+    snapshot_to_blueprint,
+)
+
+result = convert_html_to_native(
+    source,                 # .html/.htm 路径 | snapshot JSON 路径 | blueprint JSON 路径 | mapping | NativeDeckBlueprint
+    out,                    # 目录（完整产物包）或 .pptx 文件路径
+    canvas=None,            # None：HTML/snapshot 用 standard；blueprint 保留原画布
+    title=None,
+    author=None,
+    min_font_pt=13.0,       # 投影级下限，不允许低于 13pt
+    max_font_pt=200.0,      # 适配器上限，不允许高于 200pt
+    policy=None,            # 可选 AdapterGatePolicy / mapping；缺省按适配器默认策略
+    base_dir=None,          # snapshot/blueprint 内相对图片路径的基准目录
+    page_selector=".slide", # HTML 实时提取的页元素选择器
+    raster_selectors=(),    # 仅局部 SVG/插画元素；禁止整页与含 HTML 文本的容器
+    raster_pages=None,      # 1-based 页码；None/空=全部页
+    raster_scale=2.0,       # 嵌入 PNG 的 DPR（1..8）
+    extractor=None,         # callable 或外部命令/脚本；缺省自动发现系统 Playwright
+    extractor_timeout_s=180.0,
+    chrome_path=None,       # 可覆盖 Chrome/Chromium 路径（也支持 PPTFORGE_CHROME）
+) -> HtmlNativeResult
+```
+
+`HtmlNativeResult` 提供 `blueprint`、`report`、`pptx_path`，目录模式还提供 `out_dir`、`editable_map_path`、`adapter_report_path`、`conversion_report_path`、`blueprint_path` 与脱敏后的 `adapter_report`。
+
+纯映射入口：
+
+```python
+blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
+```
+
+## 2. 输入 contract
+
+### 2.1 DOM snapshot JSON（离线/确定性主路径）
+
+```json
+{
+  "schema_version": 1,
+  "kind": "dom_snapshot",
+  "title": "可选标题",
+  "author": "可选作者",
+  "width_px": 1920,
+  "height_px": 1080,
+  "pages": [
+    {
+      "role": "cover | section | content | summary",
+      "background": "#RRGGBB",
+      "notes": "可选页面备注；缺省由桥接生成确定性说明",
+      "shapes": [
+        {
+          "rect": {"x": 0, "y": 0, "w": 100, "h": 100},
+          "fill": "#RRGGBB | null",
+          "line_color": "#RRGGBB | null",
+          "line_width_px": 2,
+          "dashed": false,
+          "radius_px": 0,
+          "kind": "rect | rounded_rect | pill | circle（可选，缺省由 radius_px 推导）",
+          "shadow": false,
+          "source_ref": "可选唯一引用"
+        }
+      ],
+      "lines": [
+        {"x1": 0, "y1": 0, "x2": 100, "y2": 0, "color": "#RRGGBB", "width_px": 1, "dashed": false}
+      ],
+      "text_blocks": [
+        {
+          "text": "原生文本（允许含 \\n）",
+          "rect": {"x": 0, "y": 0, "w": 400, "h": 40},
+          "font_size_px": 24,
+          "color": "#RRGGBB",
+          "bold": false,
+          "font_weight": 400,
+          "font_family": "Archivo（仅记录/告警，输出统一 Microsoft YaHei）",
+          "align": "left | center | right",
+          "valign": "top | middle | bottom",
+          "line_height": 1.2,
+          "pre": false,
+          "source_ref": "可选唯一引用"
+        }
+      ],
+      "images": [
+        {
+          "path": "assets/illustration.png",
+          "rect": {"x": 0, "y": 0, "w": 200, "h": 120},
+          "fit": "contain | stretch | cover",
+          "alt": "可选说明",
+          "raster_scale": 2.0,
+          "source_ref": "可选唯一引用"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- 坐标为源像素（`width_px × height_px`），按等比缩放到目标画布；`x/y/w/h` 必须为有限数，`w/h > 0`。
+- 颜色严格为 `#RGB` / `#RRGGBB`（归一化为大写 `#RRGGBB`）；不支持 `rgba()`/命名色；透明度由实时提取器预混。
+- 图片 `path` 必须是 `base_dir` 内的相对路径（无绝对路径、无 `..`）；文件必须可被 Pillow 校验且为常见格式。
+- 别名：`width`/`height` 可替代 `width_px`/`height_px`，`slides` 可替代 `pages`，`blocks` 可替代 `text_blocks`（不可与原名同时出现）。
+- 严格校验：未知字段、重复 `source_ref`、非法值、缺少尺寸/页/可编辑文本都会显式报 `HtmlToNativeError`，不静默降级。
+- 要求至少存在一个非空可编辑文本块；整页图片（单图覆盖页面 ≥90%）会以 `full_page_raster_forbidden` 拒绝，禁止整页截图假原生。
+
+### 2.2 NativeDeckBlueprint JSON / 对象
+
+- 输入可为 `NativeDeckBlueprint` 实例或 JSON 对象；`canvas=None` 时**保留原画布**（用于一致性校验/既有蓝图）。
+- 显式传入 `canvas` 时按目标画布等比缩放几何与字号，字号限制在 `[13, 200]pt`，并重新校验。
+- 缺失备注的页面会补写确定性页面说明（满足 `require_notes` 策略）；其余蓝图语义原样保留。
+
+### 2.3 HTML 实时 DOM 提取
+
+- 输入 `.html`/`.htm` 文件，或 API 传入 HTML 文本字符串。
+- 默认页面选择器 `.slide`；页内备注读取 `data-notes` 属性与 `aside.notes, .notes` 文本（这些元素不参与图形/文本提取）。
+
+## 3. 浏览器提取前置与注入
+
+实时提取不是 CI 必需路径，也不新增 Python 依赖。解析顺序：
+
+1. **注入 callable**：`extractor(html_path, options) -> snapshot mapping`。`options` 含 `page_selector`、`raster_selectors`、`raster_pages`、`raster_scale`、`assets_dir`、`base_dir`；图片路径须相对 `base_dir`（即 `assets_dir.parent`）。
+2. **注入外部命令/脚本**：`extractor` 参数或环境变量 `PPTFORGE_HTML_EXTRACTOR`（`shlex` 命令字符串；单个 `.py` 路径由当前 Python 执行）。命令追加参数：`--html <file> --out <snapshot.json> --assets-dir <dir> --page-selector <sel> --raster-scale <n>`，以及重复的 `--raster-selector <sel>` 与可选 `--raster-pages 1,3`。命令须写出 snapshot JSON 并将 PNG 写入 `assets_dir`（路径相对 `assets_dir.parent`）。
+3. **内置提取器**：自动发现同时满足 `import playwright.sync_api` 的系统 Python（当前解释器 → `python3`/`python` → 常见路径），并发现系统 Chrome/Chromium（`PPTFORGE_CHROME` 或常见可执行名/路径）。可用 `PPTFORGE_HTML_EXTRACTOR_PYTHON` 显式指定带 Playwright 的解释器。
+4. 工具缺失/启动失败时抛 `HtmlToNativeError(code="browser_tooling_missing")` 并给出安装/注入/snapshot 替代指引，不静默失败。
+5. 栅格化保护：只允许显式 `raster_selectors` 选中的局部 SVG/插画；面积 ≥90% 页面报 `full_page_raster_forbidden`；目标含非 SVG HTML 文本报 `raster_target_has_text`；`--raster-pages` 可限定生效页。透明 PNG 在隔离页以 `device_scale_factor=raster_scale` 渲染（默认 2×）。
+
+## 4. 画布、字号与溢出策略
+
+- **画布**：`canvas=None`/`"standard"` → 13.333×7.5in；`"wide"`/`"large"` → 20×11.25in；也支持 `"WxH"` 字符串、`(w,h)` 英寸元组或 `{"width_in","height_in"}`。宽高比必须与源页面一致（相对误差 ≤0.5%），否则 `canvas_aspect_mismatch`。
+- **几何缩放**：`px_per_inch = source_width_px / canvas_width_in`；矩形/线段/线宽均按该比例映射。标准画布 1920px 宽 → 约 144 px/in → `0.5 pt/px`；wide 画布 → 96 px/in → `0.75 pt/px`（与 NATIVE-001 一致）。
+- **字号缩放**：名义字号 `pt = font_size_px × 72 / px_per_inch`，逐块钳制到 `[min_font_pt, max_font_pt]`（默认 13–200pt）；被钳制的块数进入报告与 warnings。小于下限的块提升到 13pt 后重新计算框尺寸（不丢文本）。
+- **换行/重排**：使用系统微软雅黑（`PPTFORGE_MSYH_FONT` / `PPTFORGE_MSYH_BOLD_FONT` 可覆盖，缺失时回退静态门 em 估算）。多行块在度量宽度超过原列宽 5% 时合并重排；单行块在明显超出原宽（>1.5× 且原宽 ≥60px）时按原宽换行；超宽内容以保守的 NATIVE-001 同款留白公式扩展文本框后必要时换行。静态门估计高度与视觉行高同时满足。
+- **行高**：源 `line_height` 映射到 PPTX 行距并钳制在 `0.8–1.25`，避免 1.5×+ 行距把文本推出框外；多行文本仍按 1.28/1.30 倍行高留足高度。
+- **重叠处理**：
+  1. 超大展示字（如数字/大标题，≥18pt 且显著大于相邻文本）优先在上下相邻文本留出的垂直带内重新定位；仅在带内放不下时缩小字号（不低于 13pt）；若因 YaHei 度量导致横/纵向增长并冲突，先回缩到源 bbox 高度再定位。
+  2. 其余文本框按“候选位移后总重叠面积最小”选择上下/左右移动，避免把密集列整体推到底部；仍无法消除时从较大字号块按 0.92 步长收缩（不低于 13pt），或用 `report` 显式记录残余问题并由适配器静态门拦截。
+- **对比度**：按文本块中心与 Z 序有效背景（页面底色 + 非文本实心形状）计算，低于 WCAG 对比阈值时按步长向黑/白修正，与静态门口径一致。
+- **阴影/样式**：快照形状的 `shadow` 一律输出 `False` 并计入 warning；适配器统一清除 `<p:style>` 与阴影效果，最终 PPTX 无 `<p:style>`、无 `<a:outerShdw>`、`theme_style_refs=0`。
+- **备注**：`notes` 原样映射；缺失时生成确定性说明（页码、角色、重建方式、原生对象计数、内容口径见页面），保证 `require_notes` 通过；报告不写入备注正文。
+- **字体族**：适配器仅支持 Microsoft YaHei（latin/eastAsia/cs 同设）；输入 `font_family` 仅用于检测与 warning，不改变输出字体。
+
+## 5. 原生层 vs 图片层
+
+| 内容 | 输出 |
+|---|---|
+| 标题/正文/数据/表格化文本 | 原生文本框（每个文本块一个，不拆成逐行碎片；特殊字符与换行保留） |
+| 背景、色块、边线、圆角、圆形/胶囊 | 原生形状（`radius_px` 推导 rect/rounded_rect/pill/circle；非均匀边框转原生线条） |
+| 分隔线/连接线/虚线 | 原生连接线 |
+| 局部 SVG/复杂插画 | 经显式 `raster_selectors` 栅格化为高 DPI 透明 PNG 图片层（`native_editable=False`） |
+| 页面备注 | PPTX notes |
+| 整页截图/整页位图 | 明确拒绝（`full_page_raster_forbidden`） |
+| 纯装饰阴影 | 清除 |
+
+可编辑报告字段：`native_ratio`（= `metrics.native_object_ratio`）、`native_object_count`、`total_object_count`、`text_editable`（布尔，等价于全部文本原生且字符数 >0）、`editable_text_ratio`、`editable_text_chars`、`image_layers`（页、索引、相对路径、`fit`、`alt`、`rect_in`、`raster_scale`、`native_editable=false`）、`skipped`（页/类型/source_ref/原因）、`warnings`、`pages`、`totals`、`metrics`、`gates`、`output_sha256`、`canvas`、`font_policy`。
+
+- 目录模式产物：`deck.pptx`、`editable_map.json`、`report.json`（适配器报告，路径重写为相对名并脱敏）、`blueprint.json`、`conversion_report.json`、可选 `assets/`（内嵌图片字节的确定性副本）。
+- 所有报告文本递归经过 `redact_report_text`，不写源路径/临时绝对路径，不回显备注/正文全文。
+- `.pptx` 文件模式只原子写出该单个文件，转换报告在 `HtmlNativeResult.report` 中返回。
+
+## 6. CLI 用法
+
+```bash
+# snapshot / blueprint JSON → 完整产物目录
+pptforge design html-to-pptx deck.snapshot.json --out out/native
+
+# 指定画布：standard（默认 13.333×7.5in）| wide | WxH
+pptforge design html-to-pptx deck.snapshot.json --out out/native --canvas wide
+
+# 只写单个 PPTX（原子、不覆盖）
+pptforge design html-to-pptx deck.blueprint.json --out out/deck.pptx
+
+# HTML 实时提取（需系统 Playwright+Chrome；仅局部 SVG 栅格化）
+pptforge design html-to-pptx deck.html --out out/native \
+  --page-selector .slide --raster-selector ".drawing svg" --raster-pages 1,2 --raster-scale 2
+
+# 注入外部提取器
+pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_extractor.py"
+```
+
+- 成功：`rc=0`，stdout 打印页数、原生对象比例、文本可编辑、图片层数量与产物路径。
+- 参数/输入/输出/构建错误：`rc=2`，stderr 以 `错误：` 开头，不产生半成品；已有目标（目录/文件/符号链接）一律拒绝覆盖。
+- 原子写：目录模式先在目标父目录临时 staging，全部校验通过后 `renameat2(RENAME_NOREPLACE)`（不支持的平台回退为 mkdir+移动+回滚）发布；文件模式临时文件 + `os.link` 不覆盖发布；失败清理 staging 与本次创建的空父目录。
+
+## 7. 错误契约
+
+`HtmlToNativeError` 继承 `ValueError`，带稳定的 `code` 与 `issues` 列表；消息为中文且不含绝对路径（文件错误只给语义，不拼路径）。主要错误码：
+
+| code | 含义 |
+|---|---|
+| `input_not_found` / `input_unreadable` / `unrecognized_input` | 输入不存在/不可读/无法识别 |
+| `invalid_json` / `invalid_input` | JSON 解析失败/根类型非法 |
+| `invalid_snapshot` | snapshot 字段/类型/颜色/尺寸/至少一个可编辑文本等校验失败 |
+| `invalid_blueprint` | 生成或输入的 NativeDeckBlueprint 校验失败（含重复 `source_ref`） |
+| `full_page_raster_forbidden` | 整页位图/整页截图拒绝 |
+| `raster_target_has_text` | 试图栅格化含 HTML 文本的容器（正文必须原生） |
+| `invalid_image` | 图片路径越界、不存在、损坏或格式不支持 |
+| `canvas_aspect_mismatch` / `invalid_canvas` | 画布比例/取值非法 |
+| `invalid_font_policy` | 字号上下限非法（min<13 / max>200 / min>max） |
+| `invalid_argument` / `invalid_policy` / `invalid_extractor` | 其他参数校验 |
+| `browser_tooling_missing` | 实时提取缺少 Playwright/Chrome/可用解释器（含指引） |
+| `extractor_not_found` / `extractor_failed` / `extractor_timeout` / `extractor_invalid_output` | 外部提取器执行/输出失败（stderr 脱敏截断） |
+| `page_selector_empty` / `page_size_mismatch` | 实时提取找不到页或各页尺寸不一致 |
+| `quality_gate_failed` / `policy_failed` / `editability_gate_failed` | 适配器静态/OOXML/策略门或语义可编辑门失败 |
+| `output_exists` / `output_error` / `invalid_output` | 输出目标已存在、父路径非法或发布失败 |
+
+## 8. CI 测试策略
+
+`tests/test_aesth005_html_native.py` 不 skip、不依赖私有稿，覆盖：
+
+- 合成多页 snapshot fixture：形状/边线/圆角/阴影清理、线条、文本（特殊字符、换行、对齐、valign、行高、font_weight）、图片占位、显式/自动 notes、空白块/越界形状/零线段跳过；
+- 画布：默认标准、wide、自定义、1280×720 源映射、比例不匹配与非法参数；
+- 字号策略：13pt 下限/200pt 上限、坐标映射、换行不丢文本、对比度修正、重叠修复；
+- 全链路：snapshot → 原生 PPTX → 静态门 / OOXML 门 / 默认与 `native` 语义可编辑门 / `review_deck`；可编辑 map 与 adapter report 一致性、无 `<p:style>`/无阴影、字体全为 Microsoft YaHei（latin/ea/cs）、notes、图片层与透明 PNG、确定性（两次字节一致）；
+- 输入/错误路径：格式错误、未知字段、重复 ref、损坏/越界/整页图片、输出已存在/符号链接、缺父目录失败清理、临时目录无残留；
+- 外部提取器注入：callable、`.py` 脚本路径、`PPTFORGE_HTML_EXTRACTOR` 环境变量；错误脱敏；
+- **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；工具缺失时断言 `browser_tooling_missing` 指引；
+- CLI：目录/文件模式、重复输出拒绝、非法画布/缺输入/非法参数 rc=2 与 `错误：` 前缀；
+- 渲染分支：存在 `soffice`/`pdftoppm` 时渲染 PNG 并交给 `review_deck`；缺失时断言显式 `PreviewUnavailableError`。
+
+本地验证命令（干净 venv）：
+
+```bash
+uv venv /home/10053917/civenv-aesth005
+VIRTUAL_ENV=/home/10053917/civenv-aesth005 uv pip install -e '.[dev]'
+/home/10053917/civenv-aesth005/bin/ruff check src tests
+/home/10053917/civenv-aesth005/bin/mypy src
+TMPDIR=/home/10053917/tmp-aesth005 /home/10053917/civenv-aesth005/bin/pytest
+```
+
+## 9. 本地 smoke 结果（私有稿仅本地验证，产物不入库）
+
+对本地 14 页私有 Swatch/瑞士网格稿（HTML，1920×1080）执行：
+
+- **实时 HTML 提取 + wide 画布（20×11.25in，与 NATIVE-001 口径对齐）**：14 页；原生对象 625/625 = 100%；可编辑文本字符 7289（ratio 1.0）；note 14/14；图片层 0；`min_font_pt=13.0`；`theme_style_refs=0`、`external_relationships=0`；经默认语义可编辑门与 `GatePolicy.native()` 通过；渲染 14 页 PNG + contact sheet 逐页回看，第 7 页大数字/说明/底栏经通用展示字自适应与重叠修复后无越界遮挡，整体结构与 NATIVE-001 对应。
+- **默认 standard 画布（13.333×7.5in）**：同样 14 页、625/625 原生对象、文本可编辑；小字号块触发 331 次 13pt 下限提升、17 块重排、34 块换行、重叠/展示字调整；全部门禁通过，但密集页（如第 7/8 页）在 13pt 下限下相对版面偏紧，属下述已知限制。
+- **一致性校验**：把 NATIVE-001 已抽取的 `B-native-blueprint.json` 作为原生蓝图输入（保留 20in 画布），产物指标与 NATIVE-001 报告逐项一致：14 页、原生对象 669/669 = 100%、可编辑字符 8125（ratio 1.0）、notes 14/14、`min_font_pt=13.0`、style/external 均为 0。说明桥接的 blueprint 直通路径不改变既有原生结果。
+- 本地产物与渲染图位于仓库外的本地 spark 目录 `native/product/`，不提交。
+
+评测提示：`review_deck` 启发式对私有原稿给出 `fail`（DENSITY/LAYOUT/SLOP 等告警，NATIVE-001 原稿同样为 `fail`）；桥接只保证结构、可编辑、门禁与报告兼容，不篡改启发式评分。
+
+## 10. 已知限制
+
+1. **标准画布的密集 1920×1080 稿**：几何等比缩到 13.333×7.5in 后，13pt 投影级下限会让 18–23px 小字相对版面放大约 1.4×，密集页可能出现换行/重排拥挤或视觉贴合；保证不丢文本、通过静态/语义门，但视觉保真需使用 `canvas="wide"`（20×11.25in）或提高源稿字号/降低密度。
+2. **字号钳制**：小于 13pt 统一提升到 13pt，大于 200pt 封顶 200pt，被钳制块只记录计数与 warning，不保留原文行内多字号混排（按块主字号合并）。
+3. **字体族**：输出固定 Microsoft YaHei；源字体仅用于度量参考（本地缺失 YaHei 字体文件时回退 em 估算，可能与 LibreOffice 实际字宽有差异）。
+4. **阴影**：非原生保留，一律清除；不产出柔阴影。
+5. **行高**：PPTX 行距钳制 0.8–1.25，避免超出文本框；极度松/紧的源行高不会逐像素复现。
+6. **形状语义**：矩形/圆角/胶囊/圆形、纯色/透明填充、单色实线/虚线边线、非均匀边框拆线；渐变网格仅识别 `repeating-linear-gradient` 简单网格；复杂 CSS 背景/裁剪/滤镜不还原。
+7. **实时提取**：仅支持 `.slide` 风格页容器与常见 CSS；SVG 栅格化在隔离页渲染（依赖内联/可解析样式），极端外部字体/跨文档样式可能与原页略有差异；含 HTML 文本的容器拒绝栅格化。
+8. **图片层**：`raster_selectors` 需显式指定；不自动识别任意复杂插画；整页图片一律拒绝；图片按内容哈希复制到输出 `assets/`。
+9. **重叠/布局**：通用启发式（展示字带内自适应 + 冲突评分位移 + 字号回缩）不内嵌任何私有稿专用覆盖；极端自定义艺术排版可能仍需人工微调。原生形状仍由适配器 `add_box` 输出 `roundRect`（`radius=0` 时几何等同于矩形），零半径转 `rect` 的后处理留给后续 AESTH-006 与适配器协同。
+10. **预览/评审**：桥接不自动渲染或调用 VLM；`review_deck` 启发式告警不代表桥接失败。完整视觉确认由调用方按设计评审流程执行。
+
+## 11. 与 AESTH-006 的衔接
+
+AESTH-006 可在不改本桥接契约的前提下接入：
+
+- 在 `SlideForgeNativeAdapter` / 后处理层实现零半径 `roundRect → rect`、展示字/标题层级映射与更细的阴影/样式策略；
+- 在 `convert_html_to_native` 外层接入 stylepack/template 解析（当前输入已携带 `role`、颜色、notes、font_policy 与逐页诊断，可直接作为模板化输入）；
+- 增设更精细的语义布局/骨架重建前，保留本模块的快照 contract 与 `HtmlToNativeError` 错误码；
+- 若扩展提取器：外部提取器协议保持 `--html/--out/--assets-dir/--page-selector/--raster-*` 不变，即可替换内置浏览器实现而不影响 CI 离线快照路径与既有测试。
