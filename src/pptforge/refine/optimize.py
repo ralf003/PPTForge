@@ -14,7 +14,16 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from pptforge.engine.skeletons import TRACK_LAYOUT, fit_font_size, text_fits_box
+from pptforge.engine.skeletons import (
+    COVER_LAYOUT,
+    SUMMARY_LAYOUT,
+    TRACK_LAYOUT,
+    fit_font_size,
+    fit_rendered_lines,
+    split_text_lines,
+    summary_row_geometry,
+    text_fits_box,
+)
 from pptforge.models import Item, Page
 from pptforge.refine.ir import SourceElement, SourceSlide
 from pptforge.refine.template import TemplateProfile
@@ -28,11 +37,18 @@ from pptforge.theme import (
 
 OPTIMIZE_STRATEGIES = ("preserve", "optimize")
 OPTIMIZE_SKELETON = "track"
+COVER_OPTIMIZE_SKELETON = "cover"
+SUMMARY_OPTIMIZE_SKELETON = "summary"
 LAYOUT_OPTIMIZE_SKELETON = "preserve-layout"
 LAYOUT_OPTIMIZE_MODE = "layout-optimize-v1"
+SPARSE_OPTIMIZE_MODE = "sparse-page-v1"
 OPTIMIZE_REASON = "optimize：文本页按 track 骨架重排（统一字体/配色/间距）"
 LAYOUT_OPTIMIZE_REASON = (
     "optimize：保留卡片/色块/多栏布局，确定性优化字体/投影字号/对比度/重叠与间距"
+)
+SPARSE_OPTIMIZE_REASON = (
+    "optimize：稀疏封面/结论页按语义重排（复用 cover/summary 骨架，"
+    "统一字体/投影字号/主题配色）"
 )
 _MIN_CONTRAST = 4.5
 _UNKNOWN_FONT_PT = 18.0
@@ -1012,6 +1028,320 @@ def layout_placements_fit(placements: list[LayoutPlacement]) -> tuple[bool, str]
     return True, ""
 
 
+def _semantic_lines(element: SourceElement) -> list[str]:
+    """Source text paragraphs in reading order; empty paragraphs carry no content."""
+    return [para.text for para in element.paragraphs if para.text.strip()]
+
+
+def _element_top(element: SourceElement) -> float:
+    return float(element.top_in or 0.0)
+
+
+def _element_left(element: SourceElement) -> float:
+    return float(element.left_in or 0.0)
+
+
+def _rendered_pt(base_size: float, sx: float, sy: float, min_pt: int) -> int:
+    return max(min_pt, round(base_size * min(sx, sy)))
+
+
+def _sparse_entry(
+    element: SourceElement,
+    role: str,
+    after_sizes: list[float],
+    *,
+    font_normalized: bool = True,
+    spacing_normalized: bool = True,
+) -> dict[str, Any]:
+    before_sizes = sorted(
+        {
+            round(float(run.size_pt), 2)
+            for para in element.paragraphs
+            for run in para.runs
+            if run.size_pt is not None
+        }
+    )
+    after = sorted({round(float(value), 2) for value in after_sizes})
+    changed = before_sizes != after
+    actions: list[str] = ["redesign_layout"]
+    if font_normalized:
+        actions.append("font_normalize")
+    if changed:
+        actions.append("size_projection")
+    if spacing_normalized:
+        actions.append("spacing_normalize")
+    return {
+        "source_id": element.id,
+        "kind": element.kind,
+        "role": role,
+        "detach_text": False,
+        "text_box": None,
+        "font_normalized": font_normalized,
+        "size_changed": changed,
+        "spacing_normalized": spacing_normalized,
+        "contrast_fixed": False,
+        "sizes_before_pt": before_sizes,
+        "sizes_after_pt": after,
+        "actions": actions,
+    }
+
+
+def _sparse_stats(elements: list[SourceElement], entries: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "elements": len(elements),
+        "text_elements": sum(1 for element in elements if element.all_text().strip()),
+        "font_normalized": sum(1 for entry in entries if entry["font_normalized"]),
+        "size_changed": sum(1 for entry in entries if entry["size_changed"]),
+        "spacing_normalized": sum(
+            1 for entry in entries if entry["spacing_normalized"]
+        ),
+        "contrast_fixed": 0,
+        "detached_text": 0,
+        "decorations": sum(1 for entry in entries if entry["role"] == "empty"),
+    }
+
+
+def _build_sparse_page_spec(
+    slide: SourceSlide,
+    canvas_w: float,
+    canvas_h: float,
+) -> tuple[dict[str, Any] | None, str]:
+    """Deterministic semantic rebuild for text-only sparse cover/summary pages."""
+    theme = Theme()
+    scale = theme.scale
+    min_pt = theme.layout.min_font_pt
+    sx = canvas_w / SLIDE_WIDTH_IN
+    sy = canvas_h / SLIDE_HEIGHT_IN
+    elements = list(slide.elements)
+    nonempty = [
+        element
+        for element in elements
+        if element.kind == "text" and element.all_text().strip()
+    ]
+    if not nonempty:
+        return None, "无有效文本"
+    for element in nonempty:
+        if _element_box(element) is None:
+            return None, f"元素缺少几何信息：{element.id}"
+    roles: dict[str, str] = {
+        element.id: "empty"
+        for element in elements
+        if not element.all_text().strip()
+    }
+    after_by_id: dict[str, list[float]] = {}
+    base_spec: dict[str, Any]
+    if slide.role_hint == "cover":
+        title_element = sorted(
+            nonempty,
+            key=lambda element: (
+                -_max_font_size(element),
+                _element_top(element),
+                _element_left(element),
+                element.id,
+            ),
+        )[0]
+        title_lines = _semantic_lines(title_element)
+        if not title_lines:
+            return None, "cover 标题无有效文本"
+        title_base, title_fits = fit_rendered_lines(
+            title_lines,
+            scale.cover_title,
+            COVER_LAYOUT["title_w"],
+            COVER_LAYOUT["title_h"],
+            sx=sx,
+            sy=sy,
+            min_size=min_pt,
+            prefer_single_line=True,
+        )
+        if not title_fits:
+            return None, "cover 标题超出骨架容量"
+        roles[title_element.id] = "title"
+        after_by_id[title_element.id] = [
+            float(_rendered_pt(title_base, sx, sy, min_pt))
+        ]
+        others = sorted(
+            (element for element in nonempty if element is not title_element),
+            key=lambda element: (
+                _element_top(element),
+                _element_left(element),
+                element.id,
+            ),
+        )
+        upper = [
+            element
+            for element in others
+            if _element_top(element) < SLIDE_HEIGHT_IN / 2.0
+        ]
+        lower = [element for element in others if element not in upper]
+        subtitle_element: SourceElement | None = None
+        meta_elements: list[SourceElement]
+        if upper:
+            subtitle_element = upper[0]
+            meta_elements = upper[1:] + lower
+        else:
+            meta_elements = others
+        subtitle_lines: list[str] = []
+        if subtitle_element is not None:
+            subtitle_lines = _semantic_lines(subtitle_element)
+            if not subtitle_lines:
+                return None, "cover 副标题无有效文本"
+            subtitle_base, subtitle_fits = fit_rendered_lines(
+                subtitle_lines,
+                scale.cover_sub,
+                COVER_LAYOUT["subtitle_w"],
+                COVER_LAYOUT["subtitle_h"],
+                sx=sx,
+                sy=sy,
+                min_size=min_pt,
+            )
+            if not subtitle_fits:
+                return None, "cover 副标题超出骨架容量"
+            roles[subtitle_element.id] = "subtitle"
+            after_by_id[subtitle_element.id] = [
+                float(_rendered_pt(subtitle_base, sx, sy, min_pt))
+            ]
+        meta_items: list[dict[str, Any]] = []
+        meta_lines: list[str] = []
+        for element in meta_elements:
+            lines = _semantic_lines(element)
+            if not lines:
+                return None, f"cover 元信息无有效文本：{element.id}"
+            meta_items.append({"name": "\n".join(lines), "desc": None})
+            meta_lines.extend(lines)
+        if len(meta_lines) > int(COVER_LAYOUT["meta_max_lines"]):
+            return None, (
+                f"cover 元信息超过骨架容量（最多 "
+                f"{int(COVER_LAYOUT['meta_max_lines'])} 行）"
+            )
+        meta_base = 0.0
+        if meta_lines:
+            meta_base, meta_fits = fit_rendered_lines(
+                meta_lines,
+                scale.section_label,
+                COVER_LAYOUT["meta_w"],
+                COVER_LAYOUT["meta_h"],
+                sx=sx,
+                sy=sy,
+                min_size=min_pt,
+            )
+            if not meta_fits:
+                return None, "cover 元信息超出骨架容量"
+        meta_pt = float(_rendered_pt(meta_base, sx, sy, min_pt)) if meta_lines else 0.0
+        for element in meta_elements:
+            roles[element.id] = "meta"
+            after_by_id[element.id] = [meta_pt]
+        base_spec = {
+            "skeleton": COVER_OPTIMIZE_SKELETON,
+            "mode": SPARSE_OPTIMIZE_MODE,
+            "title": "\n".join(title_lines),
+            "subtitle": "\n".join(subtitle_lines) if subtitle_lines else None,
+            "items": meta_items,
+            "claim": None,
+            "reason": SPARSE_OPTIMIZE_REASON + "（封面：标题/副标题/元信息）",
+        }
+    else:
+        ordered = sorted(
+            nonempty,
+            key=lambda element: (
+                _element_top(element),
+                _element_left(element),
+                element.id,
+            ),
+        )
+        title_element = ordered[0]
+        point_elements = ordered[1:]
+        if len(point_elements) > int(SUMMARY_LAYOUT["items_max"]):
+            return None, (
+                f"summary 要点超过骨架容量（最多 "
+                f"{int(SUMMARY_LAYOUT['items_max'])} 条）"
+            )
+        title_lines = _semantic_lines(title_element)
+        if not title_lines:
+            return None, "summary 标题无有效文本"
+        title_base, title_fits = fit_rendered_lines(
+            title_lines,
+            scale.page_title,
+            SUMMARY_LAYOUT["title_w"],
+            SUMMARY_LAYOUT["title_h"],
+            sx=sx,
+            sy=sy,
+            min_size=min_pt,
+            prefer_single_line=True,
+        )
+        if not title_fits:
+            return None, "summary 标题超出骨架容量"
+        roles[title_element.id] = "title"
+        after_by_id[title_element.id] = [
+            float(_rendered_pt(title_base, sx, sy, min_pt))
+        ]
+        row_h, _, _, _ = summary_row_geometry(
+            len(point_elements), has_subtitle=False, has_claim=False
+        )
+        point_items: list[dict[str, Any]] = []
+        for element in point_elements:
+            lines = _semantic_lines(element)
+            if not lines:
+                return None, f"summary 要点无有效文本：{element.id}"
+            name = lines[0]
+            desc = "\n".join(lines[1:]) if len(lines) > 1 else None
+            name_lines = split_text_lines(name)
+            name_base, name_fits = fit_rendered_lines(
+                name_lines,
+                scale.item_name + 2,
+                SUMMARY_LAYOUT["text_w"],
+                SUMMARY_LAYOUT["name_h"],
+                sx=sx,
+                sy=sy,
+                min_size=min_pt,
+            )
+            if not name_fits:
+                return None, "summary 要点文本超出骨架容量"
+            sizes_after = [float(_rendered_pt(name_base, sx, sy, min_pt))]
+            if desc:
+                desc_h = row_h - SUMMARY_LAYOUT["name_h"] - 0.04
+                if desc_h < SUMMARY_LAYOUT["desc_h_min"]:
+                    return None, "summary 要点与说明超出骨架容量"
+                desc_lines = split_text_lines(desc)
+                desc_base, desc_fits = fit_rendered_lines(
+                    desc_lines,
+                    scale.body,
+                    SUMMARY_LAYOUT["text_w"],
+                    desc_h,
+                    sx=sx,
+                    sy=sy,
+                    min_size=min_pt,
+                )
+                if not desc_fits:
+                    return None, "summary 要点说明超出骨架容量"
+                sizes_after.append(float(_rendered_pt(desc_base, sx, sy, min_pt)))
+            point_items.append({"name": name, "desc": desc})
+            roles[element.id] = "point"
+            after_by_id[element.id] = sizes_after
+        base_spec = {
+            "skeleton": SUMMARY_OPTIMIZE_SKELETON,
+            "mode": SPARSE_OPTIMIZE_MODE,
+            "title": "\n".join(title_lines),
+            "subtitle": None,
+            "items": point_items,
+            "claim": None,
+            "reason": SPARSE_OPTIMIZE_REASON + "（结论：标题/结论要点）",
+        }
+    entries = [
+        _sparse_entry(
+            element,
+            roles[element.id],
+            after_by_id.get(element.id, []),
+            font_normalized=roles[element.id] != "empty",
+            spacing_normalized=roles[element.id] != "empty",
+        )
+        for element in elements
+    ]
+    base_spec["roles"] = roles
+    base_spec["elements"] = entries
+    base_spec["stats"] = _sparse_stats(elements, entries)
+    return base_spec, ""
+
+
 def build_optimized_page(
     slide: SourceSlide,
     slide_width_in: float | None = None,
@@ -1021,10 +1351,12 @@ def build_optimized_page(
 ) -> tuple[dict[str, Any] | None, str]:
     """Return deterministic optimize spec for an eligible content page.
 
-    Text-only pages keep the existing ``track`` redesign semantics. Pages with
-    AUTO_SHAPE cards/color blocks (or multi-column text pages when
-    ``preserve_theme_shapes`` opt-in layout mode is enabled) use the
-    in-place ``preserve-layout`` optimizer that keeps original geometry/style.
+    Text-only content pages keep the existing ``track`` redesign semantics.
+    Text-only sparse cover/summary pages under ``preserve_theme_shapes`` use a
+    semantic optimize spec rendered by the deterministic ``cover``/``summary``
+    skeletons (all source text preserved). Pages with AUTO_SHAPE cards/color
+    blocks (or multi-column text pages) use the in-place ``preserve-layout``
+    optimizer that keeps original geometry/style.
     """
     width = slide_width_in if slide_width_in and slide_width_in > 0 else SLIDE_WIDTH_IN
     height = slide_height_in if slide_height_in and slide_height_in > 0 else SLIDE_HEIGHT_IN
@@ -1048,10 +1380,19 @@ def build_optimized_page(
         if element.unsupported_reason or element.degradation_note:
             return None, "含不支持/降级对象"
     has_autoshape = any(element.kind == "autoshape" for element in elements)
+    multicolumn = _is_multicolumn_text_layout(elements)
+    if (
+        preserve_theme_shapes
+        and slide.role_hint in ("cover", "summary")
+        and not has_autoshape
+        and not multicolumn
+    ):
+        sparse_spec, sparse_reason = _build_sparse_page_spec(slide, width, height)
+        if sparse_spec is not None:
+            return sparse_spec, ""
+        return None, sparse_reason
     if preserve_theme_shapes and (
-        has_autoshape
-        or _is_multicolumn_text_layout(elements)
-        or slide.role_hint in ("cover", "summary")
+        has_autoshape or multicolumn or slide.role_hint in ("cover", "summary")
     ):
         layout_spec, layout_reason = build_layout_optimized_page(slide)
         if layout_spec is not None:
@@ -1184,15 +1525,23 @@ def build_optimized_page(
 def optimized_page_model(spec: dict[str, Any], note: str | None = None) -> Page:
     """Validate an optimize spec dict and build the renderable Page model."""
     skeleton = spec.get("skeleton")
-    if skeleton != OPTIMIZE_SKELETON:
+    if skeleton not in (
+        OPTIMIZE_SKELETON,
+        COVER_OPTIMIZE_SKELETON,
+        SUMMARY_OPTIMIZE_SKELETON,
+    ):
         raise ValueError(f"未知优化骨架：{skeleton!r}")
     title = spec.get("title")
     raw_items = spec.get("items")
+    allow_empty_items = skeleton in (
+        COVER_OPTIMIZE_SKELETON,
+        SUMMARY_OPTIMIZE_SKELETON,
+    )
     if (
         not isinstance(title, str)
         or not title.strip()
         or not isinstance(raw_items, list)
-        or not raw_items
+        or (not raw_items and not allow_empty_items)
     ):
         raise ValueError("优化规格缺少标题或条目")
     items: list[Item] = []
@@ -1210,11 +1559,20 @@ def optimized_page_model(spec: dict[str, Any], note: str | None = None) -> Page:
     claim = spec.get("claim")
     if claim is not None and (not isinstance(claim, str) or not claim.strip()):
         raise ValueError("优化规格结论句非法")
+    subtitle = spec.get("subtitle")
+    if subtitle is not None and (not isinstance(subtitle, str) or not subtitle.strip()):
+        raise ValueError("优化规格副标题非法")
+    role = "content"
+    if skeleton == COVER_OPTIMIZE_SKELETON:
+        role = "cover"
+    elif skeleton == SUMMARY_OPTIMIZE_SKELETON:
+        role = "summary"
     page = Page(
-        role="content",
+        role=role,
         title=title,
+        subtitle=subtitle or None,
         items=items,
-        skeleton=OPTIMIZE_SKELETON,
+        skeleton=skeleton if skeleton != OPTIMIZE_SKELETON else OPTIMIZE_SKELETON,
         claim=claim or None,
         note=note or None,
     )

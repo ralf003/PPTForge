@@ -1,0 +1,142 @@
+# RF-026：opt-in optimize 下稀疏 cover/summary 页的确定性语义重排
+
+## 根因
+
+在 `--strategy optimize --preserve-theme-shapes` 下，`examples/product/ugly_decks/` 的通用丑稿
+（`quarterly_review_ugly` / `market_insight_ugly` / `product_launch_ugly`）的封面 P1 与拆分后结论页 P7
+都是**纯文本、白色背景、几何稀疏**的页面：
+
+- cover 只有 3 个 8–15pt 文本框（标题/副标题/日期或元信息），原 `preserve-layout` optimize 仅做
+  字体、投影字号、间距、对比度局部规范化，保留原来的稀疏坐标；
+- summary 只有 2 个 10–12pt 文本框（页标题 + 一句结论），同样保留稀疏坐标；
+- 基线真实渲染（LibreOffice 7.3.3.2）实测：
+
+| 页面 | 基线墨迹 / 最大空白块 | 视觉门要求 |
+| --- | --- | --- |
+| quarterly P1 cover | 1.5% / 73.3% | ≥2% / ≤72% |
+| quarterly P7 summary | 1.0% / 74.4% | ≥2% / ≤60% |
+| market P1 cover | 1.1% / 75.6% | ≥2% / ≤72% |
+| market P7 summary | 0.9% / 77.5% | ≥2% / ≤60% |
+| product P1 cover | 1.3% / 73.1% | ≥2% / ≤72% |
+| product P7 summary | 1.0% / 77.5% | ≥2% / ≤60% |
+
+`theme_card_audit_ugly.pptx` 的封面/结论页含 `p:style` 色块/背景带，几何不稀疏，基线视觉门即 4/4 通过，
+不在本次重排触发范围内。
+
+## 设计选择与理由
+
+采用“**显式语义规格 + 复用 Renderer/骨架体系**”路线，而不是在 `refine/optimize.py` 里散落坐标做
+in-place 挪动：
+
+1. **语义规格**：`build_optimized_page()` 在 opt-in 条件下为纯文本（无 autoshape、非多栏）的
+   cover/summary 产出 `mode = "sparse-page-v1"`、`skeleton = "cover" | "summary"` 的语义 spec；
+   `optimized_page_model()` 将 spec 转成 `Page(role=cover|summary, skeleton=cover|summary)`，
+   经既有 `_render_redesign_page()` 走 Renderer 骨架渲染。
+2. **新增两个确定性骨架**（按 AGENTS 骨架铁律三处同步）：
+   - `engine/skeletons.py`：`_cover` / `_summary` 注册进 `REGISTRY`，布局 token 集中在
+     `COVER_LAYOUT` / `SUMMARY_LAYOUT`，不散落坐标；
+   - `models.py`：`SKELETONS` 追加 `"cover"`、`"summary"`；
+   - `tests/test_skeletons.py`：追加两页生成并通过静态门用例。
+   - 两骨架复用现有 `theme.scale`、`theme.palette`、`Renderer._add_text` / `fit_font_size` 体系与
+     `theme_from_profile()` 配色（模板/源主题配色可用则沿用，对比度不足按现有规则回退默认色板），
+     字体统一 `Microsoft YaHei`（latin/ea/cs），投影级字号 ≥13pt。
+3. **视觉形态**：沿用 Renderer 标准 cover/summary 的深底全幅设计（主题 `palette.dark`），
+   封面为强调竖条 + 单行优先的大标题 + 副标题 + 底部元信息行；结论页为强调竖条 + 标题 +
+   逐行结论要点（每次要点带强调条，多要点分隔线）。背景通过 slide 级 `p:bg` 主题纯色设置，
+   主题色来自 `theme_from_profile()`，与模板/源主题基底兼容；版式继承仍走既有
+   `_render_redesign_page()` + `add_slide_with_layout()`；备注走既有 redesign 备注迁移，数量、
+   文本与顺序保持不变。
+4. **触发边界**：仅 `strategy=optimize` 且显式 `preserve_theme_shapes=True`，且页面
+   `role_hint in ("cover", "summary")`、全为文本元素、无 autoshape、非多栏布局时触发。
+   带形状/色块的封面与多栏页面仍走原 `preserve-layout`（`layout-optimize-v1`），
+   默认 `preserve` 与未传 `--preserve-theme-shapes` 的旧行为/旧契约完全不变。
+
+## 语义提取与内容保真
+
+- **cover**：按最大字号（同字号取靠上/靠左/ID 稳定排序）选标题；其余按位置排序，上半区第一个为
+  副标题，其余（含下半区）为页脚元信息行，每源元素保留为独立 `items[]` 项。
+- **summary**：最靠上的文本为标题，其余文本依次为结论要点行；同一源元素多段落时首段为要点名、
+  其余段为说明，全部段落原样进入 spec 并以独立段落渲染。
+- 段落文本以 `\n` 在 spec 中无损连接，渲染时按段落拆分，不拼接、不改写、不截断；空文本框标记
+  `role="empty"` 并记录“无内容损失”（沿用既有 optimize 语义）。数字、引用、专有名词均原样保留。
+- 容量/适配校验在 spec 生成阶段完成（沿用 `fit_rendered_lines` 与静态门口径，并考虑主题缩放）；
+  无法安全容纳时返回明确原因并走既有 `OPT-001` 显式回退保留原版式，不静默截断、不假成功；
+  `report.json` 的 coverage / needs_user / fallback 语义与既有路径一致。
+- 标题单行优先：在保留单行可读的前提下比多行更宽容字号（约 0.90 安全余量以吸收 LibreOffice/
+  PowerPoint CJK 字体替换差异）；若单行字号低于基准 75% 则回退多行适配。正文/副标题/元信息/
+  结论要点均按角色最大字号降档拟合，保证静态门无溢出。
+
+## plan / optimized_page 字段与兼容性
+
+仅新增、不破坏既有字段；`preserve` 与旧 `layout-optimize-v1`/`track` spec 保持不变。
+
+稀疏页 `optimized_page` 新增/使用的字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `skeleton` | 新值 `"cover"` / `"summary"`（此前纯文本 cover/summary 走 `"preserve-layout"`） |
+| `mode` | `"sparse-page-v1"` |
+| `title` / `subtitle` | 标题/副标题语义文本（段落以 `\n` 保留） |
+| `items` | cover 为页脚元信息行；summary 为结论要点（`name`/可选 `desc`） |
+| `claim` | 当前稀疏页为 `null`（字段保留） |
+| `roles` | 源元素 ID → `title` / `subtitle` / `meta` / `point` / `empty` |
+| `elements` | 与既有 layout spec 对齐的逐元素审计项（`source_id/kind/role/actions/sizes_before_pt/sizes_after_pt/contrast_fixed/...`），保留兼容键 |
+| `stats` | 与既有 spec 对齐的统计键（`elements/text_elements/font_normalized/size_changed/spacing_normalized/contrast_fixed/detached_text/decorations`） |
+| `reason` | 语义重排说明；plan 单个元素映射备注复用 `骨架重排：…（optimize→cover/summary）` |
+
+兼容点：plan JSON 仅在 `strategy=optimize` 且稀疏重建生效时出现上述字段；transform 仍用
+`build_optimized_page()` 对源页重算 spec 做防篡改一致性校验，改动/未知骨架仍在写文件前抛错，
+staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `role_hint` 输出 quality roles；
+`template` 4:3/画布缩放与 layout 继承已纳入回归测试。
+
+## 本地验收结果（部分验收）
+
+环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
+`pytest` 548 passed；渲染环境 LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。
+
+命令（每份 fixture）：
+
+```bash
+pptforge refine plan <src> --strategy optimize --preserve-theme-shapes --out <out>/plan.json
+pptforge refine transform <src> --out-dir <out> --strategy optimize --preserve-theme-shapes --preview
+pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-7.png --roles cover,summary
+```
+
+`theme_card_audit_ugly` 另对 4 页 PNG 跑 `--roles cover,content,content,content`。
+
+| fixture | 目标页处理 | 整稿 coverage / notes | cover/summary 静态门 | 最终视觉门（墨迹 / 最大空白块） |
+| --- | --- | --- | --- | --- |
+| quarterly_review_ugly | P1→cover（sparse-page-v1）、P7→summary（sparse-page-v1） | 22/22 preserved，notes_migrated=6，OPT-001 仅 P3/P4/P5 非文本对象 | P1=0、P7=0 | P1 8.2% / 33.7%；P7 4.2% / 41.9% |
+| market_insight_ugly | 同上 | 22/22 preserved，notes_migrated=6，OPT-001 仅 P3/P4/P5 | P1=0、P7=0 | P1 7.3% / 32.7%；P7 3.2% / 41.9% |
+| product_launch_ugly | 同上 | 22/22 preserved，notes_migrated=6，OPT-001 仅 P3/P4/P5 | P1=0、P7=0 | P1 8.0% / 32.7%；P7 3.7% / 41.9% |
+| theme_card_audit_ugly | P1/P2/P4 保持 preserve-layout；P3 layout（含 table） | 38/38 preserved，notes_migrated=4，OPT-001 仅 P3 | P1=0、P4=0 | 4/4 通过：P1 37.5%/26.2%、P2 67.4%/7.8%、P3 51.1%/11.2%、P4 62.1%/10.6% |
+
+`check-visual` 三份丑稿 cover/summary 均返回 `视觉门通过：2 页`；`theme_card_audit_ugly` 返回
+`视觉门通过：4 页`。
+
+### 真实 PNG 逐页回看
+
+- 三份丑稿 P1：深底全幅封面，左侧强调竖条、单行白色大标题（quarterly 长标题按单行优先降到 45pt，
+  避免孤字换行）、青色副标题、底部蓝色分隔线 + 白色元信息/日期；无溢出、无重叠、无异常留白。
+- 三份丑稿 P7：深底全幅结论页，左上标题、暗底中部一行白色结论要点 + 青色强调条；无溢出/重叠/
+  异常留白。数字/术语（如 `12.5%`、`104.8%`、`2026-10-08`、`门店体验`）均在图面中保留。
+- `theme_card_audit_ugly` P1/P4：继续走 `preserve-layout`，原主题形状/色块/卡片与文字完整保留，
+  视觉与基线一致（4/4 通过）。
+
+**结论：部分验收。** RF-026 目标（Golden A 中 cover/summary 稀疏页通过静态门与视觉门）已关闭；
+`quarterly_review_ugly` / `market_insight_ugly` / `product_launch_ugly` 的 P3–P6（table/chart/picture
+及拆分页）仍存在旧的字体/字号/溢出/视觉问题，属于 RF-027 范围，Golden A 整体仍待 RF-027 关闭。
+
+## 已知边界与遗留项
+
+- 仅处理 opt-in optimize 下纯文本 cover/summary；带 autoshape/多栏的页面仍保留原 `preserve-layout`
+  几何优化语义，不会自动改成深底封面/结论页。
+- cover 元信息行上限 3 行、summary 要点上限 4 条；超出或最小字号仍无法容纳时显式 `OPT-001`
+  回退原版式（不截断）。多段文本按首段/其余段拆分；极端长文本可能触发回退。
+- 新骨架背景使用 slide 级 `p:bg` 主题纯色（非满版形状），既保证形状树“文本优先”与既有测试契约
+  兼容，也让视觉渲染稳定为深底满版；当前 `gates/checks.py` 只从满版形状识别背景，因此这两类新页的
+  静态对比度检查不触发。配色均通过 `theme_from_profile()` 的对比度配对校验（dark/white、dark/cyan
+  ≥4.5），真实渲染视觉门通过；若后续需要静态门显式覆盖 `p:bg` 背景，可在门禁层扩展识别（本次范围外）。
+- 本地视觉复核基于 LibreOffice 7.3.3.2 渲染，字体替换与 PowerPoint 存在细微字宽差异；单行标题已留
+  90% 安全余量，最终交付仍保留人工/视觉确认位。
+- 本次未改 README / docs/status / 依赖 / `.github` / `scripts` / `examples`；未改 `theme.py` 公共契约。

@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from pptx.chart.data import CategoryChartData
+from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
@@ -122,6 +123,15 @@ def _box(slide, x: float, y: float, w: float, h: float) -> tuple[float, float, f
     return x * sx, y * sy, w * sx, h * sy
 
 
+def _background_slide(r: Renderer, color: str):
+    """Create a slide with solid background via p:bg (keeps shape z-order text-first)."""
+    slide = r.prs.slides.add_slide(r._blank_layout)
+    slide.background.fill.solid()
+    slide.background.fill.fore_color.rgb = RGBColor.from_string(color)
+    slide._pptforge_scale = (r._sx, r._sy)
+    return slide
+
+
 def _no_shadow(shape) -> None:
     """兼容入口：统一委托 shapes.strip_theme_style 删除 <p:style>。"""
     strip_theme_style(shape)
@@ -195,6 +205,206 @@ def fit_font_size(
         if text_fits_box(text, size, box_w, box_h):
             return size
     return min_size
+
+
+def lines_fit_box(lines: list[str], size: float, box_w: float, box_h: float) -> bool:
+    """多段落文本容量校验：逐段估算换行高度后求和（与静态门口径一致）。"""
+    usable_w = max(0.2, box_w - TEXT_BOX_INSET_W_IN)
+    total_h = 0.0
+    measured_any = False
+    for line in lines:
+        if not line.strip():
+            continue
+        measured_any = True
+        measured = measure_text_width_in(line, size)
+        heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in line) * size / 72
+        width = max(heuristic, measured or 0.0)
+        wrapped = max(1, math.ceil(width / usable_w))
+        total_h += wrapped * size * TEXT_LINE_HEIGHT_FACTOR / 72
+    if not measured_any:
+        return True
+    return total_h <= box_h + 0.05
+
+
+def _single_line_fits(lines: list[str], size: float, box_w: float) -> bool:
+    # Keep a safety margin for LibreOffice/PowerPoint CJK font substitution so a
+    # preferred single-line title does not wrap on one orphan character.
+    usable_w = max(0.2, (box_w - TEXT_BOX_INSET_W_IN) * 0.90)
+    for line in lines:
+        if not line.strip():
+            continue
+        measured = measure_text_width_in(line, size)
+        heuristic = sum(1.0 if ord(ch) >= 128 else 0.55 for ch in line) * size / 72
+        if max(heuristic, measured or 0.0) > usable_w:
+            return False
+    return True
+
+
+def fit_lines_font_size(
+    lines: list[str],
+    base: float,
+    box_w: float,
+    box_h: float,
+    *,
+    min_size: int = 18,
+    prefer_single_line: bool = False,
+) -> int:
+    """为多段落文本选择能容纳的最大基准字号（不小于 min_size）。"""
+    if prefer_single_line:
+        floor = max(min_size, int(round(base * 0.75)))
+        for size in range(int(base), floor - 1, -1):
+            if _single_line_fits(lines, size, box_w) and lines_fit_box(
+                lines, size, box_w, box_h
+            ):
+                return size
+    for size in range(int(base), min_size - 1, -1):
+        if lines_fit_box(lines, size, box_w, box_h):
+            return size
+    return min_size
+
+
+def fit_rendered_lines(
+    lines: list[str],
+    base_pt: float,
+    box_w: float,
+    box_h: float,
+    *,
+    sx: float,
+    sy: float,
+    min_size: int = 13,
+    prefer_single_line: bool = False,
+) -> tuple[int, bool]:
+    """Return (base_size, fits_rendered) for skeleton lines under canvas scaling."""
+    chosen = fit_lines_font_size(
+        lines,
+        base_pt,
+        box_w,
+        box_h,
+        min_size=min_size,
+        prefer_single_line=prefer_single_line,
+    )
+    rendered = max(min_size, round(chosen * min(sx, sy)))
+    fits = lines_fit_box(lines, rendered, box_w * sx, box_h * sy)
+    return chosen, fits
+
+
+def split_text_lines(text: str) -> list[str]:
+    """Split a semantic text field into non-empty paragraphs (preserve order)."""
+    return [line for line in text.split("\n") if line.strip()]
+
+
+COVER_LAYOUT: dict[str, float] = {
+    "bar_x": 0.90,
+    "bar_y": 2.25,
+    "bar_w": 0.14,
+    "bar_h": 2.45,
+    "title_x": 1.25,
+    "title_y": 2.10,
+    "title_w": 11.00,
+    "title_h": 1.90,
+    "subtitle_x": 1.25,
+    "subtitle_y": 4.10,
+    "subtitle_w": 11.00,
+    "subtitle_h": 0.85,
+    "meta_x": 1.25,
+    "meta_y": 6.20,
+    "meta_w": 11.00,
+    "meta_h": 0.85,
+    "meta_max_lines": 3.0,
+}
+
+SUMMARY_LAYOUT: dict[str, float] = {
+    "bar_x": 0.90,
+    "bar_y": 0.62,
+    "bar_w": 0.12,
+    "bar_h": 0.72,
+    "title_x": 1.15,
+    "title_y": 0.55,
+    "title_w": 11.00,
+    "title_h": 0.95,
+    "subtitle_x": 1.15,
+    "subtitle_y": 1.58,
+    "subtitle_w": 11.00,
+    "subtitle_h": 0.42,
+    "top_limit": 1.85,
+    "top_limit_sub": 2.16,
+    "bottom_limit": 7.05,
+    "claim_h": 0.42,
+    "claim_reserve": 0.54,
+    "claim_gap": 0.12,
+    "row_x": 0.95,
+    "row_w": 11.35,
+    "accent_x": 0.95,
+    "accent_w": 0.10,
+    "accent_top_pad": 0.06,
+    "accent_h_min": 0.44,
+    "accent_h_max": 0.72,
+    "accent_h_inset": 0.12,
+    "text_x": 1.28,
+    "text_w": 10.85,
+    "name_h": 0.52,
+    "desc_h_min": 0.34,
+    "gap_short": 0.28,
+    "gap_many": 0.18,
+    "gap_short_max_items": 3.0,
+    "row_max_h": 1.65,
+    "row_min_h": 0.58,
+    "divider_h": 0.012,
+    "items_max": 4.0,
+}
+
+
+def summary_row_geometry(
+    count: int, *, has_subtitle: bool = False, has_claim: bool = False
+) -> tuple[float, float, float, float]:
+    """Return (row_h, gap, first_y, items_bottom) for summary rows (base canvas)."""
+    top = (
+        SUMMARY_LAYOUT["top_limit_sub"]
+        if has_subtitle
+        else SUMMARY_LAYOUT["top_limit"]
+    )
+    bottom = SUMMARY_LAYOUT["bottom_limit"]
+    if has_claim:
+        bottom -= SUMMARY_LAYOUT["claim_reserve"] + SUMMARY_LAYOUT["claim_gap"]
+    gap = (
+        SUMMARY_LAYOUT["gap_short"]
+        if count <= int(SUMMARY_LAYOUT["gap_short_max_items"])
+        else SUMMARY_LAYOUT["gap_many"]
+    )
+    safe_count = max(1, count)
+    available = max(0.65, bottom - top)
+    row_h = (available - gap * max(0, safe_count - 1)) / safe_count
+    row_h = max(
+        SUMMARY_LAYOUT["row_min_h"], min(SUMMARY_LAYOUT["row_max_h"], row_h)
+    )
+    total_h = row_h * count + gap * max(0, count - 1)
+    first_y = top + max(0.0, (available - total_h) / 2.0)
+    return row_h, gap, first_y, bottom
+
+
+def _render_lines_size(
+    r: Renderer,
+    lines: list[str],
+    base: float,
+    box_w: float,
+    box_h: float,
+    label: str,
+    *,
+    prefer_single_line: bool = False,
+) -> int:
+    chosen, fits = fit_rendered_lines(
+        lines,
+        base,
+        box_w,
+        box_h,
+        sx=r._sx,
+        sy=r._sy,
+        min_size=r.theme.layout.min_font_pt,
+        prefer_single_line=prefer_single_line,
+    )
+    if not fits:
+        raise ValueError(f"{label}超出骨架容量（最小 {r.theme.layout.min_font_pt}pt）")
+    return chosen
 
 
 def _header(r: Renderer, slide, page: Page, theme: Theme) -> float:
@@ -1064,6 +1274,274 @@ def _matrix(r: Renderer, page: Page) -> None:
     _notes(slide, page)
 
 
+# ---------------- 骨架：cover（深底封面 + 元信息行） ----------------
+def _cover(r: Renderer, page: Page) -> None:
+    """深底全幅封面：强调竖条 + 大标题 + 副标题 + 底部元信息行。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    title_lines = split_text_lines(page.title)
+    if not title_lines:
+        raise ValueError("cover 骨架缺少标题")
+    meta_lines: list[str] = []
+    for item in page.items:
+        meta_lines.extend(split_text_lines(item.name))
+        if item.desc:
+            meta_lines.extend(split_text_lines(item.desc))
+    if page.claim:
+        meta_lines.extend(split_text_lines(page.claim))
+    if len(meta_lines) > int(COVER_LAYOUT["meta_max_lines"]):
+        raise ValueError(
+            f"cover 骨架元信息容量上限 {int(COVER_LAYOUT['meta_max_lines'])} 行，"
+            f"收到 {len(meta_lines)} 行；超出内容不得静默截断"
+        )
+    subtitle_lines = split_text_lines(page.subtitle) if page.subtitle else []
+    slide = _background_slide(r, p.dark)
+    title_size = _render_lines_size(
+        r,
+        title_lines,
+        s.cover_title,
+        COVER_LAYOUT["title_w"],
+        COVER_LAYOUT["title_h"],
+        "cover 标题",
+        prefer_single_line=True,
+    )
+    r._add_text(
+        slide,
+        COVER_LAYOUT["title_x"],
+        COVER_LAYOUT["title_y"],
+        COVER_LAYOUT["title_w"],
+        COVER_LAYOUT["title_h"],
+        [(line, title_size, p.white, True) for line in title_lines],
+        anchor=MIDDLE,
+    )
+    if subtitle_lines:
+        subtitle_size = _render_lines_size(
+            r,
+            subtitle_lines,
+            s.cover_sub,
+            COVER_LAYOUT["subtitle_w"],
+            COVER_LAYOUT["subtitle_h"],
+            "cover 副标题",
+        )
+        r._add_text(
+            slide,
+            COVER_LAYOUT["subtitle_x"],
+            COVER_LAYOUT["subtitle_y"],
+            COVER_LAYOUT["subtitle_w"],
+            COVER_LAYOUT["subtitle_h"],
+            [(line, subtitle_size, p.cyan, False) for line in subtitle_lines],
+        )
+    if meta_lines:
+        meta_size = _render_lines_size(
+            r,
+            meta_lines,
+            s.section_label,
+            COVER_LAYOUT["meta_w"],
+            COVER_LAYOUT["meta_h"],
+            "cover 元信息",
+        )
+        r._add_text(
+            slide,
+            COVER_LAYOUT["meta_x"],
+            COVER_LAYOUT["meta_y"],
+            COVER_LAYOUT["meta_w"],
+            COVER_LAYOUT["meta_h"],
+            [(line, meta_size, p.white, False) for line in meta_lines],
+        )
+    _rect(
+        slide,
+        COVER_LAYOUT["bar_x"],
+        COVER_LAYOUT["bar_y"],
+        COVER_LAYOUT["bar_w"],
+        COVER_LAYOUT["bar_h"],
+        p.cyan,
+    )
+    _rect(slide, 1.25, 5.92, 11.0, 0.04, p.blue)
+    _notes(slide, page)
+
+
+# ---------------- 骨架：summary（深底结论页） ----------------
+def _summary(r: Renderer, page: Page) -> None:
+    """深底全幅结论页：标题区 + 逐行结论要点（强调条/分隔线）+ 可选结论句。"""
+    theme = r.theme
+    p, s = theme.palette, theme.scale
+    items = page.items
+    if len(items) > int(SUMMARY_LAYOUT["items_max"]):
+        raise ValueError(
+            f"summary 骨架要点容量上限 {int(SUMMARY_LAYOUT['items_max'])} 条，"
+            f"收到 {len(items)} 条；超出内容不得静默截断"
+        )
+    title_lines = split_text_lines(page.title)
+    if not title_lines:
+        raise ValueError("summary 骨架缺少标题")
+    subtitle_lines = split_text_lines(page.subtitle) if page.subtitle else []
+    claim_lines = split_text_lines(page.claim) if page.claim else []
+    slide = _background_slide(r, p.dark)
+    title_size = _render_lines_size(
+        r,
+        title_lines,
+        s.page_title,
+        SUMMARY_LAYOUT["title_w"],
+        SUMMARY_LAYOUT["title_h"],
+        "summary 标题",
+        prefer_single_line=True,
+    )
+    r._add_text(
+        slide,
+        SUMMARY_LAYOUT["title_x"],
+        SUMMARY_LAYOUT["title_y"],
+        SUMMARY_LAYOUT["title_w"],
+        SUMMARY_LAYOUT["title_h"],
+        [(line, title_size, p.white, True) for line in title_lines],
+    )
+    if subtitle_lines:
+        subtitle_size = _render_lines_size(
+            r,
+            subtitle_lines,
+            s.section_label + 2,
+            SUMMARY_LAYOUT["subtitle_w"],
+            SUMMARY_LAYOUT["subtitle_h"],
+            "summary 副标题",
+        )
+        r._add_text(
+            slide,
+            SUMMARY_LAYOUT["subtitle_x"],
+            SUMMARY_LAYOUT["subtitle_y"],
+            SUMMARY_LAYOUT["subtitle_w"],
+            SUMMARY_LAYOUT["subtitle_h"],
+            [(line, subtitle_size, p.cyan, False) for line in subtitle_lines],
+        )
+    row_decorations: list[tuple[float, float, float, float, str]] = []
+    if items:
+        row_h, gap, first_y, _ = summary_row_geometry(
+            len(items), has_subtitle=bool(subtitle_lines), has_claim=bool(claim_lines)
+        )
+        y = first_y
+        for idx, item in enumerate(items):
+            if idx > 0:
+                row_decorations.append(
+                    (
+                        SUMMARY_LAYOUT["row_x"],
+                        y - gap / 2,
+                        SUMMARY_LAYOUT["row_w"],
+                        SUMMARY_LAYOUT["divider_h"],
+                        p.panel,
+                    )
+                )
+            accent_h = max(
+                SUMMARY_LAYOUT["accent_h_min"],
+                min(
+                    SUMMARY_LAYOUT["accent_h_max"],
+                    row_h - SUMMARY_LAYOUT["accent_h_inset"],
+                ),
+            )
+            row_decorations.append(
+                (
+                    SUMMARY_LAYOUT["accent_x"],
+                    y + SUMMARY_LAYOUT["accent_top_pad"],
+                    SUMMARY_LAYOUT["accent_w"],
+                    accent_h,
+                    p.cyan,
+                )
+            )
+            name_lines = split_text_lines(item.name)
+            if not name_lines:
+                raise ValueError("summary 骨架要点不能为空")
+            desc_lines = (
+                split_text_lines(item.desc) if item.desc and item.desc.strip() else []
+            )
+            name_h = SUMMARY_LAYOUT["name_h"]
+            if desc_lines:
+                desc_h = row_h - name_h - 0.04
+                if desc_h < SUMMARY_LAYOUT["desc_h_min"]:
+                    raise ValueError(
+                        "summary 骨架要点与说明超出当前行高容量，需精简或拆页"
+                    )
+                name_size = _render_lines_size(
+                    r,
+                    name_lines,
+                    s.item_name + 2,
+                    SUMMARY_LAYOUT["text_w"],
+                    name_h,
+                    "summary 要点标题",
+                )
+                r._add_text(
+                    slide,
+                    SUMMARY_LAYOUT["text_x"],
+                    y,
+                    SUMMARY_LAYOUT["text_w"],
+                    name_h,
+                    [(line, name_size, p.white, True) for line in name_lines],
+                )
+                desc_size = _render_lines_size(
+                    r,
+                    desc_lines,
+                    s.body,
+                    SUMMARY_LAYOUT["text_w"],
+                    desc_h,
+                    "summary 要点说明",
+                )
+                r._add_text(
+                    slide,
+                    SUMMARY_LAYOUT["text_x"],
+                    y + name_h,
+                    SUMMARY_LAYOUT["text_w"],
+                    desc_h,
+                    [(line, desc_size, p.cyan, False) for line in desc_lines],
+                )
+            else:
+                name_size = _render_lines_size(
+                    r,
+                    name_lines,
+                    s.item_name + 2,
+                    SUMMARY_LAYOUT["text_w"],
+                    name_h,
+                    "summary 要点文本",
+                )
+                r._add_text(
+                    slide,
+                    SUMMARY_LAYOUT["text_x"],
+                    y,
+                    SUMMARY_LAYOUT["text_w"],
+                    name_h,
+                    [(line, name_size, p.white, True) for line in name_lines],
+                )
+            y += row_h + gap
+    if claim_lines:
+        claim_h = SUMMARY_LAYOUT["claim_h"]
+        claim_size = _render_lines_size(
+            r,
+            claim_lines,
+            s.caption + 2,
+            SUMMARY_LAYOUT["text_w"],
+            claim_h,
+            "summary 结论句",
+        )
+        r._add_text(
+            slide,
+            SUMMARY_LAYOUT["text_x"],
+            SUMMARY_LAYOUT["bottom_limit"] - claim_h,
+            SUMMARY_LAYOUT["text_w"],
+            claim_h,
+            [(line, claim_size, p.white, True) for line in claim_lines],
+        )
+    if not items and not claim_lines:
+        row_decorations.append(
+            (0.0, 1.70, SLIDE_WIDTH_IN, 0.10, p.cyan)
+        )
+    _rect(
+        slide,
+        SUMMARY_LAYOUT["bar_x"],
+        SUMMARY_LAYOUT["bar_y"],
+        SUMMARY_LAYOUT["bar_w"],
+        SUMMARY_LAYOUT["bar_h"],
+        p.cyan,
+    )
+    for x, y, w, h, color in row_decorations:
+        _rect(slide, x, y, w, h, color)
+    _notes(slide, page)
+
+
 REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
     "track": _track,
     "stat": _stat,
@@ -1074,6 +1552,8 @@ REGISTRY: dict[str, Callable[[Renderer, Page], None]] = {
     "chart": _chart,
     "flow": _flow,
     "matrix": _matrix,
+    "cover": _cover,
+    "summary": _summary,
 }
 
 

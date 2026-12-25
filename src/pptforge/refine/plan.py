@@ -324,7 +324,10 @@ def build_plan(
             skeleton = str(optimization_spec["skeleton"])
             role_labels = {
                 "title": "标题→标题区",
+                "subtitle": "副标题/元信息→副标题区",
+                "meta": "元信息/日期→页脚元信息区",
                 "track": "条目→轨迹",
+                "point": "结论要点→结论行",
                 "claim": "末条→结论带",
                 "empty": "空文本框移除",
             }
