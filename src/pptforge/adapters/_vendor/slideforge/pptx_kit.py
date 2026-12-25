@@ -3,8 +3,13 @@
 # Source path: scripts/pptx_kit.py
 # Source commit: ba6f64ab293ec60b4e069e684168a4e3c804ec63
 # License: MIT (see LICENSE and NOTICE in this directory)
-# Modifications: lint/typing/format compatibility and module-level RGBColor
-# default constants only; rendering behavior is unchanged.
+# Modifications (behavior-affecting fixes included; full list in NOTICE):
+#  - lint/typing/format compatibility and module-level RGBColor defaults
+#  - _set_cell_borders inserts lnL/lnR/lnT/lnB at the start of a:tcPr in schema
+#    order (before fill/cell3D/headers/extLst)
+#  - prepare_slot_image/add_image_slot preserve original bytes/format when no
+#    crop/mask is needed, keep JPEG crops as JPEG, use PNG only for alpha/mask,
+#    and clamp slot height to the declared bbox (no 0.3in minimum overflow)
 """Master-grade native python-pptx component toolkit for SlideForge.
 
 Eliminates classic python-pptx visual flaws across any brand palette or slide template:

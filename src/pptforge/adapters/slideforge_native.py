@@ -247,17 +247,22 @@ def _iter_runs(shape: Any) -> list[Any]:
     return runs
 
 
+def _run_font_typefaces(run: Any) -> dict[str, str | None]:
+    rpr = run._r.find(qn("a:rPr"))
+    if rpr is None:
+        return {"a:latin": None, "a:ea": None, "a:cs": None}
+    faces: dict[str, str | None] = {}
+    for tag in ("a:latin", "a:ea", "a:cs"):
+        element = rpr.find(qn(tag))
+        faces[tag] = element.get("typeface") if element is not None else None
+    return faces
+
+
 def _run_font_ok(run: Any) -> bool:
     if run.font.name != FONT_FAMILY:
         return False
-    rpr = run._r.find(qn("a:rPr"))
-    if rpr is None:
-        return False
-    for tag in ("a:latin", "a:ea", "a:cs"):
-        element = rpr.find(qn(tag))
-        if element is None or element.get("typeface") != FONT_FAMILY:
-            return False
-    return True
+    faces = _run_font_typefaces(run)
+    return all(faces.get(tag) == FONT_FAMILY for tag in ("a:latin", "a:ea", "a:cs"))
 
 
 def _apply_shape_text(
@@ -426,6 +431,10 @@ def _build_page(
             diameter = min(w, h)
             cx = x + w / 2.0
             cy = y + h / 2.0
+            has_text = bool(shape.text and shape.text.strip())
+            circle_text_color = (
+                K.rgb(shape.text_color) if has_text else K.PALETTE_DEFAULT["white"]
+            )
             obj = K.add_circle_badge(
                 slide,
                 cx,
@@ -433,7 +442,7 @@ def _build_page(
                 diameter,
                 text="",
                 fill=fill,
-                text_color=K.rgb(shape.text_color),
+                text_color=circle_text_color,
                 border=line,
                 border_pt=shape.line_width_pt,
                 shadow=shape.shadow,
@@ -791,6 +800,7 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
     theme_style_refs = 0
     font_runs = 0
     missing_font_runs = 0
+    font_families: set[str] = set()
     min_font_size: float | None = None
 
     for slide in prs.slides:
@@ -814,6 +824,11 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
                     text_shape_count += 1
             for run in _iter_runs(shape):
                 font_runs += 1
+                faces = _run_font_typefaces(run)
+                for tag in ("a:latin", "a:ea", "a:cs"):
+                    face = faces.get(tag)
+                    if face:
+                        font_families.add(face)
                 if not _run_font_ok(run):
                     missing_font_runs += 1
                 if run.font.size is not None:
@@ -829,6 +844,11 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
             for paragraph in notes_frame.paragraphs:
                 for run in paragraph.runs:
                     font_runs += 1
+                    faces = _run_font_typefaces(run)
+                    for tag in ("a:latin", "a:ea", "a:cs"):
+                        face = faces.get(tag)
+                        if face:
+                            font_families.add(face)
                     if not _run_font_ok(run):
                         missing_font_runs += 1
                     if run.font.size is not None:
@@ -841,6 +861,13 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
     )
     native_ratio = native_objects / total_objects if total_objects else 0.0
     picture_area_ratio = picture_area / total_slide_area if total_slide_area else 0.0
+    measured_families = sorted(font_families)
+    if len(measured_families) == 1:
+        measured_family = measured_families[0]
+    elif measured_families:
+        measured_family = ",".join(measured_families)
+    else:
+        measured_family = ""
     return {
         "slide_count": slide_count,
         "total_object_count": total_objects,
@@ -859,7 +886,8 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
         "notes_chars": notes_chars,
         "theme_style_refs": theme_style_refs,
         "external_relationships": external_relationships,
-        "font_family": FONT_FAMILY,
+        "font_family": measured_family,
+        "font_families": measured_families,
         "font_runs": font_runs,
         "fonts_missing_ea_cs": missing_font_runs,
         "min_font_pt": round(min_font_size, 2) if min_font_size is not None else None,
@@ -928,11 +956,19 @@ def _evaluate_policy(
     )
 
     actual_family = str(metrics["font_family"])
+    actual_families = [str(item) for item in metrics.get("font_families", [])]
+    family_ok = (not actual_families) or all(
+        family == policy.require_font_family for family in actual_families
+    )
     record(
         "require_font_family",
-        actual_family == policy.require_font_family,
-        {"expected": policy.require_font_family, "actual": actual_family},
-        f"字体族 {actual_family!r} != {policy.require_font_family!r}",
+        family_ok,
+        {
+            "expected": policy.require_font_family,
+            "actual": actual_family,
+            "actual_families": actual_families,
+        },
+        f"实测字体族 {actual_families!r} 不满足 {policy.require_font_family!r}",
     )
 
     missing_ea = int(metrics["fonts_missing_ea_cs"])
@@ -1284,7 +1320,8 @@ class SlideForgeNativeAdapter:
                 "semantic": {
                     "ok": semantic_ok,
                     "issues": semantic_issues,
-                    "font_family": FONT_FAMILY,
+                    "font_family": metrics["font_family"],
+                    "font_families": metrics["font_families"],
                     "font_runs": metrics["font_runs"],
                     "fonts_missing_ea_cs": metrics["fonts_missing_ea_cs"],
                     "theme_style_refs": metrics["theme_style_refs"],
@@ -1346,7 +1383,7 @@ class SlideForgeNativeAdapter:
                 notes_chars=metrics["notes_chars"],
                 theme_style_refs=metrics["theme_style_refs"],
                 external_relationships=metrics["external_relationships"],
-                font_family=FONT_FAMILY,
+                font_family=metrics["font_family"],
                 font_runs=metrics["font_runs"],
                 fonts_missing_ea_cs=metrics["fonts_missing_ea_cs"],
                 fonts_compliant=metrics["fonts_missing_ea_cs"] == 0,

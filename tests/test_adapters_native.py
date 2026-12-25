@@ -19,7 +19,7 @@ import pytest
 from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.oxml.ns import qn
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 
 from pptforge.adapters import (
     ADAPTER_NAME,
@@ -2217,3 +2217,109 @@ def test_tiny_image_bbox_and_add_image_slot_clamp(tmp_path: Path) -> None:
             shadow=False,
             caption="caption",
         )
+
+
+def test_empty_shape_text_does_not_resolve_unvalidated_text_color(
+    tmp_path: Path,
+) -> None:
+    page = NativePageBlueprint(
+        background="#F4F6FA",
+        shapes=[
+            NativeShape(
+                rect=NativeRect(0.10, 0.20, 0.20, 0.20),
+                kind="circle",
+                fill="#1F6FEB",
+                text="",
+                text_color="not-a-color",
+                source_ref="empty-circle",
+            ),
+            NativeShape(
+                rect=NativeRect(0.40, 0.20, 0.20, 0.20),
+                kind="rect",
+                fill="#0B1F3A",
+                text="   ",
+                text_color="also-invalid",
+                source_ref="blank-rect",
+            ),
+        ],
+        notes="空文本颜色备注",
+    )
+    blueprint = NativeDeckBlueprint(title="颜色", pages=[page])
+    assert blueprint.validate() == []
+    output = build_from_blueprint(blueprint, tmp_path / "out")
+    assert output.success is True
+    assert output.report is not None
+    assert output.report.gate_results["policy"]["ok"] is True
+
+    bad_page = NativePageBlueprint(
+        background="#F4F6FA",
+        shapes=[
+            NativeShape(
+                rect=NativeRect(0.10, 0.20, 0.20, 0.20),
+                kind="circle",
+                fill="#1F6FEB",
+                text="圆",
+                text_color="not-a-color",
+            )
+        ],
+        notes="坏颜色备注",
+    )
+    bad_blueprint = NativeDeckBlueprint(title="坏颜色", pages=[bad_page])
+    problems = bad_blueprint.validate()
+    assert any("text_color" in item for item in problems)
+    bad_out = tmp_path / "bad_out"
+    with pytest.raises(BlueprintValidationError, match="text_color"):
+        build_from_blueprint(bad_blueprint, bad_out)
+    assert not bad_out.exists()
+
+
+def test_font_family_policy_uses_measured_run_typefaces(tmp_path: Path) -> None:
+    asset = _make_asset(tmp_path / "assets" / "panel.png")
+    rich = build_from_blueprint(_rich_blueprint(asset), tmp_path / "rich")
+    assert rich.success is True and rich.report is not None
+    assert rich.report.font_family == "Microsoft YaHei"
+    assert rich.report.gate_results["semantic"]["font_family"] == "Microsoft YaHei"
+    rich_check = rich.report.gate_results["policy"]["checks"]["require_font_family"]
+    assert rich_check["ok"] is True
+    assert rich_check["actual"] == "Microsoft YaHei"
+    assert rich_check["actual_families"] == ["Microsoft YaHei"]
+
+    arial_path = tmp_path / "arial.pptx"
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1.0), Inches(1.0), Inches(4.0), Inches(1.0))
+    run = box.text_frame.paragraphs[0].add_run()
+    run.text = "Arial 测试"
+    run.font.name = "Arial"
+    run.font.size = Pt(18.0)
+    deck.save(str(arial_path))
+    loaded = Presentation(str(arial_path))
+    metrics = slideforge_native._analyze_deck(loaded, arial_path)
+    assert metrics["font_families"] == ["Arial"]
+    assert metrics["font_family"] == "Arial"
+    assert metrics["fonts_missing_ea_cs"] > 0
+    policy_result = slideforge_native._evaluate_policy(
+        GatePolicy(require_font_family="Microsoft YaHei"),
+        metrics,
+        [],
+        static_ok=True,
+        ooxml_ok=True,
+    )
+    font_check = policy_result["checks"]["require_font_family"]
+    assert font_check["ok"] is False
+    assert font_check["actual"] == "Arial"
+    assert font_check["actual_families"] == ["Arial"]
+
+
+def test_vendor_header_matches_notice_modifications() -> None:
+    source = (VENDOR_DIR / "pptx_kit.py").read_text(encoding="utf-8")
+    header = "\n".join(source.splitlines()[:16])
+    assert SOURCE_COMMIT in header
+    assert "_set_cell_borders" in header
+    assert "prepare_slot_image" in header
+    assert "schema" in header
+    assert "NOTICE" in header
+    notice = (VENDOR_DIR / "NOTICE").read_text(encoding="utf-8")
+    assert "_set_cell_borders" in notice
+    assert "prepare_slot_image" in notice
+    assert "add_image_slot" in notice

@@ -3,7 +3,7 @@
 - 日期：2026-12-26
 - 分支：`agent/aesth003-native-adapter-20261226-0010`
 - 基线：`origin/main` `9919e88`（OSS-003 Spike 报告与接口草案之后）
-- RIPER-5 阶段：**R4 Execute**（实现 + 本地验证；PR #157 评审 findings #1–#8 修复后待复评）
+- RIPER-5 阶段：**R4 Execute**（实现 + 本地验证；PR #157 已同步 `origin/main` `d60b0ab`，含 merge commit `839da9e`，并修复初次评审 findings #1–#8 与 APPROVE 非阻断 findings (a)(b)(c)）
 - 范围：只新增 `src/pptforge/adapters/**`、`tests/test_adapters_native.py`、`docs/design/native-adapter.md`；不改 CLI / 现有管线 / 依赖声明 / C0 路径 / `examples/**`；不复制 AGPL 或品牌资产。
 - 证据口径：本地 Linux + LibreOffice + Pillow 合成素材；未在 Microsoft PowerPoint 桌面端复验。
 
@@ -52,7 +52,7 @@ AdapterOutput(pptx_path, editable_map_path, editable_map[], assets[], report, su
 | `src/pptforge/adapters/slideforge_native.py` | 适配器实现、原子构建、指标/门禁/报告、`build_from_blueprint` |
 | `src/pptforge/adapters/errors.py` | 显式错误类型（输入错误继承 `ValueError`，质量门阻断继承 `RuntimeError`） |
 | `src/pptforge/adapters/_vendor/slideforge/` | vendored `pptx_kit.py` + `LICENSE` + `NOTICE`（来源 commit 与改动说明） |
-| `tests/test_adapters_native.py` | 46 个回归用例（无 skip；含真实渲染视觉门的环境分支与评审 findings 回归） |
+| `tests/test_adapters_native.py` | 49 个回归用例（无 skip；含真实渲染视觉门的环境分支与评审 findings 回归） |
 
 ## 3. 适配器契约
 
@@ -233,8 +233,11 @@ SmartArt/动画；外部 URL 图片或任何网络/LLM/图像 API（遇到本地
 - `picture_count` / `picture_area_ratio` / `media_count`：PICTURE 形状数、图片外接框
   总面积 / 全部页面面积、`ppt/media/*` 部件数。
 - `notes_page_count` / `notes_chars`：非空 speaker notes 的页数与字符数。
-- `font_family` / `font_runs` / `fonts_missing_ea_cs` / `min_font_pt`：字体族、
-  统计 run 数、缺少 YaHei latin/ea/cs 的 run 数、全部 run（含 notes）的最小字号。
+- `font_family` / `font_families` / `font_runs` / `fonts_missing_ea_cs` / `min_font_pt`：
+  从重新打开的 PPTX 实际 run XML（`a:rPr` 的 `a:latin`/`a:ea`/`a:cs` typeface）
+  解码统计实际字体族；`GatePolicy.require_font_family` 依据实测 `font_families`
+  判断（而非模块常量）；`font_runs` 为 run 数、`fonts_missing_ea_cs` 为缺少/
+  不符合 YaHei latin/ea/cs 的 run 数、`min_font_pt` 为全部 run（含 notes）最小字号。
 - `media_sha256s`：`ppt/media/*` 实际嵌入媒体字节的 sha256 升序列表；
   `assets[].sha256` 记录每个（源路径、嵌入媒体 sha256）变体的实际嵌入字节哈希
   （裁剪/重编码时与源文件 sha 不同，`note` 标注 `cover crop/re-encode embedded media`），
@@ -264,8 +267,8 @@ SmartArt/动画；外部 URL 图片或任何网络/LLM/图像 API（遇到本地
   `RGBColor(...)` 默认参数提升为模块级常量；修复 `_set_cell_borders` 在 `a:tcPr`
   中把边框按 schema 顺序插入到 fill 之前；新增 `prepare_slot_image` 并改造
   `add_image_slot`（无裁剪/mask 保留源字节与格式、JPEG 裁剪保持 JPEG、透明/mask
-  用 PNG、slot 高度严格 clamp 到声明 bbox，caption 过小显式报错）。未改变 OOXML
-  构造意图与配色。
+  用 PNG、slot 高度严格 clamp 到声明 bbox，caption 过小显式报错）。文件头
+  provenance 注释与 NOTICE 一致列出上述行为修复；未改变 OOXML 构造意图与配色。
 
 ## 9. 后续接入：HTML 蓝图与 PPTForge IR
 
@@ -326,8 +329,8 @@ print(out.pptx_path, out.editable_map_path, out.report.output_sha256)
 - 命令与结果（评审修复后，提交前执行）：
   - `TMPDIR=... /home/10053917/civenv-aesth003/bin/ruff check src tests` → 通过；
   - `TMPDIR=... /home/10053917/civenv-aesth003/bin/mypy src` → 通过（62 files）；
-  - `TMPDIR=... /home/10053917/civenv-aesth003/bin/pytest` → 全绿：750 tests
-    （`tests/test_adapters_native.py` 46 项，无 skip，既有测试原样通过）；
+  - `TMPDIR=... /home/10053917/civenv-aesth003/bin/pytest` → 全绿：780 tests
+    （`tests/test_adapters_native.py` 49 项，无 skip，既有测试原样通过）；
   - `pptforge doctor` 与 `pptforge build examples/sample_spec.yaml -o ...` 既有链路
     回归通过（未改既有管线）。
 - 评审 findings 回归证据（均在 `tests/test_adapters_native.py`）：
@@ -353,7 +356,12 @@ print(out.pptx_path, out.editable_map_path, out.report.output_sha256)
     成功；fallback 事务发布/拒绝也单测覆盖；
   - #8 几何溢出：0.075in 高的极小 cover 图片 bbox 严格落在声明 rect 内；
     `pptx_kit.add_image_slot` 0.2in 高度不再被撑到 0.3in，caption 空间不足抛
-    `ValueError`。
+    `ValueError`；
+  - APPROVE findings：(a) 空文本 circle/rect 的非法 `text_color` 不参与 K.rgb 解析而可
+    构建，非空文本仍校验并报错；(b) 手工 Arial PPTX 实测 `font_families=["Arial"]`、
+    `font_family="Arial"`，默认 `require_font_family` 策略判失败（基于实测值）；
+    (c) vendor 文件头与 NOTICE 均准确列出 `_set_cell_borders`/`prepare_slot_image`
+    等行为修改。
 - 合成蓝图实测（`tests/test_adapters_native.py` 的 `_rich_blueprint`）：
   - 20 shapes = 19 原生 + 1 PICTURE → `native_object_ratio = 0.95`；
   - 9 个文本形状 / 138 字符；notes 32 字符 / 1 页；`font_runs=11`、
