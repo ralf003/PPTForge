@@ -106,7 +106,9 @@ staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `rol
 环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
 `pytest` 572 passed（含新增 37 项稀疏/非文本/回退/布局继承/对比度回归测试；base 版本
 `tests/test_refine_layout_optimize.py` 原样未改且两项 trusted 测试通过）；渲染环境
-LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。
+LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。新增测试文件无任何
+`skip`/`skipif`：有渲染工具时执行真实渲染视觉门阈值断言，CI 无工具时执行确定性替代断言
+（输出存在/可解析、静态门 issues=0、spec skeleton/mode、文本/notes 保真、p:bg 背景与对比度）。
 
 命令（每份 fixture）：
 

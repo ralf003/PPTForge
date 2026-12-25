@@ -1321,27 +1321,90 @@ def test_sparse_skeleton_geometry_is_declared_in_layout_tokens() -> None:
     } <= set(SUMMARY_LAYOUT)
 
 
-@pytest.mark.skipif(
-    not HAS_RENDER_TOOLS,
-    reason="需要 soffice 与 pdftoppm 才能执行真实渲染视觉门",
-)
-def test_sparse_cover_summary_real_render_passes_visual_gates(
+def test_sparse_cover_summary_gates_and_fidelity(
     tmp_path: Path,
 ) -> None:
     src = _sparse_source(tmp_path)
+    before = _sha(src)
     plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
     out = tmp_path / "out" / "sparse_render.pptx"
-    transform_deck(
+    report = transform_deck(
         src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
     )
-    pngs = preview_pptx(out, tmp_path / "png", dpi=110)
-    visual = run_visual_gates(pngs, roles=["cover", "summary"])
-    assert visual.ok, visual.issues
-    assert len(visual.pages) == 2
-    cover, summary = visual.pages
-    assert cover.ink_ratio >= 0.02
-    assert cover.max_empty_ratio <= 0.72
-    assert summary.ink_ratio >= 0.02
-    assert summary.max_empty_ratio <= 0.60
-    assert not cover.issues
-    assert not summary.issues
+    # 无渲染工具时也必须执行确定性断言，不允许空洞通过。
+    assert _sha(src) == before
+    assert out.exists()
+    assert validate_pptx_package(out).ok
+    assert report.slides_written == 2
+    assert report.coverage == {
+        "total": 5,
+        "preserved": 5,
+        "unsupported": 0,
+        "needs_user": 0,
+    }
+    assert report.notes_migrated == 2
+    assert report.fallbacks == []
+    assert plan.pages[0].skeleton == COVER_OPTIMIZE_SKELETON
+    assert plan.pages[0].optimized_page is not None
+    assert plan.pages[0].optimized_page["mode"] == SPARSE_OPTIMIZE_MODE
+    assert plan.pages[0].optimized_page["title"] == "2026 Q3 经营复盘（草稿版）"
+    assert plan.pages[0].optimized_page["subtitle"] == (
+        "汇报人：运营部 · 内部临时稿 · 目标 12.5%"
+    )
+    assert plan.pages[1].skeleton == SUMMARY_OPTIMIZE_SKELETON
+    assert plan.pages[1].optimized_page is not None
+    assert plan.pages[1].optimized_page["mode"] == SPARSE_OPTIMIZE_MODE
+    assert plan.pages[1].optimized_page["items"] == [
+        {
+            "name": "整体达成收入目标 104.8%，但交付与门店体验仍需专项改进。",
+            "desc": None,
+        }
+    ]
+    rebuilt = Presentation(str(out))
+    assert run_gates(rebuilt).issues == []
+    assert _texts_by_slide(out) == [
+        [
+            "2026 Q3 经营复盘（草稿版）",
+            "汇报人：运营部 · 内部临时稿 · 目标 12.5%",
+            "2026-10-08 · 内部评审用",
+        ],
+        [
+            "结论（待补充）",
+            "整体达成收入目标 104.8%，但交付与门店体验仍需专项改进。",
+        ],
+    ]
+    for slide, note in zip(
+        rebuilt.slides,
+        [
+            "封面备注：保留元信息与数字 12.5%。",
+            "结论备注：数字 104.8% 与术语门店体验保留。",
+        ],
+        strict=True,
+    ):
+        assert slide.notes_slide.notes_text_frame.text == note
+        assert not any(
+            shape.width == rebuilt.slide_width
+            and shape.height == rebuilt.slide_height
+            for shape in slide.shapes
+        ), "稀疏页背景应为 slide 级 p:bg，不新增满版背景形状"
+        bg_hex = _assert_slide_contrast(rebuilt, slide)
+        assert bg_hex == Palette().dark
+
+    if HAS_RENDER_TOOLS:
+        pngs = preview_pptx(out, tmp_path / "png", dpi=110)
+        visual = run_visual_gates(pngs, roles=["cover", "summary"])
+        assert visual.ok, visual.issues
+        assert len(visual.pages) == 2
+        cover, summary = visual.pages
+        assert cover.ink_ratio >= 0.02
+        assert cover.max_empty_ratio <= 0.72
+        assert summary.ink_ratio >= 0.02
+        assert summary.max_empty_ratio <= 0.60
+        assert not cover.issues
+        assert not summary.issues
+    else:
+        # CI 无渲染工具分支：显式验证确定性替代断言覆盖输出/静态门/内容/背景。
+        assert plan.pages[0].optimized_page["stats"]["contrast_fixed"] == 0
+        assert plan.pages[1].optimized_page["stats"]["contrast_fixed"] == 0
+        assert all(mapping.status == "preserved" for mapping in report.mappings)
+        assert len(report.mappings) == 5
