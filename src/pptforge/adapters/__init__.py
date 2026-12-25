@@ -12,6 +12,7 @@ from pptforge.adapters.blueprint import (
     NativeShape,
     NativeTable,
     NativeTextBlock,
+    NativeTextRun,
 )
 from pptforge.adapters.contract import (
     Adapter,
@@ -76,6 +77,7 @@ __all__ = [
     "NativeShape",
     "NativeTable",
     "NativeTextBlock",
+    "NativeTextRun",
     "SlideForgeNativeAdapter",
     "build_from_blueprint",
 ]

@@ -16,12 +16,13 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -47,6 +48,7 @@ from pptforge.adapters.blueprint import (
     NativeDeckBlueprint,
     NativePageBlueprint,
     NativeRect,
+    NativeTextRun,
 )
 from pptforge.adapters.contract import (
     DEFAULT_POLICY,
@@ -72,7 +74,13 @@ from pptforge.adapters.errors import (
 from pptforge.engine.theme_xml import apply_theme_xml
 from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
-from pptforge.theme import DEFAULT_THEME, FONT_FAMILY, Theme
+from pptforge.theme import (
+    DEFAULT_THEME,
+    FONT_FAMILY,
+    Theme,
+    is_font_family_allowed,
+    normalize_font_name,
+)
 
 ADAPTER_NAME = "slideforge_native"
 ADAPTER_VERSION = "0.1.0"
@@ -90,6 +98,7 @@ _CORE_FIXED_DATETIME = datetime(2000, 1, 1, 0, 0, 0)
 _NOTES_FONT_SIZE_PT = float(DEFAULT_THEME.scale.footnote)
 _NOTES_FONT_COLOR = "#" + DEFAULT_THEME.palette.ink
 _CHART_SKIP_REASON = "pptx_kit 无原生图表构造器，NativeChart 本轮显式跳过"
+_STATIC_FONT_ISSUE_RE = re.compile(r"^P\d+\s+字体非")
 _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 
@@ -259,10 +268,143 @@ def _run_font_typefaces(run: Any) -> dict[str, str | None]:
 
 
 def _run_font_ok(run: Any) -> bool:
-    if run.font.name != FONT_FAMILY:
-        return False
+    """All three Latin/EA/CS typefaces must be present and agree with the run."""
     faces = _run_font_typefaces(run)
-    return all(faces.get(tag) == FONT_FAMILY for tag in ("a:latin", "a:ea", "a:cs"))
+    values = [faces.get(tag) for tag in ("a:latin", "a:ea", "a:cs")]
+    if not all(values):
+        return False
+    if len(set(values)) != 1:
+        return False
+    declared = run.font.name
+    return not declared or declared == values[0]
+
+
+def _font_matches_allowed(family: str, allowed: Sequence[str]) -> bool:
+    normalized = normalize_font_name(family)
+    for target in allowed:
+        if normalized == normalize_font_name(target):
+            return True
+        if normalize_font_name(target) == normalize_font_name(FONT_FAMILY):
+            if is_font_family_allowed(family):
+                return True
+    return False
+
+
+def _text_lines_with_runs(
+    text: str, runs: Sequence[NativeTextRun]
+) -> list[list[tuple[str, NativeTextRun | None]]]:
+    if not runs:
+        return [[(line, None)] for line in text.split("\n")]
+    lines: list[list[tuple[str, NativeTextRun | None]]] = []
+    current: list[tuple[str, NativeTextRun | None]] = []
+    for run in runs:
+        parts = run.text.split("\n")
+        for index, part in enumerate(parts):
+            if index > 0:
+                lines.append(current)
+                current = []
+            if part:
+                current.append((part, run))
+    lines.append(current)
+    return lines
+
+
+def _append_paragraph_runs(
+    paragraph: Any,
+    segments: Sequence[tuple[str, NativeTextRun | None]],
+    *,
+    base_family: str,
+    base_size: float,
+    base_color: str,
+    base_bold: bool,
+    base_italic: bool,
+    base_spacing: float | None,
+) -> None:
+    for text_part, run_style in segments:
+        run = paragraph.add_run()
+        run.text = text_part
+        family = (
+            run_style.font_family
+            if run_style is not None and run_style.font_family
+            else base_family
+        )
+        size = (
+            run_style.font_size_pt
+            if run_style is not None and run_style.font_size_pt is not None
+            else base_size
+        )
+        color = (
+            run_style.color
+            if run_style is not None and run_style.color
+            else base_color
+        )
+        bold = (
+            run_style.bold
+            if run_style is not None and run_style.bold is not None
+            else base_bold
+        )
+        italic = (
+            run_style.italic
+            if run_style is not None and run_style.italic is not None
+            else base_italic
+        )
+        spacing = (
+            run_style.char_spacing_pt
+            if run_style is not None and run_style.char_spacing_pt is not None
+            else base_spacing
+        )
+        K.set_run_font(
+            run,
+            font_name=family,
+            size=size,
+            color=K.rgb(color),
+            bold=bold,
+            italic=italic,
+            char_spacing_pt=spacing,
+        )
+
+
+def _add_rich_textbox(
+    slide: Any,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    text: str,
+    runs: Sequence[NativeTextRun],
+    *,
+    size_pt: float,
+    color: str,
+    bold: bool,
+    align: str,
+    valign: str,
+    line_spacing: float,
+    font_family: str,
+    italic: bool,
+    char_spacing_pt: float | None,
+) -> Any:
+    box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+    frame = box.text_frame
+    frame.word_wrap = True
+    frame.vertical_anchor = _map_valign(valign)
+    frame.margin_left = frame.margin_right = Inches(0.02)
+    frame.margin_top = frame.margin_bottom = Inches(0.01)
+    lines = _text_lines_with_runs(text, runs)
+    for index, segments in enumerate(lines):
+        paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+        paragraph.alignment = _map_align(align)
+        paragraph.line_spacing = line_spacing
+        _append_paragraph_runs(
+            paragraph,
+            segments,
+            base_family=font_family,
+            base_size=size_pt,
+            base_color=color,
+            base_bold=bold,
+            base_italic=italic,
+            base_spacing=char_spacing_pt,
+        )
+    return box
 
 
 def _apply_shape_text(
@@ -274,6 +416,10 @@ def _apply_shape_text(
     bold: bool,
     align: str,
     valign: str,
+    font_family: str = FONT_FAMILY,
+    italic: bool = False,
+    runs: Sequence[NativeTextRun] = (),
+    char_spacing_pt: float | None = None,
 ) -> None:
     frame = shape.text_frame
     frame.word_wrap = True
@@ -282,6 +428,21 @@ def _apply_shape_text(
     frame.margin_right = Inches(0.05)
     frame.margin_top = Inches(0.02)
     frame.margin_bottom = Inches(0.02)
+    if runs:
+        for index, segments in enumerate(_text_lines_with_runs(text, runs)):
+            paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+            paragraph.alignment = _map_align(align)
+            _append_paragraph_runs(
+                paragraph,
+                segments,
+                base_family=font_family,
+                base_size=size_pt,
+                base_color=color,
+                base_bold=bold,
+                base_italic=italic,
+                base_spacing=char_spacing_pt,
+            )
+        return
     for index, line in enumerate(text.split("\n")):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         paragraph.alignment = _map_align(align)
@@ -289,10 +450,12 @@ def _apply_shape_text(
         run.text = line
         K.set_run_font(
             run,
-            font_name=FONT_FAMILY,
+            font_name=font_family,
             size=size_pt,
             color=K.rgb(color),
             bold=bold,
+            italic=italic,
+            char_spacing_pt=char_spacing_pt,
         )
 
 
@@ -397,6 +560,8 @@ def _build_page(
     page: NativePageBlueprint,
     page_index: int,
     image_paths: dict[tuple[int, int], Path],
+    *,
+    default_font: str = FONT_FAMILY,
 ) -> tuple[EditableMap, list[dict[str, Any]], list[str], list[dict[str, Any]]]:
     width_in = float(blueprint.width_in)
     height_in = float(blueprint.height_in)
@@ -488,6 +653,10 @@ def _build_page(
                 bold=shape.bold,
                 align=shape.align,
                 valign=shape.valign,
+                font_family=shape.font_family or default_font,
+                italic=shape.italic,
+                runs=shape.runs,
+                char_spacing_pt=shape.char_spacing_pt,
             )
         _name_shape(obj, ref)
         elements.append(_element_from_shape(ref, "shape", obj))
@@ -568,6 +737,7 @@ def _build_page(
             stripe_fill=K.rgb(table.stripe_fill),
             font_size=table.font_size_pt,
             header_size=table.header_size_pt,
+            font_name=table.font_family or default_font,
         )
         _name_shape(obj, ref)
         elements.append(_element_from_shape(ref, "table", obj))
@@ -575,21 +745,44 @@ def _build_page(
     for index, block in enumerate(page.text_blocks):
         ref = _source_ref(block, f"p{page_index}.text[{index}]")
         x, y, w, h = rect_in(block.rect)
-        obj = K.add_text(
-            slide,
-            x,
-            y,
-            w,
-            h,
-            block.text,
-            size=block.font_size_pt,
-            color=K.rgb(block.color),
-            bold=block.bold,
-            align=_map_align(block.align),
-            valign=_map_valign(block.valign),
-            line_sp=block.line_spacing,
-            font_name=FONT_FAMILY,
-        )
+        block_font = block.font_family or default_font
+        if block.runs:
+            obj = _add_rich_textbox(
+                slide,
+                x,
+                y,
+                w,
+                h,
+                block.text,
+                block.runs,
+                size_pt=block.font_size_pt,
+                color=block.color,
+                bold=block.bold,
+                align=block.align,
+                valign=block.valign,
+                line_spacing=block.line_spacing,
+                font_family=block_font,
+                italic=block.italic,
+                char_spacing_pt=block.char_spacing_pt,
+            )
+        else:
+            obj = K.add_text(
+                slide,
+                x,
+                y,
+                w,
+                h,
+                block.text,
+                size=block.font_size_pt,
+                color=K.rgb(block.color),
+                bold=block.bold,
+                align=_map_align(block.align),
+                valign=_map_valign(block.valign),
+                line_sp=block.line_spacing,
+                font_name=block_font,
+                italic=block.italic,
+                char_spacing_pt=block.char_spacing_pt,
+            )
         _name_shape(obj, ref)
         elements.append(_element_from_shape(ref, "text", obj))
 
@@ -610,7 +803,8 @@ def _build_page(
             align=PP_ALIGN.LEFT,
             valign=MSO_ANCHOR.TOP,
             line_sp=1.1,
-            font_name=FONT_FAMILY,
+            font_name=page.title_font_family or default_font,
+            italic=page.title_italic,
         )
         _name_shape(obj, title_ref)
         elements.append(_element_from_shape(title_ref, "text", obj))
@@ -632,7 +826,8 @@ def _build_page(
             align=PP_ALIGN.LEFT,
             valign=MSO_ANCHOR.TOP,
             line_sp=1.15,
-            font_name=FONT_FAMILY,
+            font_name=page.subtitle_font_family or default_font,
+            italic=page.subtitle_italic,
         )
         _name_shape(obj, subtitle_ref)
         elements.append(_element_from_shape(subtitle_ref, "text", obj))
@@ -675,7 +870,7 @@ def _build_page(
             for run in paragraph.runs:
                 K.set_run_font(
                     run,
-                    font_name=FONT_FAMILY,
+                    font_name=default_font,
                     size=_NOTES_FONT_SIZE_PT,
                     color=K.rgb(_NOTES_FONT_COLOR),
                     bold=False,
@@ -696,7 +891,8 @@ def _render_deck(
 ) -> tuple[
     list[EditableMap], list[dict[str, Any]], list[str], list[dict[str, Any]]
 ]:
-    K.set_default_font(FONT_FAMILY)
+    default_font = blueprint.font_family or FONT_FAMILY
+    K.set_default_font(default_font)
     prs = K.create_deck(float(blueprint.width_in), float(blueprint.height_in))
     maps: list[EditableMap] = []
     skipped: list[dict[str, Any]] = []
@@ -706,7 +902,12 @@ def _render_deck(
         slide = K.add_blank_slide(prs)
         try:
             page_map, page_skipped, page_warnings, page_media = _build_page(
-                slide, blueprint, page, page_index, image_paths
+                slide,
+                blueprint,
+                page,
+                page_index,
+                image_paths,
+                default_font=default_font,
             )
         except (OSError, UnidentifiedImageError) as exc:
             raise BlueprintValidationError(
@@ -728,6 +929,7 @@ def _render_deck(
     properties.created = _CORE_FIXED_DATETIME
     properties.modified = _CORE_FIXED_DATETIME
     prs.save(str(destination))
+    K.set_default_font(FONT_FAMILY)
     return maps, skipped, warnings, media_records
 
 
@@ -957,18 +1159,25 @@ def _evaluate_policy(
 
     actual_family = str(metrics["font_family"])
     actual_families = [str(item) for item in metrics.get("font_families", [])]
-    family_ok = (not actual_families) or all(
-        family == policy.require_font_family for family in actual_families
+    allowed_families = policy.allowed_families()
+    font_runs = int(metrics["font_runs"])
+    family_ok = (not actual_families and font_runs == 0) or (
+        bool(actual_families)
+        and all(
+            _font_matches_allowed(family, allowed_families)
+            for family in actual_families
+        )
     )
     record(
         "require_font_family",
         family_ok,
         {
             "expected": policy.require_font_family,
+            "allowed_families": allowed_families,
             "actual": actual_family,
             "actual_families": actual_families,
         },
-        f"实测字体族 {actual_families!r} 不满足 {policy.require_font_family!r}",
+        f"实测字体族 {actual_families!r} 不满足允许清单 {allowed_families!r}",
     )
 
     missing_ea = int(metrics["fonts_missing_ea_cs"])
@@ -985,15 +1194,20 @@ def _evaluate_policy(
 
     actual_min_font = metrics["min_font_pt"]
     has_runs = int(metrics["font_runs"]) > 0
+    font_limit = policy.effective_min_font_pt()
     min_font_ok = (not has_runs) or (
         actual_min_font is not None
-        and float(actual_min_font) >= float(policy.min_font_pt)
+        and float(actual_min_font) >= font_limit
     )
     record(
         "min_font_pt",
         min_font_ok,
-        {"actual": actual_min_font, "limit": policy.min_font_pt},
-        f"最小字号 {actual_min_font}pt < {float(policy.min_font_pt):g}pt",
+        {
+            "actual": actual_min_font,
+            "limit": font_limit,
+            "mode": policy.font_size_mode,
+        },
+        f"最小字号 {actual_min_font}pt < {font_limit:g}pt（mode={policy.font_size_mode}）",
     )
 
     svg_count = int(metrics["svg_media_count"])
@@ -1292,12 +1506,23 @@ class SlideForgeNativeAdapter:
             prs = Presentation(str(deck_stage))
             metrics = _analyze_deck(prs, deck_stage)
             static_report = run_gates(prs)
+            static_policy_handled = [
+                issue
+                for issue in static_report.issues
+                if _STATIC_FONT_ISSUE_RE.match(str(issue))
+            ]
+            static_issues = [
+                issue
+                for issue in static_report.issues
+                if not _STATIC_FONT_ISSUE_RE.match(str(issue))
+            ]
+            static_ok = not static_issues
             ooxml_report = validate_pptx_package(deck_stage)
             semantic_issues: list[str] = []
             if metrics["fonts_missing_ea_cs"] > 0:
                 semantic_issues.append(
                     f"字体不合规：{metrics['fonts_missing_ea_cs']}/{metrics['font_runs']} "
-                    f"个 run 缺少 {FONT_FAMILY} latin/ea/cs"
+                    "个 run 缺少统一 latin/ea/cs 字体标签"
                 )
             if metrics["theme_style_refs"] > 0:
                 semantic_issues.append(
@@ -1310,8 +1535,9 @@ class SlideForgeNativeAdapter:
             semantic_ok = not semantic_issues
             gate_results: dict[str, Any] = {
                 "static": {
-                    "ok": static_report.ok,
-                    "issues": list(static_report.issues),
+                    "ok": static_ok,
+                    "issues": list(static_issues),
+                    "policy_handled_issues": list(static_policy_handled),
                 },
                 "ooxml": {
                     "ok": ooxml_report.ok,
@@ -1332,7 +1558,7 @@ class SlideForgeNativeAdapter:
                 },
             }
             blocking = [
-                *static_report.issues,
+                *static_issues,
                 *ooxml_report.issues,
                 *semantic_issues,
             ]
@@ -1345,7 +1571,7 @@ class SlideForgeNativeAdapter:
                 resolved_policy,
                 metrics,
                 editable_maps,
-                static_ok=static_report.ok,
+                static_ok=static_ok,
                 ooxml_ok=ooxml_report.ok,
             )
             gate_results["policy"] = policy_result
@@ -1384,6 +1610,7 @@ class SlideForgeNativeAdapter:
                 theme_style_refs=metrics["theme_style_refs"],
                 external_relationships=metrics["external_relationships"],
                 font_family=metrics["font_family"],
+                font_families=list(metrics["font_families"]),
                 font_runs=metrics["font_runs"],
                 fonts_missing_ea_cs=metrics["fonts_missing_ea_cs"],
                 fonts_compliant=metrics["fonts_missing_ea_cs"] == 0,
