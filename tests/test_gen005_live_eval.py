@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -14,7 +15,7 @@ from PIL import Image, ImageDraw
 
 from pptforge.generate import delivery as delivery_module
 from pptforge.io.ingest import DocumentContent, Paragraph, Section
-from pptforge.roles.llm import extract_json
+from pptforge.roles.llm import ReplayBackend, extract_json
 from pptforge.roles.planning import PlanningBackendError, build_deck_brief, plan_document
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,6 +228,30 @@ class _RetryThenValidBackend:
         return ""
 
 
+def _install_stub_openai(
+    mod,
+    monkeypatch,
+    director: str,
+    researcher: str,
+    *,
+    error: str | None = None,
+) -> None:
+    class _StubOpenAICompatibleBackend:
+        def __init__(self, **kwargs) -> None:
+            self._kwargs = kwargs
+
+        def complete(self, prompt: str) -> str:
+            if error is not None:
+                raise RuntimeError(error)
+            if "Director（导演）" in prompt:
+                return director
+            if "Researcher（研究专家）" in prompt:
+                return researcher
+            return ""
+
+    monkeypatch.setattr(mod, "OpenAICompatibleBackend", _StubOpenAICompatibleBackend)
+
+
 def _good_png(path: Path) -> Path:
     img = Image.new("RGB", (640, 360), (255, 255, 255))
     draw = ImageDraw.Draw(img)
@@ -309,9 +334,30 @@ def test_redaction_and_endpoint_sanitization() -> None:
     assert secret not in endpoint
     assert mod.sanitize_endpoint("not a url") == "[REDACTED]"
 
-    error = mod.sanitize_error(RuntimeError(f"boom {secret}"), [secret], limit=32)
+    credential_url = (
+        "https://proxyuser:p%40ssw0rd@proxy.example:8080/v1?token=query-secret-123"
+    )
+    redacted_url = mod.redact_secrets(credential_url, [])
+    assert "proxyuser" not in redacted_url
+    assert "p%40ssw0rd" not in redacted_url
+    assert "query-secret-123" not in redacted_url
+    assert "[REDACTED]@proxy.example:8080" in redacted_url
+    token_only = mod.redact_secrets("https://tokenonly@host.example/v1", [])
+    assert token_only == "https://[REDACTED]@host.example/v1"
+    assert mod.sanitize_endpoint(credential_url) == "https://proxy.example:8080/v1"
+    assert mod.sanitize_endpoint("https://user:pass@host:abc/v1?api_key=leak") == (
+        "https://host/v1"
+    )
+    assert mod.sanitize_endpoint("https://[::1/v1") == "[REDACTED]"
+
+    error = mod.sanitize_error(
+        RuntimeError(f"boom {secret} {credential_url}"), [secret], limit=200
+    )
     assert secret not in error
-    assert len(error) <= 32
+    assert "proxyuser" not in error
+    assert "p%40ssw0rd" not in error
+    assert "query-secret-123" not in error
+    assert len(mod.sanitize_error(RuntimeError(f"boom {secret}"), [secret], limit=32)) <= 32
     payload = mod.sanitize_payload({"nested": [f"token={secret}"], "count": 2}, [secret])
     assert secret not in json.dumps(payload, ensure_ascii=False)
     assert payload["count"] == 2
@@ -438,29 +484,35 @@ def test_diagnostic_constraint_only_touches_director_prompt() -> None:
     )
 
 
-def test_committed_live_eval_report_and_readme_are_redacted() -> None:
-    report = (ROOT / "docs" / "evals" / "live-eval-2026-12-25.md").read_text(
-        encoding="utf-8"
-    )
+def test_committed_eval_and_example_text_are_redacted() -> None:
+    candidates = [
+        ROOT / "docs" / "evals" / "README.md",
+        ROOT / "docs" / "evals" / "live-eval-2026-12-25.md",
+        ROOT / "docs" / "evals" / "run_live_eval.py",
+        ROOT / "examples" / "product" / "generate_fixtures.py",
+        *sorted((ROOT / "examples" / "product" / "source_docs").glob("*.md")),
+        *sorted((ROOT / "examples" / "product" / "source_docs").glob("*.txt")),
+    ]
+    for path in candidates:
+        assert path.is_file(), path
+        text = path.read_text(encoding="utf-8")
+        assert "/home/" not in text
+        assert re.search(r"(?<![A-Za-z0-9])/(?:home|Users|root|etc|opt|var)/", text) is None
+        numeric_ids = [
+            value
+            for match in re.finditer(r"\b\d{8,}\b", text)
+            if (value := match.group(0)) and re.fullmatch(r"20\d{6}", value) is None
+            and len(set(value)) > 1
+        ]
+        assert numeric_ids == []
+        assert re.search(r"sk-[A-Za-z0-9._-]{8,}", text) is None
+        assert re.search(r"(?i)authorization\s*:\s*bearer\s+\S+", text) is None
+        assert "PPTFORGE_LLM_API_KEY=" not in text
+        assert re.search(r"://[A-Za-z0-9._~%!$&'()*+,;=-]+:[^\s/@]+@", text) is None
+        assert re.search(r"://[A-Za-z0-9._~%!$&'()*+,;=-]+@", text) is None
     readme = (ROOT / "docs" / "evals" / "README.md").read_text(encoding="utf-8")
-    for marker in (
-        "e9f2abff9af5c573c0b64378725a3beaab3f98ba",
-        "https://api.deepseek.com/v1",
-        "deepseek-flash",
-        "ai_ops_market_report.md",
-        "manufacturing_upgrade_brief.txt",
-        "quarterly_review_2026Q3.docx",
-        "data_governance_policy_note.pdf",
-        "completed_with_failures",
-        "blocked_external",
-    ):
-        assert marker in report
-    for marker in ("run_live_eval.py", "blocked_external", "SSL_CERT_FILE"):
-        assert marker in readme
-    combined = report + "\n" + readme
-    assert re.search(r"sk-[A-Za-z0-9._-]{8,}", combined) is None
-    assert re.search(r"(?i)authorization\s*:\s*bearer\s+\S+", combined) is None
-    assert "PPTFORGE_LLM_API_KEY=" not in combined
+    assert "run_live_eval.py" in readme
+    assert "blocked_external" in readme
 
 
 def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
@@ -527,7 +579,8 @@ def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
         "slide-3.png",
         "slide-4.png",
     ]
-    delivery_dir = out_root / "ai_ops_market_report-delivery"
+    sha8 = hashlib.sha256(MD_FIXTURE.read_bytes()).hexdigest()[:8]
+    delivery_dir = out_root / f"01-ai_ops_market_report-{sha8}-delivery"
     assert (delivery_dir / "deck.pptx").is_file()
     assert (delivery_dir / "report.json").is_file()
     assert len(list((delivery_dir / "preview").glob("slide-*.png"))) == 4
@@ -547,3 +600,168 @@ def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
         mod.parse_eval_summary(json.dumps({"schema_version": 2, "kind": "x"}))
     extracted = extract_json(json_text)
     assert isinstance(extracted, dict)
+
+def test_plan_only_status_print_and_failure_counting(tmp_path, monkeypatch, capsys) -> None:
+    mod = _load_eval_module()
+    _director, researcher, director_text = _md_replay_payloads()
+    research_text = json.dumps(researcher, ensure_ascii=False)
+    _install_stub_openai(mod, monkeypatch, director_text, research_text)
+    monkeypatch.setenv("PPTFORGE_LLM_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("PPTFORGE_LLM_API_KEY", "sk-plan-only-secret-123456")
+    monkeypatch.setenv("PPTFORGE_LLM_MODEL", "fake-model")
+    out_dir = tmp_path / "plan-only"
+    rc = mod.main(["--source", str(MD_FIXTURE), "--out-dir", str(out_dir), "--no-generate"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "status=plan_only_completed" in captured.out
+    assert "generate=skipped (plan-only)" in captured.out
+    assert "generate=0/" not in captured.out
+    summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+    summary = mod.parse_eval_summary(summary_text)
+    assert summary["status"] == "plan_only_completed"
+    assert summary["aggregate"]["plan_passed"] == 1
+    assert summary["aggregate"]["generate_skipped"] == 1
+    assert summary["results"][0]["generate"]["status"] == "skipped"
+    assert "sk-plan-only-secret-123456" not in summary_text
+    markdown = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "plan-only" in markdown
+    assert "n/a（plan-only" in markdown
+    assert "generate 错误" not in markdown
+    assert "generate失败" not in markdown
+    assert "sk-plan-only-secret-123456" not in markdown
+
+    bad = mod.run_eval(
+        sources=[MD_FIXTURE],
+        out_root=tmp_path / "plan-only-failed",
+        backend_factory=lambda: _ScriptedBackend(["not-json", "not-json"]),
+        max_attempts=2,
+        run_generate=False,
+        endpoint="https://api.example.invalid/v1",
+        model="fake-model",
+    )
+    assert bad["status"] == "plan_only_completed_with_failures"
+    assert bad["aggregate"]["plan_passed"] == 0
+    assert bad["aggregate"]["generate_skipped"] == 1
+    line = mod.format_completion_line(bad)
+    assert "status=plan_only_completed_with_failures" in line
+    assert "generate=skipped (plan-only)" in line
+    assert "generate=0/" not in line
+
+
+def test_malformed_endpoint_port_writes_sanitized_summary(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    mod = _load_eval_module()
+    _director, researcher, director_text = _md_replay_payloads()
+    research_text = json.dumps(researcher, ensure_ascii=False)
+    _install_stub_openai(mod, monkeypatch, director_text, research_text)
+    monkeypatch.setenv(
+        "PPTFORGE_LLM_BASE_URL",
+        "https://proxyuser:p%40ssw0rd@proxy.example:abc/v1?token=leak-me",
+    )
+    monkeypatch.setenv("PPTFORGE_LLM_API_KEY", "sk-endpoint-secret-123456")
+    monkeypatch.setenv("PPTFORGE_LLM_MODEL", "fake-model")
+    out_dir = tmp_path / "malformed-endpoint"
+    rc = mod.main(["--source", str(MD_FIXTURE), "--out-dir", str(out_dir), "--no-generate"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+    summary = mod.parse_eval_summary(summary_text)
+    assert summary["endpoint"] == "https://proxy.example/v1"
+    assert summary["status"] == "plan_only_completed"
+    for leaked in ("proxyuser", "p%40ssw0rd", "leak-me", "sk-endpoint-secret-123456"):
+        assert leaked not in summary_text
+        assert leaked not in captured.out
+        assert leaked not in captured.err
+    markdown = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "https://proxy.example/v1" in markdown
+    for leaked in ("proxyuser", "p%40ssw0rd", "leak-me", "sk-endpoint-secret-123456"):
+        assert leaked not in markdown
+
+
+def test_credentialed_url_in_backend_error_not_persisted(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    mod = _load_eval_module()
+    _director, researcher, _director_text = _md_replay_payloads()
+    _ = researcher
+    leaked_url = (
+        "upstream failed https://proxyuser:p%40ssw0rd@proxy.example:8080/v1"
+        "?token=token-secret-123"
+    )
+    _install_stub_openai(mod, monkeypatch, "", "", error=leaked_url)
+    monkeypatch.setenv("PPTFORGE_LLM_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("PPTFORGE_LLM_API_KEY", "sk-error-secret-123456")
+    monkeypatch.setenv("PPTFORGE_LLM_MODEL", "fake-model")
+    out_dir = tmp_path / "credential-error"
+    rc = mod.main(
+        [
+            "--source",
+            str(MD_FIXTURE),
+            "--out-dir",
+            str(out_dir),
+            "--no-generate",
+            "--max-attempts",
+            "1",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == mod.BLOCKED_EXIT_CODE
+    summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+    summary = mod.parse_eval_summary(summary_text)
+    assert summary["status"] == "blocked_external"
+    assert "[REDACTED]" in summary_text
+    result = summary["results"][0]
+    assert result["plan"]["status"] == "failed"
+    call = result["plan"]["calls"]["by_stage"]["director"]["call_details"][0]
+    assert call["transport_error"]
+    combined = summary_text + captured.out + captured.err
+    for leaked in (
+        "sk-error-secret-123456",
+        "proxyuser",
+        "p%40ssw0rd",
+        "token-secret-123",
+    ):
+        assert leaked not in combined
+
+
+def test_same_stem_inputs_keep_distinct_delivery_dirs(tmp_path, monkeypatch) -> None:
+    mod = _load_eval_module()
+    _install_fake_preview(monkeypatch)
+    _director, researcher, director_text = _md_replay_payloads()
+    research_text = json.dumps(researcher, ensure_ascii=False)
+    sources = []
+    for folder in ("left", "right"):
+        path = tmp_path / folder / "same.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(MD_FIXTURE.read_bytes())
+        sources.append(path)
+    out_root = tmp_path / "collision-out"
+    summary = mod.run_eval(
+        sources=sources,
+        out_root=out_root,
+        backend_factory=lambda: ReplayBackend(
+            {
+                "Director（导演）": director_text,
+                "Researcher（研究专家）": research_text,
+            }
+        ),
+        max_attempts=1,
+        run_generate=True,
+        endpoint="https://api.example.invalid/v1",
+        model="fake-model",
+    )
+    assert summary["status"] == "completed"
+    assert len(summary["results"]) == 2
+    assert all(item["generate"]["status"] == "passed" for item in summary["results"])
+    assert all(item["generate"]["rc"] == 0 for item in summary["results"])
+    sha8 = hashlib.sha256(MD_FIXTURE.read_bytes()).hexdigest()[:8]
+    expected = [
+        out_root / f"01-same-{sha8}-delivery",
+        out_root / f"02-same-{sha8}-delivery",
+    ]
+    for directory in expected:
+        assert (directory / "deck.pptx").is_file()
+        assert (directory / "report.json").is_file()
+    dirs = sorted(path.name for path in out_root.iterdir() if path.is_dir())
+    assert dirs == [directory.name for directory in expected]

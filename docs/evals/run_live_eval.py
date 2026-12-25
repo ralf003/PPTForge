@@ -64,6 +64,11 @@ _API_KEY_ASSIGN_RE = re.compile(
     r"(?i)((?:ppts?forge_llm_)?api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\s,;\"']+"
 )
 _KEY_LIKE_RE = re.compile(r"\bsk-[A-Za-z0-9._-]{8,}")
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@")
+_SENSITIVE_QUERY_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|password|passwd|secret|credential)=)"
+    r"[^&#\s]+"
+)
 _ATTEMPT_RE = re.compile(r"尝试\s*(\d+)\s*/\s*(\d+)")
 _VALIDATION_BLOCK_RE = re.compile(
     r"<validation_error>\s*(.*?)\s*</validation_error>", flags=re.DOTALL
@@ -131,12 +136,14 @@ def _clip(text: Any, limit: int) -> str:
 
 
 def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
-    """移除显式密钥、Bearer/Authorization/API key 形态，避免密钥落盘或进日志。"""
+    """移除显式密钥、URL userinfo、Bearer/Authorization/API key 形态，避免落盘/进日志。"""
     if not isinstance(text, str):
         return ""
     out = text
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         out = out.replace(secret, REDACTED)
+    out = _URL_USERINFO_RE.sub(rf"\1{REDACTED}@", out)
+    out = _SENSITIVE_QUERY_RE.sub(rf"\1{REDACTED}", out)
     out = _BEARER_RE.sub(f"Bearer {REDACTED}", out)
     out = _AUTH_HEADER_RE.sub(rf"\1{REDACTED}", out)
     out = _API_KEY_ASSIGN_RE.sub(rf"\1{REDACTED}", out)
@@ -166,17 +173,25 @@ def sanitize_error(
 
 
 def sanitize_endpoint(url: str, secrets: Sequence[str] = ()) -> str:
-    """只保留 scheme://host[:port]/path，去掉 userinfo/query/fragment。"""
+    """只保留 scheme://host[:port]/path，去掉 userinfo/query/fragment。
+
+    畸形端口（如 ``host:abc``）安全降级为丢弃端口，不抛异常、不泄露 userinfo。
+    """
+    raw = str(url)
     try:
-        parsed = urlsplit(str(url))
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        if not host:
+            return REDACTED
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        port_part = f":{port}" if port else ""
+        clean = f"{parsed.scheme}://{host}{port_part}{parsed.path}".rstrip("/")
+        return redact_secrets(clean, secrets)
     except ValueError:
         return REDACTED
-    host = parsed.hostname or ""
-    if not host:
-        return REDACTED
-    port = f":{parsed.port}" if parsed.port else ""
-    clean = f"{parsed.scheme}://{host}{port}{parsed.path}".rstrip("/")
-    return redact_secrets(clean, secrets)
 
 
 def sanitize_payload(value: Any, secrets: Sequence[str] = ()) -> Any:
@@ -755,11 +770,19 @@ def _clean_output_dir(path: Path, out_root: Path) -> None:
         shutil.rmtree(path)
 
 
+def _delivery_dirname(index: int, source_path: Path, source_sha: str) -> str:
+    """用输入序号 + stem + 内容 sha256 前缀确定性唯一化交付目录，避免同 stem 互删。"""
+    raw_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source_path.stem).strip("._-")
+    stem = (raw_stem or "doc")[:48]
+    return f"{index:02d}-{stem}-{source_sha[:8]}-delivery"
+
+
 def evaluate_document(
     source: str | Path,
     *,
     out_root: Path,
     backend_factory: Callable[[], LLMBackend],
+    index: int = 1,
     secrets: Sequence[str] = (),
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     dpi: int = DEFAULT_DPI,
@@ -843,7 +866,7 @@ def evaluate_document(
             "delivery_dir_exists": False,
         }
     else:
-        out_dir = out_root / f"{source_path.stem}-delivery"
+        out_dir = out_root / _delivery_dirname(index, source_path, source_sha)
         _clean_output_dir(out_dir, out_root)
         gen_started = time.perf_counter()
         gen_calls = RecordingBackend(backend_factory(), secrets=secrets)
@@ -978,10 +1001,14 @@ def _aggregate(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
                 render_passed += 1
             if quality.get("visual", {}).get("status") == "passed":
                 visual_passed += 1
+    generate_skipped = sum(
+        1 for item in docs if item["generate"]["status"] == "skipped"
+    )
     return {
         "documents": len(docs),
         "plan_passed": plan_passed,
         "generate_passed": generate_passed,
+        "generate_skipped": generate_skipped,
         "total_live_calls": total_calls,
         "transport_error_calls": transport_errors,
         "json_failed_calls": json_failed,
@@ -991,6 +1018,29 @@ def _aggregate(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "render_passed": render_passed,
         "visual_gate_passed": visual_passed,
     }
+
+
+def _derive_status(aggregate: dict[str, Any], *, run_generate: bool) -> str:
+    if (
+        aggregate["documents"] > 0
+        and aggregate["total_live_calls"] > 0
+        and aggregate["transport_error_calls"] == aggregate["total_live_calls"]
+    ):
+        return "blocked_external"
+    if not run_generate:
+        if (
+            aggregate["documents"] > 0
+            and aggregate["plan_passed"] == aggregate["documents"]
+        ):
+            return "plan_only_completed"
+        return "plan_only_completed_with_failures"
+    if (
+        aggregate["documents"] > 0
+        and aggregate["plan_passed"] == aggregate["documents"]
+        and aggregate["generate_passed"] == aggregate["documents"]
+    ):
+        return "completed"
+    return "completed_with_failures"
 
 
 def run_eval(
@@ -1011,18 +1061,20 @@ def run_eval(
     out_root.mkdir(parents=True, exist_ok=True)
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     started = time.perf_counter()
-    results = [
-        evaluate_document(
-            source,
-            out_root=out_root,
-            backend_factory=backend_factory,
-            secrets=secrets,
-            max_attempts=max_attempts,
-            dpi=dpi,
-            run_generate=run_generate,
+    results = []
+    for index, source in enumerate(sources, start=1):
+        results.append(
+            evaluate_document(
+                source,
+                index=index,
+                out_root=out_root,
+                backend_factory=backend_factory,
+                secrets=secrets,
+                max_attempts=max_attempts,
+                dpi=dpi,
+                run_generate=run_generate,
+            )
         )
-        for source in sources
-    ]
     finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     summary: dict[str, Any] = {
@@ -1056,20 +1108,7 @@ def run_eval(
     }
     aggregate = _aggregate(results)
     summary["aggregate"] = aggregate
-    if (
-        aggregate["documents"] > 0
-        and aggregate["total_live_calls"] > 0
-        and aggregate["transport_error_calls"] == aggregate["total_live_calls"]
-    ):
-        summary["status"] = "blocked_external"
-    elif (
-        aggregate["documents"] > 0
-        and aggregate["plan_passed"] == aggregate["documents"]
-        and aggregate["generate_passed"] == aggregate["documents"]
-    ):
-        summary["status"] = "completed"
-    else:
-        summary["status"] = "completed_with_failures"
+    summary["status"] = _derive_status(aggregate, run_generate=run_generate)
     return sanitize_payload(summary, secrets)
 
 
@@ -1151,30 +1190,47 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"提示词变体：`{summary.get('prompt_variant', 'production')}`"
     )
     env = summary.get("environment", {})
+    generate_enabled = bool(env.get("generate_enabled", True))
     toolchain = env.get("render_toolchain", {})
     lines.append(
         f"- 环境：Python {env.get('python')} / PPTForge {env.get('pptforge_version')}"
         f" / 渲染工具可用={toolchain.get('render_available')}"
         f" / max_attempts={env.get('max_attempts')} / dpi={env.get('dpi')}"
     )
+    lines.append(
+        "- 运行模式："
+        + ("plan+generate" if generate_enabled else "plan-only（未执行 generate）")
+    )
     if summary.get("command"):
         lines.append(f"- 执行命令（不含密钥）：`{summary.get('command')}`")
     lines.append("")
     lines.append("## 1. 汇总")
     lines.append("")
+    if generate_enabled:
+        delivery_rows = (
+            f"| generate 通过 | {aggregate.get('generate_passed')} |\n"
+            f"| 静态门通过 | {aggregate.get('static_gate_passed')} |\n"
+            f"| OOXML 通过 | {aggregate.get('ooxml_gate_passed')} |\n"
+            f"| 真实渲染通过 | {aggregate.get('render_passed')} |\n"
+            f"| 视觉门通过 | {aggregate.get('visual_gate_passed')} |"
+        )
+    else:
+        delivery_rows = (
+            "| generate 通过 | n/a（plan-only，未执行） |\n"
+            "| 静态门通过 | n/a（plan-only） |\n"
+            "| OOXML 通过 | n/a（plan-only） |\n"
+            "| 真实渲染通过 | n/a（plan-only） |\n"
+            "| 视觉门通过 | n/a（plan-only） |"
+        )
     lines.append(
         "| 指标 | 值 |\n| --- | --- |\n"
         f"| 素材数 | {aggregate.get('documents')} |\n"
         f"| plan 通过 | {aggregate.get('plan_passed')} |\n"
-        f"| generate 通过 | {aggregate.get('generate_passed')} |\n"
+        f"{delivery_rows}\n"
         f"| live 调用总数 | {aggregate.get('total_live_calls')} |\n"
         f"| transport 错误调用 | {aggregate.get('transport_error_calls')} |\n"
         f"| JSON 解析失败调用 | {aggregate.get('json_failed_calls')} |\n"
-        f"| 触发 schema 重试的阶段运行计次 | {aggregate.get('schema_retry_runs')} |\n"
-        f"| 静态门通过 | {aggregate.get('static_gate_passed')} |\n"
-        f"| OOXML 通过 | {aggregate.get('ooxml_gate_passed')} |\n"
-        f"| 真实渲染通过 | {aggregate.get('render_passed')} |\n"
-        f"| 视觉门通过 | {aggregate.get('visual_gate_passed')} |"
+        f"| 触发 schema 重试的阶段运行计次 | {aggregate.get('schema_retry_runs')} |"
     )
     lines.append("")
     lines.append("## 2. 逐素材结果")
@@ -1211,6 +1267,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
         note = ""
         if plan.get("status") != "passed":
             note = f"plan失败：{plan.get('error', '')}"
+        elif generate.get("status") == "skipped":
+            note = "generate 未执行（plan-only）"
         elif generate.get("status") != "passed":
             note = f"generate失败：{generate.get('error', '')}"
         lines.append(
@@ -1303,13 +1361,19 @@ def render_markdown(summary: dict[str, Any]) -> str:
                 f"locator_map={provenance.get('locator_map_count')} "
                 f"warnings={provenance.get('warnings_count')}"
             )
-        lines.append(
-            f"- generate: status={generate.get('status')} rc={generate.get('rc')} "
-            f"stage_status={generate.get('stage_status')} "
-            f"delivery_files={generate.get('delivery_files')}"
-        )
-        if generate.get("status") != "passed":
-            lines.append(f"- generate 错误（{generate.get('failed_stage')}）：{generate.get('error')}")
+        if generate.get("status") == "skipped":
+            lines.append("- generate: skipped（plan-only，未执行）")
+        else:
+            lines.append(
+                f"- generate: status={generate.get('status')} rc={generate.get('rc')} "
+                f"stage_status={generate.get('stage_status')} "
+                f"delivery_files={generate.get('delivery_files')}"
+            )
+            if generate.get("status") != "passed":
+                lines.append(
+                    f"- generate 错误（{generate.get('failed_stage')}）："
+                    f"{generate.get('error')}"
+                )
         lines.append("- generate 后端调用：")
         lines.extend(_md_calls(generate.get("calls", {})))
         delivery_plan = generate.get("plan")
@@ -1417,6 +1481,28 @@ def _sanitized_command(args: argparse.Namespace, secrets: Sequence[str]) -> str:
     return sanitize_text(" ".join(parts), secrets)
 
 
+def format_completion_line(
+    summary: dict[str, Any], *, summary_path: Path | str | None = None
+) -> str:
+    aggregate = summary.get("aggregate", {})
+    env = summary.get("environment", {})
+    parts = [
+        f"GEN-005 live eval：status={summary.get('status')}",
+        f"plan={aggregate.get('plan_passed', 0)}/{aggregate.get('documents', 0)}",
+    ]
+    if env.get("generate_enabled", True):
+        parts.append(
+            f"generate={aggregate.get('generate_passed', 0)}/"
+            f"{aggregate.get('documents', 0)}"
+        )
+    else:
+        parts.append("generate=skipped (plan-only)")
+    parts.append(f"live_calls={aggregate.get('total_live_calls', 0)}")
+    if summary_path is not None:
+        parts.append(f"-> {summary_path}")
+    return " ".join(parts)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1499,13 +1585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - 统一脱敏错误出口
         print(f"错误：{sanitize_error(exc, secrets)}", file=sys.stderr)
         return 2
-    aggregate = summary["aggregate"]
-    print(
-        f"GEN-005 live eval：status={summary['status']} "
-        f"plan={aggregate['plan_passed']}/{aggregate['documents']} "
-        f"generate={aggregate['generate_passed']}/{aggregate['documents']} "
-        f"live_calls={aggregate['total_live_calls']} -> {summary_path}"
-    )
+    print(format_completion_line(summary, summary_path=summary_path))
     if summary["status"] == "blocked_external":
         print(
             "blocked_external: 全部 live 调用均为 transport 错误，外部端点不可用；详见 summary",

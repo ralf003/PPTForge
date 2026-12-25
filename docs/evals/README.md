@@ -26,10 +26,10 @@ VIRTUAL_ENV=<clean-venv> uv pip install -e '.[dev]'
 ```
 
 - 渲染链路需要 `soffice` 与 `pdftoppm`（视觉门吃真实渲染 PNG）。
-- 本机若使用 uv 自带 Python（OpenSSL 默认 CA 路径为 `/etc/ssl/certs`），而公司代理 CA
-  在系统 RHEL bundle `/etc/pki/tls/cert.pem` 中，运行时需显式设置
-  `SSL_CERT_FILE=/etc/pki/tls/cert.pem`（非密钥；本次实测默认路径会
-  `SSLCertVerificationError`，设置后正常）。按本机实际 CA 路径调整，不需要也不要改仓库配置。
+- 若运行环境的 Python 默认 CA 信任链不完整（例如隔离/自编译 Python 或处于需要额外
+  CA 的网络环境），可能先遇到 `SSLCertVerificationError`；按本机环境在**运行时**设置
+  `SSL_CERT_FILE=<local-ca-bundle>`（不要写入仓库，也不要打印/提交环境变量值），
+  不需要也不应改仓库配置。
 
 ## 3. 评测命令
 
@@ -37,8 +37,8 @@ VIRTUAL_ENV=<clean-venv> uv pip install -e '.[dev]'
 # 只在当前 shell 运行时加载凭据；不要 echo env / 打印 key
 source ~/.config/pptforge/load_llm_env.sh
 
-# 如本机 uv Python 需要系统 CA bundle：
-export SSL_CERT_FILE=/etc/pki/tls/cert.pem
+# 若本机 Python 需要额外 CA bundle（按本地环境设置，不写入仓库）：
+export SSL_CERT_FILE=<local-ca-bundle>
 
 # 生产提示词 live 端到端评测（4 份默认素材；plan + generate）
 <clean-venv>/bin/python docs/evals/run_live_eval.py \
@@ -74,11 +74,15 @@ done
 `summary.json`（schema_version=1、kind=`gen005_live_eval`）包含：
 
 - `status`：`completed`（全部素材 plan+generate 通过且交付包 schema 校验通过）、
-  `completed_with_failures`（live 已执行但有失败）、`blocked_external`（全部调用为 transport 错误）；
-  凭据缺失时脚本不启动，stderr 输出 `blocked_external`，rc=3。
+  `completed_with_failures`（live 已执行但有失败）、`blocked_external`（全部调用为 transport 错误）、
+  `plan_only_completed`（`--no-generate` 且全部素材 plan 通过，generate 标记 skipped、
+  打印 `generate=skipped (plan-only)`、rc=0）、`plan_only_completed_with_failures`
+  （`--no-generate` 且有 plan 失败）；凭据缺失时脚本不启动，stderr 输出 `blocked_external`，rc=3。
 - 顶层 `baseline_commit`、`started_at`/`finished_at`、`endpoint`（去掉 userinfo/query）、
   `model`、`prompt_variant`、环境（Python/pptforge/渲染工具链/max_attempts/dpi）、`aggregate`。
-- `results[]`：每份素材的 `source`（相对路径、格式、sha256、bytes）、`plan`、`generate`：
+- `results[]`：每份素材的 `source`（相对路径、格式、sha256、bytes）、`plan`、`generate`；
+  交付目录按输入序号 + stem + sha256 前缀确定性唯一命名（`NN-<stem>-<sha8>-delivery`），
+  重复/同 stem 输入互不覆盖：
   - `calls`：按 `director`/`researcher` 统计调用数、`attempts_seen`、`json_ok_calls`、
     `json_failed_calls`、`transport_error_calls`、`validation_feedback_seen`、`schema_retried`、
     逐次调用元数据（attempt、json_ok、validation_feedback、耗时；**不含原始响应**）；
