@@ -118,11 +118,13 @@ jobs:
           set -euo pipefail
           python -m pip install --quiet --upgrade pip
           if [ -f base/pyproject.toml ]; then
-            if ! python -m pip install --quiet -e "base[test]"; then
-              if ! python -m pip install --quiet -e "base[dev]"; then
-                python -m pip install --quiet -e base
-              fi
-            fi
+            # pip exits 0 with a warning when an extra is absent, so an
+            # "if ! base[test]" probe silently skipped base[dev] and left
+            # test-time tools such as ruff missing. Install both declared
+            # extras (each is a no-op warning when the extra does not exist)
+            # so dependencies still come only from base-owned metadata.
+            python -m pip install --quiet -e "base[dev]"
+            python -m pip install --quiet -e "base[test]"
           elif [ -f base/requirements-dev.txt ]; then
             python -m pip install --quiet -r base/requirements-dev.txt
           elif [ -f base/requirements-test.txt ]; then
