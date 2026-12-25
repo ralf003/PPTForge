@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NoReturn
 
 from pptforge import __version__
 from pptforge.engine.preview import PreviewUnavailableError
@@ -20,6 +21,13 @@ from pptforge.gates.ooxml_schema import SchemaValidatorUnavailable
 from pptforge.models import Deck
 from pptforge.roles.reviewer import Reviewer
 from pptforge.theme import FONT_FAMILY
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """参数错误统一输出中文 `错误：` 前缀并返回 rc=2。"""
+
+    def error(self, message: str) -> NoReturn:
+        self.exit(2, f"错误：参数错误：{message}\n")
 
 
 def _check(name: str, ok: bool, detail: str, critical: bool = True) -> tuple[bool, str]:
@@ -562,8 +570,97 @@ def cmd_refine(args: argparse.Namespace) -> int:
         return _refine_rewrite(args)
     return 2
 
+def _cmd_plan(args: argparse.Namespace) -> int:
+    from pptforge.generate.delivery import (
+        brief_json_text,
+        ingest_and_plan,
+        load_optional_backend,
+        plan_report_json_text,
+    )
+
+    try:
+        source = Path(args.source)
+        out_path = Path(args.out) if args.out is not None else None
+        report_path = Path(args.report) if args.report is not None else None
+        for option, path in (("--out", out_path), ("--report", report_path)):
+            if path is None:
+                continue
+            if path.exists() and path.is_dir():
+                raise ValueError(f"{option} 必须是文件路径，不能是目录：{path}")
+            if path.resolve() == source.resolve():
+                raise ValueError(
+                    f"{option} 不能与源文档路径相同（源文件只读）：{path}"
+                )
+        if (
+            out_path is not None
+            and report_path is not None
+            and out_path.resolve() == report_path.resolve()
+        ):
+            raise ValueError("--out 与 --report 不能指向同一路径")
+        backend = load_optional_backend(args.replay)
+        _, report = ingest_and_plan(
+            source,
+            topic=args.topic,
+            audience=args.audience,
+            max_pages=args.max_pages,
+            protected_terms=args.protected_terms,
+            backend=backend,
+            max_attempts=args.max_attempts,
+        )
+        outputs: list[tuple[Path, str]] = []
+        if out_path is not None:
+            outputs.append((out_path, brief_json_text(report)))
+        if report_path is not None:
+            outputs.append((report_path, plan_report_json_text(report)))
+        if outputs:
+            _write_outputs_atomically(outputs)
+            destinations = "、".join(str(path) for path, _ in outputs)
+            brief = report.brief
+            page_count = len(brief.pages) if brief is not None else 0
+            print(
+                f"plan 完成：{page_count} 页，{len(report.cards)} 张主张卡 -> {destinations}"
+            )
+        else:
+            print(plan_report_json_text(report), end="")
+    except Exception as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cmd_generate(args: argparse.Namespace) -> int:
+    from pptforge.generate.delivery import generate_delivery, load_optional_backend
+
+    try:
+        backend = load_optional_backend(args.replay)
+        result = generate_delivery(
+            args.source,
+            args.out_dir,
+            topic=args.topic,
+            audience=args.audience,
+            max_pages=args.max_pages,
+            protected_terms=args.protected_terms,
+            backend=backend,
+            max_attempts=args.max_attempts,
+            preview=args.preview,
+            preview_dir=args.preview_dir,
+            report_file=args.report,
+            dpi=args.dpi,
+        )
+    except Exception as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    print(f"generate 完成：{result.page_count} 页，交付包 -> {result.out_dir}")
+    print("质量门通过：静态门/OOXML 预检/真实渲染视觉门")
+    if result.preview_dir is not None:
+        print(f"预览 PNG -> {result.preview_dir}")
+    elif args.preview:
+        print(f"预览 PNG -> {result.out_dir / 'preview'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="pptforge", description="声明式工程化 PPT 工具链")
+    parser = _ArgumentParser(prog="pptforge", description="声明式工程化 PPT 工具链")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="环境自检")
@@ -608,6 +705,113 @@ def build_parser() -> argparse.ArgumentParser:
         "--roles",
         default=None,
         help="按页序给页型，逗号分隔（cover,section,content,summary），用于分档阈值",
+    )
+
+    from pptforge.roles.planning import DEFAULT_MAX_PAGES
+
+    def _add_planning_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--from",
+            dest="source",
+            type=Path,
+            required=True,
+            metavar="DOC",
+            help="来源文档（md/txt/docx/pdf，只读）",
+        )
+        p.add_argument(
+            "--topic", default=None, help="覆盖 Deck 标题主题（默认从素材识别）"
+        )
+        p.add_argument(
+            "--audience", default="通用技术听众", help="目标受众（默认 通用技术听众）"
+        )
+        p.add_argument(
+            "--max-pages",
+            type=int,
+            default=DEFAULT_MAX_PAGES,
+            help=f"页数上限（含 cover/summary，至少 3，默认 {DEFAULT_MAX_PAGES}）",
+        )
+        p.add_argument(
+            "--protected-term",
+            dest="protected_terms",
+            action="append",
+            default=[],
+            help="受保护术语（可重复；数字/引用自动保护）",
+        )
+        p.add_argument(
+            "--replay",
+            type=Path,
+            default=None,
+            help='Replay JSON（离线确定性回放，格式 {"responses": {...}, "default": ""}）',
+        )
+        p.add_argument(
+            "--max-attempts",
+            type=int,
+            default=3,
+            help="Replay/LLM 输出非法时的最大尝试次数（默认 3）",
+        )
+
+    p_plan = sub.add_parser(
+        "plan",
+        help="从文档素材生成可审阅的大纲与证据规划 JSON（离线规则 fallback 或 --replay）",
+        description=(
+            "摄取 md/txt/docx/pdf 素材并运行 GEN-002 规划+证据；无 --replay 时走确定性"
+            "规则 fallback，不访问网络。省略 --out/--report 时向 stdout 输出完整规划报告。"
+        ),
+    )
+    _add_planning_options(p_plan)
+    p_plan.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="写入冻结 brief JSON（DeckBrief schema）",
+    )
+    p_plan.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="写入完整规划/证据报告 JSON（含 brief/cards/provenance/protected_fields/gaps）",
+    )
+
+    p_gen = sub.add_parser(
+        "generate",
+        help="从文档素材端到端生成原生可编辑 PPTX 交付包（门禁 + 渲染视觉门 + 原子提交）",
+        description=(
+            "摄取 → 规划/证据 → 骨架出片 → 静态门/OOXML 预检/真实渲染视觉门 → 原子交付"
+            " deck.pptx/brief.json/evidence.json/report.json；失败 rc=2 且不留残留产物。"
+        ),
+    )
+    _add_planning_options(p_gen)
+    p_gen.add_argument(
+        "--out",
+        dest="out_dir",
+        type=Path,
+        required=True,
+        metavar="DIR",
+        help="交付目录（原子提交；失败不覆盖已有交付）",
+    )
+    p_gen.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="额外写出 report.json 的独立文件路径（须位于交付目录外）",
+    )
+    p_gen.add_argument(
+        "--preview",
+        action="store_true",
+        help="在交付包内包含 preview/ 逐页渲染 PNG",
+    )
+    p_gen.add_argument(
+        "--preview-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="额外输出真实渲染预览 PNG 到独立目录（soffice→pdftoppm）",
+    )
+    p_gen.add_argument(
+        "--dpi", type=int, default=110, help="预览 PNG 分辨率（默认 110）"
     )
 
     p_refine = sub.add_parser(
@@ -778,7 +982,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return code if isinstance(code, int) else 2
     if args.command == "doctor":
         return cmd_doctor()
     if args.command == "build":
@@ -800,6 +1010,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-visual":
         roles = args.roles.split(",") if args.roles else None
         return cmd_check_visual(args.pngs, args.min_ink, args.max_empty, roles)
+    if args.command == "plan":
+        return _cmd_plan(args)
+    if args.command == "generate":
+        return _cmd_generate(args)
     if args.command == "refine":
         return cmd_refine(args)
     return 1
