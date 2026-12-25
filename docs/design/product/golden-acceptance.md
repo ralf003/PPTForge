@@ -1,6 +1,6 @@
 # Golden 验收：双场景交付级 A/B（SV-001）
 
-状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-25 10:20 CST，基线 `origin/main=4020a89`：含 RF-022/RF-025/WIP-001、thin-caller 固定 ref `445234dc` 与 `examples/**→R1`；`7e20ea5`/`902297b`/`7a9589e` 为基线祖先，代码行为未变）。
+状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-25 11:32 CST，基线 `origin/main=9851dcc`：含 RF-022/RF-025/WIP-001 与 `examples/**→R1`；为绕过上游 collector 401（issue #1297）临时恢复旧 inline workflows；`4020a89`/`7e20ea5`/`902297b`/`7a9589e` 为基线祖先，代码行为未变）。
 关联：`docs/design/product/README.md`、`requirements.md`、`solution-design.md`、`delivery-plan.md`；
 实现卡：RF-022（已合并）/ RF-023（场景 A）、RF-025（字体别名+诊断，并行）、GEN-001 / GEN-002 / GEN-003 / GEN-004（场景 B）。
 
@@ -68,7 +68,7 @@ PDF 说明：为保持"零新依赖 + 确定性"，该 PDF 仅含 ASCII 英文�
 
 ## 3. Golden A：已有 PPT 优化验收入口
 
-### 3.1 当前可执行命令（基线 `4020a89`，含 `7a9589e` RF-022、`418e962` RF-025 与固定 harness ref `445234dc`）
+### 3.1 当前可执行命令（基线 `9851dcc`，含 `7a9589e` RF-022、`418e962` RF-025；旧 inline workflows 临时生效）
 
 ```bash
 python3 examples/product/generate_fixtures.py
@@ -192,7 +192,7 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 | --- | --- | --- | --- | --- | --- | --- |
 | 例：`quarterly_review_ugly.pptx` optimize | RF-023 完成后 | 待填 | 待填 | 待填 | 待填 | 待填 |
 
-## 6. 当前基线实测（SV-001，2026-12-25 10:20 CST，基线 `4020a89`；数值在 `902297b`/`7e20ea5` 采集，代码路径未受 workflow/policy 变更影响）
+## 6. 当前基线实测（SV-001，2026-12-25 11:32 CST，基线 `9851dcc`；数值在 `902297b`/`7e20ea5` 采集，代码路径未受 workflow/policy 变更影响）
 
 环境：干净 venv `/tmp/civenv-steward`（Python 3.11.15、python-pptx 1.0.2、Pillow 13.0.0）；
 `soffice`/`pdftoppm` 可用（LibreOffice 7.3.3.2）；`pptforge doctor` 报告本地 Microsoft YaHei 可用。
