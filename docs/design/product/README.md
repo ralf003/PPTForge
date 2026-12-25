@@ -14,7 +14,7 @@
 | 场景 | 输入 | 输出 | 当前入口 | 核心能力目标 |
 | --- | --- | --- | --- | --- |
 | **A. Refine（优化已有 PPT）** | `.pptx`（可选模板/品牌、优化强度、页面限制） | 优化后的 `optimized.pptx` + 报告 + 前后预览 | `pptforge refine ...` | 保真（内容/样式/结构不丢）+ 重设计（骨架/主题/版式优化）+ 渲染验收 |
-| **B. Generate（文档素材生成）** | 文档素材（md/txt/docx/pdf）+ 可选目标/受众/页数/模板 | 新 `deck.pptx` + 大纲/证据映射/报告/预览 | `pptforge plan` / `pptforge generate`（**待补齐**） | 从素材提取主张/证据/数字/表格/图片 → 冻结大纲 → 骨架渲染 → 门禁/视觉验收 |
+| **B. Generate（文档素材生成）** | 文档素材（md/txt/docx/pdf）+ 可选目标/受众/页数/模板 | 新 `deck.pptx` + 大纲/证据映射/报告/预览 | `pptforge plan --from` / `pptforge generate --from`（GEN-003/004 已合并） | 从素材提取主张/证据/数字/表格/图片 → 冻结大纲 → 骨架渲染 → 门禁/视觉验收 |
 
 ## “可直接面向用户交付”的硬定义
 
@@ -35,13 +35,13 @@
 - **用户验收评分**：真实用户“可直接交付/需小改/不可用”评分（目标 1 个月内 ≥ 3 个外部样例达到“可直接交付或小改”）。
 - **工程健康**：required checks 全绿率、评审 flake 重试次数、render visual 通过率。
 
-## 现状与差距（origin/main 事实，2026-12-24）
+## 现状与差距（origin/main 事实，2026-12-25，基线 `3454acd`）
 
-- 已有：YAML→PPTX 七骨架（含原生 table/chart）、静态/OOXML/视觉门、真实渲染回看链路、Director/Researcher/Designer/Reviewer 角色库与 LLM 后端（Replay/OpenAI 兼容）、Refine v1（diagnose/plan/transform/normalize/rewrite、模板继承、拆页 opt-in）。
-- 已知差距（详见 `requirements.md` 与 `delivery-plan.md`）：
-  - Refine：AUTO_SHAPE/连接线等装饰形状在重建中丢失（RF-015 实证 28/51）；缺“重设计/优化”模式（当前以保真重建为主）；transform 交付未强制跑渲染/视觉门验收。
-  - Generate：origin/main 主 CLI **没有** `plan`/`generate`/`inspect`/`mcp` 命令（README 曾超前声明，RF-016 校正）；没有文档素材解析（md/txt/docx/pdf）；没有素材证据/数字溯源与覆盖报告；live LLM 未评测；模板/品牌选择与交付包未接线。
-  - 工程：本地 stale main 存在历史 WIP（含 `plan/generate/inspect/mcp` 草稿与 io/connectors 实现），需只读 triage 后决定移植；C0（CI 字体/schema）待 root 审批。
+- 已有：YAML→PPTX 11 个已注册骨架（含原生 table/chart、flow/matrix 与稀疏 cover/summary）、静态/OOXML/视觉门、真实渲染回看链路、Director/Researcher/Designer/Reviewer 角色库与 LLM 后端（Replay/OpenAI 兼容）；Refine v1（diagnose/plan/transform/normalize/rewrite、模板继承、拆页 opt-in、RF-019..026 的保真与 opt-in optimize）；文档链路 `ingest_document` → `plan_document` → `pptforge plan/generate --from` + `--template` 多画布（GEN-001..004）；GEN-005 live 评测报告（`docs/reviews/live-eval-2026-12-25.md`）。
+- 已知差距（详见 `requirements.md`、`delivery-plan.md`、`docs/status.md`）：
+  - Refine：默认仍为 `preserve`；RF-023/RF-026 的 `p:style` 保真、卡片/多栏与稀疏 cover/summary optimize 需 `--preserve-theme-shapes` opt-in；表格/图表/图片原生内容页 optimize（RF-027）在途未合并，4 份 SV 丑稿仍被质量门阻断（Golden A 尚未通过，待 RF-027 + 人评）。
+  - Generate：规则 fallback 链路可用，4 份素材技术门通过但**人评未签**（正式验收尚未通过）；逐页回看发现 `data_governance` P4 视觉重叠与截断；GEN-005 生产提示词 live generate 0/4（骨架契约等 F1–F9 未修复）；`inspect`/`mcp` 不存在，`chart` 页规划与 section 自动插入仍为边界。
+  - 工程：C0（CI 字体/schema）仍待 root 授权；上游 collector 401（#1297）期间旧 inline workflows 临时生效；PR #149 为 draft C0 未合并。
 
 ## 文档索引
 

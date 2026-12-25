@@ -33,7 +33,7 @@
 
 ### 2.1 现状与改造点
 
-当前 Refine v1：`extract`（IR）→ `diagnose` → `plan` → `transform`；`plan` 以保真（layout/preserve）为主，模板缺失才回退骨架；`transform` 仅重建 text/table/chart/picture/group，`AUTO_SHAPE` 归 `kind=other` 丢弃（RF-015 实证 `28/51 preserved`，视觉门失败）。需要补三件事：**保真完整**、**优化重设计**、**交付级验证**。
+当前 Refine v1：`extract`（IR）→ `diagnose` → `plan` → `transform`；`plan` 以保真（layout/preserve）为主，模板缺失才回退骨架；RF-019/RF-023 已补齐显式与 `p:style` AUTO_SHAPE 保真，RF-021/RF-023/RF-026 已提供 opt-in optimize（`--strategy optimize [--preserve-theme-shapes]`，默认仍 `preserve`），RF-022 提供 opt-in `--verify-quality`；原生表格/图表/图片内容页 optimize 仍待 RF-027（在途）。
 
 ### 2.2 保真完整（RF-019 / RF-020）
 
@@ -46,7 +46,7 @@
 
 ### 2.3 优化/重设计（RF-021）
 
-在 `refine/plan.py`/`transform.py` 增 **优化策略**（默认 `optimize`，保留 `preserve`）：
+在 `refine/plan.py`/`transform.py` 增 **优化策略**（默认 `preserve`，`optimize` 为显式 opt-in；已由 RF-021/RF-023/RF-026 实现）：
 
 - **输入**：`RefinePlan` 增加页级 `strategy: preserve|redesign`、`theme`/`layout`/`skeleton` 选择与理由；`PlanPage` 已有 layout/skeleton 字段可扩展。
 - **诊断驱动选择**（确定性规则，可审计）：
@@ -99,10 +99,10 @@
 
 - 复用：`engine/`（shapes/skeletons/renderer/fonts/theme_xml/verify/preview）、`gates/`（checks/ooxml/visual）、`roles/`（director/researcher/designer/reviewer/llm/pipeline/schemas）、`refine/`（IR/extract/ooxml/plan/transform/normalize/rewrite/text_split/template）、`cli.py`/`models.py`/`theme.py`。
 - 依赖：保持标准库优先；docx 用 zip+xml、pdf 用已装 `pdftotext`、无新 Python 增量依赖；若后续需要 PDF 文本库/图标库/SVG 渲染，走 C0 审批（同步 `pyproject.toml` + 冷却期/CVE/license 检查）。
-- C0 待授权批处理：CI 安装 fonts-noto-cjk、OOXML schema 接线、CI workflow 修复（PR #121 由并行会话提交待 root approval）。
+- C0 待授权批处理：CI 安装 fonts-noto-cjk、Open XML SDK schema 接线、CI workflow 修复（PR #121 已合并；workflow 迁移见 `docs/status.md`：#1297 期间旧 inline workflows 临时生效，#149 为 draft C0 未合并；字体/schema 仍 `blocked_root`）。
 
 ## 5. 测试与证据架构
 
 - `tests/test_product_*` / 现有测试扩展：摄取解析、DeckBrief/证据、CLI 端到端（Replay）、Refine autoshape/optimize、门禁/错误路径。
-- 黄金语料：`examples/product/`（md/txt/docx/pdf 素材、坏稿 pptx、模板）；真实渲染验证脚本化命令记录到 `docs/design/render-verification.md` 或 `docs/evals/`。
+- 黄金语料：`examples/product/`（md/txt/docx/pdf 素材、坏稿 pptx、模板）；真实渲染验证脚本化命令记录到 `docs/design/render-verification.md` 或 `docs/reviews/`。
 - 指标看板：`docs/status.md`（真实性单一来源）+ `docs/design/product/metrics.md`（交付达标率/保真率/耗时/验收评分）。

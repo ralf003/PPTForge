@@ -91,6 +91,9 @@ pptforge refine transform deck.pptx --content-mode normalize \
 pptforge refine plan deck.pptx --strategy optimize --out plan.json
 pptforge refine transform deck.pptx --strategy optimize --out-dir out/ --preview
 
+# p:style 主题形状保真 + 卡片/多栏/稀疏 cover/summary 重排（RF-023/RF-026，opt-in）
+pptforge refine transform deck.pptx --strategy optimize --preserve-theme-shapes --out-dir out/ --preview
+
 # 交付级质量验证（opt-in；默认不启用）
 pptforge refine transform deck.pptx --strategy optimize --verify-quality --out-dir out/ --preview
 
@@ -105,8 +108,8 @@ pptforge refine rewrite deck.pptx --replay replay.json --out rewrite.json
 - `transform` 的交付包 `out/` 包含 `optimized.pptx`、`report.json`（逐元素映射/覆盖/回退；`--verify-quality` 时含 `quality` 门禁结果）、`content-map.json`；加 `--preview` 会输出 `preview-before/` 与 `preview-after/` 渲染图。
 - 主题/母版/版式优先级：用户模板 > 源稿 > PPTForge 默认主题；不支持的对象、`needs_user` 项在报告里显式列出，不静默丢弃；源文件只读。
 - 内容模式：`verbatim`（保真重建，默认）；`normalize`（确定性规范化 + 数字/引号/受保护术语保护；报告未确认不落地，`transform` 需 `--normalize-report` 显式应用，逐项校验 before/sha/受保护项，多 run 异构格式无法无损时拒绝）；`rewrite`（LLM 结构化改写报告，支持 `ReplayBackend` 离线回放与 OpenAI 兼容后端 `PPTFORGE_LLM_BASE_URL/API_KEY/MODEL`；数字/引用/术语保留，未确认不落地；暂未接入 `transform` 自动应用）。
-- 优化策略：默认 `--strategy preserve`（保真重建）；`--strategy optimize` 目前仅对 `content` 且全部为纯文本框、标题字号相对正文有明显优势、正文 4–5 条（末条位于底部作结论带）的页面重排为 `track` 骨架，保留原文/数字/术语并统一微软雅黑与主题配色；content 页不满足条件时记录非阻塞 `OPT-001` 并回退 preserve，cover/section/summary 及含表格/图表/图片/不规则文本的页面保持原保真路径，不静默改写；仅支持 `verbatim` 内容模式。表格/图表/图片/不规则文本页重设计与默认策略迁移评估尚未合入 main（RF-023 开放 PR #134 在途）。
-- 交付验证边界：`refine transform --verify-quality`（opt-in，默认不启用）在 staging 执行静态门/OOXML/真实渲染视觉门并写入 `report.json.quality`；硬门失败阻断（CLI rc=2）且不产出交付目录，渲染工具缺失显式 `quality.render=unavailable`。默认行为不跑交付级质量门，交付前需显式加 `--verify-quality`，或另行 `pptforge verify` / 渲染 + `check-visual` 验收。
+- 优化策略：默认 `--strategy preserve`（保真重建）；`--strategy optimize` 对纯文本 `content` 页（4–5 条正文）重排为 `track` 骨架，不满足条件记录非阻塞 `OPT-001` 回退，不静默改写；显式叠加 `--preserve-theme-shapes` 后启用 RF-023/RF-026：原生保留 `p:style` 主题形状引用、卡片/多栏/封面/结论页走 `preserve-layout` 规范化、稀疏 cover/summary 走确定性骨架（无法安全容纳显式 `OPT-001` 回退），默认 `preserve`/`preserve_theme_shapes=False` 与旧断言不变；仅支持 `verbatim` 内容模式。表格/图表/图片等原生内容页的 optimize 与默认策略迁移仍待 RF-027（未合并），当前不宣称 Golden A 通过。
+- 交付验证边界：`refine transform --verify-quality`（opt-in，默认不启用）在 staging 执行静态门/OOXML/真实渲染视觉门并写入 `report.json.quality`；硬门失败阻断（CLI rc=2）且不产出交付产物（输出目录为空，无假成功），渲染工具缺失显式 `quality.render=unavailable`。默认行为不跑交付级质量门，交付前需显式加 `--verify-quality`，或另行 `pptforge verify` / 渲染 + `check-visual` 验收。
 - 超容量页：多元素溢出做元素级拆页；单元素超容量默认 `needs_user`，opt-in `--split-overflow-text` 按段/句拆分（单句超容量、多 run 异构、无句级边界等不安全情况仍回退 `needs_user`）。
 - 设计文档：`docs/design/refine-v1-architecture.md`、`docs/design/refine-r3-plan.md`、`docs/design/refine-e2e-verification.md`。
 
@@ -142,7 +145,7 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 - 出片后在 staging 执行静态门、OOXML 预检与真实渲染视觉门（soffice→pdftoppm），结果写入 `report.json.quality`；任一硬门失败或渲染工具不可用均显式阻断（rc=2），原子提交失败回滚，不覆盖已有交付、不留残留产物；源文档只读。`--preview-dir` 须为独立目录。
 - 错误统一输出到 stderr（`错误：...`）并返回 rc=2；成功交付包不含时间戳/随机量，重复运行字节一致。设计/字段 schema 与验证证据见 `docs/design/gen-003-cli-delivery.md`。
 
-## 视觉语法：七个骨架
+## 视觉语法：11 个已注册骨架
 
 | 骨架 | 承载的语义 | 图面形态 |
 | --- | --- | --- |
@@ -153,6 +156,9 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 | `split` | 图文对照 | 左侧深色文字栏，右侧照片满高裁剪 |
 | `table` | 原生表格对比 | 可编辑表格，表头加深、隔行浅色，总行数上限 8 行（含表头） |
 | `chart` | 原生图表趋势 | 原生可编辑图表（柱状/条形/折线/饼图），系列配色取自 theme |
+| `flow` | 3–5 步流程/递进 | 确定性流程节点与连接（越界/不足显式报错） |
+| `matrix` | 4–6 条 2 列对照矩阵 | 确定性矩阵卡片（越界/不足显式报错） |
+| `cover` / `summary` | 稀疏封面/结论页优化 | 确定性稀疏页骨架（RF-026，opt-in optimize 使用） |
 
 页面只声明 `skeleton` 与语义字段，坐标由引擎推导：
 
@@ -195,14 +201,15 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 当前是 **P0**，接口在 0.x 不承诺稳定。完整、可核验的能力清单与 Golden 验收定义见 [`docs/status.md`](docs/status.md)。
 
 - 已实现且已验证：
-  - YAML→PPTX：实际 CLI 为 `doctor / validate / build / verify / review / check-visual / plan / generate / refine`；七骨架（`track / stat / topology / hero / split / table / chart`，含原生可编辑 table/chart 与图片骨架）；静态门 ST001–ST006、OOXML 包预检与轴 ID 修复、按页型分档的视觉门及真实渲染验证证据（见 `docs/design/render-verification.md`）；角色库（Director/Researcher/Designer/Reviewer/Pipeline）与离线 Replay 闭环（主 CLI 已通过 `plan/generate --replay` 暴露）。
-  - Refine v1：`diagnose / plan / transform / normalize / rewrite`；verbatim 保真重建、已确认 normalize 应用、opt-in 段/句级拆页、模板/母版/版式继承与交付包；RF-019 显式 AUTO_SHAPE 保真（PR #124）、RF-020 表格合并/几何与图片裁切/旋转保真（PR #125）、RF-021 opt-in optimize 文本页→`track` 骨架（PR #126）、RF-022 opt-in 交付级质量验证（PR #130）、RF-025 字体别名与诊断一致（PR #132）；Golden A/B 语料与验收入口 SV-001（PR #131）/ SV-002（PR #143，仅语料，验收未通过）。
+  - YAML→PPTX：实际 CLI 为 `doctor / validate / build / verify / review / check-visual / plan / generate / refine`；11 个已注册骨架（`track / stat / topology / hero / split / table / chart / flow / matrix / cover / summary`，含原生可编辑 table/chart 与图片骨架）；静态门 ST001–ST006、OOXML 包预检与轴 ID 修复、按页型分档的视觉门及真实渲染验证证据（见 `docs/design/render-verification.md`）；角色库（Director/Researcher/Designer/Reviewer/Pipeline）与离线 Replay 闭环。
+  - 文档素材链路：GEN-001 摄取（PR #129）、GEN-002 规划/证据（PR #145）、GEN-003 `plan/generate --from` 交付包（PR #148）、GEN-004 `--template`/多画布（PR #151）均已合并；GEN-005 live 评测脚本与报告已入库（PR #150），实际结果诚实记录：生产提示词 plan 4/4 合法、generate 0/4（骨架契约等 F1–F9）、诊断约束骨架 2/4、规则 fallback 对照 4/4，详见 `docs/reviews/live-eval-2026-12-25.md`。
+  - Refine v1：`diagnose / plan / transform / normalize / rewrite`；verbatim 保真重建、已确认 normalize 应用、opt-in 段/句级拆页、模板/母版/版式继承与交付包；RF-019 显式 AUTO_SHAPE 保真（PR #124）、RF-020 表格合并/几何与图片裁切/旋转保真（PR #125）、RF-021 opt-in optimize 文本页→`track` 骨架（PR #126）、RF-022 opt-in 交付级质量验证（PR #130）、RF-023 `p:style` 保真 + `preserve-layout` 卡片/多栏 optimize（PR #134）、RF-024 `flow`/`matrix` 骨架（PR #138）、RF-025 字体别名与诊断一致（PR #132）、RF-026 稀疏 cover/summary optimize（PR #147）；RF-018 非 PPT 图片格式仅设计评估（PR #146）。
 - 未实现 / 未验证 / 已知缺口：
-  - 主 CLI **没有** `inspect / mcp` 命令，也没有 stdio MCP 工具集；文档素材摄取（md/txt/docx/pdf，GEN-001）与大纲/证据溯源（GEN-002）已合入基线，`plan/generate --from` 交付包（GEN-003）见本分支 PR，Golden B 正式验收（GEN-004/005 与人工评分）尚未完成。
-  - `rewrite` 仅产出建议报告、暂未接入 `transform` 审批应用；离线 Replay 回归已覆盖，live 凭据已本地就绪（本地 wrapper，key 不落库）但 GEN-005 尚未运行，仍无 live 端点评测记录。
-  - Refine optimize 默认仍为 `preserve`，仅覆盖 4–5 条正文的纯文本 content 页，尚无表格/图表/图片/不规则文本页重设计（RF-023 开放 PR #134 在途）；交付级硬门为 opt-in `--verify-quality`（PR #130 已合并，默认不启用）。
-  - CI 工作流因上游 collector 401（issue #1297）临时恢复旧 inline workflows（PR #142；此前 PR #140 固定 ref 修复 415）；`render-preview` 为非阻断 job，未安装 fonts-noto-cjk；CI 未接线 Open XML SDK schema 校验（PR #121 的 `close-ticket` 修复已合并，C0 字体/schema 仍待 root 授权核实后写实）。
-  - 场景 A（3 份真实丑 PPT→optimize）与场景 B（3 份真实 md/docx/pdf→摄取→出片）语料已入库（SV-001/SV-002），但 Golden 验收尚未通过；下一步主线 RF-023（PR #134）→ GEN-003（本分支 PR）→ GEN-004/005 与 Golden B 验收，并行 RF-024（PR #138）（详见 `docs/status.md`）。
+  - 主 CLI **没有** `inspect / mcp` 命令，也没有 stdio MCP 工具集；文档素材链路已合并，但 Golden B 技术门通过（4 份素材 rules fallback rc=0、静态/OOXML/真实渲染视觉门 passed、Reviewer critical=0）**不等于正式验收通过**：`data_governance` P4 存在逐页回看发现的文本视觉重叠与多处省略号截断，人评签收表仍待人工填写（见 `docs/design/product/golden-acceptance.md` §6.3/§7）。
+  - `rewrite` 仅产出建议报告、暂未接入 `transform` 审批应用；live 评测已实际执行并记录失败与边界，生产提示词 live generate 0/4 的缺陷（F1–F9）尚未修复，不能当作 live 生成通过。
+  - Refine optimize 默认仍为 `preserve`；RF-023/RF-026 的 `p:style` 保真、卡片/多栏与稀疏 cover/summary optimize 为 opt-in（`--preserve-theme-shapes`），表格/图表/图片等原生内容页 optimize（RF-027）在途未合并；Golden A 4 份 SV 丑稿仍被质量门阻断（rc=2），尚未通过（见 `docs/design/product/golden-acceptance.md` §6.4）；交付级硬门为 opt-in `--verify-quality`（默认不启用）。
+  - CI 工作流因上游 collector 401（issue #1297）临时恢复旧 inline workflows（PR #142；此前 PR #140 固定 ref 修复 415，PR #149 draft C0 迁移未合并，不当作已合并）；`render-preview` 为非阻断 job，未安装 fonts-noto-cjk；CI 未接线 Open XML SDK schema 校验（PR #121 的 `close-ticket` 修复已合并，C0 字体/schema 仍待 root 授权核实后写实）。
+  - 下一步主线 RF-027（in_progress）→ 重跑 Golden A 四份丑稿 + 人评；并行完成 Golden B 人评签收；C0-BATCH 仍 blocked_root；live 评测 F1–F9 后续卡评估（详见 `docs/status.md`）。
 
 未实现的能力不会写进“已实现”清单。
 

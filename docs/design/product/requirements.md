@@ -46,9 +46,9 @@
 | REQ-B3 | **证据与数字保真**：Researcher 产出证据卡与来源映射；数字/引用/专有名词受保护；素材中未支持的主张标记 gap/降级，不编造 | P0 | 证据映射报告（claim → 来源段落/页）；数字/引用一致；保护字段校验测试 |
 | REQ-B4 | **Designer + 确定性引擎出片**：按大纲/骨架/素材表格/图表/图片经确定性引擎生成原生 PPTX（table/chart 原生可编辑、图片校验与裁剪、主题/模板继承） | P0 | 门禁通过；跨画布尺寸可用；未知骨架/缺图/native 约束报错；无手写坐标；每页挂 note 证据 |
 | REQ-B5 | **主 CLI 入口与交付包**：`pptforge plan --from ...`、`pptforge generate --from ...`，输出 PPTX + 大纲/计划 + 证据/覆盖报告 + 预览（可选）；Replay 离线可用，live LLM 通过环境变量配置；`inspect`/`mcp` 若 README 声明则必须存在或移除声明 | P0 | CLI 端到端测试（md/txt/docx/pdf 样例）；无 backends 时明确错误；密钥不落盘；交付包原子写；退出码语义一致 |
-| REQ-B6 | **生成后验证**：Reviewer（确定性规则）+ 静态/OOXML/视觉门 + 渲染回看；不合格阻断；语义评审独立 warning 命名空间 | P0 | 生成样例真实渲染逐页回看通过；不通过的页面给出可操作原因；证据记录到 docs/design/ 或 docs/evals/ |
+| REQ-B6 | **生成后验证**：Reviewer（确定性规则）+ 静态/OOXML/视觉门 + 渲染回看；不合格阻断；语义评审独立 warning 命名空间 | P0 | 生成样例真实渲染逐页回看通过；不通过的页面给出可操作原因；证据记录到 docs/design/ 或 docs/reviews/ |
 | REQ-B7 | **模板/品牌与版式选择**：用户模板优先级、主题色/字体继承；可选主题/骨架策略；封面/章节/内容/结论结构完整 | P1 | 模板路径/优先级测试；主题 token 来自 `theme.py`；视觉一致；不破坏原生可编辑 |
-| REQ-B8 | **live LLM 评测**：在配置 `PPTFORGE_LLM_*` 时产出真实端点评测报告（schema 稳定性、重试、端到端出片、视觉门） | P1（凭据阻塞） | `docs/evals/` 记录；凭据缺失时明确 blocked_external，不伪造结果 |
+| REQ-B8 | **live LLM 评测**：在配置 `PPTFORGE_LLM_*` 时产出真实端点评测报告（schema 稳定性、重试、端到端出片、视觉门） | P1（GEN-005 已执行并记录失败/边界） | `docs/reviews/` 记录（见 `docs/reviews/live-eval-2026-12-25.md`）；凭据缺失时明确 blocked_external，不伪造结果 |
 
 ### 2.3 跨场景与非功能需求
 
