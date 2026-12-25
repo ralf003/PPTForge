@@ -23,7 +23,7 @@ from pptx.util import Inches, Pt
 from pptforge.engine.preview import preview_pptx
 from pptforge.engine.renderer import render_deck
 from pptforge.engine.skeletons import COVER_LAYOUT, SUMMARY_LAYOUT
-from pptforge.gates.checks import _contrast_ratio, run_gates
+from pptforge.gates.checks import _contrast_ratio, _slide_background_hex, run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.gates.visual import run_visual_gates
 from pptforge.models import Deck, Item, Page
@@ -410,17 +410,11 @@ def _rewrite_theme_colors(pptx: Path, colors: dict[str, str]) -> None:
     tmp.replace(pptx)
 
 
-def _full_bleed_bg_hex(prs: Presentation, slide) -> str:
-    for shape in slide.shapes:
-        if shape.width == prs.slide_width and shape.height == prs.slide_height:
-            return str(shape.fill.fore_color.rgb)
-    raise AssertionError("缺少满版背景形状")
-
-
 def _assert_slide_contrast(
     prs: Presentation, slide, *, min_ratio: float = 4.5
 ) -> str:
-    bg_hex = _full_bleed_bg_hex(prs, slide)
+    bg_hex = _slide_background_hex(slide, prs.slide_width, prs.slide_height)
+    assert bg_hex is not None
     seen = 0
     for shape in slide.shapes:
         if not shape.has_text_frame:
@@ -1152,6 +1146,13 @@ def test_sparse_output_background_is_gate_visible_and_contrast_safe(
     for slide in rebuilt.slides:
         bg_hex = _assert_slide_contrast(rebuilt, slide)
         assert bg_hex == Palette().dark
+        assert not any(
+            shape.width == rebuilt.slide_width
+            and shape.height == rebuilt.slide_height
+            for shape in slide.shapes
+        ), "稀疏页背景应使用 slide 级 p:bg，不新增满版形状"
+    extracted = extract_deck(out, preserve_theme_shapes=True)
+    assert extracted.slides[0].elements[0].kind == "text"
 
 
 def test_sparse_skeleton_low_contrast_theme_fails_static_gate(
@@ -1238,6 +1239,70 @@ def test_sparse_low_contrast_light_template_falls_back_to_safe_palette(
     for slide in rebuilt.slides:
         bg_hex = _assert_slide_contrast(rebuilt, slide)
         assert bg_hex == Palette().dark
+
+
+@pytest.mark.parametrize("level", ["slide", "layout", "master"])
+def test_gate_reads_p_bg_solid_fill_for_contrast(tmp_path: Path, level: str) -> None:
+    prs = _blank_deck()
+    if level == "layout":
+        prs.slide_layouts[6].background.fill.solid()
+        prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+            "F5F5F5"
+        )
+    elif level == "master":
+        prs.slide_masters[0].background.fill.solid()
+        prs.slide_masters[0].background.fill.fore_color.rgb = RGBColor.from_string(
+            "F5F5F5"
+        )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    if level == "slide":
+        slide.background.fill.solid()
+        slide.background.fill.fore_color.rgb = RGBColor.from_string("F5F5F5")
+    _text(
+        slide,
+        1.0,
+        1.0,
+        8.0,
+        1.0,
+        "低对比文本",
+        font="Microsoft YaHei",
+        size=18,
+        color="FFFFFF",
+    )
+    path = tmp_path / f"p_bg_{level}.pptx"
+    prs.save(str(path))
+    report = run_gates(Presentation(str(path)))
+    assert any(
+        "对比度" in issue and "F5F5F5" in issue for issue in report.issues
+    ), report.issues
+
+
+def test_gate_keeps_full_bleed_shape_priority_over_p_bg(tmp_path: Path) -> None:
+    prs = _blank_deck()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    slide.background.fill.solid()
+    slide.background.fill.fore_color.rgb = RGBColor.from_string("F5F5F5")
+    bg = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5)
+    )
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = RGBColor.from_string("0B1F3A")
+    bg.line.fill.background()
+    _text(
+        slide,
+        1.0,
+        1.0,
+        8.0,
+        1.0,
+        "深底白字",
+        font="Microsoft YaHei",
+        size=18,
+        color="FFFFFF",
+    )
+    path = tmp_path / "shape_priority.pptx"
+    prs.save(str(path))
+    report = run_gates(Presentation(str(path)))
+    assert not any("对比度" in issue for issue in report.issues), report.issues
 
 
 def test_sparse_skeleton_geometry_is_declared_in_layout_tokens() -> None:

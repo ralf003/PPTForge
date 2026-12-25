@@ -39,6 +39,7 @@ OVERFLOW_TOL_IN = 0.10
 OVERLAP_MIN_AREA = 0.15
 
 _EMU_PER_INCH = 914400
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
 @dataclass
@@ -80,8 +81,90 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+def _valid_hex(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in value):
+        return value.upper()
+    return None
+
+
+def _theme_color_map(slide) -> dict[str, str]:
+    """读取 slide master 关联 theme 的 clrScheme，用于解析 p:bg schemeClr。"""
+    try:
+        master = slide.slide_layout.slide_master
+        theme_blob = None
+        for rel in master.part.rels.values():
+            if not rel.is_external and rel.reltype.endswith("/theme"):
+                theme_blob = rel.target_part.blob
+                break
+        if theme_blob is None:
+            return {}
+        from xml.etree import ElementTree as ET
+
+        root = ET.fromstring(theme_blob)
+        clr_scheme = root.find(f".//{{{_A_NS}}}clrScheme")
+        if clr_scheme is None:
+            return {}
+        colors: dict[str, str] = {}
+        for slot in clr_scheme:
+            slot_name = slot.tag.rsplit("}", 1)[-1]
+            for child in slot:
+                child_tag = child.tag.rsplit("}", 1)[-1]
+                raw = None
+                if child_tag == "srgbClr":
+                    raw = child.get("val")
+                elif child_tag == "sysClr":
+                    raw = child.get("lastClr") or child.get("val")
+                color = _valid_hex(raw)
+                if color is not None:
+                    colors[slot_name] = color
+                    break
+        return colors
+    except Exception:
+        return {}
+
+
+_SCHEME_ALIASES = {
+    "bg1": "lt1",
+    "tx1": "dk1",
+    "bg2": "lt2",
+    "tx2": "dk2",
+}
+
+
+def _xml_solid_bg_hex(root, theme_colors: dict[str, str]) -> str | None:
+    """从 p:cSld/p:bg/p:bgPr/a:solidFill 解析纯色背景（srgb/sys/scheme）。"""
+    c_sld = root.find(qn("p:cSld"))
+    if c_sld is None:
+        return None
+    bg = c_sld.find(qn("p:bg"))
+    if bg is None:
+        return None
+    bg_pr = bg.find(qn("p:bgPr"))
+    if bg_pr is None:
+        return None
+    solid = bg_pr.find(qn("a:solidFill"))
+    if solid is None:
+        return None
+    for child in solid:
+        if child.tag == qn("a:srgbClr"):
+            color = _valid_hex(child.get("val"))
+        elif child.tag == qn("a:sysClr"):
+            color = _valid_hex(child.get("lastClr") or child.get("val"))
+        elif child.tag == qn("a:schemeClr"):
+            scheme = child.get("val") or ""
+            key = _SCHEME_ALIASES.get(scheme, scheme)
+            color = theme_colors.get(key)
+        else:
+            continue
+        if color is not None:
+            return color
+    return None
+
+
 def _slide_background_hex(slide, width: int, height: int) -> str | None:
-    """提取铺满画布的背景矩形填充色；找不到返回 None。"""
+    """提取铺满画布的背景色：满版形状优先，其次 slide/layout/master 的 p:bg 纯色填充。"""
     for shape in slide.shapes:
         if shape.left is None or shape.width is None:
             continue
@@ -95,6 +178,22 @@ def _slide_background_hex(slide, width: int, height: int) -> str | None:
                 return str(shape.fill.fore_color.rgb)
             except Exception:
                 continue
+    roots = []
+    try:
+        roots = [
+            slide._element,
+            slide.slide_layout._element,
+            slide.slide_layout.slide_master._element,
+        ]
+    except Exception:
+        roots = []
+    theme_colors: dict[str, str] | None = None
+    for root in roots:
+        if theme_colors is None:
+            theme_colors = _theme_color_map(slide)
+        color = _xml_solid_bg_hex(root, theme_colors)
+        if color is not None:
+            return color
     return None
 
 

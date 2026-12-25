@@ -1237,13 +1237,7 @@ def test_contrast_uses_layout_dark_background(tmp_path: Path) -> None:
     )
     assert report.coverage["preserved"] == 1
     rebuilt = extract_deck(out, preserve_theme_shapes=True)
-    rebuilt_texts = [
-        element
-        for element in rebuilt.slides[0].elements
-        if element.kind == "text" and element.paragraphs
-    ]
-    assert rebuilt_texts
-    assert rebuilt_texts[0].paragraphs[0].runs[0].color_hex == "FFFFFF"
+    assert rebuilt.slides[0].elements[0].paragraphs[0].runs[0].color_hex == "FFFFFF"
 
 
 def test_detached_container_text_blocked_by_later_decoration_falls_back(
@@ -1381,13 +1375,7 @@ def test_bgref_non_solid_idx_is_treated_as_unknown_background(
     )
     assert report.coverage["preserved"] == 1
     rebuilt = extract_deck(out, preserve_theme_shapes=True)
-    rebuilt_texts = [
-        element
-        for element in rebuilt.slides[0].elements
-        if element.kind == "text" and element.paragraphs
-    ]
-    assert rebuilt_texts
-    assert rebuilt_texts[0].paragraphs[0].runs[0].color_hex == "FFFFFF"
+    assert rebuilt.slides[0].elements[0].paragraphs[0].runs[0].color_hex == "FFFFFF"
 
 
 def test_needs_user_autoshape_text_fallback_is_opt_in_only() -> None:

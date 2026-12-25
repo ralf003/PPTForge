@@ -44,12 +44,15 @@ in-place 挪动：
      字体统一 `Microsoft YaHei`（latin/ea/cs），投影级字号 ≥13pt。
 3. **视觉形态与背景门禁**：沿用 Renderer 标准 cover/summary 的深底全幅设计（主题 `palette.dark`），
    封面为强调竖条 + 单行优先的大标题 + 副标题 + 底部元信息行；结论页为强调竖条 + 标题 +
-   逐行结论要点（每次要点带强调条，多要点分隔线）。两骨架统一调用既有 `Renderer._add_slide(p.dark)`
-   生成**满版背景形状**并完成 per-slide setup（不再自建 `_background_slide` 或重赋私有缩放属性）；
-   主题色来自 `theme_from_profile()`，与模板/源主题基底兼容，且静态门 `gates/checks.py` 的对比度检查
-   能真实看到该背景（浅色/低对比模板会触发 `theme_from_profile()` 安全回退默认色板；直接低对比渲染
-   会被静态门报错）。版式继承经既有 `_render_redesign_page()` → `get_layout()` / `Renderer.append_page()`
-   → `_blank_layout` → `_add_slide()` 链路；备注走既有 redesign 备注迁移，数量、文本与顺序保持不变。
+   逐行结论要点（每次要点带强调条，多要点分隔线）。两骨架通过 `_background_slide()` 调用既有
+   `Renderer._add_slide(p.dark)` 完成 per-slide setup 与 layout 继承，再移除临时满版形状并写入
+   slide 级 `p:bg` 纯色（保持形状树“文本优先”、输出 `elements[0]` 仍为文本的旧契约，无额外形状）。
+   同时扩展 `gates/checks.py` 的 `_slide_background_hex()`：满版形状背景优先级不变，若无满版形状则
+   从 slide/layout/master 的 `p:bgPr/a:solidFill` 解析纯色背景（支持 srgb/sys/scheme 主题色）用于
+   真实对比度检查。主题色来自 `theme_from_profile()`，与模板/源主题基底兼容（浅色/低对比模板会安全
+   回退默认色板；直接低对比渲染会被静态门报错）。版式继承经既有 `_render_redesign_page()` →
+   `get_layout()` / `Renderer.append_page()` → `_blank_layout` → `_add_slide()` 链路；备注走既有
+   redesign 备注迁移，数量、文本与顺序保持不变。
 4. **触发边界**：仅 `strategy=optimize` 且显式 `preserve_theme_shapes=True`，且页面
    `role_hint in ("cover", "summary")`、全部元素均为纯文本、非多栏布局时触发。
    含 picture/table/chart/other 或 unsupported/degradation 的页面在进入稀疏重建前即被拒绝，
@@ -101,7 +104,8 @@ staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `rol
 ## 本地验收结果（部分验收）
 
 环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
-`pytest` 568 passed（含新增 33 项稀疏/非文本/回退/布局继承/对比度回归测试）；渲染环境
+`pytest` 572 passed（含新增 37 项稀疏/非文本/回退/布局继承/对比度回归测试；base 版本
+`tests/test_refine_layout_optimize.py` 原样未改且两项 trusted 测试通过）；渲染环境
 LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。
 
 命令（每份 fixture）：
@@ -147,15 +151,19 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
    仅两者都失败才返回合并原因并 `OPT-001`。新增 4 行 cover 元信息、超长副标题、>4 条 summary 要点
    用例，验证仍走 `preserve-layout` / `layout-optimize-v1`、roles/元素完整保留且输出内容与 notes 无损；
    超长标题/超长 summary 文本双失败用例验证合并原因与显式回退。
-3. **layout 继承契约**：移除自建 `_background_slide()` 与私有 `_pptforge_scale` 赋值，改走与其它骨架
-   一致的 `Renderer._add_slide()`；版式继承走 `get_layout()` / `append_page()` / `_blank_layout` 既有链路。
+3. **layout 继承契约**：`_background_slide()` 基于标准 `Renderer._add_slide()` 完成 layout 继承与
+   per-slide setup（不自赋私有 `_pptforge_scale`），随后将临时满版形状转为 slide 级 `p:bg` 以保持
+   输出元素顺序；版式继承走 `get_layout()` / `append_page()` / `_blank_layout` 既有链路。
    新增自定义非 Blank layout 的 source 与 template 双回归测试，断言输出 slide 继承自定义 layout 名称
    与模板画布尺寸且静态门通过。
 4. **几何 token 化**：`_cover` 底部规则线与 `_summary` 标题-only 规则线、要点说明间距全部移入
    `COVER_LAYOUT` / `SUMMARY_LAYOUT` 并统一引用，无散落坐标常量。
-5. **静态对比度门真实生效**：满版背景形状使 `gates/checks.py` 对比度检查可见；新增输出对比度
-   WCAG 断言（全文本 ≥4.5）、低对比骨架直接被静态门报错用例、浅色/低对比模板经 `theme_from_profile()`
-   安全回退默认色板并通过静态门/视觉门用例；未削弱任何现有检查。
+5. **静态对比度门真实生效（不改既有断言）**：恢复 `p:bg` 页面背景（不新增满版形状），扩展
+   `gates/checks.py` 的背景下沉解析（slide/layout/master `p:bgPr` pure solid fill，覆盖
+   srgb/sys/scheme；满版形状优先级保持不变）。新增输出 WCAG 对比度 ≥4.5 断言、slide/layout/master
+   三层 `p:bg` 解析与低对比报错用例、满版形状优先级不回归用例、低对比骨架直接被静态门报错用例、
+   浅色/低对比模板经 `theme_from_profile()` 安全回退默认色板并通过静态门/视觉门用例；
+   `tests/test_refine_layout_optimize.py` 已恢复为 base `11bb1b9` 原样，两项 trusted 测试原样通过。
 
 ## 已知边界与遗留项
 
@@ -163,10 +171,13 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
   几何优化语义，不会自动改成深底封面/结论页。
 - cover 元信息行上限 3 行、summary 要点上限 4 条；超出时先回退 `layout-optimize-v1`，两者都无法
   安全容纳时才显式 `OPT-001`（不截断）。多段文本按首段/其余段拆分；极端长文本可能触发回退。
-- 新骨架背景为满版主题形状（`Renderer._add_slide`），静态门对比度真实生效：低对比/浅色模板会由
-  `theme_from_profile()` 安全回退默认色板；直接用低对比 palette 渲染骨架会被 `run_gates` 报对比度问题
-  （均有回归测试覆盖）。两处既有 opt-in 对比度断言已改为按文本元素定位（不再假设 elements[0] 是文本），
-  原白色文本断言保持不变。
+- 新骨架背景为 slide 级 `p:bg` 主题纯色（不新增满版形状），静态门对比度真实生效：`gates/checks.py`
+  在无满版形状时从 slide/layout/master 的 `p:bgPr/a:solidFill` 解析背景色（满版形状优先不变）；
+  低对比/浅色模板会由 `theme_from_profile()` 安全回退默认色板；直接用低对比 palette 渲染骨架会被
+  `run_gates` 报对比度问题（均有回归测试覆盖）。既有 `tests/test_refine_layout_optimize.py` 保持
+  base 版本不变（含 `elements[0]` 文本断言），两项 trusted 测试通过。
 - 本地视觉复核基于 LibreOffice 7.3.3.2 渲染，字体替换与 PowerPoint 存在细微字宽差异；单行标题已留
   90% 安全余量，最终交付仍保留人工/视觉确认位。
 - 本次未改 README / docs/status / 依赖 / `.github` / `scripts` / `examples`；未改 `theme.py` 公共契约。
+  为让静态对比度门能读取 `p:bg` 背景，按评审要求扩展了 `src/pptforge/gates/checks.py` 的背景色解析
+  （满版形状优先级与现有检查均未削弱）。
