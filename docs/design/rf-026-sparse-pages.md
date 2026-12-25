@@ -106,7 +106,7 @@ staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `rol
 ## 本地验收结果（部分验收）
 
 环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
-`pytest` 594 passed（含新增 59 项稀疏/非文本/回退/布局继承/对比度/背景解析/审计回归测试；base 版本
+`pytest` 601 passed（含新增 66 项稀疏/非文本/回退/布局继承/对比度/背景解析/审计回归测试；base 版本
 `tests/test_refine_layout_optimize.py` 原样未改且两项 trusted 测试通过）；渲染环境
 LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。新增测试文件无任何
 `skip`/`skipif`：有渲染工具时执行真实渲染视觉门阈值断言，CI 无工具时执行确定性替代断言
@@ -197,6 +197,21 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
    目标 `canvas_h / 2` 划分 subtitle/meta。新增 13.333×10 非默认画布、4:3 源 + 10×10
    letterbox 模板、以及直接 `_build_sparse_page_spec` 映射分类用例，验证 subtitle/meta
    分类与目标坐标正确。
+
+## 评审修订对应（Round 4）
+
+- **GATE-BG-STYLE-FILL-MISCLASSIFIED**：修正 `_full_bleed_shape_state()` 对满版形状样式的判定：
+  - 仅 `fill.type == MSO_FILL_TYPE.BACKGROUND`（显式 `noFill`，无论是否有 text_frame）判 transparent；
+  - 或 `fill.type is None` 且无 `p:style` 非零 `a:fillRef`（idx != 0）且确为真实文本框
+    （`p:cNvSpPr@txBox=1`）判 transparent；`p:style/a:fillRef idx="0"` 正确解析为无填充样式
+    （textbox 可透明；非 textbox 仍停止回退，不误用下层背景）；
+  - 其余 `fill.type is None` 的样式推导填充（`fillRef idx != 0`，含 `add_shape()` 默认主题填充）、
+    无法解析的 idx/无 fillRef 的未知样式、渐变/图片/复杂填充均判 unknown/opaque，停止向
+    slide/layout/master 回退，避免假对比度失败。
+- 新增回归：`add_shape()` 默认 `p:style` 满版带文本 autoshape（`fill.type=None`）不被判 transparent；
+  显式 `noFill` 满版带文本形状仍 transparent；无 `p:style` 文本盒 `fill.type=None` 仍 transparent；
+  `fillRef idx=0` 在 autoshape 与 textbox 下的正确解析；未知 idx/缺失 fillRef/非零 idx 均停止回退。
+  4 份 fixture 视觉与静态结果复跑不变；base 旧测试未改、无 skip。
 
 ## 已知边界与遗留项
 

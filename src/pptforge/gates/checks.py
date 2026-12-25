@@ -252,6 +252,39 @@ def _xml_bg_state(root, theme_colors: dict[str, str]) -> tuple[str, str | None]:
     return _BG_SOLID, color
 
 
+def _is_textbox_shape(shape) -> bool:
+    """Whether shape is a real text box (p:cNvSpPr@txBox=1), not an autoshape."""
+    try:
+        nv_sp_pr = shape._element.find(qn("p:nvSpPr"))
+        if nv_sp_pr is None:
+            return False
+        c_nv_sp_pr = nv_sp_pr.find(qn("p:cNvSpPr"))
+        if c_nv_sp_pr is None:
+            return False
+        return c_nv_sp_pr.get("txBox") in ("1", "true", "True")
+    except Exception:
+        return False
+
+
+def _style_fill_ref(shape) -> tuple[bool, int | None]:
+    """Return (has_fill_ref, idx) for p:style/a:fillRef."""
+    try:
+        style = shape._element.find(qn("p:style"))
+    except Exception:
+        return False, None
+    if style is None:
+        return False, None
+    fill_ref = style.find(qn("a:fillRef"))
+    if fill_ref is None:
+        return False, None
+    raw_idx = fill_ref.get("idx")
+    try:
+        idx = int(raw_idx) if raw_idx is not None else None
+    except ValueError:
+        idx = None
+    return True, idx
+
+
 def _full_bleed_shape_state(
     shape, width: int, height: int
 ) -> tuple[str, str | None]:
@@ -278,8 +311,21 @@ def _full_bleed_shape_state(
         if color is None:
             return "unknown", None
         return "solid", color
-    if fill_type is None or fill_type == MSO_FILL_TYPE.BACKGROUND:
-        if getattr(shape, "has_text_frame", False):
+    if fill_type == MSO_FILL_TYPE.BACKGROUND:
+        # explicit <a:noFill/>: transparent regardless of text frame
+        return "transparent", None
+    if fill_type is None:
+        has_fill_ref, fill_ref_idx = _style_fill_ref(shape)
+        if has_fill_ref:
+            if fill_ref_idx is None or fill_ref_idx != 0:
+                # style-derived opaque/theme fill (idx!=0) or unparsable idx
+                return "unknown", None
+            # idx==0 means no fill style; only known text boxes are transparent
+            if _is_textbox_shape(shape):
+                return "transparent", None
+            return "unknown", None
+        if _is_textbox_shape(shape):
+            # known text box with no inherited fill style and no explicit fill
             return "transparent", None
         return "unknown", None
     # gradient / picture / pattern fill: background unknown, stop inheritance

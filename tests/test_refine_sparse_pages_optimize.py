@@ -17,6 +17,7 @@ from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
+from pptx.enum.dml import MSO_FILL_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
@@ -84,6 +85,21 @@ def _text(
     run.font.name = font
     run.font.size = Pt(size)
     run.font.bold = bold
+    run.font.color.rgb = RGBColor.from_string(color)
+
+
+def _set_shape_text(
+    shape,
+    text: str,
+    *,
+    color: str = "FFFFFF",
+    size: float = 18,
+) -> None:
+    shape.text_frame.clear()
+    run = shape.text_frame.paragraphs[0].add_run()
+    run.text = text
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(size)
     run.font.color.rgb = RGBColor.from_string(color)
 
 
@@ -1570,6 +1586,149 @@ def test_gate_p_bg_unsupported_color_transform_stops_fallback(
         size=18,
         color="FFFFFF",
     )
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_gate_full_bleed_style_fill_autoshape_not_transparent() -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height
+    )
+    _set_shape_text(shape, "样式填充白字")
+    assert shape.fill.type is None
+    style = shape._element.find(qn("p:style"))
+    assert style is not None
+    fill_ref = style.find(qn("a:fillRef"))
+    assert fill_ref is not None
+    assert int(fill_ref.get("idx") or "0") > 0
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_gate_full_bleed_explicit_nofill_text_shape_is_transparent() -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height
+    )
+    shape.fill.background()
+    _set_shape_text(shape, "显式无填充白字")
+    assert shape.fill.type == MSO_FILL_TYPE.BACKGROUND
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) == "F5F5F5"
+    report = run_gates(prs)
+    assert any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_gate_full_bleed_textbox_none_fill_without_style_is_transparent() -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(
+        0, 0, prs.slide_width, prs.slide_height
+    )
+    sp_pr = box._element.find(qn("p:spPr"))
+    assert sp_pr is not None
+    for no_fill in sp_pr.findall(qn("a:noFill")):
+        sp_pr.remove(no_fill)
+    assert box.fill.type is None
+    assert box._element.find(qn("p:style")) is None
+    _set_shape_text(box, "无填充文本框白字")
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) == "F5F5F5"
+    report = run_gates(prs)
+    assert any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_gate_full_bleed_fillref_idx_zero_handling() -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    autoshape = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height
+    )
+    style = autoshape._element.find(qn("p:style"))
+    assert style is not None
+    fill_ref = style.find(qn("a:fillRef"))
+    assert fill_ref is not None
+    fill_ref.set("idx", "0")
+    _set_shape_text(autoshape, "idx零样式白字")
+    assert autoshape.fill.type is None
+    # autoshape（非 textbox）即便 fillRef idx=0 也不得回退下层 p:bg 误判
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
+
+    prs2 = _blank_deck()
+    prs2.slide_layouts[6].background.fill.solid()
+    prs2.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide2 = prs2.slides.add_slide(prs2.slide_layouts[6])
+    textbox = slide2.shapes.add_textbox(
+        0, 0, prs2.slide_width, prs2.slide_height
+    )
+    tb_sp_pr = textbox._element.find(qn("p:spPr"))
+    assert tb_sp_pr is not None
+    for no_fill in tb_sp_pr.findall(qn("a:noFill")):
+        tb_sp_pr.remove(no_fill)
+    tb_style = parse_xml(
+        '<p:style xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef>'
+        '<a:fillRef idx="0"><a:schemeClr val="accent1"/></a:fillRef>'
+        '<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef>'
+        '<a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef>'
+        "</p:style>"
+    )
+    tb_sp_pr.addnext(tb_style)
+    assert textbox.fill.type is None
+    # textbox + fillRef idx=0 视为无填充文本盒子，可回退布局背景
+    assert (
+        _slide_background_hex(slide2, prs2.slide_width, prs2.slide_height)
+        == "F5F5F5"
+    )
+
+
+@pytest.mark.parametrize("idx_value", ["abc", "3", None])
+def test_gate_full_bleed_unknown_or_nonzero_style_fill_stops_fallback(
+    idx_value: str | None,
+) -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height
+    )
+    style = shape._element.find(qn("p:style"))
+    assert style is not None
+    fill_ref = style.find(qn("a:fillRef"))
+    assert fill_ref is not None
+    if idx_value is None:
+        style.remove(fill_ref)
+    else:
+        fill_ref.set("idx", idx_value)
+    _set_shape_text(shape, "未知样式白字")
+    assert shape.fill.type is None
     assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
     report = run_gates(prs)
     assert not any("对比度" in issue for issue in report.issues), report.issues
