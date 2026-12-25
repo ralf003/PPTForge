@@ -28,6 +28,7 @@ from pptforge.refine.optimize import (
     LAYOUT_OPTIMIZE_SKELETON,
     OPTIMIZE_STRATEGIES,
     build_optimized_page,
+    theme_from_profile,
 )
 from pptforge.refine.template import TemplateProfile, load_template_profile, match_layout
 from pptforge.refine.text_split import TextSplitPart, split_text_element
@@ -292,6 +293,13 @@ def build_plan(
                     canvas_w,
                     canvas_h,
                     preserve_theme_shapes=preserve_theme_shapes,
+                    source_width_in=ir.slide_width_in,
+                    source_height_in=ir.slide_height_in,
+                    theme=theme_from_profile(
+                        profile,
+                        canvas_w if canvas_w and canvas_w > 0 else 13.333,
+                        canvas_h if canvas_h and canvas_h > 0 else 7.5,
+                    ),
                 )
             if spec is not None:
                 optimization_spec = spec
@@ -324,7 +332,10 @@ def build_plan(
             skeleton = str(optimization_spec["skeleton"])
             role_labels = {
                 "title": "标题→标题区",
+                "subtitle": "副标题/元信息→副标题区",
+                "meta": "元信息/日期→页脚元信息区",
                 "track": "条目→轨迹",
+                "point": "结论要点→结论行",
                 "claim": "末条→结论带",
                 "empty": "空文本框移除",
             }

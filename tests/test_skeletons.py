@@ -112,6 +112,25 @@ MATRIX_PAGE = Page(
     note="矩阵要点与判定口径留档。",
 )
 
+COVER_PAGE = Page(
+    role="cover",
+    skeleton="cover",
+    title="2026 Q3 季度经营复盘（草稿版）",
+    subtitle="汇报人：运营部 · 内部临时稿 · 请勿外传",
+    items=[Item(name="2026-10-08")],
+    note="封面元信息留档。",
+)
+
+SUMMARY_PAGE = Page(
+    role="summary",
+    skeleton="summary",
+    title="结论（待补充）",
+    items=[
+        Item(name="整体达成收入目标，但交付与门店体验仍需专项改进。"),
+    ],
+    note="结论口径留档。",
+)
+
 
 def _deck(page: Page) -> Deck:
     return Deck(title="骨架测试", pages=[page])
@@ -132,6 +151,8 @@ def _build(page: Page, tmp_path, name: str) -> Presentation:
         (CHART_PAGE, "chart"),
         (FLOW_PAGE, "flow"),
         (MATRIX_PAGE, "matrix"),
+        (COVER_PAGE, "cover"),
+        (SUMMARY_PAGE, "summary"),
     ],
 )
 def test_each_skeleton_passes_gates(page: Page, name: str, tmp_path) -> None:

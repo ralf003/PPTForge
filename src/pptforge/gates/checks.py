@@ -14,10 +14,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from pptx.enum.dml import MSO_FILL_TYPE
 from pptx.oxml.ns import qn
 from pptx.presentation import Presentation
 from pptx.util import Inches
 
+from pptforge.gates.background import BG_SOLID, p_bg_state
+from pptforge.gates.background import valid_hex as _valid_hex
 from pptforge.theme import FONT_FAMILY, is_font_family_allowed
 
 # 投影级最小字号（pt），脚注为全稿下限
@@ -80,26 +83,105 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _slide_background_hex(slide, width: int, height: int) -> str | None:
-    """提取铺满画布的背景矩形填充色或 slide 级背景填充色；找不到返回 None。"""
-    for shape in slide.shapes:
-        if shape.left is None or shape.width is None:
-            continue
-        if (
-            abs(shape.left) <= _TOL_EMU
-            and abs(shape.top) <= _TOL_EMU
-            and abs(shape.width - width) <= _TOL_EMU
-            and abs(shape.height - height) <= _TOL_EMU
-        ):
-            try:
-                return str(shape.fill.fore_color.rgb)
-            except Exception:
-                continue
+def _is_textbox_shape(shape) -> bool:
+    """Whether shape is a real text box (p:cNvSpPr@txBox=1), not an autoshape."""
     try:
-        if slide.background.fill.type is not None:
-            return str(slide.background.fill.fore_color.rgb)
+        nv_sp_pr = shape._element.find(qn("p:nvSpPr"))
+        if nv_sp_pr is None:
+            return False
+        c_nv_sp_pr = nv_sp_pr.find(qn("p:cNvSpPr"))
+        if c_nv_sp_pr is None:
+            return False
+        return c_nv_sp_pr.get("txBox") in ("1", "true", "True")
     except Exception:
-        pass
+        return False
+
+
+def _style_fill_ref(shape) -> tuple[bool, int | None]:
+    """Return (has_fill_ref, idx) for p:style/a:fillRef."""
+    try:
+        style = shape._element.find(qn("p:style"))
+    except Exception:
+        return False, None
+    if style is None:
+        return False, None
+    fill_ref = style.find(qn("a:fillRef"))
+    if fill_ref is None:
+        return False, None
+    raw_idx = fill_ref.get("idx")
+    try:
+        idx = int(raw_idx) if raw_idx is not None else None
+    except ValueError:
+        idx = None
+    return True, idx
+
+
+def _full_bleed_shape_state(
+    shape, width: int, height: int
+) -> tuple[str, str | None]:
+    """Classify a full-bleed shape: not_bleed/transparent/solid/unknown."""
+    if None in (shape.left, shape.top, shape.width, shape.height):
+        return "not_bleed", None
+    if not (
+        abs(shape.left) <= _TOL_EMU
+        and abs(shape.top) <= _TOL_EMU
+        and abs(shape.width - width) <= _TOL_EMU
+        and abs(shape.height - height) <= _TOL_EMU
+    ):
+        return "not_bleed", None
+    try:
+        fill = shape.fill
+        fill_type = fill.type
+    except Exception:
+        return "unknown", None
+    if fill_type == MSO_FILL_TYPE.SOLID:
+        try:
+            color = _valid_hex(str(fill.fore_color.rgb))
+        except Exception:
+            return "unknown", None
+        if color is None:
+            return "unknown", None
+        return "solid", color
+    if fill_type == MSO_FILL_TYPE.BACKGROUND:
+        # explicit <a:noFill/>: transparent regardless of text frame
+        return "transparent", None
+    if fill_type is None:
+        has_fill_ref, fill_ref_idx = _style_fill_ref(shape)
+        if has_fill_ref:
+            if fill_ref_idx is None or fill_ref_idx != 0:
+                # style-derived opaque/theme fill (idx!=0) or unparsable idx
+                return "unknown", None
+            # idx==0 means no fill style; only known text boxes are transparent
+            if _is_textbox_shape(shape):
+                return "transparent", None
+            return "unknown", None
+        if _is_textbox_shape(shape):
+            # known text box with no inherited fill style and no explicit fill
+            return "transparent", None
+        return "unknown", None
+    # gradient / picture / pattern fill: background unknown, stop inheritance
+    return "unknown", None
+
+
+def _slide_background_hex(slide, width: int, height: int) -> str | None:
+    """提取页面背景色。
+
+    优先满版形状（按 z-order 顶层优先）；无满版形状时按 slide -> layout -> master
+    解析 p:bg 纯色填充。遇到 slide/layout 级不可解析背景（gradFill/blipFill/bgRef、
+    颜色变换不支持等）立即停止向下回退，避免拿低层颜色误判对比度。
+    """
+    for shape in reversed(list(slide.shapes)):
+        state, color = _full_bleed_shape_state(shape, width, height)
+        if state == "not_bleed" or state == "transparent":
+            continue
+        if state == "solid":
+            return color
+        return None
+    state, color, _level = p_bg_state(slide)
+    if state == BG_SOLID and color is not None:
+        return color
+    # BG_SOLID_REF (legacy bgRef), unsupported art/transforms and absent keep
+    # prior contrast-gate behavior: unknown background -> skip contrast check.
     return None
 
 
