@@ -110,6 +110,33 @@ pptforge refine rewrite deck.pptx --replay replay.json --out rewrite.json
 - 超容量页：多元素溢出做元素级拆页；单元素超容量默认 `needs_user`，opt-in `--split-overflow-text` 按段/句拆分（单句超容量、多 run 异构、无句级边界等不安全情况仍回退 `needs_user`）。
 - 设计文档：`docs/design/refine-v1-architecture.md`、`docs/design/refine-r3-plan.md`、`docs/design/refine-e2e-verification.md`。
 
+## 文档素材生成（plan / generate）
+
+从 md / txt / docx / pdf 素材离线生成可审阅大纲与交付包（默认规则 fallback，不访问网络；`--replay` 走离线确定性 Replay 后端）：
+
+```bash
+# 摄取 + 规划 + 证据（省略 --out/--report 时向 stdout 输出完整规划报告）
+pptforge plan --from examples/product/source_docs/ai_ops_market_report.md \
+  --out brief.json --report plan-report.json
+
+# 端到端生成原生可编辑 PPTX 交付包 + 真实渲染预览 PNG
+pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
+  --out delivery/ --preview-dir previews/
+
+# 离线 Replay 回归（格式 {"responses": {"Director（导演）": "...", "Researcher（研究专家）": "..."}, "default": ""}）
+pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
+  --out delivery/ --replay replay.json
+
+# 在交付包内包含 preview/ 逐页渲染 PNG
+pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
+  --out delivery/ --preview
+```
+
+- `plan` 支持 `--topic/--audience/--max-pages/--protected-term(可重复)/--replay/--max-attempts`，`--out` 写冻结 `DeckBrief`（`brief.json`），`--report` 写完整规划/证据/provenance 报告。
+- `generate` 交付包固定包含 `deck.pptx`、`brief.json`、`evidence.json`、`report.json`（`--out <dir>`；`--report <file>` 可另写一份报告副本；`--preview` 或 `--preview-dir <dir>` 保留真实渲染 PNG）。
+- 出片后在 staging 执行静态门、OOXML 预检与真实渲染视觉门（soffice→pdftoppm），结果写入 `report.json.quality`；任一硬门失败或渲染工具不可用均显式阻断（rc=2），原子提交失败回滚，不覆盖已有交付、不留残留产物；源文档只读。`--preview-dir` 须为独立目录。
+- 错误统一输出到 stderr（`错误：...`）并返回 rc=2；成功交付包不含时间戳/随机量，重复运行字节一致。设计/字段 schema 与验证证据见 `docs/design/gen-003-cli-delivery.md`。
+
 ## 视觉语法：七个骨架
 
 | 骨架 | 承载的语义 | 图面形态 |
@@ -163,14 +190,14 @@ pptforge refine rewrite deck.pptx --replay replay.json --out rewrite.json
 当前是 **P0**，接口在 0.x 不承诺稳定。完整、可核验的能力清单与 Golden 验收定义见 [`docs/status.md`](docs/status.md)。
 
 - 已实现且已验证：
-  - YAML→PPTX：实际 CLI 为 `doctor / validate / build / verify / review / check-visual / refine`；七骨架（`track / stat / topology / hero / split / table / chart`，含原生可编辑 table/chart 与图片骨架）；静态门 ST001–ST006、OOXML 包预检与轴 ID 修复、按页型分档的视觉门及真实渲染验证证据（见 `docs/design/render-verification.md`）；角色库（Director/Researcher/Designer/Reviewer/Pipeline）与离线 Replay 闭环（Python API，主 CLI 未暴露）。
+  - YAML→PPTX：实际 CLI 为 `doctor / validate / build / verify / review / check-visual / plan / generate / refine`；七骨架（`track / stat / topology / hero / split / table / chart`，含原生可编辑 table/chart 与图片骨架）；静态门 ST001–ST006、OOXML 包预检与轴 ID 修复、按页型分档的视觉门及真实渲染验证证据（见 `docs/design/render-verification.md`）；角色库（Director/Researcher/Designer/Reviewer/Pipeline）与离线 Replay 闭环（主 CLI 已通过 `plan/generate --replay` 暴露）。
   - Refine v1：`diagnose / plan / transform / normalize / rewrite`；verbatim 保真重建、已确认 normalize 应用、opt-in 段/句级拆页、模板/母版/版式继承与交付包；RF-019 显式 AUTO_SHAPE 保真（PR #124）、RF-020 表格合并/几何与图片裁切/旋转保真（PR #125）、RF-021 opt-in optimize 文本页→`track` 骨架（PR #126）、RF-022 opt-in 交付级质量验证（PR #130）、RF-025 字体别名与诊断一致（PR #132）；Golden A/B 语料与验收入口 SV-001（PR #131）/ SV-002（PR #143，仅语料，验收未通过）。
 - 未实现 / 未验证 / 已知缺口：
-  - 主 CLI **没有** `plan / generate / inspect / mcp` 命令，也没有 stdio MCP 工具集；文档素材摄取（md/txt/docx/pdf）、大纲/证据溯源与生成交付包尚未合入 main（GEN-001 开放 PR #129 在途；GEN-002/003 待做）。
+  - 主 CLI **没有** `inspect / mcp` 命令，也没有 stdio MCP 工具集；文档素材摄取（md/txt/docx/pdf，GEN-001）与大纲/证据溯源（GEN-002）已合入基线，`plan/generate --from` 交付包（GEN-003）见本分支 PR，Golden B 正式验收（GEN-004/005 与人工评分）尚未完成。
   - `rewrite` 仅产出建议报告、暂未接入 `transform` 审批应用；离线 Replay 回归已覆盖，live 凭据已本地就绪（本地 wrapper，key 不落库）但 GEN-005 尚未运行，仍无 live 端点评测记录。
   - Refine optimize 默认仍为 `preserve`，仅覆盖 4–5 条正文的纯文本 content 页，尚无表格/图表/图片/不规则文本页重设计（RF-023 开放 PR #134 在途）；交付级硬门为 opt-in `--verify-quality`（PR #130 已合并，默认不启用）。
   - CI 工作流因上游 collector 401（issue #1297）临时恢复旧 inline workflows（PR #142；此前 PR #140 固定 ref 修复 415）；`render-preview` 为非阻断 job，未安装 fonts-noto-cjk；CI 未接线 Open XML SDK schema 校验（PR #121 的 `close-ticket` 修复已合并，C0 字体/schema 仍待 root 授权核实后写实）。
-  - 场景 A（3 份真实丑 PPT→optimize）与场景 B（3 份真实 md/docx/pdf→摄取→出片）语料已入库（SV-001/SV-002），但 Golden 验收尚未通过；下一步主线 RF-023（PR #134）→ GEN-001（PR #129）→ GEN-002 → GEN-003，并行 RF-024（PR #138）（详见 `docs/status.md`）。
+  - 场景 A（3 份真实丑 PPT→optimize）与场景 B（3 份真实 md/docx/pdf→摄取→出片）语料已入库（SV-001/SV-002），但 Golden 验收尚未通过；下一步主线 RF-023（PR #134）→ GEN-003（本分支 PR）→ GEN-004/005 与 Golden B 验收，并行 RF-024（PR #138）（详见 `docs/status.md`）。
 
 未实现的能力不会写进“已实现”清单。
 
