@@ -30,6 +30,7 @@ import ctypes
 import errno
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -78,6 +79,7 @@ DEFAULT_MAX_FONT_PT = 200.0
 DEFAULT_RASTER_SCALE = 2.0
 DEFAULT_PAGE_SELECTOR = ".slide"
 DEFAULT_EXTRACTOR_TIMEOUT_S = 180.0
+NO_SANDBOX_OPT_IN_ENV = "PPTFORGE_HTML_ALLOW_NO_SANDBOX"
 
 _PT_PER_IN = 72.0
 _ASPECT_TOLERANCE = 0.005
@@ -895,23 +897,45 @@ def _contrast_ratio(color_a: str, color_b: str) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
+def _contrast_ramp(
+    color: str,
+    background: str,
+    target: tuple[int, int, int],
+    threshold: float,
+) -> tuple[str, list[str]]:
+    fg = _hex_rgb(color)
+    candidates: list[str] = []
+    for step in range(1, 21):
+        ratio = step / 20.0
+        candidates.append(
+            _rgb_hex(
+                *(fg[index] + (target[index] - fg[index]) * ratio for index in range(3))
+            )
+        )
+    for candidate in candidates:
+        if _contrast_ratio(candidate, background) >= threshold + 0.12:
+            return candidate, candidates
+    return candidates[-1], candidates
+
+
 def _fix_contrast(color: str, background: str, pt: float, bold: bool) -> str:
     threshold = 3.0 if (pt >= 18.0 or (bold and pt >= 14.0)) else 4.5
     if _contrast_ratio(color, background) >= threshold + 0.12:
         return color
-    fg = _hex_rgb(color)
-    bg = _hex_rgb(background)
-    target = (255, 255, 255) if _relative_luminance(bg) < 0.45 else (0, 0, 0)
-    best = color
-    for step in range(1, 21):
-        ratio = step / 20.0
-        candidate = _rgb_hex(
-            *(fg[index] + (target[index] - fg[index]) * ratio for index in range(3))
-        )
-        best = candidate
-        if _contrast_ratio(candidate, background) >= threshold + 0.15:
-            break
-    return best
+    white_candidate, _white_ramp = _contrast_ramp(
+        color, background, (255, 255, 255), threshold
+    )
+    black_candidate, _black_ramp = _contrast_ramp(
+        color, background, (0, 0, 0), threshold
+    )
+    white_final = _contrast_ratio(white_candidate, background)
+    black_final = _contrast_ratio(black_candidate, background)
+    # Pick the direction whose reachable candidate has the higher contrast; this
+    # avoids the wrong white/black target on mid-luminance backgrounds (the
+    # black/white crossover is ~0.179 relative luminance, not 0.45).
+    if white_final >= black_final:
+        return white_candidate
+    return black_candidate
 
 
 def _font_candidate_paths(bold: bool) -> tuple[Path, ...]:
@@ -1164,6 +1188,45 @@ def _normalize_pt(
     return nominal, False, False
 
 
+def _wrap_text_lines(
+    src_lines: Sequence[str],
+    font_size_px: float,
+    bold: bool,
+    wrap_w: float,
+    *,
+    reflow: bool,
+) -> tuple[list[str], bool]:
+    output: list[str] = []
+    wrapped = False
+    paragraph: list[str] = []
+
+    def flush_paragraph() -> None:
+        nonlocal paragraph, wrapped
+        if not paragraph:
+            return
+        if reflow:
+            joined = _join_lines_smart(paragraph)
+            output.extend(_wrap_text_px(joined, font_size_px, bold, wrap_w))
+            wrapped = True
+        else:
+            for line in paragraph:
+                if _measure_text_px(line, font_size_px, bold) > wrap_w:
+                    output.extend(_wrap_text_px(line, font_size_px, bold, wrap_w))
+                    wrapped = True
+                else:
+                    output.append(line)
+        paragraph = []
+
+    for line in src_lines:
+        if not line.strip():
+            flush_paragraph()
+            output.append("")
+        else:
+            paragraph.append(line)
+    flush_paragraph()
+    return output, wrapped
+
+
 def _compute_layout(
     spec: _TextBlockSpec,
     pt: float,
@@ -1173,8 +1236,14 @@ def _compute_layout(
     *,
     use_orig_h: bool = True,
 ) -> _TextLayout | None:
-    src_lines = [line.replace("\r", "") for line in spec.text.split("\n")]
-    src_lines = [line for line in src_lines if line.strip()]
+    raw_lines = [line.replace("\r", "") for line in spec.text.split("\n")]
+    start = 0
+    end = len(raw_lines)
+    while start < end and not raw_lines[start].strip():
+        start += 1
+    while end > start and not raw_lines[end - 1].strip():
+        end -= 1
+    src_lines = raw_lines[start:end]
     if not src_lines:
         return None
     fs_px = pt * ppi / _PT_PER_IN
@@ -1213,17 +1282,15 @@ def _compute_layout(
     if spec.pre:
         lines = src_lines
     elif reflow or single_wrap:
-        joined = _join_lines_smart(src_lines)
-        lines = _wrap_text_px(joined, fs_px, bold, wrap_w)
-        wrapped = True
+        lines, wrapped = _wrap_text_lines(
+            src_lines, fs_px, bold, wrap_w, reflow=True
+        )
+    elif any(width + 8.0 * unit > box_w - 4.0 * unit for width in measured):
+        lines, wrapped = _wrap_text_lines(
+            src_lines, fs_px, bold, wrap_w, reflow=False
+        )
     else:
         lines = src_lines
-        if (not spec.pre) and any(
-            width + 8.0 * unit > box_w - 4.0 * unit for width in measured
-        ):
-            joined = _join_lines_smart(src_lines)
-            lines = _wrap_text_px(joined, fs_px, bold, wrap_w)
-            wrapped = True
     if not lines:
         return None
     gate_inner = max(1.0, box_w - gate_pad)
@@ -2162,16 +2229,22 @@ def _blueprint_to_outcome(
     per_page_clamped_max: list[int] = [0] * len(bp.pages)
     font_scale = 1.0
     if canvas is not None:
+        if source_units != "inches":
+            raise _fail(
+                "invalid_blueprint",
+                f"仅支持 units='inches' 的 NativeDeckBlueprint 按 canvas 重缩放；"
+                f"当前 units={source_units!r}，请先转换单位或省略 canvas 保留原画布",
+            )
         mode, target_w, target_h = _resolve_target_dims(canvas)
         _check_aspect(source_w, source_h, target_w, target_h, context="目标画布")
         sx = target_w / source_w
         sy = target_h / source_h
         font_scale = sx
-        limit_w = target_w if source_units == "inches" else 1.0
-        limit_h = target_h if source_units == "inches" else 1.0
+        limit_w = target_w
+        limit_h = target_h
 
         def scale_rect(rect: NativeRect | None) -> None:
-            if rect is not None and source_units == "inches":
+            if rect is not None:
                 _scale_rect_in_place(rect, sx, sy, limit_w, limit_h)
 
         def scale_font(value: float, page_index: int) -> float:
@@ -2196,10 +2269,7 @@ def _blueprint_to_outcome(
                 scale_rect(shape.rect)
                 shape.font_size_pt = scale_font(shape.font_size_pt, page_index)
             for line in page.lines:
-                if source_units == "inches":
-                    _scale_line_in_place(line, sx, sy, limit_w, limit_h)
-                else:
-                    _scale_line_in_place(line, 1.0, 1.0, 1.0, 1.0)
+                _scale_line_in_place(line, sx, sy, limit_w, limit_h)
             for table in page.tables:
                 scale_rect(table.rect)
                 table.font_size_pt = scale_font(table.font_size_pt, page_index)
@@ -2495,6 +2565,7 @@ def _build_conversion_report(
     editability: Any,
     source_kind: str,
     output_sha256: str,
+    security: Mapping[str, Any],
 ) -> dict[str, Any]:
     page_rows = [page.to_report() for page in outcome.pages]
     gate_results = adapter_report.get("gate_results", {})
@@ -2582,6 +2653,7 @@ def _build_conversion_report(
         "source": {"kind": source_kind},
         "canvas": dict(outcome.canvas_report),
         "font_policy": dict(outcome.font_policy),
+        "security": dict(security),
         "native_ratio": native_ratio,
         "native_object_count": adapter_report.get("native_object_count", 0),
         "total_object_count": adapter_report.get("total_object_count", 0),
@@ -2638,6 +2710,11 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
+import re
+
+
+# __SANITIZER__
 
 
 class RasterError(Exception):
@@ -3100,15 +3177,41 @@ def find_chrome(explicit):
     return None
 
 
+def apply_network_block(context):
+    def handler(route):
+        try:
+            scheme = urlparse(route.request.url).scheme.lower()
+        except Exception:
+            scheme = ""
+        if scheme in ("file", "data", "about"):
+            route.continue_()
+        else:
+            route.abort()
+
+    context.route("**/*", handler)
+    try:
+        context.route_web_socket("**/*", lambda ws: ws.close())
+    except Exception:
+        pass
+
+
 def build_iso_html(parts, html_path, style_bundle, width, height):
     pieces = [
         "<!doctype html><html><head><meta charset='utf-8'>",
         "<base href='" + html.escape(html_path.parent.as_uri()) + "/'>",
     ]
     for href in style_bundle.get("links", []):
-        pieces.append("<link rel='stylesheet' href='" + html.escape(str(href)) + "'>")
+        href_text = str(href)
+        try:
+            scheme = urlparse(href_text).scheme.lower()
+        except Exception:
+            scheme = ""
+        if scheme not in ("file", "data", ""):
+            continue
+        pieces.append("<link rel='stylesheet' href='" + html.escape(href_text) + "'>")
     styles = style_bundle.get("styles", "")
     if styles:
+        styles = re.sub(r"(?i)</style", r"<\/style", styles)
         pieces.append("<style>" + styles + "</style>")
     override = (
         "<style>"
@@ -3123,6 +3226,7 @@ def build_iso_html(parts, html_path, style_bundle, width, height):
     chain = parts.get("chain", [])
     for anc in chain:
         tag = anc.get("tag") or "div"
+        tag = re.sub(r"[^a-zA-Z0-9:-]", "", tag) or "div"
         if tag in ("script", "style", "html", "body"):
             tag = "div"
         cls = html.escape(str(anc.get("cls", "")), quote=True)
@@ -3137,9 +3241,10 @@ def build_iso_html(parts, html_path, style_bundle, width, height):
         if ident:
             attr += " id='" + ident + "'"
         pieces.append("<" + tag + attr + " style=\"" + style + "\">")
-    pieces.append(str(parts.get("outer", "")))
+    pieces.append(_sanitize_active_markup(str(parts.get("outer", ""))))
     for anc in reversed(chain):
         tag = anc.get("tag") or "div"
+        tag = re.sub(r"[^a-zA-Z0-9:-]", "", tag) or "div"
         if tag in ("script", "style", "html", "body"):
             tag = "div"
         pieces.append("</" + tag + ">")
@@ -3191,7 +3296,10 @@ def rasterize_page_assets(browser, page, html_path, slide_index, page_no, select
                         "height": max(1, int(round(rect["h"]))),
                     },
                     device_scale_factor=float(scale),
+                    java_script_enabled=False,
+                    service_workers="block",
                 )
+                apply_network_block(iso_ctx)
                 iso_page = iso_ctx.new_page()
                 try:
                     iso_page.goto(tmp_path.as_uri(), wait_until="load")
@@ -3235,6 +3343,7 @@ def main():
     ap.add_argument("--raster-pages", default="")
     ap.add_argument("--raster-scale", type=float, default=2.0)
     ap.add_argument("--chrome", default=None)
+    ap.add_argument("--allow-no-sandbox", action="store_true")
     ap.add_argument("--viewport-width", type=int, default=1920)
     ap.add_argument("--viewport-height", type=int, default=1080)
     args = ap.parse_args()
@@ -3252,31 +3361,53 @@ def main():
     except Exception:
         print("PLAYWRIGHT_MISSING: 无法导入 playwright", file=sys.stderr)
         return 3
-    launch_args = [
-        "--no-sandbox",
-        "--force-color-profile=srgb",
-        "--font-render-hinting=none",
-    ]
-    launch_kwargs = {"args": launch_args}
-    if chrome:
-        launch_kwargs["executable_path"] = chrome
+    launch_args = ["--force-color-profile=srgb", "--font-render-hinting=none"]
+    if args.allow_no_sandbox:
+        launch_args.insert(0, "--no-sandbox")
+    context = None
     browser = None
+    profile_dir = None
     try:
         with sync_playwright() as p:
-            try:
-                browser = p.chromium.launch(**launch_kwargs)
-            except Exception as exc:
-                detail = str(exc).splitlines()[0] if str(exc) else "launch failed"
-                print("CHROME_MISSING: 无法启动 Chrome/Chromium: " + detail,
-                      file=sys.stderr)
-                return 3
-            page = browser.new_page(
-                viewport={
+            profile_dir = Path(
+                tempfile.mkdtemp(prefix="pptforge-browser-profile-")
+            )
+            launch_kwargs = {
+                "user_data_dir": str(profile_dir),
+                "headless": True,
+                "args": launch_args,
+                "java_script_enabled": False,
+                "service_workers": "block",
+                "viewport": {
                     "width": args.viewport_width,
                     "height": args.viewport_height,
                 },
-                device_scale_factor=1,
-            )
+                "device_scale_factor": 1,
+            }
+            if chrome:
+                launch_kwargs["executable_path"] = chrome
+            try:
+                context = p.chromium.launch_persistent_context(**launch_kwargs)
+            except Exception as exc:
+                detail = str(exc).splitlines()[0] if str(exc) else "launch failed"
+                hint = ""
+                if not args.allow_no_sandbox:
+                    hint = (
+                        "；默认启用 Chromium 沙箱。若在受信任本地环境因沙箱限制"
+                        "无法启动，可显式设置 PPTFORGE_HTML_ALLOW_NO_SANDBOX=1"
+                        "（会记录安全告警）"
+                    )
+                print(
+                    "CHROME_MISSING: 无法启动 Chrome/Chromium: " + detail + hint,
+                    file=sys.stderr,
+                )
+                return 3
+            apply_network_block(context)
+            browser = context.browser
+            if browser is None:
+                print("EXTRACTOR_ERROR: 无法获取浏览器实例", file=sys.stderr)
+                return 1
+            page = context.pages[0] if context.pages else context.new_page()
             page.goto(html_path.as_uri(), wait_until="load")
             try:
                 page.evaluate("document.fonts.ready.then(() => true)")
@@ -3341,11 +3472,13 @@ def main():
         print("EXTRACTOR_ERROR: " + detail, file=sys.stderr)
         return 1
     finally:
-        if browser is not None:
+        if context is not None:
             try:
-                browser.close()
+                context.close()
             except Exception:
                 pass
+        if profile_dir is not None:
+            shutil.rmtree(profile_dir, ignore_errors=True)
     snapshot = {
         "schema_version": 1,
         "kind": "dom_snapshot",
@@ -3365,6 +3498,226 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 '''
+def _allow_no_sandbox() -> bool:
+    value = os.environ.get(NO_SANDBOX_OPT_IN_ENV, "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _builtin_browser_args(allow_no_sandbox: bool = False) -> list[str]:
+    args = ["--force-color-profile=srgb", "--font-render-hinting=none"]
+    if allow_no_sandbox:
+        args.insert(0, "--no-sandbox")
+    return args
+
+
+def _extractor_kind(extractor: Any | None) -> str:
+    if callable(extractor):
+        return "injected_callable"
+    if extractor is not None:
+        return "injected_external"
+    if os.environ.get("PPTFORGE_HTML_EXTRACTOR", "").strip():
+        return "injected_external"
+    return "builtin"
+
+
+def _security_report(
+    source_kind: str, extractor: Any | None
+) -> tuple[dict[str, Any], list[str]]:
+    if source_kind not in ("html", "html_text"):
+        return (
+            {
+                "input_trust": "structured_offline",
+                "extractor": None,
+                "chromium_sandbox": None,
+                "no_sandbox_opt_in": None,
+                "isolated_profile": None,
+                "network_policy": None,
+                "untrusted_javascript": None,
+                "raster_html_sanitized": None,
+                "trust_boundary": (
+                    "离线 snapshot/blueprint 不启动浏览器；仅按 base_dir 相对路径读取本地图片"
+                ),
+            },
+            [],
+        )
+    kind = _extractor_kind(extractor)
+    if kind == "builtin":
+        allow_no_sandbox = _allow_no_sandbox()
+        warnings: list[str] = []
+        if allow_no_sandbox:
+            warnings.append(
+                f"Chromium 沙箱已按显式 opt-in（{NO_SANDBOX_OPT_IN_ENV}）关闭；"
+                "仅限可信输入，默认启用沙箱"
+            )
+        return (
+            {
+                "input_trust": "untrusted_html",
+                "extractor": "builtin",
+                "chromium_sandbox": not allow_no_sandbox,
+                "no_sandbox_opt_in": allow_no_sandbox,
+                "isolated_profile": True,
+                "network_policy": "file/data/about only; other schemes aborted",
+                "untrusted_javascript": "disabled",
+                "raster_html_sanitized": True,
+                "trust_boundary": (
+                    "内置提取器把输入 HTML 视为不可信：默认启用 Chromium 沙箱、"
+                    "禁用页面脚本、阻止非本地网络请求、使用隔离临时 profile，"
+                    "并在栅格隔离页移除 script/事件处理器/javascript: URL"
+                ),
+            },
+            warnings,
+        )
+    return (
+        {
+            "input_trust": "untrusted_html",
+            "extractor": kind,
+            "chromium_sandbox": None,
+            "no_sandbox_opt_in": None,
+            "isolated_profile": None,
+            "network_policy": None,
+            "untrusted_javascript": None,
+            "raster_html_sanitized": None,
+            "trust_boundary": (
+                "外部提取器由调用方自行保证沙箱、网络隔离与内容清洗；桥接不控制其浏览器行为"
+            ),
+        },
+        [],
+    )
+
+
+def _sanitize_active_markup(markup: str) -> str:
+    """Strip script-capable elements/attributes from an HTML/SVG fragment."""
+    import html as _html
+    import re as _re
+    from html.parser import HTMLParser
+
+    blocked = {
+        "script", "iframe", "object", "embed", "applet", "frame", "frameset",
+    }
+    event_attr = _re.compile(r"(?i)^on[a-z0-9_:\-]+$")
+    dangerous_value = _re.compile(
+        r"(?is)^\s*(javascript|vbscript|data\s*:\s*text/html)"
+    )
+    attr_re = _re.compile(
+        r"(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)"
+        r"(\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?"
+    )
+    tag_re = _re.compile(r"(?s)^<\s*([a-zA-Z0-9:_-]+)(.*?)(/?>)$")
+
+    def sanitize_start_tag(raw_tag: str) -> str:
+        match = tag_re.match(raw_tag)
+        if not match:
+            return ""
+        tag_name = match.group(1)
+        attrs_raw = match.group(2)
+        kept: list[str] = []
+        for attr_match in attr_re.finditer(attrs_raw):
+            name = attr_match.group(1)
+            value_raw = attr_match.group(3) or ""
+            low = name.lower()
+            if event_attr.match(name):
+                continue
+            if low in ("srcdoc",):
+                continue
+            if low in ("href", "xlink:href", "src", "action", "formaction"):
+                value = _html.unescape(value_raw).strip().strip("\"'")
+                if dangerous_value.match(value):
+                    continue
+            kept.append(attr_match.group(0).strip())
+        suffix = "/>" if raw_tag.rstrip().endswith("/>") else ">"
+        attr_text = (" " + " ".join(kept)) if kept else ""
+        return "<" + tag_name + attr_text + suffix
+
+    class _Sanitizer(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.parts: list[str] = []
+            self.skip_depth = 0
+            self.open_tags: list[tuple[str, str]] = []
+
+        def handle_starttag(self, tag: str, attrs: object) -> None:
+            low = tag.lower()
+            if self.skip_depth:
+                if low in blocked:
+                    self.skip_depth += 1
+                return
+            if low in blocked:
+                self.skip_depth = 1
+                return
+            raw = self.get_starttag_text() or ("<" + tag + ">")
+            cleaned = sanitize_start_tag(raw) or ("<" + tag + ">")
+            self.parts.append(cleaned)
+            name_match = tag_re.match(cleaned)
+            original = name_match.group(1) if name_match else tag
+            if not cleaned.rstrip().endswith("/>"):
+                self.open_tags.append((low, original))
+
+        def handle_startendtag(self, tag: str, attrs: object) -> None:
+            low = tag.lower()
+            if self.skip_depth or low in blocked:
+                return
+            raw = self.get_starttag_text() or ("<" + tag + "/>")
+            cleaned = sanitize_start_tag(raw) or ("<" + tag + "/>")
+            if not cleaned.rstrip().endswith("/>"):
+                cleaned = cleaned[:-1] + "/>"
+            self.parts.append(cleaned)
+
+        def handle_endtag(self, tag: str) -> None:
+            low = tag.lower()
+            if self.skip_depth:
+                if low in blocked:
+                    self.skip_depth -= 1
+                return
+            if low in blocked:
+                return
+            original = tag
+            for index in range(len(self.open_tags) - 1, -1, -1):
+                if self.open_tags[index][0] == low:
+                    original = self.open_tags[index][1]
+                    del self.open_tags[index:]
+                    break
+            self.parts.append("</" + original + ">")
+
+        def handle_data(self, data: str) -> None:
+            if not self.skip_depth:
+                self.parts.append(data)
+
+        def handle_entityref(self, name: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("&" + name + ";")
+
+        def handle_charref(self, name: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("&#" + name + ";")
+
+        def handle_comment(self, data: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("<!--" + data + "-->")
+
+        def handle_decl(self, decl: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("<!" + decl + ">")
+
+        def handle_pi(self, data: str) -> None:
+            pass
+
+        def unknown_decl(self, data: str) -> None:
+            pass
+
+    parser = _Sanitizer()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception:
+        return _html.escape(_re.sub(r"(?is)<[^>]*>", "", markup))
+    return "".join(parser.parts)
+
+
+def _builtin_extractor_script() -> str:
+    sanitizer_source = inspect.getsource(_sanitize_active_markup).rstrip() + "\n"
+    return _BUILTIN_EXTRACTOR_SCRIPT.replace("# __SANITIZER__\n", sanitizer_source)
+
+
 def _sanitize_error_detail(text: str) -> str:
     cleaned = redact_report_text(text or "").replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) > 400:
@@ -3541,6 +3894,17 @@ def _discover_chrome(explicit: str | None) -> str | None:
     return None
 
 
+def _resolve_extractor_file(path: Path) -> list[str]:
+    if path.suffix.lower() == ".py":
+        return [sys.executable, str(path)]
+    if os.access(path, os.X_OK):
+        return [str(path)]
+    raise _fail(
+        "invalid_extractor",
+        "外部提取器文件不可执行（非 .py 文件需要可执行权限）",
+    )
+
+
 def _resolve_extractor_command(extractor: Any) -> list[str] | None:
     spec = extractor
     if spec is None:
@@ -3549,16 +3913,23 @@ def _resolve_extractor_command(extractor: Any) -> list[str] | None:
             return None
         spec = env_value
     if isinstance(spec, Path):
-        raw = str(spec)
-    elif isinstance(spec, str):
-        raw = spec.strip()
-    else:
+        path = spec.expanduser()
+        if not path.is_file():
+            raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
+        return _resolve_extractor_file(path)
+    if not isinstance(spec, str):
         raise _fail(
             "invalid_extractor",
             "extractor 必须是可调用对象、命令字符串、脚本路径或 None",
         )
+    raw = spec.strip()
     if not raw:
         raise _fail("invalid_extractor", "extractor 不能为空")
+    # Existing paths (including paths with spaces or non-ASCII characters) are
+    # direct executable/script specs and must NOT go through shell-like splitting.
+    direct_path = Path(raw).expanduser()
+    if direct_path.is_file():
+        return _resolve_extractor_file(direct_path)
     try:
         parts = shlex.split(raw)
     except ValueError as exc:
@@ -3569,27 +3940,20 @@ def _resolve_extractor_command(extractor: Any) -> list[str] | None:
         token = parts[0]
         path = Path(token).expanduser()
         if path.is_file():
-            if path.suffix.lower() == ".py":
-                return [sys.executable, str(path)]
-            if os.access(path, os.X_OK):
-                return [str(path)]
-            return [sys.executable, str(path)]
+            return _resolve_extractor_file(path)
         found = shutil.which(token)
         if found:
             return [found]
         raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
     first = parts[0]
     path = Path(first).expanduser()
+    if path.is_file():
+        return _resolve_extractor_file(path) + parts[1:]
     if os.sep in first or (os.altsep and os.altsep in first) or first.endswith(".py"):
-        if not path.is_file():
-            raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
-        if path.suffix.lower() == ".py":
-            return [sys.executable, str(path), *parts[1:]]
-        return [str(path), *parts[1:]]
-    if shutil.which(first) is None and not path.is_file():
+        raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
+    if shutil.which(first) is None:
         raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
     return parts
-
 
 def _extract_snapshot_with_workspace(
     html_path: Path,
@@ -3640,7 +4004,7 @@ def _extract_snapshot_with_workspace(
                 python_exe = _discover_playwright_python()
                 chrome = _discover_chrome(chrome_path)
                 script_path = tmpdir / "extract_dom.py"
-                script_path.write_text(_BUILTIN_EXTRACTOR_SCRIPT, encoding="utf-8")
+                script_path.write_text(_builtin_extractor_script(), encoding="utf-8")
                 command = [python_exe, str(script_path)]
                 builtin = True
             full_command = [
@@ -3664,6 +4028,8 @@ def _extract_snapshot_with_workspace(
                 )
             if builtin and chrome:
                 full_command.extend(["--chrome", chrome])
+            if builtin and _allow_no_sandbox():
+                full_command.append("--allow-no-sandbox")
             try:
                 proc = subprocess.run(
                     full_command,
@@ -3688,9 +4054,11 @@ def _extract_snapshot_with_workspace(
                 if "CHROME_MISSING" in stderr or "PLAYWRIGHT_MISSING" in stderr:
                     raise _fail(
                         "browser_tooling_missing",
-                        "HTML 实时提取需要本机已有 Playwright（Python）与 Chrome/Chromium；"
-                        "无法启动浏览器。请安装/配置浏览器（可设置 PPTFORGE_CHROME），"
-                        "或改用 snapshot JSON / 注入外部提取器。",
+                        "HTML 实时提取需要本机已有 Playwright（Python）与 "
+                        "Chrome/Chromium（默认启用沙箱）；无法启动浏览器。"
+                        "请安装/配置浏览器（可设置 PPTFORGE_CHROME）；若在受信任本地"
+                        f"环境因沙箱限制无法启动，可显式设置 {NO_SANDBOX_OPT_IN_ENV}=1"
+                        "（会记录安全告警），或改用 snapshot JSON / 注入外部提取器。",
                     )
                 if "FULL_PAGE_RASTER" in stderr:
                     raise _fail(
@@ -3809,22 +4177,34 @@ def _ensure_parent_dirs(parent: Path) -> list[Path]:
         cur = cur.parent
     if parent.exists() and not parent.is_dir():
         raise _fail("output_error", "输出父路径不是目录")
+    created: list[Path] = []
     try:
-        parent.mkdir(parents=True, exist_ok=True)
+        for directory in reversed(missing):
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                if not directory.is_dir():
+                    raise
+                continue
+            created.append(directory)
+        if not parent.is_dir():
+            raise OSError(errno.ENOTDIR, "parent is not a directory")
     except OSError as exc:
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except OSError:
+                break
         raise _fail("output_error", "无法创建输出父目录") from exc
-    if not parent.is_dir():
-        raise _fail("output_error", "输出父路径不是目录")
-    return missing
+    return created
 
 
 def _cleanup_empty_dirs(directories: Sequence[Path]) -> None:
-    for directory in directories:
+    for directory in reversed(list(directories)):
         try:
             directory.rmdir()
         except OSError:
             break
-
 
 def _validate_output_target(out_path: Path) -> bool:
     if str(out_path) == "" or out_path.name in ("", ".", ".."):
@@ -4045,15 +4425,20 @@ def convert_html_to_native(
             max_font_pt=max_value,
         )
     parent = out_path.parent
-    missing_parents = _ensure_parent_dirs(parent)
-    stage_root = Path(
-        tempfile.mkdtemp(prefix=".pptforge-html-", dir=str(parent))
-    )
-    work_root = stage_root / "work"
-    assets_dir = work_root / "assets"
-    pkg_dir = stage_root / "pkg"
+    missing_parents: list[Path] = []
+    stage_root: Path | None = None
     succeeded = False
     try:
+        missing_parents = _ensure_parent_dirs(parent)
+        try:
+            stage_root = Path(
+                tempfile.mkdtemp(prefix=".pptforge-html-", dir=str(parent))
+            )
+        except OSError as exc:
+            raise _fail("output_error", "无法创建输出临时目录") from exc
+        work_root = stage_root / "work"
+        assets_dir = work_root / "assets"
+        pkg_dir = stage_root / "pkg"
         assets_dir.mkdir(parents=True, exist_ok=True)
         if source_kind in ("html", "html_text"):
             if source_kind == "html_text":
@@ -4109,7 +4494,7 @@ def convert_html_to_native(
             ) from exc
         except (BlueprintValidationError, AdapterInputError) as exc:
             raise _fail(
-                "blueprint_invalid",
+                "invalid_blueprint",
                 f"SlideForge 适配器拒绝蓝图：{redact_report_text(str(exc))}",
             ) from exc
         except AdapterOutputError as exc:
@@ -4165,6 +4550,12 @@ def convert_html_to_native(
                 raise _fail("adapter_report_error", "适配器 report.json 结构非法")
             adapter_report = dict(loaded)
         output_sha = _sha256_file(staged_pptx)
+        security, security_warnings = _security_report(
+            source_report_kind, extractor
+        )
+        for warning in security_warnings:
+            if warning not in outcome.warnings:
+                outcome.warnings.append(warning)
         conversion_report = _build_conversion_report(
             outcome,
             image_layers=image_layers,
@@ -4172,6 +4563,7 @@ def convert_html_to_native(
             editability=editability,
             source_kind=source_report_kind,
             output_sha256=output_sha,
+            security=security,
         )
         if is_file_target:
             _commit_file_noreplace(staged_pptx, out_path)
@@ -4213,7 +4605,8 @@ def convert_html_to_native(
             "output_error", f"写入输出失败：{_sanitize_error_detail(str(exc))}"
         ) from exc
     finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
+        if stage_root is not None:
+            shutil.rmtree(stage_root, ignore_errors=True)
         if not succeeded:
             _cleanup_empty_dirs(missing_parents)
 
