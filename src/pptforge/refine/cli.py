@@ -62,6 +62,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="页数目标上限（超过则报 RD005）",
     )
+    diag.add_argument(
+        "--preserve-theme-shapes",
+        action="store_true",
+        help="opt-in：按原生对象解析 p:style 主题形状（默认旧行为报告 unsupported）",
+    )
     plan = sub.add_parser("plan", help="生成可审阅改造计划（JSON，只读）")
     plan.add_argument("source", help="源 PPTX 路径（只读）")
     plan.add_argument("--template", help="目标模板 PPTX 路径（可选，优先于源主题）")
@@ -93,7 +98,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strategy",
         choices=("preserve", "optimize"),
         default="preserve",
-        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
+        help="优化策略：preserve 保真重建（默认）；optimize 按骨架/卡片布局重排",
+    )
+    plan.add_argument(
+        "--preserve-theme-shapes",
+        action="store_true",
+        help=(
+            "opt-in：原生保留 p:style 主题形状并启用卡片/多栏安全布局优化"
+            "（默认保持旧行为与旧测试契约）"
+        ),
     )
     transform = sub.add_parser(
         "transform",
@@ -146,7 +159,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strategy",
         choices=("preserve", "optimize"),
         default="preserve",
-        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
+        help="优化策略：preserve 保真重建（默认）；optimize 按骨架/卡片布局重排",
+    )
+    transform.add_argument(
+        "--preserve-theme-shapes",
+        action="store_true",
+        help=(
+            "opt-in：原生保留 p:style 主题形状并启用卡片/多栏安全布局优化"
+            "（默认保持旧行为与旧测试契约）"
+        ),
     )
     transform.add_argument(
         "--verify-quality",
@@ -221,7 +242,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run_diagnose(args: argparse.Namespace) -> int:
     try:
-        report = diagnose_file(args.source, page_limit=args.page_limit)
+        if getattr(args, "preserve_theme_shapes", False):
+            from pptforge.refine.diagnose import diagnose_ir
+            from pptforge.refine.extract import (
+                extract_deck as extract_deck_opt_in,
+            )
+
+            report = diagnose_ir(
+                extract_deck_opt_in(args.source, preserve_theme_shapes=True),
+                page_limit=args.page_limit,
+            )
+        else:
+            report = diagnose_file(args.source, page_limit=args.page_limit)
     except (FileNotFoundError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
@@ -255,6 +287,7 @@ def _run_plan(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             strategy=args.strategy,
+            preserve_theme_shapes=args.preserve_theme_shapes,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -552,6 +585,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             strategy=args.strategy,
+            preserve_theme_shapes=args.preserve_theme_shapes,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -565,6 +599,7 @@ def _run_transform(args: argparse.Namespace) -> int:
             required_protected_terms=args.protected_terms,
             split_text=args.split_overflow_text,
             strategy=args.strategy,
+            preserve_theme_shapes=args.preserve_theme_shapes,
             verify_quality=args.verify_quality,
         )
     except Exception as exc:
