@@ -646,12 +646,22 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             preview_dir=args.preview_dir,
             report_file=args.report,
             dpi=args.dpi,
+            template=args.template,
         )
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     print(f"generate 完成：{result.page_count} 页，交付包 -> {result.out_dir}")
     print("质量门通过：静态门/OOXML 预检/真实渲染视觉门")
+    if result.template is not None:
+        canvas = result.template["canvas"]
+        theme_info = result.template["theme"]
+        layout_info = result.template["layout"]
+        inherited = "是" if layout_info["inherited"] else "否"
+        print(
+            f"模板：{result.template['path']}（{canvas['aspect']}，"
+            f"主题={theme_info['palette_source']}，版式继承={inherited}）"
+        )
     if result.preview_dir is not None:
         print(f"预览 PNG -> {result.preview_dir}")
     elif args.preview:
@@ -817,6 +827,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.add_argument(
         "--dpi", type=int, default=110, help="预览 PNG 分辨率（默认 110）"
+    )
+    p_gen.add_argument(
+        "--template",
+        type=Path,
+        default=None,
+        metavar="PPTX",
+        help=(
+            "用户 PPTX 模板（只读；主题色/字体策略/画布/母版版式优先级最高，"
+            "不安全或不可读时 rc=2；不能位于 --out/--preview-dir 输出树内）"
+        ),
     )
 
     p_refine = sub.add_parser(

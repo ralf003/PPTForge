@@ -84,8 +84,15 @@ def _resolve_target(source_dir: str, target: str) -> str:
     return posixpath.normpath(joined)
 
 
-def validate_pptx_package(path: Path | str) -> GateReport:
-    """校验 PPTX 包结构并返回 GateReport（失败项为 OOXML* 规则码）。"""
+def validate_pptx_package(
+    path: Path | str, *, require_slides: bool = True
+) -> GateReport:
+    """校验 PPTX 包结构并返回 GateReport（失败项为 OOXML* 规则码）。
+
+    ``require_slides=False`` 仅放宽“presentation.xml 必须声明至少一页幻灯片”
+    这一条，供只继承主题/母版/版式的模板包预检使用（零页模板也可合法）；
+    其余包安全与关系完整性检查保持不变。
+    """
     p = Path(path)
     issues: list[str] = []
     try:
@@ -283,7 +290,7 @@ def validate_pptx_package(path: Path | str) -> GateReport:
                             rid = value
                     if rid:
                         slide_ids.append(rid)
-            if not slide_ids:
+            if not slide_ids and require_slides:
                 issues.append(
                     _issue(
                         "OOXML006",

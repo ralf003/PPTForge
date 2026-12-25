@@ -130,10 +130,15 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 # 在交付包内包含 preview/ 逐页渲染 PNG
 pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
   --out delivery/ --preview
+
+# 指定用户 PPTX 模板（只读）：主题色/字体策略/画布/母版版式优先，模板不安全或损坏 rc=2
+pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
+  --out delivery/ --template template.pptx --preview
 ```
 
 - `plan` 支持 `--topic/--audience/--max-pages/--protected-term(可重复)/--replay/--max-attempts`，`--out` 写冻结 `DeckBrief`（`brief.json`），`--report` 写完整规划/证据/provenance 报告。
 - `generate` 交付包固定包含 `deck.pptx`、`brief.json`、`evidence.json`、`report.json`（`--out <dir>`；`--report <file>` 可另写一份报告副本；`--preview` 或 `--preview-dir <dir>` 保留真实渲染 PNG）。
+- `generate --template <template.pptx>`：模板优先级最高（其次安全默认主题），读取主题色/字体策略/画布尺寸（默认 16:9，支持 4:3/16:10/自定义）；安全继承母版/版式并在 `report.json.template` 记录来源/sha256/主题/画布/版式匹配与回退（调色板对比度不足或字体非微软雅黑体系时按安全规则回退并显式记录 RD001；无模板时 report 结构不变）。模板缺失/损坏/超大/非 PPTX/不安全输入及位于输出树内均 rc=2，原模板只读。版式边界与多画布证据见 `docs/design/gen-004-template-delivery.md`。
 - 出片后在 staging 执行静态门、OOXML 预检与真实渲染视觉门（soffice→pdftoppm），结果写入 `report.json.quality`；任一硬门失败或渲染工具不可用均显式阻断（rc=2），原子提交失败回滚，不覆盖已有交付、不留残留产物；源文档只读。`--preview-dir` 须为独立目录。
 - 错误统一输出到 stderr（`错误：...`）并返回 rc=2；成功交付包不含时间戳/随机量，重复运行字节一致。设计/字段 schema 与验证证据见 `docs/design/gen-003-cli-delivery.md`。
 

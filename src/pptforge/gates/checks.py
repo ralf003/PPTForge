@@ -81,7 +81,7 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
 
 
 def _slide_background_hex(slide, width: int, height: int) -> str | None:
-    """提取铺满画布的背景矩形填充色；找不到返回 None。"""
+    """提取铺满画布的背景矩形填充色或 slide 级背景填充色；找不到返回 None。"""
     for shape in slide.shapes:
         if shape.left is None or shape.width is None:
             continue
@@ -95,6 +95,11 @@ def _slide_background_hex(slide, width: int, height: int) -> str | None:
                 return str(shape.fill.fore_color.rgb)
             except Exception:
                 continue
+    try:
+        if slide.background.fill.type is not None:
+            return str(slide.background.fill.fore_color.rgb)
+    except Exception:
+        pass
     return None
 
 
