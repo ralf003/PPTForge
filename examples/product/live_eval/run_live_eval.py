@@ -2,7 +2,7 @@
 
 用法（必须先显式配置 PPTFORGE_LLM_BASE_URL / PPTFORGE_LLM_API_KEY / PPTFORGE_LLM_MODEL）：
 
-    python docs/evals/run_live_eval.py --out-dir <work-tmp>/live-eval
+    python examples/product/live_eval/run_live_eval.py --out-dir <work-tmp>/live-eval
 
 设计约束：
 - 凭据缺失时显式输出 ``blocked_external`` 并以 rc=3 退出，不发起任何网络请求、不伪造结果；
@@ -38,7 +38,7 @@ from pptforge.roles.llm import LLMBackend, OpenAICompatibleBackend, extract_json
 from pptforge.roles.planning import plan_document
 from pptforge.roles.schemas import DeckBrief, ResearchReport
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SOURCES = (
     "examples/product/source_docs/ai_ops_market_report.md",
     "examples/product/source_docs/manufacturing_upgrade_brief.txt",
@@ -1574,7 +1574,12 @@ def _sanitized_command(
     secrets: Sequence[str],
     sources: Sequence[Path] | None = None,
 ) -> str:
-    parts = ["python", "docs/evals/run_live_eval.py", "--out-dir", "<eval-out>"]
+    parts = [
+        "python",
+        "examples/product/live_eval/run_live_eval.py",
+        "--out-dir",
+        "<eval-out>",
+    ]
     if args.source:
         if sources is not None:
             labels = [_display_source(path) for path in sources]
@@ -1622,7 +1627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         credentials = require_credentials(os.environ)
     except CredentialsMissingError as exc:
-        print(f"blocked_external: {exc}", file=sys.stderr)
+        print(str(exc), file=sys.stderr)
         return BLOCKED_EXIT_CODE
     if args.max_attempts < 1:
         print("错误：--max-attempts 必须 >= 1", file=sys.stderr)

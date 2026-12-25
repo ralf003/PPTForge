@@ -20,7 +20,7 @@ from pptforge.roles.llm import ReplayBackend, extract_json
 from pptforge.roles.planning import PlanningBackendError, build_deck_brief, plan_document
 
 ROOT = Path(__file__).resolve().parents[1]
-EVAL_SCRIPT = ROOT / "docs" / "evals" / "run_live_eval.py"
+EVAL_SCRIPT = ROOT / "examples" / "product" / "live_eval" / "run_live_eval.py"
 MD_FIXTURE = ROOT / "examples" / "product" / "source_docs" / "ai_ops_market_report.md"
 
 
@@ -707,9 +707,9 @@ def test_diagnostic_constraint_only_touches_director_prompt() -> None:
 
 def test_committed_eval_and_example_text_are_redacted() -> None:
     candidates = [
-        ROOT / "docs" / "evals" / "README.md",
-        ROOT / "docs" / "evals" / "live-eval-2026-12-25.md",
-        ROOT / "docs" / "evals" / "run_live_eval.py",
+        ROOT / "docs" / "reviews" / "live-eval-README.md",
+        ROOT / "docs" / "reviews" / "live-eval-2026-12-25.md",
+        ROOT / "examples" / "product" / "live_eval" / "run_live_eval.py",
         ROOT / "examples" / "product" / "generate_fixtures.py",
         *sorted((ROOT / "examples" / "product" / "source_docs").glob("*.md")),
         *sorted((ROOT / "examples" / "product" / "source_docs").glob("*.txt")),
@@ -731,7 +731,7 @@ def test_committed_eval_and_example_text_are_redacted() -> None:
         assert "PPTFORGE_LLM_API_KEY=" not in text
         assert re.search(r"://[A-Za-z0-9._~%!$&'()*+,;=-]+:[^\s/@]+@", text) is None
         assert re.search(r"://[A-Za-z0-9._~%!$&'()*+,;=-]+@", text) is None
-    readme = (ROOT / "docs" / "evals" / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT / "docs" / "reviews" / "live-eval-README.md").read_text(encoding="utf-8")
     assert "run_live_eval.py" in readme
     assert "blocked_external" in readme
 
@@ -758,7 +758,7 @@ def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
         model="fake-model",
         max_attempts=2,
         baseline_commit="test-base",
-        command="python docs/evals/run_live_eval.py --out-dir <eval-out>",
+        command="python examples/product/live_eval/run_live_eval.py --out-dir <eval-out>",
     )
     json_text = json.dumps(summary, ensure_ascii=False, indent=2)
     assert secret not in json_text

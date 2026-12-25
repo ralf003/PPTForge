@@ -1,6 +1,6 @@
-# GEN-005 live LLM 端点评测（`docs/evals/`）
+# GEN-005 live LLM 端点评测（`examples/product/live_eval/`）
 
-本目录提供 GEN-005 的可复现 live LLM 端点评测入口与评测记录。入口默认**不访问网络**：
+本说明位于 `docs/reviews/live-eval-README.md`，提供 GEN-005 的可复现 live LLM 端点评测入口与评测记录。入口默认**不访问网络**：
 只有在运行时显式提供 `PPTFORGE_LLM_*` 环境变量才会创建 live 后端；凭据缺失时输出
 `blocked_external` 并以 rc=3 退出，不伪造结果。
 
@@ -45,16 +45,16 @@ source ~/.config/pptforge/load_llm_env.sh
 export SSL_CERT_FILE=<local-ca-bundle>
 
 # 生产提示词 live 端到端评测（4 份默认素材；plan + generate）
-<clean-venv>/bin/python docs/evals/run_live_eval.py \
+<clean-venv>/bin/python examples/product/live_eval/run_live_eval.py \
   --out-dir <work-tmp>/live-eval-2026-12-25
 
 # 可选：只跑 plan（不执行 generate 出片/门禁）
-<clean-venv>/bin/python docs/evals/run_live_eval.py \
+<clean-venv>/bin/python examples/product/live_eval/run_live_eval.py \
   --out-dir <work-tmp>/live-eval-plan-only --no-generate
 
 # 可选诊断实验（非生产提示词）：仅在 Director prompt 追加“文档通路支持的骨架”约束，
 # 用于验证骨架不匹配是否为 live generate 的唯一阻断；报告必须明确标注为诊断结果。
-<clean-venv>/bin/python docs/evals/run_live_eval.py \
+<clean-venv>/bin/python examples/product/live_eval/run_live_eval.py \
   --out-dir <work-tmp>/live-eval-diagnostic \
   --diagnostic-constrain-skeletons
 
