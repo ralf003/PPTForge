@@ -1,0 +1,1505 @@
+"""AESTH-002 渲染/contact sheet、可编辑语义门、VLM adapter 与 review CLI 回归。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import shutil
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image, ImageDraw
+from pptx import Presentation
+from pptx.util import Inches, Pt
+
+from pptforge import cli
+from pptforge.design import (
+    CONTACT_SHEET_NAME,
+    DIMENSIONS,
+    CriticError,
+    DesignInputError,
+    EditabilityReport,
+    GatePolicy,
+    PreviewUnavailableError,
+    ReviewRequest,
+    VLMVisualCritic,
+    attach_review_appendix,
+    default_profile,
+    editability_from_adapter_report,
+    evaluate_editability,
+    extract_structure,
+    load_review_json,
+    make_contact_sheet,
+    render_critique_markdown,
+    render_deck,
+    review_deck,
+)
+from pptforge.design import render as render_module
+from pptforge.engine import preview as preview_module
+from pptforge.engine.renderer import render_deck as engine_render_deck
+from pptforge.models import Deck, Item, Page
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_SPEC = ROOT / "examples" / "sample_spec.yaml"
+HAS_RENDER_TOOLS = (
+    shutil.which("soffice") is not None and shutil.which("pdftoppm") is not None
+)
+VALID_PAYLOAD_DIMS = {dim: 92 for dim in DIMENSIONS}
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _run_cli(capsys, argv: list[str]) -> tuple[int, str, str]:
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+def _good_png(path: Path) -> Path:
+    img = Image.new("RGB", (640, 360), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    for row in range(4):
+        for col in range(2):
+            x0 = 20 + col * 310
+            y0 = 20 + row * 85
+            draw.rectangle([x0, y0, x0 + 290, y0 + 65], fill=(20, 60, 100))
+    img.save(path)
+    return path
+
+
+def _blank_png(path: Path) -> Path:
+    Image.new("RGB", (640, 360), (255, 255, 255)).save(path)
+    return path
+
+
+def _native_deck(
+    tmp_path: Path, *, name: str = "deck.pptx", note: str = "备注：证据与口径"
+) -> Path:
+    deck = Deck(
+        title="季度经营复盘",
+        pages=[
+            Page(
+                role="cover",
+                skeleton="cover",
+                title="季度经营复盘",
+                subtitle="Growth Review",
+                note=note,
+            ),
+            Page(
+                role="content",
+                skeleton="track",
+                title="增长来自留存而非投放",
+                items=[
+                    Item(name="留存", desc="次月留存提升 12%", value="12%"),
+                    Item(name="成本", desc="获客成本下降 8%", value="8%"),
+                    Item(name="复购", desc="复购率提升 5%", value="5%"),
+                ],
+                note=note,
+            ),
+        ],
+    )
+    return engine_render_deck(deck, tmp_path / name)
+
+
+def _image_only_deck(tmp_path: Path, *, name: str = "image-only.pptx") -> Path:
+    image = tmp_path / "full.png"
+    Image.new("RGB", (800, 450), (20, 60, 100)).save(image)
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    slide.shapes.add_picture(str(image), 0, 0, prs.slide_width, prs.slide_height)
+    path = tmp_path / name
+    prs.save(str(path))
+    return path
+
+
+def _rewrite_zip(source: Path, target: Path, mutator) -> Path:
+    with zipfile.ZipFile(source) as zin, zipfile.ZipFile(target, "w") as zout:
+        for info in zin.infolist():
+            data = mutator(info.filename, zin.read(info.filename), zin)
+            if data is None:
+                continue
+            zout.writestr(info, data)
+    return target
+
+
+def _svg_only_deck(tmp_path: Path) -> Path:
+    source = _image_only_deck(tmp_path, name="pic-source.pptx")
+
+    def mutate(name: str, data: bytes, _zin: zipfile.ZipFile) -> bytes | None:
+        if name == "ppt/media/image1.png":
+            return None
+        if name == "[Content_Types].xml":
+            text = data.decode("utf-8")
+            if 'Extension="svg"' not in text:
+                text = text.replace(
+                    "</Types>",
+                    '<Default Extension="svg" ContentType="image/svg+xml"/></Types>',
+                )
+            return text.encode("utf-8")
+        if name == "ppt/slides/_rels/slide1.xml.rels":
+            return data.decode("utf-8").replace(
+                "../media/image1.png", "../media/image1.svg"
+            ).encode("utf-8")
+        return data
+
+    target = tmp_path / "svg-only.pptx"
+    _rewrite_zip(source, target, mutate)
+    with zipfile.ZipFile(target, "a") as zout:
+        zout.writestr(
+            "ppt/media/image1.svg",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>',
+        )
+    return target
+
+
+def _svg_with_png_fallback_deck(tmp_path: Path) -> Path:
+    source = _image_only_deck(tmp_path, name="fallback-source.pptx")
+
+    def mutate(name: str, data: bytes, _zin: zipfile.ZipFile) -> bytes:
+        if name == "[Content_Types].xml":
+            text = data.decode("utf-8")
+            if 'Extension="svg"' not in text:
+                text = text.replace(
+                    "</Types>",
+                    '<Default Extension="svg" ContentType="image/svg+xml"/></Types>',
+                )
+            return text.encode("utf-8")
+        if name == "ppt/slides/_rels/slide1.xml.rels":
+            text = data.decode("utf-8").replace(
+                "</Relationships>",
+                '<Relationship Id="rIdSvg" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                'Target="../media/image1.svg"/></Relationships>',
+            )
+            return text.encode("utf-8")
+        if name == "ppt/slides/slide1.xml":
+            text = data.decode("utf-8")
+            ext = (
+                '<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}">'
+                '<asvg:svgBlip '
+                'xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" '
+                'r:embed="rIdSvg"/></a:ext></a:extLst>'
+            )
+            blip = f'<a:blip r:embed="rId2">{ext}</a:blip>'
+            text = text.replace('<a:blip r:embed="rId2"/>', blip)
+            return text.encode("utf-8")
+        return data
+
+    target = tmp_path / "svg-fallback.pptx"
+    _rewrite_zip(source, target, mutate)
+    with zipfile.ZipFile(target, "a") as zout:
+        zout.writestr(
+            "ppt/media/image1.svg",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>',
+        )
+    return target
+
+
+def _external_rel_deck(tmp_path: Path) -> Path:
+    source = _native_deck(tmp_path, name="external-source.pptx")
+
+    def mutate(name: str, data: bytes, _zin: zipfile.ZipFile) -> bytes:
+        if name == "ppt/slides/_rels/slide1.xml.rels":
+            return data.decode("utf-8").replace(
+                "</Relationships>",
+                '<Relationship Id="rIdExt" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                'relationships/hyperlink" '
+                'Target="/home/alice/secret-link.txt" '
+                'TargetMode="External"/></Relationships>',
+            ).encode("utf-8")
+        return data
+
+    target = tmp_path / "external.pptx"
+    return _rewrite_zip(source, target, mutate)
+
+
+def _vlm_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "ok",
+        "critic": {"name": "vlm_visual", "version": "1.0.0", "kind": "vlm"},
+        "confidence": 0.9,
+        "dimension_scores": dict(VALID_PAYLOAD_DIMS),
+        "findings": [],
+        "capabilities": ["visual_aesthetics", "visual_craft"],
+        "needs_human": False,
+        "needs_human_reasons": [],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _vlm_finding(**overrides: Any) -> dict[str, Any]:
+    finding: dict[str, Any] = {
+        "severity": "warning",
+        "dimension": "layout",
+        "rule_id": "VIS002",
+        "page": 1,
+        "element": "p1-e1",
+        "evidence": "视觉留白失衡",
+        "message": "构图对齐不一致",
+        "actionable_fix": "按统一网格重排",
+    }
+    finding.update(overrides)
+    return finding
+
+
+def _envelope(content: str, *, finish_reason: str = "stop") -> bytes:
+    return json.dumps(
+        {
+            "id": "mock",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": finish_reason,
+                    "message": {"role": "assistant", "content": content},
+                }
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+class _VLMServer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.status = 200
+        self.content = json.dumps(_vlm_payload(), ensure_ascii=False)
+        self.raw_body: bytes | None = None
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                outer.requests.append(
+                    {
+                        "path": self.path,
+                        "headers": {key.lower(): value for key, value in self.headers.items()},
+                        "body": json.loads(raw.decode("utf-8")),
+                    }
+                )
+                if outer.raw_body is not None:
+                    body = outer.raw_body
+                else:
+                    body = _envelope(outer.content)
+                self.send_response(outer.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def __enter__(self) -> _VLMServer:
+        import threading
+
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def _transport_for_content(
+    content: str,
+    *,
+    status: int = 200,
+    calls: list[bytes] | None = None,
+) -> Any:
+    body = _envelope(content)
+
+    def transport(
+        url: str,
+        headers: dict[str, str],
+        request_body: bytes,
+        *,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> tuple[int, bytes]:
+        assert url.endswith("/chat/completions")
+        assert headers["Authorization"].startswith("Bearer ")
+        assert timeout > 0
+        assert max_response_bytes > 0
+        if calls is not None:
+            calls.append(request_body)
+        return status, body
+
+    return transport
+
+
+def _make_critic(
+    content: str,
+    *,
+    calls: list[bytes] | None = None,
+    max_retries: int = 0,
+    max_response_bytes: int = 2_000_000,
+    images: list[Path] | None = None,
+) -> VLMVisualCritic:
+    return VLMVisualCritic(
+        base_url="http://127.0.0.1:9/v1",
+        api_key="sk-test-vlm-secret-1234567890",
+        model="mock-vision",
+        max_retries=max_retries,
+        retry_backoff=0.0,
+        max_response_bytes=max_response_bytes,
+        transport=_transport_for_content(content, calls=calls),
+        images=images,
+    )
+
+
+def _vlm_request(
+    tmp_path: Path, *, count: int | None = None
+) -> tuple[ReviewRequest, list[Path]]:
+    deck = _native_deck(tmp_path, name="vlm-deck.pptx")
+    structure = extract_structure(deck)
+    total = len(structure.pages) if count is None else count
+    pngs = [_good_png(tmp_path / f"vlm-{idx}.png") for idx in range(1, total + 1)]
+    request = ReviewRequest(
+        profile=default_profile(),
+        structure=structure,
+        input_sha256=_sha(deck),
+        render_paths=tuple(pngs),
+    )
+    return request, pngs
+
+
+def test_render_real_tools_or_explicit_unavailable(tmp_path: Path) -> None:
+    deck = _native_deck(tmp_path, name="real-render.pptx")
+    before = _sha(deck)
+    out_dir = tmp_path / "render"
+    if HAS_RENDER_TOOLS:
+        result = render_deck(deck, out_dir, dpi=110)
+        assert result.pages == (1, 2)
+        assert [path.name for path in result.pngs] == ["slide-1.png", "slide-2.png"]
+        assert result.contact_sheet is not None and result.contact_sheet.name == CONTACT_SHEET_NAME
+        assert result.contact_sheet.is_file()
+        with Image.open(result.pngs[0]) as img:
+            assert img.width > 0 and img.height > 0
+        with Image.open(result.contact_sheet) as sheet:
+            assert sheet.width > 0 and sheet.height > 0
+        assert _sha(deck) == before
+        summary = result.summary()
+        assert summary["contact_sheet"] == CONTACT_SHEET_NAME
+        assert str(tmp_path) not in json.dumps(summary, ensure_ascii=False)
+    else:
+        with pytest.raises(PreviewUnavailableError) as exc_info:
+            render_deck(deck, out_dir, dpi=110)
+        assert "soffice" in str(exc_info.value) or "pdftoppm" in str(exc_info.value)
+        assert not out_dir.exists()
+
+
+def test_render_missing_tools_are_explicit(tmp_path: Path, monkeypatch) -> None:
+    deck = _native_deck(tmp_path, name="no-tools.pptx")
+    real_which = preview_module.shutil.which
+    monkeypatch.setattr(
+        preview_module.shutil,
+        "which",
+        lambda name: None if name == "soffice" else real_which(name),
+    )
+    with pytest.raises(PreviewUnavailableError) as exc_info:
+        render_deck(deck, tmp_path / "missing-tools")
+    assert "soffice" in str(exc_info.value)
+    assert not (tmp_path / "missing-tools").exists()
+
+    monkeypatch.setattr(
+        preview_module.shutil,
+        "which",
+        lambda name: "/usr/bin/soffice" if name == "soffice" else None,
+    )
+    with pytest.raises(PreviewUnavailableError) as exc_pdftoppm:
+        render_deck(deck, tmp_path / "missing-pdftoppm")
+    assert "pdftoppm" in str(exc_pdftoppm.value)
+    assert not (tmp_path / "missing-pdftoppm").exists()
+
+
+def test_render_single_page_staging_and_dpi_forwarding(
+    tmp_path: Path, monkeypatch
+) -> None:
+    deck = _native_deck(tmp_path, name="fake-render.pptx")
+    before = _sha(deck)
+    calls: dict[str, object] = {}
+
+    def fake_preview(pptx, out_dir=None, *, dpi=110):
+        calls["pptx"] = Path(pptx)
+        calls["out_dir"] = Path(out_dir)
+        calls["dpi"] = dpi
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        return [
+            _good_png(out / "slide-1.png"),
+            _good_png(out / "slide-2.png"),
+        ]
+
+    monkeypatch.setattr(render_module, "preview_pptx", fake_preview)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _blank_png(out_dir / "slide-1.png")
+    unrelated = out_dir / "keep.txt"
+    unrelated.write_text("keep", encoding="utf-8")
+    result = render_deck(deck, out_dir, dpi=150, pages=[2])
+    assert calls["dpi"] == 150
+    assert calls["out_dir"] != out_dir
+    assert result.pages == (2,)
+    assert [path.name for path in result.pngs] == ["slide-2.png"]
+    assert result.contact_sheet is not None and result.contact_sheet.is_file()
+    assert sorted(path.name for path in out_dir.iterdir()) == [
+        "contact-sheet.png",
+        "keep.txt",
+        "slide-2.png",
+    ]
+    assert unrelated.read_text(encoding="utf-8") == "keep"
+    assert _sha(deck) == before
+    sheet_first = (out_dir / CONTACT_SHEET_NAME).read_bytes()
+    result_again = render_deck(deck, out_dir, dpi=150, pages=[1, 2])
+    assert result_again.pages == (1, 2)
+    assert sorted(path.name for path in out_dir.iterdir()) == [
+        "contact-sheet.png",
+        "keep.txt",
+        "slide-1.png",
+        "slide-2.png",
+    ]
+    assert (out_dir / CONTACT_SHEET_NAME).read_bytes() != sheet_first
+    sheet_second = (out_dir / CONTACT_SHEET_NAME).read_bytes()
+    render_deck(deck, out_dir, dpi=150, pages=[1, 2])
+    assert (out_dir / CONTACT_SHEET_NAME).read_bytes() == sheet_second
+
+
+def test_render_invalid_arguments_and_output_dir_limits(tmp_path: Path, monkeypatch) -> None:
+    deck = _native_deck(tmp_path, name="limits.pptx")
+
+    def fake_preview(pptx, out_dir=None, *, dpi=110):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        return [
+            _good_png(out / "slide-1.png"),
+            _good_png(out / "slide-2.png"),
+        ]
+
+    monkeypatch.setattr(render_module, "preview_pptx", fake_preview)
+    with pytest.raises(DesignInputError) as exc_dpi:
+        render_deck(deck, tmp_path / "dpi", dpi=20)
+    assert exc_dpi.value.code == "render_invalid_dpi"
+    with pytest.raises(DesignInputError) as exc_page:
+        render_deck(deck, tmp_path / "page", pages=[3])
+    assert exc_page.value.code == "render_page_out_of_range"
+    with pytest.raises(DesignInputError) as exc_dup:
+        render_deck(deck, tmp_path / "dup", pages=[1, 1])
+    assert exc_dup.value.code == "render_invalid_pages"
+    with pytest.raises(DesignInputError) as exc_empty:
+        render_deck(deck, tmp_path / "empty", pages=[])
+    assert exc_empty.value.code == "render_invalid_pages"
+    with pytest.raises(DesignInputError) as exc_contain:
+        render_deck(deck, tmp_path)
+    assert exc_contain.value.code == "render_output_invalid"
+    file_target = tmp_path / "file-target"
+    file_target.write_text("x", encoding="utf-8")
+    with pytest.raises(DesignInputError) as exc_file:
+        render_deck(deck, file_target)
+    assert exc_file.value.code == "render_output_invalid"
+    link_target = tmp_path / "link-target"
+    link_target.symlink_to(tmp_path / "missing-dir")
+    with pytest.raises(DesignInputError) as exc_link:
+        render_deck(deck, link_target)
+    assert exc_link.value.code == "render_output_invalid"
+    with pytest.raises(PreviewUnavailableError):
+        render_deck(tmp_path / "missing.pptx", tmp_path / "missing-out")
+    bad = tmp_path / "bad.pptx"
+    bad.write_bytes(b"not-a-pptx")
+    with pytest.raises(PreviewUnavailableError):
+        render_deck(bad, tmp_path / "bad-out")
+
+
+def test_render_failure_preserves_existing_outputs(tmp_path: Path, monkeypatch) -> None:
+    deck = _native_deck(tmp_path, name="fail.pptx")
+    out_dir = tmp_path / "render-fail"
+    out_dir.mkdir()
+    old_png = _good_png(out_dir / "slide-1.png")
+    old_bytes = old_png.read_bytes()
+    old_sheet = out_dir / CONTACT_SHEET_NAME
+    old_sheet.write_bytes(b"OLD-SHEET")
+
+    def boom(*_args, **_kwargs):
+        raise PreviewUnavailableError("soffice 转换 PDF 失败：boom")
+
+    monkeypatch.setattr(render_module, "preview_pptx", boom)
+    with pytest.raises(PreviewUnavailableError) as exc_info:
+        render_deck(deck, out_dir, dpi=110)
+    assert "boom" in str(exc_info.value)
+    assert old_png.read_bytes() == old_bytes
+    assert old_sheet.read_bytes() == b"OLD-SHEET"
+    assert sorted(path.name for path in out_dir.iterdir()) == [
+        "contact-sheet.png",
+        "slide-1.png",
+    ]
+
+
+def test_contact_sheet_labels_margins_determinism_and_errors(tmp_path: Path) -> None:
+    good = [_good_png(tmp_path / f"p{idx}.png") for idx in range(1, 4)]
+    out1 = tmp_path / "sheet1.png"
+    out2 = tmp_path / "sheet2.png"
+    make_contact_sheet(good, out1)
+    make_contact_sheet(good, out2)
+    assert out1.read_bytes() == out2.read_bytes()
+    with Image.open(out1) as sheet:
+        assert sheet.width == 24 * 2 + 3 * 480 + 2 * 16
+        assert sheet.height == 24 * 2 + 270 + 28
+        rgb = sheet.convert("RGB")
+        assert rgb.getpixel((2, 2)) == (244, 246, 250)
+        label_pixels = [rgb.getpixel((x, y)) for x in range(26, 70) for y in range(24, 48)]
+        assert any(pixel != (244, 246, 250) for pixel in label_pixels)
+    custom = make_contact_sheet(
+        good[:1], tmp_path / "single.png", labels=["P7"], columns=2
+    )
+    with Image.open(custom) as sheet:
+        assert sheet.width == 24 * 2 + 2 * 480 + 16
+    with pytest.raises(DesignInputError):
+        make_contact_sheet([], tmp_path / "none.png")
+    with pytest.raises(DesignInputError):
+        make_contact_sheet(good[:1], tmp_path / "bad-label.png", labels=["P1", "P2"])
+    with pytest.raises(DesignInputError):
+        make_contact_sheet([tmp_path / "missing.png"], tmp_path / "missing.png")
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_text("not png", encoding="utf-8")
+    with pytest.raises(DesignInputError):
+        make_contact_sheet([corrupt], tmp_path / "corrupt-sheet.png")
+    with pytest.raises(DesignInputError):
+        make_contact_sheet(good[:1], tmp_path)
+
+
+def test_editability_native_passes_and_is_deterministic(tmp_path: Path) -> None:
+    deck = _native_deck(tmp_path)
+    before = _sha(deck)
+    report = evaluate_editability(deck)
+    assert report.ok and report.passed
+    assert report.native_object_ratio == 1.0
+    assert report.native_object_count == report.total_object_count
+    assert report.image_object_count == 0
+    assert report.text_shape_count >= 2
+    assert report.editable_text_chars > 0
+    assert report.notes_page_count == 2
+    assert report.external_relationships == 0
+    assert report.svg_only_blip_count == 0
+    assert report.fonts == ["Microsoft YaHei"]
+    assert report.fonts_compliant
+    assert report.min_font_pt is not None and report.min_font_pt >= 13.0
+    assert report.checks["min_native_object_ratio"]["ok"] is True
+    assert report.checks["require_ea_font"]["ok"] is True
+    again = evaluate_editability(deck)
+    assert report.to_json() == again.to_json()
+    assert EditabilityReport.model_validate_json(report.to_json()) == report
+    assert str(tmp_path) not in report.to_json()
+    assert _sha(deck) == before
+    native_policy = GatePolicy.native()
+    assert native_policy.min_native_object_ratio == 0.85
+    assert native_policy.require_notes is True
+    assert GatePolicy.from_dict(native_policy.to_dict()) == native_policy
+
+
+def test_editability_image_only_and_svg_only_decks_fail(tmp_path: Path) -> None:
+    image_only = _image_only_deck(tmp_path)
+    report = evaluate_editability(image_only)
+    assert not report.ok
+    assert report.native_object_ratio == 0.0
+    assert report.native_object_count == 0
+    assert report.image_object_count >= 1
+    assert report.editable_text_chars == 0
+    assert report.text_shape_count == 0
+    assert report.non_editable_text_pages == [1]
+    assert not report.checks["min_native_object_ratio"]["ok"]
+    assert not report.checks["require_all_text_editable"]["ok"]
+
+    svg_only = _svg_only_deck(tmp_path)
+    svg_report = evaluate_editability(svg_only)
+    assert not svg_report.ok
+    assert svg_report.native_object_ratio == 0.0
+    assert svg_report.svg_media_count == 1
+    assert svg_report.svg_only_blip_count == 1
+    assert svg_report.svg_only_blip_pages == [1]
+    assert not svg_report.checks["forbid_svg_only_blip"]["ok"]
+    assert any("SVG-only" in issue for issue in svg_report.issues)
+    assert str(tmp_path) not in svg_report.to_json()
+
+    fallback = _svg_with_png_fallback_deck(tmp_path)
+    fallback_report = evaluate_editability(fallback)
+    assert fallback_report.svg_media_count == 1
+    assert fallback_report.svg_only_blip_count == 0
+    assert fallback_report.checks["forbid_svg_only_blip"]["ok"] is True
+
+
+def test_editability_notes_ratio_font_size_external_and_hook(tmp_path: Path) -> None:
+    no_notes = _native_deck(tmp_path, name="no-notes.pptx", note="")
+    assert evaluate_editability(no_notes, GatePolicy(require_notes=False)).checks[
+        "require_notes"
+    ]["ok"]
+    notes_report = evaluate_editability(no_notes, GatePolicy(require_notes=True))
+    assert not notes_report.checks["require_notes"]["ok"]
+    assert notes_report.missing_notes_pages == [1, 2]
+
+    high = evaluate_editability(
+        _native_deck(tmp_path, name="ratio.pptx"), GatePolicy(min_native_object_ratio=0.9)
+    )
+    assert high.checks["min_native_object_ratio"]["ok"]
+    bad_ratio = evaluate_editability(
+        _image_only_deck(tmp_path, name="ratio-bad.pptx"),
+        GatePolicy(min_native_object_ratio=0.8),
+    )
+    assert not bad_ratio.checks["min_native_object_ratio"]["ok"]
+
+    font_deck = _native_deck(tmp_path, name="font-bad.pptx")
+    prs = Presentation(str(font_deck))
+    slide = prs.slides[0]
+    for shape in slide.shapes:
+        if shape.has_text_frame:
+            for para in shape.text_frame.paragraphs:
+                for run in para.runs:
+                    run.font.name = "Arial"
+                    r_pr = run._r.get_or_add_rPr()
+                    for tag in ("a:ea", "a:cs"):
+                        child = r_pr.find(f"{{http://schemas.openxmlformats.org/drawingml/2006/main}}{tag[2:]}")
+                        if child is not None:
+                            child.set("typeface", "Arial")
+    small_deck = tmp_path / "small.pptx"
+    prs.save(str(small_deck))
+    font_report = evaluate_editability(small_deck)
+    assert not font_report.checks["require_font_family"]["ok"]
+    assert not font_report.checks["require_ea_font"]["ok"]
+
+    size_deck_path = _native_deck(tmp_path, name="size-bad.pptx")
+    size_prs = Presentation(str(size_deck_path))
+    size_slide = size_prs.slides[0]
+    changed = False
+    for shape in size_slide.shapes:
+        if changed:
+            break
+        if shape.has_text_frame:
+            for para in shape.text_frame.paragraphs:
+                for run in para.runs:
+                    run.font.size = Pt(10)
+                    changed = True
+                    break
+                if changed:
+                    break
+    assert changed
+    size_deck = tmp_path / "size-bad-saved.pptx"
+    size_prs.save(str(size_deck))
+    size_report = evaluate_editability(size_deck)
+    assert size_report.min_font_pt is not None and size_report.min_font_pt <= 10.0
+    assert size_report.below_min_font_runs >= 1
+    assert not size_report.checks["min_font_pt"]["ok"]
+
+    external = _external_rel_deck(tmp_path)
+    external_report = evaluate_editability(external)
+    assert external_report.external_relationships == 1
+    assert not external_report.checks["forbid_external_relationships"]["ok"]
+    assert all(
+        "/home/alice" not in target
+        for target in external_report.external_relationship_targets
+    )
+    assert "/home/alice" not in external_report.to_json()
+    assert "<redacted-path>" in external_report.to_json()
+
+    adapter_report = {
+        "slide_count": 2,
+        "native_object_count": 20,
+        "total_object_count": 20,
+        "native_object_ratio": 1.0,
+        "editable_text_chars": 120,
+        "notes_page_count": 2,
+        "notes_chars": 40,
+        "font_runs": 10,
+        "fonts_missing_ea_cs": 0,
+        "min_font_pt": 18.0,
+        "external_relationships": 0,
+        "svg_media_count": 0,
+        "font_family": "Microsoft YaHei",
+        "picture_count": 0,
+    }
+    hook = editability_from_adapter_report(adapter_report)
+    assert hook.ok
+    assert hook.native_object_ratio == 1.0
+    with pytest.raises(DesignInputError):
+        editability_from_adapter_report({"slide_count": 1})
+    with pytest.raises(DesignInputError):
+        evaluate_editability(tmp_path / "nope.pptx")
+    corrupt = tmp_path / "corrupt-edit.pptx"
+    corrupt.write_bytes(b"bad")
+    with pytest.raises(DesignInputError):
+        evaluate_editability(corrupt)
+
+
+def test_vlm_success_local_server_request_and_report_redaction(tmp_path: Path) -> None:
+    deck = _native_deck(tmp_path, name="vlm-real.pptx")
+    good = _good_png(tmp_path / "vlm-page.png")
+    secret = "sk-test-vlm-secret-1234567890"
+    with _VLMServer() as server:
+        server.content = json.dumps(
+            _vlm_payload(findings=[_vlm_finding()]), ensure_ascii=False
+        )
+        critic = VLMVisualCritic.from_env(
+            env={
+                "PPTFORGE_VISION_BASE_URL": server.base_url,
+                "PPTFORGE_VISION_API_KEY": secret,
+                "PPTFORGE_VISION_MODEL": "mock-vision",
+            },
+            retry_backoff=0.0,
+        )
+        review = review_deck(deck, renders=[good, good], critic=critic)
+        assert review.verdict == "pass"
+        assert review.backend.kind == "vlm"
+        assert review.backend.name == "vlm_visual"
+        assert review.backend.metadata["model"] == "mock-vision"
+        assert review.backend.metadata["images"] == 2
+        assert [finding.rule_id for finding in review.findings] == ["VIS002"]
+        assert len(server.requests) == 1
+        request = server.requests[0]
+        assert request["path"] == "/v1/chat/completions"
+        assert request["headers"]["authorization"] == f"Bearer {secret}"
+        body = request["body"]
+        assert body["model"] == "mock-vision"
+        assert body["response_format"] == {"type": "json_object"}
+        messages = body["messages"]
+        system_text = messages[0]["content"]
+        assert "consulting" in system_text
+        assert "SLOP001" in system_text
+        assert "VIS002" in system_text
+        assert "评分锚点" in system_text
+        user_parts = messages[1]["content"]
+        image_parts = [part for part in user_parts if part["type"] == "image_url"]
+        assert len(image_parts) == 2
+        assert image_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        assert "第 1 页渲染图" in json.dumps(user_parts, ensure_ascii=False)
+        text = review.to_json()
+        assert secret not in text
+        assert server.base_url not in text
+        assert str(tmp_path) not in text
+        assert "<redacted" not in text
+    with pytest.raises(CriticError) as exc_unused:
+        VLMVisualCritic.from_env(env={"PPTFORGE_LLM_BASE_URL": "https://x.invalid/v1",
+                                      "PPTFORGE_LLM_MODEL": "x",
+                                      "PPTFORGE_LLM_API_KEY": secret})
+    assert exc_unused.value.code == "vlm_not_configured"
+    assert secret not in str(exc_unused.value)
+    reused = VLMVisualCritic.from_env(
+        env={
+            "PPTFORGE_LLM_BASE_URL": "http://127.0.0.1:9/v1",
+            "PPTFORGE_LLM_API_KEY": secret,
+            "PPTFORGE_LLM_MODEL": "llm-model",
+        },
+        reuse_llm_env=True,
+    )
+    assert reused.name == "vlm_visual"
+    with pytest.raises(ValueError):
+        VLMVisualCritic(
+            base_url="http://127.0.0.1:9/v1",
+            api_key=secret,
+            model="m",
+            timeout=0,
+        )
+
+
+def test_vlm_http_errors_timeout_retry_and_size_limit(tmp_path: Path) -> None:
+    deck = _native_deck(tmp_path, name="vlm-err.pptx")
+    good = _good_png(tmp_path / "vlm-err.png")
+    secret = "sk-test-vlm-secret-1234567890"
+    with _VLMServer() as server:
+        server.status = 400
+        server.raw_body = (
+            f"bad key {secret} see /home/alice/secret.txt".encode()
+        )
+        critic = VLMVisualCritic(
+            base_url=server.base_url,
+            api_key=secret,
+            model="mock",
+            retry_backoff=0.0,
+        )
+        with pytest.raises(CriticError) as exc_info:
+            critic.critique(
+                ReviewRequest(
+                    profile=default_profile(),
+                    structure=extract_structure(deck),
+                    render_paths=(good, good),
+                )
+            )
+        assert exc_info.value.code == "vlm_http_error"
+        assert "400" in str(exc_info.value)
+        assert secret not in str(exc_info.value)
+        assert "/home/alice" not in str(exc_info.value)
+        assert "<redacted-secret>" in str(exc_info.value)
+        assert "<redacted-path>" in str(exc_info.value)
+        assert len(server.requests) == 1
+
+        server.status = 200
+        server.raw_body = _envelope(json.dumps(_vlm_payload()))
+        tiny_limit = VLMVisualCritic(
+            base_url=server.base_url,
+            api_key=secret,
+            model="mock",
+            max_response_bytes=128,
+            retry_backoff=0.0,
+        )
+        with pytest.raises(CriticError) as too_large:
+            tiny_limit.critique(
+                ReviewRequest(
+                    profile=default_profile(),
+                    structure=extract_structure(deck),
+                    render_paths=(good, good),
+                )
+            )
+        assert too_large.value.code == "vlm_response_too_large"
+
+    attempts = {"count": 0}
+
+    def timeout_transport(
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> tuple[int, bytes]:
+        attempts["count"] += 1
+        raise TimeoutError("simulated timeout")
+
+    timeout_critic = VLMVisualCritic(
+        base_url="http://127.0.0.1:9/v1",
+        api_key=secret,
+        model="mock",
+        max_retries=1,
+        retry_backoff=0.0,
+        transport=timeout_transport,
+    )
+    with pytest.raises(CriticError) as timeout_exc:
+        timeout_critic.critique(
+            ReviewRequest(
+                profile=default_profile(),
+                structure=extract_structure(deck),
+                render_paths=(good, good),
+            )
+        )
+    assert timeout_exc.value.code == "vlm_timeout"
+    assert attempts["count"] == 2
+
+    retry_calls = {"count": 0}
+
+    def retry_transport(
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> tuple[int, bytes]:
+        retry_calls["count"] += 1
+        if retry_calls["count"] == 1:
+            return 503, b"temporarily unavailable"
+        return 200, _envelope(json.dumps(_vlm_payload()))
+
+    retry_critic = VLMVisualCritic(
+        base_url="http://127.0.0.1:9/v1",
+        api_key=secret,
+        model="mock",
+        max_retries=1,
+        retry_backoff=0.0,
+        transport=retry_transport,
+    )
+    retried = retry_critic.critique(
+        ReviewRequest(
+            profile=default_profile(),
+            structure=extract_structure(deck),
+            render_paths=(good, good),
+        )
+    )
+    assert retried.backend.metadata["attempts"] == 2
+    assert retry_calls["count"] == 2
+
+
+def test_vlm_invalid_json_missing_fields_unknown_rules_and_free_text(
+    tmp_path: Path,
+) -> None:
+    request, _ = _vlm_request(tmp_path)
+    cases: list[tuple[str, str]] = [
+        ("vlm_invalid_json", "not-json-at-all"),
+        ("vlm_invalid_json", "[1, 2, 3]"),
+        ("vlm_missing_field", json.dumps({"verdict": "pass", "summary": "ok"})),
+        (
+            "vlm_missing_field",
+            json.dumps(
+                {
+                    key: value
+                    for key, value in _vlm_payload().items()
+                    if key != "confidence"
+                }
+            ),
+        ),
+        (
+            "vlm_missing_field",
+            json.dumps(
+                _vlm_payload(
+                    findings=[{k: v for k, v in _vlm_finding().items() if k != "evidence"}]
+                )
+            ),
+        ),
+        (
+            "vlm_unknown_finding",
+            json.dumps(
+                _vlm_payload(findings=[_vlm_finding(rule_id="XYZ999", dimension="layout")])
+            ),
+        ),
+        (
+            "vlm_invalid_response",
+            json.dumps(_vlm_payload(findings=[_vlm_finding(dimension="color")])),
+        ),
+    ]
+    for expected_code, content in cases:
+        critic = _make_critic(content)
+        with pytest.raises(CriticError) as exc_info:
+            critic.critique(request)
+        assert exc_info.value.code == expected_code, content
+
+    truncated_body = _envelope(json.dumps(_vlm_payload()), finish_reason="length")
+
+    def truncated_transport(
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> tuple[int, bytes]:
+        return 200, truncated_body
+
+    critic = VLMVisualCritic(
+        base_url="http://127.0.0.1:9/v1",
+        api_key="sk-test-vlm-secret-1234567890",
+        model="mock",
+        max_retries=0,
+        retry_backoff=0.0,
+        transport=truncated_transport,
+    )
+    with pytest.raises(CriticError) as exc_trunc:
+        critic.critique(request)
+    assert exc_trunc.value.code == "vlm_truncated"
+
+
+def test_vlm_input_binding_renders_validation_and_image_compression(
+    tmp_path: Path,
+) -> None:
+    request, pngs = _vlm_request(tmp_path)
+    matching_content = json.dumps(
+        _vlm_payload(input_sha256=request.input_sha256)
+    )
+    result = _make_critic(matching_content).critique(request)
+    assert result.dimension_scores == dict(VALID_PAYLOAD_DIMS)
+    mismatched = _make_critic(json.dumps(_vlm_payload(input_sha256="0" * 64)))
+    with pytest.raises(CriticError) as mismatch:
+        mismatched.critique(request)
+    assert mismatch.value.code == "vlm_input_mismatch"
+
+    no_render_request = ReviewRequest(
+        profile=default_profile(),
+        structure=request.structure,
+        input_sha256=request.input_sha256,
+    )
+    with pytest.raises(CriticError) as missing_render:
+        _make_critic(matching_content).critique(no_render_request)
+    assert missing_render.value.code == "vlm_missing_renders"
+
+    second = _good_png(tmp_path / "extra.png")
+    mismatch_request = ReviewRequest(
+        profile=default_profile(),
+        structure=request.structure,
+        input_sha256=request.input_sha256,
+        render_paths=tuple(pngs + [second]),
+    )
+    with pytest.raises(CriticError) as render_mismatch:
+        _make_critic(matching_content).critique(mismatch_request)
+    assert render_mismatch.value.code == "vlm_render_mismatch"
+
+    bad_image = tmp_path / "bad-render.png"
+    bad_image.write_text("not an image", encoding="utf-8")
+    bad_request = ReviewRequest(
+        profile=default_profile(),
+        structure=request.structure,
+        render_paths=(bad_image, bad_image),
+    )
+    with pytest.raises(CriticError) as invalid_render:
+        _make_critic(matching_content).critique(bad_request)
+    assert invalid_render.value.code == "vlm_invalid_render"
+
+    huge = tmp_path / "huge.png"
+    Image.new("RGB", (3200, 1800), (220, 230, 240)).save(huge)
+    huge_request = ReviewRequest(
+        profile=default_profile(),
+        structure=request.structure,
+        render_paths=(huge, huge),
+    )
+    calls: list[bytes] = []
+    _make_critic(matching_content, calls=calls).critique(huge_request)
+    sent = json.loads(calls[0].decode("utf-8"))
+    image_url = next(
+        part["image_url"]["url"]
+        for part in sent["messages"][1]["content"]
+        if part["type"] == "image_url"
+    )
+    raw = base64.b64decode(image_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(raw)) as compressed:
+        assert compressed.format == "JPEG"
+        assert max(compressed.width, compressed.height) <= 1280
+    assert len(raw) < huge.stat().st_size
+
+
+def test_vlm_without_credentials_fails_before_network() -> None:
+    env = {
+        "PPTFORGE_LLM_BASE_URL": "https://example.invalid/v1",
+        "PPTFORGE_LLM_API_KEY": "sk-test-llm-secret-1234567890",
+        "PPTFORGE_LLM_MODEL": "llm",
+    }
+    with pytest.raises(CriticError) as exc_info:
+        VLMVisualCritic.from_env(env=env)
+    assert exc_info.value.code == "vlm_not_configured"
+    assert "PPTFORGE_VISION_BASE_URL" in str(exc_info.value)
+    assert "sk-test-llm-secret" not in str(exc_info.value)
+    with pytest.raises(CriticError) as missing_key:
+        VLMVisualCritic.from_env(
+            env={
+                "PPTFORGE_VISION_BASE_URL": "https://example.invalid/v1",
+                "PPTFORGE_VISION_MODEL": "m",
+            }
+        )
+    assert missing_key.value.code == "vlm_not_configured"
+    assert "PPTFORGE_VISION_API_KEY" in str(missing_key.value)
+    with pytest.raises(CriticError) as bad_url:
+        VLMVisualCritic.from_env(
+            env={
+                "PPTFORGE_VISION_BASE_URL": "ftp://example.invalid/v1",
+                "PPTFORGE_VISION_API_KEY": "sk-test-vlm-secret-1234567890",
+                "PPTFORGE_VISION_MODEL": "m",
+            }
+        )
+    assert bad_url.value.code == "vlm_not_configured"
+    local_no_key = VLMVisualCritic.from_env(
+        env={
+            "PPTFORGE_VISION_BASE_URL": "http://127.0.0.1:9/v1",
+            "PPTFORGE_VISION_MODEL": "m",
+        }
+    )
+    assert local_no_key.name == "vlm_visual"
+
+
+def test_cli_legacy_review_spec_unchanged(capsys) -> None:
+    rc, out, err = _run_cli(capsys, ["review", str(SAMPLE_SPEC), "--json"])
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert "findings" in payload
+
+
+def test_cli_review_no_render_outputs_report_markdown_json_and_no_path_leaks(
+    tmp_path: Path, capsys
+) -> None:
+    deck = _native_deck(tmp_path, name="cli-deck.pptx")
+    before = _sha(deck)
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "review",
+            str(deck),
+            "--no-render",
+            "--profile",
+            "consulting",
+            "--critic",
+            "heuristic",
+            "--report",
+            str(report),
+            "--markdown",
+            str(markdown),
+            "--json",
+        ],
+    )
+    assert rc == 2
+    assert err == ""
+    payload = json.loads(out)
+    assert payload["verdict"] == "needs_human"
+    assert payload["profile_id"] == "consulting"
+    assert payload["appendix"]["editability"]["ok"] is True
+    assert payload["appendix"]["render"]["rendered"] is False
+    assert payload["appendix"]["semantic_gate"] == {
+        "required": False,
+        "ok": True,
+        "issues": [],
+    }
+    assert report.is_file() and markdown.is_file()
+    loaded = load_review_json(report)
+    assert loaded.verdict == "needs_human"
+    assert loaded.appendix is not None
+    assert str(tmp_path) not in report.read_text(encoding="utf-8")
+    md_text = markdown.read_text(encoding="utf-8")
+    assert str(tmp_path) not in md_text
+    assert "# 设计评审报告" in md_text
+    assert "可编辑语义门" in md_text
+    assert _sha(deck) == before
+
+
+def test_cli_review_pass_via_replay_exit_zero_and_binding(tmp_path: Path, capsys) -> None:
+    deck = _native_deck(tmp_path, name="replay-deck.pptx")
+    replay = tmp_path / "replay.json"
+    replay.write_text(
+        json.dumps(_vlm_payload(input_sha256=_sha(deck)), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "review",
+            str(deck),
+            "--critic",
+            "replay",
+            "--replay",
+            str(replay),
+            "--profile",
+            "consulting",
+            "--report",
+            str(report),
+            "--markdown",
+            str(markdown),
+            "--json",
+        ],
+    )
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert payload["verdict"] == "pass"
+    assert payload["appendix"]["critic"] == "replay"
+    assert payload["appendix"]["render"]["rendered"] is False
+    assert report.is_file() and markdown.is_file()
+    assert load_review_json(report).verdict == "pass"
+    assert str(tmp_path) not in report.read_text(encoding="utf-8")
+    assert "结果" not in out or payload["verdict"] == "pass"
+
+
+def test_cli_review_render_dir_contact_sheet_and_dpi(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    deck = _native_deck(tmp_path, name="render-cli.pptx")
+    before = _sha(deck)
+    seen_dpi: list[int] = []
+
+    def fake_preview(pptx, out_dir=None, *, dpi=110):
+        seen_dpi.append(dpi)
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        count = len(Presentation(str(pptx)).slides)
+        return [_good_png(out / f"slide-{page}.png") for page in range(1, count + 1)]
+
+    monkeypatch.setattr(render_module, "preview_pptx", fake_preview)
+    render_dir = tmp_path / "render"
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "review",
+            str(deck),
+            "--render-dir",
+            str(render_dir),
+            "--dpi",
+            "150",
+            "--report",
+            str(report),
+            "--markdown",
+            str(markdown),
+        ],
+    )
+    assert rc == 2
+    assert err == ""
+    assert seen_dpi == [150]
+    assert sorted(path.name for path in render_dir.iterdir()) == [
+        "contact-sheet.png",
+        "slide-1.png",
+        "slide-2.png",
+    ]
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    render_info = payload["appendix"]["render"]
+    assert render_info["rendered"] is True
+    assert render_info["persisted"] is True
+    assert render_info["dpi"] == 150
+    assert render_info["pages"] == [1, 2]
+    assert render_info["files"] == [
+        "render/slide-1.png",
+        "render/slide-2.png",
+    ]
+    assert render_info["contact_sheet"] == "render/contact-sheet.png"
+    assert (report.parent / render_info["contact_sheet"]).is_file()
+    md_text = markdown.read_text(encoding="utf-8")
+    assert "contact-sheet.png" in md_text
+    assert "render/contact-sheet.png" in md_text
+    assert str(tmp_path) not in report.read_text(encoding="utf-8")
+    assert str(tmp_path) not in md_text
+    assert _sha(deck) == before
+
+
+def test_cli_review_vlm_mock_success_and_secret_redaction(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    deck = _native_deck(tmp_path, name="vlm-cli.pptx")
+    secret = "sk-test-vlm-cli-secret-1234567890"
+
+    def fake_preview(pptx, out_dir=None, *, dpi=110):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        count = len(Presentation(str(pptx)).slides)
+        return [_good_png(out / f"slide-{page}.png") for page in range(1, count + 1)]
+
+    monkeypatch.setattr(render_module, "preview_pptx", fake_preview)
+    with _VLMServer() as server:
+        server.content = json.dumps(_vlm_payload(), ensure_ascii=False)
+        monkeypatch.setenv("PPTFORGE_VISION_BASE_URL", server.base_url)
+        monkeypatch.setenv("PPTFORGE_VISION_API_KEY", secret)
+        monkeypatch.setenv("PPTFORGE_VISION_MODEL", "mock-vision")
+        report = tmp_path / "design-review.json"
+        markdown = tmp_path / "critique.md"
+        rc, out, err = _run_cli(
+            capsys,
+            [
+                "review",
+                str(deck),
+                "--critic",
+                "vlm",
+                "--report",
+                str(report),
+                "--markdown",
+                str(markdown),
+                "--json",
+            ],
+        )
+        assert rc == 0, err
+        payload = json.loads(out)
+        assert payload["verdict"] == "pass"
+        assert payload["backend"]["kind"] == "vlm"
+        assert payload["appendix"]["critic"] == "vlm"
+        assert len(server.requests) == 1
+        assert server.requests[0]["headers"]["authorization"] == f"Bearer {secret}"
+        text = report.read_text(encoding="utf-8") + markdown.read_text(encoding="utf-8")
+        assert secret not in text
+        assert server.base_url not in text
+        assert str(tmp_path) not in text
+
+
+def test_cli_review_errors_no_report_overwrite_and_path_safety(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    deck = _native_deck(tmp_path, name="err-deck.pptx")
+    before = _sha(deck)
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    report.write_text("OLD-REPORT", encoding="utf-8")
+    markdown.write_text("OLD-MD", encoding="utf-8")
+
+    rc, _, err = _run_cli(capsys, ["review", str(deck), "--no-render", "--profile", "nope"])
+    assert rc == 2 and err.startswith("错误：") and "profile" in err
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+    assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+
+    rc, _, err = _run_cli(
+        capsys, ["review", str(tmp_path / "missing.pptx"), "--no-render", "--report", str(report)]
+    )
+    assert rc == 2 and err.startswith("错误：")
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+
+    rc, _, err = _run_cli(capsys, ["review", str(deck), "--no-render", "--critic", "replay"])
+    assert rc == 2 and err.startswith("错误：") and "--replay" in err
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--no-render", "--replay", str(tmp_path / "r.json")],
+    )
+    assert rc == 2 and err.startswith("错误：") and "replay" in err
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--no-render", "--render-dir", str(tmp_path / "r")],
+    )
+    assert rc == 2 and err.startswith("错误：")
+
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--no-render", "--report", str(deck)],
+    )
+    assert rc == 2 and err.startswith("错误：")
+    assert _sha(deck) == before
+
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--no-render", "--report", str(tmp_path)],
+    )
+    assert rc == 2 and err.startswith("错误：")
+
+    def unavailable(*_args, **_kwargs):
+        raise PreviewUnavailableError("未找到 LibreOffice/soffice，无法执行渲染预览与视觉门")
+
+    monkeypatch.setattr(render_module, "preview_pptx", unavailable)
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--report", str(report), "--markdown", str(markdown)],
+    )
+    assert rc == 2 and err.startswith("错误：") and "soffice" in err
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+    assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+
+    monkeypatch.delenv("PPTFORGE_VISION_BASE_URL", raising=False)
+    monkeypatch.delenv("PPTFORGE_VISION_API_KEY", raising=False)
+    monkeypatch.delenv("PPTFORGE_VISION_MODEL", raising=False)
+    monkeypatch.delenv("PPTFORGE_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("PPTFORGE_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("PPTFORGE_LLM_MODEL", raising=False)
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(deck), "--critic", "vlm", "--report", str(report)],
+    )
+    assert rc == 2 and err.startswith("错误：") and "PPTFORGE_VISION" in err
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+
+
+def test_cli_review_atomic_write_failure_preserves_existing(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    deck = _native_deck(tmp_path, name="atomic.pptx")
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    report.write_text("OLD-REPORT", encoding="utf-8")
+    markdown.write_text("OLD-MD", encoding="utf-8")
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli.os, "replace", boom)
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "review",
+            str(deck),
+            "--no-render",
+            "--report",
+            str(report),
+            "--markdown",
+            str(markdown),
+        ],
+    )
+    assert rc == 2 and err.startswith("错误：")
+    assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+    assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+    leftovers = [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp")]
+    assert leftovers == []
+
+
+def test_cli_review_semantic_gate_flags_and_force_fail(tmp_path: Path, capsys) -> None:
+    image_only = _image_only_deck(tmp_path)
+    report = tmp_path / "editable-review.json"
+    rc, out, _ = _run_cli(
+        capsys,
+        [
+            "review",
+            str(image_only),
+            "--no-render",
+            "--require-editable",
+            "--report",
+            str(report),
+        ],
+    )
+    assert rc == 2
+    assert "未通过" in out
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["verdict"] == "fail"
+    assert payload["appendix"]["semantic_gate"]["required"] is True
+    assert payload["appendix"]["semantic_gate"]["ok"] is False
+    assert payload["appendix"]["editability"]["ok"] is False
+    issues = payload["appendix"]["editability"]["issues"]
+    assert any("min_native_object_ratio" in issue for issue in issues)
+    assert any("可编辑语义门未通过" in reason for reason in payload["needs_human_reasons"])
+
+    native = _native_deck(tmp_path, name="editable-native.pptx")
+    report_native = tmp_path / "native-review.json"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "review",
+            str(native),
+            "--no-render",
+            "--native-mode",
+            "--min-native-ratio",
+            "0.9",
+            "--report",
+            str(report_native),
+        ],
+    )
+    assert rc == 2
+    assert err == ""
+    native_payload = json.loads(report_native.read_text(encoding="utf-8"))
+    assert native_payload["appendix"]["semantic_gate"]["required"] is True
+    assert native_payload["appendix"]["semantic_gate"]["ok"] is True
+    policy = native_payload["appendix"]["editability"]["policy"]
+    assert policy["min_native_object_ratio"] == 0.9
+    assert policy["require_notes"] is True
+
+    rc, _, err = _run_cli(
+        capsys,
+        ["review", str(native), "--no-render", "--min-native-ratio", "1.5"],
+    )
+    assert rc == 2 and err.startswith("错误：")
+
+
+def test_critique_markdown_renders_appendix_and_sanitizes_paths(tmp_path: Path) -> None:
+    deck = _native_deck(tmp_path, name="md.pptx")
+    good = _good_png(tmp_path / "md-page.png")
+    review = review_deck(deck, renders=[good, good], profile="consulting")
+    editability = evaluate_editability(deck)
+    appendix = {
+        "critic": "heuristic",
+        "editability": editability.to_dict(),
+        "render": {
+            "rendered": True,
+            "dpi": 110,
+            "pages": [1, 2],
+            "files": ["slide-1.png", "slide-2.png"],
+            "contact_sheet": "contact-sheet.png",
+            "persisted": True,
+        },
+        "semantic_gate": {"required": False, "ok": editability.ok, "issues": []},
+    }
+    final = attach_review_appendix(review, appendix)
+    md = render_critique_markdown(final, contact_sheet_path="render/contact-sheet.png")
+    assert "# 设计评审报告" in md
+    assert "render/contact-sheet.png" in md
+    assert "可编辑语义门" in md
+    assert str(tmp_path) not in md
+    assert "/home/" not in md
+    assert "timestamp" not in final.to_json()
+    assert final.appendix is not None
+    assert final.__class__.model_validate_json(final.to_json()) == final

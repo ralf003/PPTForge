@@ -11,7 +11,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from pptforge import __version__
 from pptforge.engine.preview import PreviewUnavailableError
@@ -215,6 +215,253 @@ def cmd_review(spec: Path, as_json: bool) -> int:
         else:
             print(f"结果：{len(verdict.criticals)} 条 critical，未通过")
     return 0 if verdict.ok else 1
+
+
+def _close_output_paths(
+    deck_path: Path,
+    report_path: Path | None,
+    markdown_path: Path | None,
+) -> None:
+    """校验报告/标记输出路径（不能是目录/符号链接/源 PPTX/彼此同路径）。"""
+    for option, path in (("--report", report_path), ("--markdown", markdown_path)):
+        if path is None:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"{option} 不能是符号链接：{path}")
+        if path.exists() and path.is_dir():
+            raise ValueError(f"{option} 必须是文件路径，不能是目录：{path}")
+        if path.resolve() == deck_path.resolve():
+            raise ValueError(f"{option} 不能与源 PPTX 路径相同（源文件只读）：{path}")
+    if (
+        report_path is not None
+        and markdown_path is not None
+        and report_path.resolve() == markdown_path.resolve()
+    ):
+        raise ValueError("--report 与 --markdown 不能指向同一路径")
+
+
+def _relative_or_name(target: Path, base_dir: Path | None) -> str:
+    if base_dir is None:
+        return target.name
+    try:
+        return target.resolve().relative_to(base_dir.resolve()).as_posix()
+    except ValueError:
+        return target.name
+
+
+def _cmd_design_review(args: argparse.Namespace) -> int:
+    from pptforge.design import (
+        CriticError,
+        DesignInputError,
+        DesignValidationError,
+        GatePolicy,
+        HeuristicCritic,
+        ProfileNotFoundError,
+        ReplayError,
+        ReplayVisualCritic,
+        VisualCritic,
+        VLMVisualCritic,
+        attach_review_appendix,
+        evaluate_editability,
+        load_profile,
+        render_critique_markdown,
+        render_deck,
+        review_deck,
+    )
+    from pptforge.design.validation import redact_report_text
+
+    deck_path = Path(args.spec)
+    report_path = Path(args.report) if args.report is not None else None
+    markdown_path = Path(args.markdown) if args.markdown is not None else None
+    temp_render_dir: Path | None = None
+    critic: VisualCritic
+    render_result: Any = None
+    try:
+        if not deck_path.is_file():
+            raise DesignInputError("PPTX 文件不存在", code="pptx_missing")
+        _close_output_paths(deck_path, report_path, markdown_path)
+        if args.no_render and args.render_dir is not None:
+            raise ValueError("--render-dir 与 --no-render 不能同时使用")
+        try:
+            profile = load_profile(args.profile)
+        except ProfileNotFoundError as exc:
+            raise ValueError(str(exc)) from exc
+        if args.replay is not None and args.critic != "replay":
+            raise ValueError("--replay 仅用于 --critic replay")
+        if args.critic == "replay":
+            if args.replay is None:
+                raise ValueError("--critic replay 需要 --replay <json>")
+            try:
+                critic = ReplayVisualCritic.from_file(args.replay)
+            except (ReplayError, CriticError, OSError, ValueError) as exc:
+                raise ValueError(f"无法加载 replay 响应：{redact_report_text(str(exc))}") from exc
+        elif args.critic == "vlm":
+            if args.no_render:
+                raise ValueError("--critic vlm 需要逐页渲染 PNG，不能与 --no-render 同时使用")
+            try:
+                critic = VLMVisualCritic.from_env()
+            except CriticError as exc:
+                raise DesignInputError(f"VLM 视觉评审不可用：{exc}", code="vlm_error") from exc
+        else:
+            critic = HeuristicCritic()
+
+        policy_overrides: dict[str, Any] = {}
+        if args.native_mode:
+            policy_overrides.update(
+                min_native_object_ratio=0.85,
+                require_notes=True,
+            )
+        if args.min_native_ratio is not None:
+            policy_overrides["min_native_object_ratio"] = args.min_native_ratio
+        if args.require_notes:
+            policy_overrides["require_notes"] = True
+        try:
+            policy = GatePolicy(**policy_overrides)
+        except (DesignValidationError, ValueError) as exc:
+            raise ValueError(f"语义门策略非法：{exc}") from exc
+        gate_required = bool(
+            args.require_editable
+            or args.min_native_ratio is not None
+            or args.require_notes
+            or args.native_mode
+        )
+
+        renders: list[Path] | None = None
+        persisted_render = False
+        do_render = (not args.no_render) and (
+            args.critic != "replay" or args.render_dir is not None
+        )
+        if do_render:
+            if args.render_dir is not None:
+                render_dir = Path(args.render_dir)
+                persisted_render = True
+            else:
+                render_dir = Path(tempfile.mkdtemp(prefix="pptforge-review-render-"))
+                temp_render_dir = render_dir
+            render_result = render_deck(deck_path, render_dir, dpi=args.dpi)
+            renders = list(render_result.pngs)
+
+        review = review_deck(
+            deck_path,
+            renders=renders,
+            profile=profile,
+            critic=critic,
+        )
+        editability = evaluate_editability(deck_path, policy=policy)
+
+        report_base = report_path.parent if report_path is not None else None
+        if not do_render or render_result is None:
+            render_info: dict[str, object] = {
+                "rendered": False,
+                "dpi": args.dpi,
+                "pages": [],
+                "files": [],
+                "contact_sheet": None,
+                "persisted": False,
+            }
+        else:
+            render_info = {
+                "rendered": True,
+                "dpi": render_result.dpi,
+                "pages": list(render_result.pages),
+                "files": (
+                    [
+                        _relative_or_name(path, report_base)
+                        for path in render_result.pngs
+                    ]
+                    if persisted_render
+                    else []
+                ),
+                "contact_sheet": (
+                    _relative_or_name(render_result.contact_sheet, report_base)
+                    if persisted_render and render_result.contact_sheet is not None
+                    else None
+                ),
+                "persisted": persisted_render,
+            }
+        appendix: dict[str, object] = {
+            "critic": args.critic,
+            "editability": editability.to_dict(),
+            "render": render_info,
+            "semantic_gate": {
+                "required": gate_required,
+                "ok": editability.ok,
+                "issues": list(editability.issues),
+            },
+        }
+        force_fail_reasons: list[str] = []
+        if gate_required and not editability.ok:
+            force_fail_reasons.append(
+                "可编辑语义门未通过：" + "；".join(editability.issues[:3])
+            )
+        final_review = attach_review_appendix(
+            review, appendix, force_fail_reasons=force_fail_reasons
+        )
+
+        contact_display: str | None = None
+        if (
+            persisted_render
+            and render_result is not None
+            and render_result.contact_sheet is not None
+        ):
+            contact_display = _relative_or_name(
+                render_result.contact_sheet,
+                markdown_path.parent if markdown_path is not None else None,
+            )
+        markdown_text = render_critique_markdown(
+            final_review, contact_sheet_path=contact_display
+        )
+
+        outputs: list[tuple[Path, str]] = []
+        if report_path is not None:
+            outputs.append((report_path, final_review.to_json() + "\n"))
+        if markdown_path is not None:
+            outputs.append((markdown_path, markdown_text))
+        if outputs:
+            try:
+                _write_outputs_atomically(outputs)
+            except OSError as exc:
+                raise DesignInputError(
+                    f"写入报告失败：{redact_report_text(str(exc))}",
+                    code="output_error",
+                ) from exc
+
+        if args.json:
+            print(final_review.to_json())
+        else:
+            print(
+                f"设计评审：verdict={final_review.verdict} "
+                f"profile={final_review.profile_id} "
+                f"总分={final_review.total_score:.2f} "
+                f"置信度={final_review.confidence:.2f} "
+                f"findings={len(final_review.findings)}"
+            )
+            gate_label = "阻断" if gate_required else "提示"
+            print(
+                f"可编辑语义门（{gate_label}）："
+                + ("通过" if editability.ok else "未通过")
+                + f"，原生对象比例 {editability.native_object_ratio:.2%}"
+            )
+            for issue in editability.issues:
+                print(f" - {issue}")
+            if outputs:
+                print(
+                    "报告已写入："
+                    + "、".join(str(path) for path, _ in outputs)
+                )
+        return 0 if final_review.verdict == "pass" else 2
+    except PreviewUnavailableError as exc:
+        print(f"错误：{redact_report_text(str(exc))}", file=sys.stderr)
+        return 2
+    except (DesignInputError, DesignValidationError, CriticError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # 兜底：任何异常都显式失败，避免留下假报告
+        print(f"错误：设计评审失败：{redact_report_text(str(exc))}", file=sys.stderr)
+        return 2
+    finally:
+        if temp_render_dir is not None:
+            shutil.rmtree(temp_render_dir, ignore_errors=True)
 
 
 def cmd_check_visual(
@@ -701,9 +948,90 @@ def build_parser() -> argparse.ArgumentParser:
     p_val = sub.add_parser("validate", help="仅校验 spec")
     p_val.add_argument("spec", type=Path, help="YAML spec 文件")
 
-    p_rev = sub.add_parser("review", help="跑评审委员会，逐条打印 findings")
-    p_rev.add_argument("spec", type=Path, help="YAML spec 文件")
-    p_rev.add_argument("--json", action="store_true", help="以 JSON 输出 findings")
+    p_rev = sub.add_parser(
+        "review",
+        help="评审：YAML spec 跑评审委员会；PPTX 跑设计评审（design review）",
+        description=(
+            "YAML spec 走原评审委员会（rc=0/1）；PPTX 走 AESTH 设计评审："
+            "可选真实渲染、heuristic/replay/vlm 视觉评审与可编辑语义门。"
+            "默认离线（heuristic + 渲染），仅 --critic vlm 读取 VLM 环境变量并发网络请求；"
+            "PPTX 评审 pass=0，其余（fail/needs_human/错误）=2。"
+        ),
+    )
+    p_rev.add_argument("spec", type=Path, help="YAML spec 文件或 PPTX 路径")
+    p_rev.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 输出（PPTX 为 DeckDesignReview JSON，含可选 appendix）",
+    )
+    p_rev.add_argument(
+        "--profile",
+        default="consulting",
+        metavar="editorial|consulting|swiss|technical|executive",
+        help="内置 design profile（默认 consulting；未知 profile 报错 rc=2）",
+    )
+    p_rev.add_argument(
+        "--critic",
+        choices=("heuristic", "replay", "vlm"),
+        default="heuristic",
+        help="视觉评审器：heuristic（默认离线）/ replay（需 --replay）/ vlm（需环境变量）",
+    )
+    p_rev.add_argument(
+        "--replay",
+        type=Path,
+        default=None,
+        metavar="JSON",
+        help='离线 Replay 响应 JSON（仅 --critic replay；格式见 AESTH-001 文档）',
+    )
+    p_rev.add_argument(
+        "--render-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="保留真实渲染逐页 PNG 与 contact-sheet.png 的目录（默认临时目录并清理）",
+    )
+    p_rev.add_argument(
+        "--no-render",
+        action="store_true",
+        help="跳过渲染（仅结构/Replay 评审；--critic vlm 不适用）",
+    )
+    p_rev.add_argument("--dpi", type=int, default=110, help="渲染 DPI（默认 110；常用 150）")
+    p_rev.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        metavar="JSON",
+        help="写入 design-review.json 报告路径（原子写，失败不覆盖）",
+    )
+    p_rev.add_argument(
+        "--markdown",
+        type=Path,
+        default=None,
+        metavar="MD",
+        help="写入 critique.md 报告路径（含相对化 contact sheet 路径）",
+    )
+    p_rev.add_argument(
+        "--require-editable",
+        action="store_true",
+        help="启用可编辑语义门为阻断门（未通过强制 verdict=fail，rc=2）",
+    )
+    p_rev.add_argument(
+        "--min-native-ratio",
+        type=float,
+        default=None,
+        metavar="RATIO",
+        help="可编辑语义门原生对象比例下限（0..1；默认 0.80；指定即启用阻断）",
+    )
+    p_rev.add_argument(
+        "--require-notes",
+        action="store_true",
+        help="可编辑语义门要求逐页非空备注（启用阻断）",
+    )
+    p_rev.add_argument(
+        "--native-mode",
+        action="store_true",
+        help="native 交付场景预设：原生比例 0.85 + 要求逐页 notes（启用阻断）",
+    )
 
     p_vis = sub.add_parser(
         "check-visual", help="对渲染后的逐页 PNG 跑视觉门（空页与大片留白）"
@@ -1031,6 +1359,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate":
         return cmd_validate(args.spec)
     if args.command == "review":
+        if args.spec.suffix.lower() == ".pptx":
+            return _cmd_design_review(args)
         return cmd_review(args.spec, args.json)
     if args.command == "check-visual":
         roles = args.roles.split(",") if args.roles else None
