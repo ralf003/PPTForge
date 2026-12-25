@@ -6,8 +6,17 @@
 
 from __future__ import annotations
 
+from pptforge.io.ingest import DocumentContent
 from pptforge.roles.llm import LLMBackend, extract_json
-from pptforge.roles.schemas import ClaimCard, PageBrief, ResearchBrief
+from pptforge.roles.planning import DEFAULT_MAX_PAGES
+from pptforge.roles.planning import research_document as _research_document
+from pptforge.roles.schemas import (
+    ClaimCard,
+    DeckBrief,
+    PageBrief,
+    ResearchBrief,
+    ResearchReport,
+)
 
 _RESEARCHER_PROMPT = """你是 PPTForge 的 Researcher（研究专家），围绕给定页面主张做求证。
 本页主题：{topic}
@@ -91,3 +100,28 @@ class Researcher:
         if problems:
             raise ValueError("Researcher 产物校验失败：" + "；".join(problems))
         return result
+
+    def research_document(
+        self,
+        document: DocumentContent,
+        brief: DeckBrief | None = None,
+        *,
+        topic: str | None = None,
+        audience: str = "通用技术听众",
+        max_pages: int = DEFAULT_MAX_PAGES,
+        max_attempts: int = 3,
+        protected_terms: tuple[str, ...] = (),
+        max_evidence_per_page: int = 6,
+    ) -> ResearchReport:
+        """基于 DocumentContent 产出主张卡与 ProvenanceMap（经本 Researcher 的 backend）。"""
+        return _research_document(
+            document,
+            brief,
+            topic=topic,
+            audience=audience,
+            max_pages=max_pages,
+            backend=self.backend,
+            max_attempts=max_attempts,
+            protected_terms=protected_terms,
+            max_evidence_per_page=max_evidence_per_page,
+        )

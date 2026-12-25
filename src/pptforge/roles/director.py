@@ -6,7 +6,9 @@ Director 不做证据收集，只决定"这一页要让读者接受什么判断"
 
 from __future__ import annotations
 
+from pptforge.io.ingest import DocumentContent
 from pptforge.roles.llm import LLMBackend, extract_json
+from pptforge.roles.planning import DEFAULT_MAX_PAGES, build_deck_brief
 from pptforge.roles.schemas import DeckBrief, DeckPagePlan, PageBrief
 
 _DIRECTOR_PROMPT = """你是 PPTForge 的 Director（导演），负责为单页 PPT 定调。
@@ -106,3 +108,24 @@ class Director:
         if problems:
             raise ValueError("Director Deck 产物校验失败：" + "；".join(problems))
         return brief
+
+    def brief_deck_from_document(
+        self,
+        document: DocumentContent,
+        *,
+        topic: str | None = None,
+        audience: str = "通用技术听众",
+        max_pages: int = DEFAULT_MAX_PAGES,
+        max_attempts: int = 3,
+        protected_terms: tuple[str, ...] = (),
+    ) -> DeckBrief:
+        """基于 DocumentContent 冻结整份大纲（经本 Director 的 backend 走 Replay/LLM）。"""
+        return build_deck_brief(
+            document,
+            topic=topic,
+            audience=audience,
+            max_pages=max_pages,
+            backend=self.backend,
+            max_attempts=max_attempts,
+            protected_terms=protected_terms,
+        )

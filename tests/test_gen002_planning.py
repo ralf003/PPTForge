@@ -1,0 +1,940 @@
+"""GEN-002 素材大纲与证据规划回归测试（离线 Replay + 确定性规则 fallback）。"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from pptforge.io.ingest import (
+    DocumentContent,
+    Paragraph,
+    Section,
+    ingest_document,
+)
+from pptforge.models import SKELETONS
+from pptforge.roles import (
+    PlanningBackendError,
+    ReplayBackend,
+    build_deck_brief,
+    check_protected_preservation,
+    check_protected_supported,
+    extract_protected_fields,
+    plan_document,
+    research_document,
+)
+from pptforge.roles.schemas import DeckBrief, DeckPagePlan
+
+SOURCE_DOCS = Path(__file__).resolve().parents[1] / "examples" / "product" / "source_docs"
+
+
+def _doc_sha() -> str:
+    return "a" * 64
+
+
+def _replay_doc() -> DocumentContent:
+    return DocumentContent(
+        format="md",
+        source_path="replay.md",
+        sha256=_doc_sha(),
+        sections=[
+            Section(title="制造升级", level=1, locator="line:1"),
+            Section(
+                title="一、目标",
+                level=2,
+                locator="line:3",
+                paragraphs=[
+                    Paragraph(
+                        text="OEE 从 72% 提升至 81% 以上，详见 [1]。",
+                        locator="line:5",
+                    )
+                ],
+            ),
+            Section(
+                title="二、风险",
+                level=2,
+                locator="line:7",
+                paragraphs=[
+                    Paragraph(
+                        text="数据口径仍待审计，预计投入约 120 万元。",
+                        locator="line:9",
+                    )
+                ],
+            ),
+        ],
+    )
+
+
+def _llm_brief_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "title": "制造升级",
+        "audience": "管理层",
+        "thesis": "OEE 从 72% 提升至 81% 以上是升级主线",
+        "pages": [
+            {
+                "topic": "封面",
+                "claim": "制造升级核心概览",
+                "page_role": "cover",
+                "skeleton": None,
+                "principles": ["判断优先"],
+                "source_refs": ["section#1@line:1"],
+                "note": "标题来自素材",
+            },
+            {
+                "topic": "一、目标",
+                "claim": "OEE 从 72% 提升至 81% 以上",
+                "page_role": "content",
+                "skeleton": "stat",
+                "principles": ["指标优先"],
+                "source_refs": ["paragraph#2.1@line:5"],
+                "note": "来源 paragraph#2.1@line:5",
+            },
+            {
+                "topic": "二、风险",
+                "claim": "数据口径仍待审计",
+                "page_role": "content",
+                "skeleton": "track",
+                "principles": [],
+                "source_refs": ["paragraph#3.1@line:9"],
+                "note": "来源 paragraph#3.1@line:9，存在缺口",
+            },
+            {
+                "topic": "总结",
+                "claim": "目标与风险需并行管理",
+                "page_role": "summary",
+                "skeleton": None,
+                "principles": [],
+                "source_refs": ["paragraph#2.1@line:5"],
+                "note": "结论汇总",
+            },
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _llm_research_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "cards": [
+            {
+                "page": 2,
+                "claim": "OEE 从 72% 提升至 81% 以上",
+                "support": "提升目标明确，详见 [1]",
+                "source_refs": ["paragraph#2.1@line:5"],
+                "gap": None,
+            },
+            {
+                "page": 3,
+                "claim": "数据口径仍待审计",
+                "support": "投入预计约 120 万元",
+                "source_refs": ["paragraph#3.1@line:9"],
+                "gap": "口径待审计",
+            },
+        ]
+    }
+    payload.update(overrides)
+    return payload
+
+
+# ---- 确定性规则 fallback：结构、页数、骨架、locator ----
+
+
+def test_rules_brief_is_deterministic_and_valid() -> None:
+    doc = _replay_doc()
+    first = build_deck_brief(doc)
+    second = build_deck_brief(doc)
+
+    assert first == second
+    assert first.to_json() == second.to_json()
+    assert first.validate() == []
+    assert first.generation_mode == "rules"
+    assert first.source_sha256 == doc.sha256
+    assert [page.page_role for page in first.pages] == [
+        "cover",
+        "content",
+        "content",
+        "summary",
+    ]
+    assert first.pages[0].skeleton is None
+    assert first.pages[-1].skeleton is None
+    for page in first.pages[1:-1]:
+        assert page.skeleton in SKELETONS
+    for page in first.pages:
+        assert page.source_refs
+        assert page.note.strip()
+
+    assert first.pages[1].skeleton == "stat"
+    assert first.pages[1].source_refs == ["paragraph#2.1@line:5"]
+    assert first.pages[2].source_refs == ["paragraph#3.1@line:9"]
+    assert first.pages[2].skeleton == "track"
+
+
+def test_brief_respects_max_pages_and_overrides() -> None:
+    doc = _replay_doc()
+    limited = build_deck_brief(doc, max_pages=3, audience="决策层", topic="年度复盘")
+    assert len(limited.pages) == 3
+    assert [page.page_role for page in limited.pages] == ["cover", "content", "summary"]
+    assert limited.title == "年度复盘"
+    assert limited.audience == "决策层"
+    assert limited.validate() == []
+    assert any("页数上限" in warning for warning in limited.warnings)
+
+    four = build_deck_brief(doc, max_pages=4)
+    assert len(four.pages) <= 4
+    assert four.validate() == []
+
+
+def test_brief_from_markdown_table_and_fixtures() -> None:
+    doc = ingest_document(SOURCE_DOCS / "ai_ops_market_report.md")
+    brief = build_deck_brief(doc)
+    assert brief.validate() == []
+    assert brief.pages[0].page_role == "cover"
+    assert brief.pages[-1].page_role == "summary"
+    roles = [page.page_role for page in brief.pages]
+    assert "content" in roles
+    content_pages = [page for page in brief.pages if page.page_role == "content"]
+    assert any(page.skeleton == "table" for page in content_pages)
+    assert all(
+        page.skeleton in SKELETONS for page in content_pages
+    )
+    contents = "\n".join(page.claim for page in content_pages)
+    assert "128 亿元" in contents or "32.5%" in contents
+    assert all(page.note.strip() for page in brief.pages)
+    assert any("参考" in warning for warning in brief.warnings)
+
+
+def test_research_rules_locator_mapping_and_json() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    report = research_document(doc, brief)
+    again = research_document(doc, brief)
+
+    assert report.validate() == []
+    assert report.to_json() == again.to_json()
+    payload = json.loads(report.to_json())
+    assert payload == report.to_dict()
+    assert json.loads(json.dumps(report.to_dict(), ensure_ascii=False)) == report.to_dict()
+
+    locator_map = report.provenance.locator_map()
+    content_pages = [page for page in brief.pages if page.page_role == "content"]
+    for page in content_pages:
+        assert locator_map[page.claim] == [
+            ref.split("@", 1)[1] for ref in page.source_refs
+        ]
+    entries = {entry.claim: entry for entry in report.provenance.entries}
+    for page in content_pages:
+        entry = entries[page.claim]
+        assert entry.page == brief.pages.index(page) + 1
+        assert entry.source_refs
+        assert all(
+            ref.locator in {"line:5", "line:9"} for ref in entry.source_refs
+        )
+    assert len(report.cards) == len(content_pages)
+    for card in report.cards:
+        assert card.source_refs
+        assert card.evidence
+        assert card.validate() == []
+    first_card = next(
+        card for card in report.cards if "OEE" in card.claim
+    )
+    assert "OEE 从 72% 提升至 81% 以上" in first_card.evidence[0]
+
+
+def test_research_rejects_invalid_brief_and_refs() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+
+    with pytest.raises(ValueError, match="缺少 source_refs"):
+        bad = DeckBrief(
+            title=brief.title,
+            audience=brief.audience,
+            thesis=brief.thesis,
+            pages=[
+                DeckPagePlan(
+                    topic="封面",
+                    claim="封面主张",
+                    page_role="cover",
+                    source_refs=[],
+                ),
+                DeckPagePlan(
+                    topic="内容",
+                    claim="内容主张",
+                    page_role="content",
+                    skeleton="track",
+                    source_refs=["paragraph#2.1@line:5"],
+                ),
+                DeckPagePlan(
+                    topic="总结",
+                    claim="总结主张",
+                    page_role="summary",
+                    source_refs=["paragraph#2.1@line:5"],
+                ),
+            ],
+        )
+        research_document(doc, bad)
+
+    with pytest.raises(ValueError, match="来源引用无效"):
+        bad_ref = DeckBrief(
+            title=brief.title,
+            audience=brief.audience,
+            thesis=brief.thesis,
+            pages=[
+                DeckPagePlan(
+                    topic="封面",
+                    claim="封面主张",
+                    page_role="cover",
+                    source_refs=["line:1"],
+                ),
+                DeckPagePlan(
+                    topic="内容",
+                    claim="内容主张",
+                    page_role="content",
+                    skeleton="track",
+                    source_refs=["paragraph#9.9@line:5"],
+                ),
+                DeckPagePlan(
+                    topic="总结",
+                    claim="总结主张",
+                    page_role="summary",
+                    source_refs=["line:1"],
+                ),
+            ],
+        )
+        research_document(doc, bad_ref)
+
+    with pytest.raises(ValueError, match="sha256 不一致"):
+        wrong_sha = DeckBrief(
+            title=brief.title,
+            audience=brief.audience,
+            thesis=brief.thesis,
+            pages=brief.pages,
+            source_sha256="b" * 64,
+        )
+        research_document(doc, wrong_sha)
+
+    with pytest.raises(TypeError):
+        research_document(doc, "not-a-brief")  # type: ignore[arg-type]
+
+
+def test_ambiguous_raw_locator_rejected_but_canonical_resolves() -> None:
+    doc = DocumentContent(
+        format="pdf",
+        source_path="pages.pdf",
+        sha256=_doc_sha(),
+        sections=[
+            Section(
+                title="",
+                level=0,
+                locator="page:1",
+                paragraphs=[
+                    Paragraph(text="First page 72%", locator="page:1"),
+                    Paragraph(text="Second block 81%", locator="page:1"),
+                ],
+            )
+        ],
+    )
+    brief = build_deck_brief(doc)
+    content = next(page for page in brief.pages if page.page_role == "content")
+    assert len(content.source_refs) == 2
+    assert content.source_refs == [
+        "paragraph#1.1@page:1",
+        "paragraph#1.2@page:1",
+    ]
+    report = research_document(doc, brief)
+    assert report.validate() == []
+    entry = next(
+        item for item in report.provenance.entries if item.claim == content.claim
+    )
+    assert [ref.item_index for ref in entry.source_refs] == [1, 2]
+    assert {ref.locator for ref in entry.source_refs} == {"page:1"}
+
+    ambiguous_brief = DeckBrief(
+        title="PDF",
+        audience="通用技术听众",
+        thesis="主线",
+        pages=[
+            DeckPagePlan(
+                topic="封面",
+                claim="封面主张",
+                page_role="cover",
+                source_refs=["paragraph#1.1@page:1"],
+            ),
+            DeckPagePlan(
+                topic="内容",
+                claim="内容主张",
+                page_role="content",
+                skeleton="track",
+                source_refs=["page:1"],
+            ),
+            DeckPagePlan(
+                topic="总结",
+                claim="总结主张",
+                page_role="summary",
+                source_refs=["paragraph#1.1@page:1"],
+            ),
+        ],
+    )
+    ambiguous_brief.source_sha256 = doc.sha256
+    with pytest.raises(ValueError, match="歧义"):
+        research_document(doc, ambiguous_brief)
+
+    canonical_brief = DeckBrief(
+        title="PDF",
+        audience="通用技术听众",
+        thesis="主线",
+        pages=[
+            DeckPagePlan(
+                topic="封面",
+                claim="封面主张",
+                page_role="cover",
+                source_refs=["paragraph#1.1@page:1"],
+            ),
+            DeckPagePlan(
+                topic="内容",
+                claim="内容主张",
+                page_role="content",
+                skeleton="track",
+                source_refs=["paragraph#1.1@page:1"],
+            ),
+            DeckPagePlan(
+                topic="总结",
+                claim="总结主张",
+                page_role="summary",
+                source_refs=["paragraph#1.1@page:1"],
+            ),
+        ],
+        source_sha256=doc.sha256,
+    )
+    canonical_report = research_document(doc, canonical_brief)
+    assert canonical_report.validate() == []
+    assert (
+        canonical_report.provenance.entries[1].source_refs[0].ref
+        == "paragraph#1.1@page:1"
+    )
+
+
+def test_page_limit_and_wrong_locator_errors() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc, max_pages=3)
+    assert len(brief.pages) == 3
+    assert [page.page_role for page in brief.pages] == ["cover", "content", "summary"]
+
+
+@pytest.mark.parametrize("max_pages", [2, 0, -1, True, "6"])
+def test_invalid_max_pages_rejected(max_pages: object) -> None:
+    with pytest.raises(ValueError, match="max_pages"):
+        build_deck_brief(_replay_doc(), max_pages=max_pages)  # type: ignore[arg-type]
+
+
+def test_empty_and_bad_inputs_raise_clear_errors() -> None:
+    empty = DocumentContent(
+        format="md", source_path="empty.md", sha256=_doc_sha(), sections=[]
+    )
+    with pytest.raises(ValueError, match="文档为空"):
+        build_deck_brief(empty)
+    with pytest.raises(ValueError, match="文档为空"):
+        research_document(empty)
+
+    blank = DocumentContent(
+        format="md",
+        source_path="blank.md",
+        sha256=_doc_sha(),
+        sections=[Section(title="", level=0, locator="line:1")],
+    )
+    with pytest.raises(ValueError, match="文档为空"):
+        build_deck_brief(blank)
+
+    title_only = DocumentContent(
+        format="md",
+        source_path="title.md",
+        sha256=_doc_sha(),
+        sections=[Section(title="只有标题", level=1, locator="line:1")],
+    )
+    with pytest.raises(ValueError, match="没有可规划的正文内容"):
+        build_deck_brief(title_only)
+
+    metadata_only = DocumentContent(
+        format="md",
+        source_path="meta.md",
+        sha256=_doc_sha(),
+        sections=[
+            Section(
+                title="只有标题",
+                level=1,
+                locator="line:1",
+                paragraphs=[Paragraph(text="来源：内部资料", locator="line:2")],
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="没有可规划的正文内容"):
+        build_deck_brief(metadata_only)
+
+    with pytest.raises(TypeError):
+        build_deck_brief(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="audience"):
+        build_deck_brief(_replay_doc(), audience=" ")
+    with pytest.raises(ValueError, match="topic"):
+        build_deck_brief(_replay_doc(), topic=" ")
+    with pytest.raises(ValueError, match="max_attempts"):
+        build_deck_brief(_replay_doc(), max_attempts=0)
+    with pytest.raises(ValueError, match="max_evidence_per_page"):
+        research_document(_replay_doc(), max_evidence_per_page=0)
+    with pytest.raises(TypeError):
+        build_deck_brief(_replay_doc(), protected_terms="OEE")  # type: ignore[arg-type]
+
+
+# ---- 受保护字段：数字/引用/引号/专有术语与篡改检测 ----
+
+
+def test_protected_fields_extracted_and_preserved_in_report() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    report = research_document(doc, brief)
+    kinds = {field.kind for field in report.protected_fields}
+    assert {"number", "citation", "term"} <= kinds
+    numbers = {field.text for field in report.protected_fields if field.kind == "number"}
+    assert {"72%", "81%", "120"} <= numbers
+    assert any(field.text == "[1]" for field in report.protected_fields)
+    assert any(field.text == "OEE" for field in report.protected_fields)
+    assert all(field.preserved for field in report.protected_fields)
+
+    paragraphs = [section.paragraphs for section in doc.sections]
+    assert any("[1]" in card.evidence[0] for card in report.cards if card.evidence)
+    assert any("72%" in card.evidence[0] for card in report.cards if card.evidence)
+    assert paragraphs
+
+    extracted = extract_protected_fields("OEE 为 72%，见 [1] 与“降噪”，另见 AIOps")
+    extracted_kinds = {(item.kind, item.text) for item in extracted}
+    assert ("number", "72%") in extracted_kinds
+    assert ("citation", "[1]") in extracted_kinds
+    assert ("quote", "“降噪”") in extracted_kinds
+    assert ("term", "OEE") in extracted_kinds
+    assert ("term", "AIOps") in extracted_kinds
+
+
+def test_protected_tamper_detection() -> None:
+    source = "OEE 从 72% 提升至 81%，见 [1] 与“降噪优先”，根因定位准确率 85%。"
+    safe = "OEE 提升目标：从 72% 提升至 81%，见 [1] 与“降噪优先”，根因定位准确率 85%。"
+    assert check_protected_preservation(source, safe) == []
+    assert check_protected_supported(source, safe) == []
+
+    number_tamper = "OEE 从 73% 提升至 81%，见 [1] 与“降噪优先”，根因定位准确率 85%。"
+    violations = check_protected_preservation(source, number_tamper)
+    assert {v.code for v in violations} == {"PF001", "PF002"}
+    assert any(v.token == "72%" and v.code == "PF001" for v in violations)
+    assert any(v.token == "73%" and v.code == "PF002" for v in violations)
+    supported = check_protected_supported(source, number_tamper)
+    assert [v.code for v in supported] == ["PF002"]
+    assert supported[0].token == "73%"
+
+    citation_tamper = "OEE 从 72% 提升至 81%，见 [2] 与“降噪优先”，根因定位准确率 85%。"
+    citation_violations = check_protected_preservation(source, citation_tamper)
+    assert any(v.kind == "citation" and v.token == "[1]" for v in citation_violations)
+    assert any(v.code == "PF002" and v.token == "[2]" for v in citation_violations)
+
+    quote_tamper = "OEE 从 72% 提升至 81%，见 [1] 与“降噪靠后”，根因定位准确率 85%。"
+    quote_violations = check_protected_preservation(source, quote_tamper)
+    assert any(v.kind == "quote" for v in quote_violations)
+
+    term_tamper = "OEX 从 72% 提升至 81%，见 [1] 与“降噪优先”，根因定位准确率 85%。"
+    term_violations = check_protected_preservation(source, term_tamper)
+    assert any(
+        v.kind == "term" and v.token == "OEE" and v.code == "PF001"
+        for v in term_violations
+    )
+    assert any(
+        v.kind == "term" and v.token == "OEX" and v.code == "PF002"
+        for v in term_violations
+    )
+
+    custom_term = "根因定位准确率超过 85%"
+    custom_tamper = "根因分析准确率超过 85%"
+    assert check_protected_preservation(custom_term, custom_tamper) == []
+    custom_violations = check_protected_preservation(
+        custom_term, custom_tamper, protected_terms=("根因定位", "根因分析")
+    )
+    assert {v.code for v in custom_violations} == {"PF001", "PF002"}
+
+    count_tamper = "OEE 从 72% 提升至 81%，72% 见 [1] 与“降噪优先”，根因定位准确率 85%。"
+    count_violations = check_protected_preservation(source, count_tamper)
+    assert any(v.code == "PF003" and v.token == "72%" for v in count_violations)
+
+
+def test_rules_research_rejects_tampered_brief_claim() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    for page in brief.pages:
+        if page.page_role == "content" and "OEE" in page.claim:
+            page.claim = "OEE 从 73% 提升至 81% 以上"
+    with pytest.raises(ValueError, match="受保护字段校验失败"):
+        research_document(doc, brief)
+
+
+def test_gap_marking_for_ambiguous_or_unsupported_content() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    report = research_document(doc, brief)
+    assert report.validate() == []
+
+    risk_card = next(card for card in report.cards if "待审计" in card.claim)
+    assert risk_card.gap is not None
+    assert "待审计" in risk_card.gap or "预计" in risk_card.gap
+    assert any("待审计" in gap.reason for gap in report.gaps)
+    assert any("预计" in gap.reason for gap in report.gaps)
+    risk_entry = next(
+        entry for entry in report.provenance.entries if entry.claim == risk_card.claim
+    )
+    assert risk_entry.status == "gap"
+    assert risk_entry.gaps
+
+    clean_card = next(card for card in report.cards if "OEE" in card.claim)
+    assert clean_card.gap is None
+    clean_entry = next(
+        entry for entry in report.provenance.entries if entry.claim == clean_card.claim
+    )
+    assert clean_entry.status == "supported"
+
+
+def test_ingested_fixture_documents_produce_valid_outputs() -> None:
+    names = [
+        "ai_ops_market_report.md",
+        "manufacturing_upgrade_brief.txt",
+        "quarterly_review_2026Q3.docx",
+    ]
+    for name in names:
+        doc = ingest_document(SOURCE_DOCS / name)
+        brief = build_deck_brief(doc)
+        report = research_document(doc, brief)
+        assert brief.validate() == [], name
+        assert report.validate() == [], name
+        assert brief.pages[0].page_role == "cover"
+        assert brief.pages[-1].page_role == "summary"
+        assert len(brief.pages) <= 8
+        locators = {
+            section.locator for section in doc.sections
+        } | {
+            paragraph.locator
+            for section in doc.sections
+            for paragraph in section.paragraphs
+        } | {
+            table.locator for section in doc.sections for table in section.tables
+        }
+        for entry in report.provenance.entries:
+            for ref in entry.source_refs:
+                assert ref.locator in locators
+        payload = json.loads(report.to_json())
+        assert payload == report.to_dict()
+
+
+def test_pdf_fixture_if_pdftotext_available() -> None:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("需要 poppler-utils 的 pdftotext")
+    doc = ingest_document(SOURCE_DOCS / "data_governance_policy_note.pdf")
+    brief = build_deck_brief(doc)
+    assert brief.validate() == []
+    assert brief.title == "Data Governance Policy Note"
+    assert [page.page_role for page in brief.pages] == [
+        "cover",
+        "content",
+        "content",
+        "content",
+        "content",
+        "summary",
+    ]
+    report = research_document(doc, brief)
+    assert report.validate() == []
+    content_entries = [
+        entry
+        for entry, page in zip(report.provenance.entries, brief.pages, strict=True)
+        if page.page_role == "content"
+    ]
+    assert len({entry.source_refs[0].ref for entry in content_entries}) == 4
+    assert {entry.source_refs[0].locator for entry in content_entries} == {"page:1"}
+    assert any("incomplete" in gap.reason.lower() for gap in report.gaps)
+
+
+# ---- ReplayBackend 离线回归：schema 校验 / 重试 / 错误闭合 ----
+
+
+def test_replay_plan_and_research_offline() -> None:
+    doc = _replay_doc()
+    backend = ReplayBackend(
+        {
+            "Director（导演）": json.dumps(
+                _llm_brief_payload(), ensure_ascii=False
+            ),
+            "Researcher（研究专家）": json.dumps(
+                _llm_research_payload(), ensure_ascii=False
+            ),
+        }
+    )
+    report = plan_document(doc, backend=backend)
+    assert report.validate() == []
+    assert report.mode == "backend"
+    assert report.backend == "ReplayBackend"
+    assert report.attempts == 1
+    assert report.brief is not None
+    assert report.brief.generation_mode == "backend"
+    assert [page.page_role for page in report.brief.pages] == [
+        "cover",
+        "content",
+        "content",
+        "summary",
+    ]
+    assert [card.claim for card in report.cards] == [
+        "OEE 从 72% 提升至 81% 以上",
+        "数据口径仍待审计",
+    ]
+    assert any(gap.reason.startswith("模型标注缺口") for gap in report.gaps)
+    assert report.provenance.validate() == []
+
+    again = plan_document(doc, backend=backend)
+    assert again.to_json() == report.to_json()
+
+
+def test_replay_planning_rejects_protected_tampering_and_closes() -> None:
+    doc = _replay_doc()
+    pages = list(_llm_brief_payload()["pages"])  # type: ignore[arg-type]
+    pages[1] = dict(pages[1])
+    pages[1]["claim"] = "OEE 从 73% 提升至 81% 以上"
+    payload = _llm_brief_payload(pages=pages)
+    backend = ReplayBackend({"Director（导演）": json.dumps(payload, ensure_ascii=False)})
+    with pytest.raises(PlanningBackendError, match="Director 文档规划失败") as exc:
+        build_deck_brief(doc, backend=backend, max_attempts=2)
+    assert "受保护字段" in str(exc.value)
+
+
+def test_replay_planning_retries_then_succeeds() -> None:
+    doc = _replay_doc()
+    pages = list(_llm_brief_payload()["pages"])  # type: ignore[arg-type]
+    pages[1] = dict(pages[1])
+    pages[1]["claim"] = "OEE 从 73% 提升至 81% 以上"
+    bad = json.dumps(_llm_brief_payload(pages=pages), ensure_ascii=False)
+    good = json.dumps(_llm_brief_payload(), ensure_ascii=False)
+    backend = ReplayBackend({"尝试 1/2": bad, "尝试 2/2": good})
+    brief = build_deck_brief(doc, backend=backend, max_attempts=2)
+    assert brief.validate() == []
+    assert brief.generation_mode == "backend"
+
+
+def test_replay_planning_schema_error_closes() -> None:
+    doc = _replay_doc()
+    invalid = json.dumps(
+        {
+            "title": "T",
+            "audience": "A",
+            "thesis": "主线",
+            "pages": [
+                {
+                    "topic": "封面",
+                    "claim": "封面",
+                    "page_role": "cover",
+                    "skeleton": "track",
+                    "principles": [],
+                    "source_refs": ["section#1@line:1"],
+                    "note": "x",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    backend = ReplayBackend({"Director（导演）": invalid})
+    with pytest.raises(PlanningBackendError, match="Director 文档规划失败"):
+        build_deck_brief(doc, backend=backend, max_attempts=2)
+
+
+def test_replay_research_retries_and_protects_fields() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    bad = json.dumps(
+        {
+            "cards": [
+                {
+                    "page": 2,
+                    "claim": "OEE 从 73% 提升至 81% 以上",
+                    "support": "目标明确",
+                    "source_refs": ["paragraph#2.1@line:5"],
+                    "gap": None,
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    good = json.dumps(_llm_research_payload(), ensure_ascii=False)
+    backend = ReplayBackend({"尝试 1/2": bad, "尝试 2/2": good})
+    report = research_document(doc, brief, backend=backend, max_attempts=2)
+    assert report.validate() == []
+    assert report.attempts == 2
+    assert report.mode == "backend"
+    assert len(report.cards) == 2
+
+
+def test_replay_research_wrong_ref_closes() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    payload = _llm_research_payload(
+        cards=[
+            {
+                "page": 2,
+                "claim": "OEE 从 72% 提升至 81% 以上",
+                "support": "目标明确",
+                "source_refs": ["paragraph#3.1@line:9"],
+                "gap": None,
+            }
+        ]
+    )
+    backend = ReplayBackend(
+        {"Researcher（研究专家）": json.dumps(payload, ensure_ascii=False)}
+    )
+    with pytest.raises(PlanningBackendError, match="Researcher 文档证据规划失败") as exc:
+        research_document(doc, brief, backend=backend, max_attempts=1)
+    assert "规划之外的来源" in str(exc.value)
+
+
+def test_replay_research_allows_explicit_gap_without_refs() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    payload = _llm_research_payload(
+        cards=[
+            {
+                "page": 2,
+                "claim": "素材未支持的主张",
+                "support": "无法核验",
+                "source_refs": [],
+                "gap": "素材未支持该主张",
+            },
+            {
+                "page": 3,
+                "claim": "数据口径仍待审计",
+                "support": "投入预计约 120 万元",
+                "source_refs": ["paragraph#3.1@line:9"],
+                "gap": None,
+            },
+        ]
+    )
+    backend = ReplayBackend(
+        {"Researcher（研究专家）": json.dumps(payload, ensure_ascii=False)}
+    )
+    report = research_document(doc, brief, backend=backend, max_attempts=1)
+    assert report.validate() == []
+    gap_card = next(card for card in report.cards if "素材未支持" in card.claim)
+    assert gap_card.evidence == []
+    assert gap_card.gap is not None and "素材未支持" in gap_card.gap
+    entry = next(
+        item
+        for item in report.provenance.entries
+        if item.claim == gap_card.claim
+    )
+    assert entry.status == "unsupported"
+    assert entry.source_refs == []
+
+
+def test_replay_research_rejects_unexplained_unsupported_card() -> None:
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    payload = _llm_research_payload(
+        cards=[
+            {
+                "page": 2,
+                "claim": "素材未支持的主张",
+                "support": "无法核验",
+                "source_refs": [],
+                "gap": None,
+            },
+            {
+                "page": 3,
+                "claim": "数据口径仍待审计",
+                "support": "投入预计约 120 万元",
+                "source_refs": ["paragraph#3.1@line:9"],
+                "gap": None,
+            },
+        ]
+    )
+    backend = ReplayBackend(
+        {"Researcher（研究专家）": json.dumps(payload, ensure_ascii=False)}
+    )
+    with pytest.raises(PlanningBackendError, match="Researcher 文档证据规划失败") as exc:
+        research_document(doc, brief, backend=backend, max_attempts=1)
+    assert "gap" in str(exc.value)
+
+
+def test_replay_research_backend_exception_closes() -> None:
+    class _RaisingBackend:
+        def complete(self, prompt: str) -> str:
+            raise RuntimeError("offline backend down")
+
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    with pytest.raises(PlanningBackendError, match="offline backend down"):
+        research_document(
+            doc,
+            brief,
+            backend=_RaisingBackend(),
+            max_attempts=2,
+        )
+
+
+def test_replay_brief_rejects_invented_page_and_bad_fields() -> None:
+    doc = _replay_doc()
+    pages = list(_llm_brief_payload()["pages"])  # type: ignore[arg-type]
+    pages[1] = dict(pages[1])
+    pages[1]["source_refs"] = ["paragraph#9.9@line:5"]
+    backend = ReplayBackend(
+        {
+            "Director（导演）": json.dumps(
+                _llm_brief_payload(pages=pages), ensure_ascii=False
+            )
+        }
+    )
+    with pytest.raises(PlanningBackendError, match="来源引用无效"):
+        build_deck_brief(doc, backend=backend, max_attempts=1)
+
+
+def test_researcher_class_delegates_to_planning() -> None:
+    from pptforge.roles.researcher import Researcher
+
+    doc = _replay_doc()
+    brief = build_deck_brief(doc)
+    backend = ReplayBackend(
+        {"Researcher（研究专家）": json.dumps(_llm_research_payload(), ensure_ascii=False)}
+    )
+    report = Researcher(backend).research_document(doc, brief, max_attempts=1)
+    assert report.validate() == []
+    assert report.mode == "backend"
+
+
+def test_existing_llm_roles_api_unchanged() -> None:
+    from pptforge.roles import Pipeline
+
+    director = json.dumps(
+        {
+            "topic": "测试主题",
+            "claim": "本页核心判断",
+            "page_role": "content",
+            "audience": "技术决策者",
+            "principles": ["只放判断句"],
+        },
+        ensure_ascii=False,
+    )
+    researcher = json.dumps(
+        {
+            "cards": [
+                {
+                    "claim": "子判断一",
+                    "support": "机制解释",
+                    "evidence": ["来源A"],
+                    "gap": None,
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    backend = ReplayBackend(
+        {"Director（导演）": director, "Researcher（研究专家）": researcher}
+    )
+    result = Pipeline(backend).run("测试主题", audience="技术决策者")
+    assert result.brief.claim == "本页核心判断"
+    assert result.cards[0].claim == "子判断一"
+    assert result.validate() == []
