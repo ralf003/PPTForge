@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -349,6 +350,53 @@ def test_redaction_and_endpoint_sanitization() -> None:
         "https://host/v1"
     )
     assert mod.sanitize_endpoint("https://[::1/v1") == "[REDACTED]"
+    assert (
+        mod.sanitize_endpoint(
+            "https://user:pass@[2001:db8::1]:8443/v1?token=ipv6-query-secret"
+        )
+        == "https://[2001:db8::1]:8443/v1"
+    )
+    assert mod.sanitize_endpoint("http://[::1]/v1") == "http://[::1]/v1"
+    assert mod.sanitize_endpoint("https://[::1]:abc/v1?key=leak") == "https://[::1]/v1"
+    assert mod.sanitize_endpoint("https://[fe80::1%25eth0]:9443/v1") == (
+        "https://[fe80::1%25eth0]:9443/v1"
+    )
+
+    query_url = (
+        "https://api.example.invalid/v1?Key=query-key-secret&TOKEN=query-token-secret"
+        "&client_secret=query-client-secret&SessionId=query-session-secret"
+        "&page=2&debug=true"
+    )
+    redacted_query = mod.redact_secrets(query_url, [])
+    for hidden in (
+        "query-key-secret",
+        "query-token-secret",
+        "query-client-secret",
+        "query-session-secret",
+    ):
+        assert hidden not in redacted_query
+        assert hidden not in mod.sanitize_text(f"curl '{query_url}'", [])
+        assert hidden not in mod.sanitize_error(RuntimeError(f"GET {query_url}"), [])
+    assert "page=2" in redacted_query
+    assert "debug=true" in redacted_query
+    command = mod._sanitized_command(
+        __import__("argparse").Namespace(
+            source=[query_url],
+            markdown_out=None,
+            max_attempts=mod.DEFAULT_MAX_ATTEMPTS,
+            no_generate=False,
+            diagnostic_constrain_skeletons=False,
+        ),
+        (),
+    )
+    for hidden in (
+        "query-key-secret",
+        "query-token-secret",
+        "query-client-secret",
+        "query-session-secret",
+    ):
+        assert hidden not in command
+    assert "[REDACTED]" in command
 
     error = mod.sanitize_error(
         RuntimeError(f"boom {secret} {credential_url}"), [secret], limit=200
@@ -721,6 +769,7 @@ def test_offline_eval_summary_report_and_parsing(tmp_path, monkeypatch) -> None:
     assert summary["endpoint"] == "https://api.example.com/v1"
     assert summary["model"] == "fake-model"
     assert summary["prompt_variant"] == "production"
+    assert summary["exit_code"] == 0
     assert summary["credentials"]["configured"] is False
     assert summary["credentials"]["api_key_present"] is False
     assert all(value is False for value in summary["credentials"]["env_present"].values())
@@ -797,6 +846,7 @@ def test_plan_only_status_print_and_failure_counting(tmp_path, monkeypatch, caps
     summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
     summary = mod.parse_eval_summary(summary_text)
     assert summary["status"] == "plan_only_completed"
+    assert summary["exit_code"] == 0
     assert summary["aggregate"]["plan_passed"] == 1
     assert summary["aggregate"]["generate_skipped"] == 1
     assert summary["results"][0]["generate"]["status"] == "skipped"
@@ -821,6 +871,7 @@ def test_plan_only_status_print_and_failure_counting(tmp_path, monkeypatch, caps
         model="fake-model",
     )
     assert bad["status"] == "plan_only_completed_with_failures"
+    assert bad["exit_code"] == 1
     assert bad["aggregate"]["plan_passed"] == 0
     assert bad["aggregate"]["generate_skipped"] == 1
     line = mod.format_completion_line(bad)
@@ -868,7 +919,7 @@ def test_credentialed_url_in_backend_error_not_persisted(
     _ = researcher
     leaked_url = (
         "upstream failed https://proxyuser:p%40ssw0rd@proxy.example:8080/v1"
-        "?token=token-secret-123"
+        "?Key=query-key-secret&TOKEN=token-secret-123&secret=query-secret-123&page=2"
     )
     _install_stub_openai(mod, monkeypatch, "", "", error=leaked_url)
     monkeypatch.setenv("PPTFORGE_LLM_BASE_URL", "https://api.example.invalid/v1")
@@ -902,8 +953,11 @@ def test_credentialed_url_in_backend_error_not_persisted(
         "proxyuser",
         "p%40ssw0rd",
         "token-secret-123",
+        "query-key-secret",
+        "query-secret-123",
     ):
         assert leaked not in combined
+    assert summary["exit_code"] == 3
 
 
 def test_same_stem_inputs_keep_distinct_delivery_dirs(tmp_path, monkeypatch) -> None:
@@ -946,3 +1000,66 @@ def test_same_stem_inputs_keep_distinct_delivery_dirs(tmp_path, monkeypatch) -> 
         assert (directory / "report.json").is_file()
     dirs = sorted(path.name for path in out_root.iterdir() if path.is_dir())
     assert dirs == [directory.name for directory in expected]
+
+def test_failure_exit_code_and_summary_semantics(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    mod = _load_eval_module()
+
+    class _InvalidJsonBackend:
+        def __init__(self, **kwargs) -> None:
+            self._kwargs = kwargs
+
+        def complete(self, prompt: str) -> str:
+            return "not-json"
+
+    monkeypatch.setattr(mod, "OpenAICompatibleBackend", _InvalidJsonBackend)
+    monkeypatch.setenv("PPTFORGE_LLM_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("PPTFORGE_LLM_API_KEY", "sk-failure-secret-123456")
+    monkeypatch.setenv("PPTFORGE_LLM_MODEL", "fake-model")
+    out_dir = tmp_path / "failure-exit"
+    rc = mod.main(
+        [
+            "--source",
+            str(MD_FIXTURE),
+            "--out-dir",
+            str(out_dir),
+            "--no-generate",
+            "--max-attempts",
+            "1",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == mod.EVAL_FAILURE_EXIT_CODE == 1
+    summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+    summary = mod.parse_eval_summary(summary_text)
+    assert summary["status"] == "plan_only_completed_with_failures"
+    assert summary["exit_code"] == 1
+    assert summary["results"][0]["plan"]["status"] == "failed"
+    assert summary["results"][0]["generate"]["status"] == "skipped"
+    assert "status=plan_only_completed_with_failures" in captured.out
+    assert "exit_code=1" in captured.out
+    assert "sk-failure-secret-123456" not in summary_text
+    markdown = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "退出码：`1`" in markdown
+    assert "sk-failure-secret-123456" not in markdown
+    expected = {
+        "completed": 0,
+        "plan_only_completed": 0,
+        "completed_with_failures": 1,
+        "plan_only_completed_with_failures": 1,
+        "blocked_external": 3,
+        "unknown": 2,
+    }
+    for status, code in expected.items():
+        assert mod.exit_code_for_status(status) == code
+
+
+def test_eval_script_passes_ruff() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", str(EVAL_SCRIPT)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -26,7 +26,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -55,7 +55,13 @@ DEFAULT_TIMEOUT = 60.0
 DEFAULT_DPI = 110
 SUMMARY_SCHEMA_VERSION = 1
 SUMMARY_KIND = "gen005_live_eval"
+EVAL_FAILURE_EXIT_CODE = 1
+CONFIG_ERROR_EXIT_CODE = 2
 BLOCKED_EXIT_CODE = 3
+SUCCESS_STATUSES = frozenset({"completed", "plan_only_completed"})
+FAILURE_STATUSES = frozenset(
+    {"completed_with_failures", "plan_only_completed_with_failures"}
+)
 REDACTED = "[REDACTED]"
 
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=%-]+")
@@ -78,9 +84,15 @@ _API_KEY_ASSIGN_RE = re.compile(
 )
 _KEY_LIKE_RE = re.compile(r"\bsk-[A-Za-z0-9._-]{8,}")
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@")
+_SENSITIVE_QUERY_NAMES = (
+    r"(?:api[_-]?key|apikey|x-api-key|secret[_-]?key|client[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
+    r"private[_-]?token|x-auth-token|subscription[_-]?key|"
+    r"session[_-]?id|sessionid|key|token|secret|password|passwd|pwd|"
+    r"credentials?|auth|sig|signature|session)"
+)
 _SENSITIVE_QUERY_RE = re.compile(
-    r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|password|passwd|secret|credential)=)"
-    r"[^&#\s]+"
+    rf"(?i)([?&;]{_SENSITIVE_QUERY_NAMES}=)[^&#;\s\"'<>]+"
 )
 _SENSITIVE_HEADER_KEY_RE = re.compile(rf"(?i)^{_SENSITIVE_HEADER_NAME}$")
 _ATTEMPT_RE = re.compile(r"尝试\s*(\d+)\s*/\s*(\d+)")
@@ -213,8 +225,9 @@ def sanitize_endpoint(url: str, secrets: Sequence[str] = ()) -> str:
             port = parsed.port
         except ValueError:
             port = None
-        port_part = f":{port}" if port else ""
-        clean = f"{parsed.scheme}://{host}{port_part}{parsed.path}".rstrip("/")
+        host_text = f"[{host}]" if ":" in host else host
+        port_part = f":{port}" if port is not None else ""
+        clean = f"{parsed.scheme}://{host_text}{port_part}{parsed.path}".rstrip("/")
         return redact_secrets(clean, secrets)
     except ValueError:
         return REDACTED
@@ -1103,6 +1116,16 @@ def _derive_status(aggregate: dict[str, Any], *, run_generate: bool) -> str:
     return "completed_with_failures"
 
 
+def exit_code_for_status(status: str) -> int:
+    if status in SUCCESS_STATUSES:
+        return 0
+    if status == "blocked_external":
+        return BLOCKED_EXIT_CODE
+    if status in FAILURE_STATUSES:
+        return EVAL_FAILURE_EXIT_CODE
+    return CONFIG_ERROR_EXIT_CODE
+
+
 def run_eval(
     *,
     sources: Sequence[str | Path],
@@ -1134,7 +1157,7 @@ def run_eval(
             for name in REQUIRED_ENV
         },
     }
-    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    started_at = datetime.now(UTC).isoformat(timespec="seconds")
     started = time.perf_counter()
     results = []
     for index, source in enumerate(sources, start=1):
@@ -1150,7 +1173,7 @@ def run_eval(
                 run_generate=run_generate,
             )
         )
-    finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    finished_at = datetime.now(UTC).isoformat(timespec="seconds")
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     summary: dict[str, Any] = {
         "schema_version": SUMMARY_SCHEMA_VERSION,
@@ -1180,6 +1203,7 @@ def run_eval(
     aggregate = _aggregate(results)
     summary["aggregate"] = aggregate
     summary["status"] = _derive_status(aggregate, run_generate=run_generate)
+    summary["exit_code"] = exit_code_for_status(summary["status"])
     return sanitize_payload(summary, secrets)
 
 
@@ -1251,6 +1275,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.append("# GEN-005 live LLM 端点评测报告")
     lines.append("")
     lines.append(f"- 状态：`{summary.get('status')}`")
+    lines.append(f"- 退出码：`{summary.get('exit_code', '-')}`")
     lines.append(f"- 基线 commit：`{summary.get('baseline_commit')}`")
     lines.append(
         f"- 执行时间：{summary.get('started_at')} → {summary.get('finished_at')}"
@@ -1344,7 +1369,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
             note = f"generate失败：{generate.get('error', '')}"
         lines.append(
             "| {name} | {fmt} | {plan_status} | {reported}/{d}+{r}calls | "
-            "{schema} | {retries} | {cards} | {protected} | {gaps} | {rc} | {gates} | {note} |".format(
+            "{schema} | {retries} | {cards} | {protected} | {gaps} | {rc} | "
+            "{gates} | {note} |".format(
                 name=_md_cell(source.get("path") or item.get("name"), 60),
                 fmt=source.get("format"),
                 plan_status=plan.get("status"),
@@ -1479,7 +1505,9 @@ def render_markdown(summary: dict[str, Any]) -> str:
             )
         checks = generate.get("checks")
         if checks:
-            lines.append(f"- delivery schema checks: all_passed={checks.get('all_passed')} {checks}")
+            lines.append(
+                f"- delivery schema checks: all_passed={checks.get('all_passed')} {checks}"
+            )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1508,7 +1536,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="待评测素材路径（可重复；省略时使用 examples/product/source_docs 4 份合成素材）",
     )
-    parser.add_argument("--out-dir", type=Path, required=True, help="评测产物目录（建议仓库外临时目录）")
+    parser.add_argument(
+        "--out-dir", type=Path, required=True, help="评测产物目录（建议仓库外临时目录）"
+    )
     parser.add_argument("--markdown-out", type=Path, default=None, help="Markdown 报告输出路径")
     parser.add_argument(
         "--max-attempts",
@@ -1519,7 +1549,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT, help="LLM 请求超时秒数（默认 60）"
     )
-    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI, help=f"预览渲染 DPI（默认 {DEFAULT_DPI}）")
+    parser.add_argument(
+        "--dpi", type=int, default=DEFAULT_DPI, help=f"预览渲染 DPI（默认 {DEFAULT_DPI}）"
+    )
     parser.add_argument("--baseline-commit", default=None, help="覆盖记录用基线 commit")
     parser.add_argument(
         "--no-generate",
@@ -1567,7 +1599,8 @@ def format_completion_line(
     aggregate = summary.get("aggregate", {})
     env = summary.get("environment", {})
     parts = [
-        f"GEN-005 live eval：status={summary.get('status')}",
+        f"GEN-005 live eval：status={summary.get('status')} "
+        f"exit_code={summary.get('exit_code', '-')}",
         f"plan={aggregate.get('plan_passed', 0)}/{aggregate.get('documents', 0)}",
     ]
     if env.get("generate_enabled", True):
@@ -1593,13 +1626,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return BLOCKED_EXIT_CODE
     if args.max_attempts < 1:
         print("错误：--max-attempts 必须 >= 1", file=sys.stderr)
-        return 2
+        return CONFIG_ERROR_EXIT_CODE
     if args.dpi < 1:
         print("错误：--dpi 必须 >= 1", file=sys.stderr)
-        return 2
+        return CONFIG_ERROR_EXIT_CODE
     if args.timeout <= 0:
         print("错误：--timeout 必须 > 0", file=sys.stderr)
-        return 2
+        return CONFIG_ERROR_EXIT_CODE
     secrets = (credentials.api_key,)
     raw_sources = args.source or list(DEFAULT_SOURCES)
     sources: list[Path] = []
@@ -1611,14 +1644,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 path = candidate
         if not path.is_file():
             print(f"错误：素材不存在或不是文件：{raw}", file=sys.stderr)
-            return 2
+            return CONFIG_ERROR_EXIT_CODE
         sources.append(path)
     out_root = args.out_dir
     try:
         out_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         print(f"错误：无法创建输出目录：{sanitize_error(exc, secrets)}", file=sys.stderr)
-        return 2
+        return CONFIG_ERROR_EXIT_CODE
     timeout = args.timeout
 
     def backend_factory() -> LLMBackend:
@@ -1665,15 +1698,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         _atomic_write_text(markdown_path, markdown_text)
     except Exception as exc:  # noqa: BLE001 - 统一脱敏错误出口
         print(f"错误：{sanitize_error(exc, secrets)}", file=sys.stderr)
-        return 2
+        return CONFIG_ERROR_EXIT_CODE
     print(format_completion_line(summary, summary_path=summary_path))
     if summary["status"] == "blocked_external":
         print(
             "blocked_external: 全部 live 调用均为 transport 错误，外部端点不可用；详见 summary",
             file=sys.stderr,
         )
-        return BLOCKED_EXIT_CODE
-    return 0
+    return int(summary.get("exit_code", exit_code_for_status(summary["status"])))
 
 
 if __name__ == "__main__":
