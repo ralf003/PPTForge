@@ -58,7 +58,7 @@ canonical ref:
 | --- | --- | --- |
 | `ProvenanceEntry` | `claim_id`（如 `P2.C1`/`P2.PLAN`）、`claim`、`page`（1-based，可空）、`source_refs: list[SourceRef]`、`protected_fields: list[ProtectedField]`、`gaps: list[str]`、`status: supported|gap|unsupported` | 单条 claim 的来源映射；无来源引用时必须 `gaps` 非空且 `status="unsupported"`；`status=supported` 与 `gaps` 非空矛盾、`status=gap` 无 gaps 均校验失败 |
 | `ProvenanceMap` | `schema_version=1`、`source_path`、`source_sha256`、`entries`、`gaps: list[GapRecord]`、`protected_fields`、`warnings` | `by_claim()` 返回 `claim -> list[SourceRef]`，`locator_map()` 返回 `claim -> list[str]` 原始 locator；`validate()` 校验条目字段、claim_id/claim 唯一、gap 的 claim_id 必须存在于 entries；`to_dict()`/`to_json()` |
-| `ProtectedField` | `kind: number|citation|quote|term`、`text`、`source_refs: list[str]`、`occurrences`、`preserved` | 受保护字段及其命中来源 refs；`preserved` 由证据逐字核对结果决定 |
+| `ProtectedField` | `kind: number|citation|quote|term`、`text`、`source_refs: list[str]`、`occurrences`（全部来源出现次数）、`preserved`、`omitted_occurrences`（因证据截断未入 evidence 的次数） | 受保护字段及其命中来源 refs；`preserved` 由 included 证据逐字核对 + 是否完全丢失决定；`omitted_occurrences` 显式记录截断部分出现次数 |
 | `ProtectedViolation` | `code: PF001|PF002|PF003`、`kind`、`token`、`message`、`expected`、`actual` | PF001 缺失；PF002 输出凭空新增/改写；PF003 出现次数不一致 |
 | `GapRecord` | `claim_id`、`claim`、`reason`、`source_refs` | 显式信息缺口，进入 `ProvenanceMap.gaps` 与 `ResearchReport.gaps` |
 | `ResearchReport` | `schema_version=1`、`source_path`、`source_sha256`、`mode: rules|backend`、`backend`（后端类名或空）、`attempts`、`brief: DeckBrief|null`、`cards`、`provenance: ProvenanceMap`、`protected_fields`、`gaps`、`warnings` | JSON 可序列化报告（`to_dict()`/`to_json()`，无时间戳/随机量）；`validate()` 校验 brief、cards、provenance 及每张 card 的 claim 均在 ProvenanceMap 中有映射 |
@@ -91,8 +91,10 @@ canonical ref:
    未纳入章节主题写入 `warnings`（显式，不假装覆盖）。不合并不同章节。
 6. **claim 生成**：拼接候选段落文本，取首个句子（`。！？!?` / 英文句号+空白），若首段首行与块标题相同
    先去掉重复标题行；无正文但有表格时用表头 + 首行数据 `标题：表头；首行`。按 80 字截断但**不切断受保护
-   字段**（截断处回退到受保护 span 起点，加省略号）。重复 claim 追加 `（locator）` / `（locator-N）` 后缀
-   保证 `DeckBrief` 论点链不重复。
+   字段**（`protected_terms` 一并传入 `_safe_clip`；截断处回退到受保护 span 起点，若首个 span 从 0 起
+   超过上限则保留完整 span，加省略号）。重复 claim 使用无数字后缀
+   `（重述二/重述三…）` / `（封面）` / `（结论）` 保证 `DeckBrief` 论点链不重复，且不引入 locator 数字
+   干扰受保护字段校验。
 7. **骨架建议**（仅 content 页；值必须属于 `models.SKELETONS`）：
    - 章节内含满足 `table` 契约的表格（2–8 行、1–6 列、非空单元格、每格 ≤48 字）→ `table`；
    - 否则主题含 `层/架构/分层/栈/组件/拓扑` → `topology`；
@@ -105,6 +107,10 @@ canonical ref:
    `文档标题：首个内容页 claim`（160 字防切断受保护字段截断）。每页写入 `source_refs` 与非空 `note`
    （生成方式、章节与 locator、来源引用预览、骨架建议理由、gap 摘要或"未发现显式缺口标记"）。
 9. **出口校验**：调用 `DeckBrief.validate()`；失败直接 `ValueError("生成的大纲未通过校验：...")`（fail closed）。
+   随后用 `_validate_brief_protected_fields` 对规则产物自身做受保护字段核对（title/thesis 对全文、content
+   claim 对页内 refs、cover/summary claim 对全文，`protected_terms` 全程透传），失败直接
+   `ValueError("Deck .../第X页 ... 受保护字段校验失败：...")`；因此 `build_deck_brief` 规则产物本身
+   也不会返回被改写/拆分/凭空新增的受保护字段（含 `topic` 覆盖文本）。
 
 规则 fallback 只产出 `cover` / `content` / `summary`；schema 支持 `section` 页，但确定性分支不自动插入
 章节分隔页，以免在同一页数上限下挤掉内容页。
@@ -127,18 +133,24 @@ canonical ref:
      included 证据作用域。`support` 取首段原文（无段落则首条证据）规范化后按 240 字截断（不切断受保护
      字段）；空证据时给中性说明并显式 gap `"引用来源无可用正文证据"`。
 3. 受保护字段校验：
-   - 对全部页面 refs 文本做 `check_protected_supported(all_source_text, claim + support)`；规则 fallback
-     生成的 claim/support 来自原文，正常通过；外部传入 brief 若 claim/support 改写了数字/引用/术语，
+   - 对全部页面 refs 文本做 `check_protected_supported(all_source_text, claim + support)`（claim 先
+     经 `_strip_locator_mentions` 去掉引用 locator 数字；规则 fallback 生成的 claim/support 来自原文并
+     使用 `protected_terms` 透传截断，正常通过）；外部传入 brief 若 claim/support 改写了数字/引用/术语，
      **直接 `ValueError("第X页 claim/support 受保护字段校验失败：...")`**；
    - 对 included 证据做 `check_protected_preservation(included_source_text, evidence_text)`，证据必须与
-     included 来源受保护字段多重集一致；不一致字段标 `preserved=False` 并进入 gap。
+     included 来源受保护字段多重集一致；不一致字段标 `preserved=False` 并进入 gap；
+   - gap 扫描对**全部 refs**（含被截断 refs）执行一次，保证截断来源中的"待审计/尚未/预计"等缺口不丢失，
+     且仍受每页最多 8 条上限约束。
 4. 每张卡写入 `ClaimCard(claim, support, evidence, gap=joined_reasons, source_refs=all_refs)`；
    evidence 为空且无 gap 时补 `"引用来源无可用正文证据"` 以满足 schema 的 evidence/gap 至少其一要求。
 5. 受保护字段汇总：每个 entry 对**全部 refs** 抽取 `ProtectedField(kind, text, source_refs=命中的
-   canonical refs, occurrences, preserved)`；仅出现在被截断（未入 evidence）refs 中的字段记
-   `preserved=False` 并附加 gap `"证据截断未保留受保护字段：..."`，不静默丢失字段记录；
+   canonical refs, occurrences, preserved, omitted_occurrences)`；分别统计 included/omitted 出现次数：
+   - 仅当 included evidence 保留了该字段（`included_count > 0` 且 preservation 通过）时 `preserved=True`，
+     若该 token 同时出现在被截断 refs 中则 `omitted_occurrences > 0` 但不误报 gap；
+   - 仅当该字段完全只出现在被截断 refs（`included_count == 0`、`omitted_count > 0`）或 preservation
+     失败时 `preserved=False`，并对完全丢失的字段附加 gap `"证据截断未保留受保护字段：..."`；
    `ProvenanceMap.protected_fields` 与 `ResearchReport.protected_fields` 按首次出现顺序合并去重
-   （refs 合并、occurrences 求和、preserved 取与）。
+   （refs 合并、occurrences/omitted_occurrences 求和、preserved 取与）。
 6. 出口 `ResearchReport.validate()` 校验失败则 `ValueError`；成功结果包含 `mode="rules"`、`attempts=1`。
 
 ## 5. 受保护字段校验协议
@@ -162,8 +174,10 @@ canonical ref:
   `source_refs` 始终保留全部 resolved refs，被截断 refs 中的受保护字段仍进入 `protected_fields` 但标
   `preserved=False` + 显式 gap。生成字段 claim/support 另用 supported 核对（以全部页面 refs 为来源）
   禁止改写/新增。显式 `protected_terms` 用于中英文专名等正则无法自动识别的术语。
-- 长度截断 `_safe_clip` 不切断受保护 span：若截断点落在 span 内则回退到 span 起点；若首个 span 从
-  索引 0 起就超过长度上限，则保留整个 span（宁可略超软上限也不产生半个伪 token），避免触发 PF002。
+- 长度截断 `_safe_clip(text, limit, protected_terms=...)` 不切断受保护 span：若截断点落在 span 内则
+  回退到 span 起点；若首个 span 从索引 0 起就超过长度上限，则保留整个 span（宁可略超软上限也不产生
+  半个伪 token），避免触发 PF002。规则 fallback 与 LLM 解析/提示词摘录的所有截断都透传
+  `protected_terms`，长中文专有术语不会被拦腰截断。
 - 已知边界：自动术语规则只覆盖大写缩写/驼峰标识，不识别普通大小写英文词与中文专有名词（需显式传入
   `protected_terms`）；`number` 正则会把年份/编号等也视作受保护（保守方向，宁可多保护）；引号内嵌
   引用标记按引号整体保护（改动仍会被抓，但 violation 归类为 quote 而非 citation）。
@@ -207,14 +221,17 @@ Prompt 中素材放在 `<document>` / `<sources>` 分隔符内并声明为不可
 - Prompt 含 `"Director（导演）"`（兼容既有 `ReplayBackend` 关键词匹配约定）与 `尝试 i/max_attempts`；
   `ReplayBackend` 可用 `"尝试 1/2"` / `"尝试 2/2"` 等 key 注入重试响应。
 - 要求严格 JSON：`{title, audience, thesis, pages:[{topic, claim, page_role, skeleton, principles,
-  source_refs, note}]}`；`source_refs` 只能引用 prompt 中出现的 canonical ref。
+  source_refs, note}]}`；`source_refs` 只能引用 prompt 中出现的 canonical ref。若调用方提供 `topic`，
+  prompt 明确要求输出 title 使用该 topic，解析时**以调用方 topic 覆盖 title**（后端 title 仅作 schema
+  字段校验，不进入结果），与规则 fallback 行为一致；覆盖后的 title 仍对全文素材做受保护字段校验。
 - 解析校验（任何失败触发重试）：顶层 dict、title/thesis 非空、pages 非空且 `<= max_pages`、
   topic/claim/page_role/note 非空且类型正确、principles 为字符串数组、skeleton 为字符串或 null、
   `source_refs` 解析为文档中真实存在且定位一致的 canonical ref、至少一个 content 页、`DeckBrief.validate()`
   （首页 cover / 末页 summary / 唯一 claim / content 骨架在 `SKELETONS` / 非 content 无骨架）；
   `title`/`thesis` 对全文素材文本、每页 `topic`/`claim`/去掉 locator 提及后的 `note`/非空 `principles`
-  对页面来源（content 页为该页 refs，非 content 页为全文素材文本）做 `check_protected_supported`
-  （禁止改写或编造数字/引用/术语）；`audience` 固定使用调用方传入值，不采用后端返回值（避免伪造受众）。
+  对页面来源（content 页为该页 refs，非 content 页为全文素材文本；claim/topic 先去 locator 提及）做
+  `check_protected_supported`（禁止改写或编造数字/引用/术语）；`audience` 固定使用调用方传入值，
+  不采用后端返回值（避免伪造受众）。
 - 重试：首次失败后 prompt 在独立 `<validation_error>` 数据块携带截断后的上一次错误摘要；任一次成功即
   返回（`generation_mode="backend"`）；`max_attempts` 次失败抛 `PlanningBackendError(ValueError)`，
   消息含错误前缀与最后一次错误（经 `sanitize_text` 限长与分隔符转义，不落原始大段输出）。
@@ -226,15 +243,20 @@ Prompt 中素材放在 `<document>` / `<sources>` 分隔符内并声明为不可
 - 校验：
   - 顶层 dict、cards 非空；每项 page 为 int（非 bool）且指向 brief 的 content 页；claim/support 非空；
     清洗后 claim 不重复且不与其它页规划 claim 冲突；`gap` 为 str/null；
-  - `source_refs` 必须是该页规划来源的子集（引用页外来源直接校验失败）；空 refs 仅允许同时给非空 gap；
+  - `source_refs` 必须是该页规划来源的子集（引用页外来源直接校验失败）；空 refs 仅允许同时给非空 gap，
+    且空 refs 卡的 claim/support 仍对**该页允许来源**做 `check_protected_supported`（拒绝在 unsupported
+    卡里夹带素材没有的数字/引用/术语）；
   - 每个 content 页至少有一张卡；`ClaimCard.validate()` 在解析阶段（重试循环内）执行，空证据且无 gap
     会补显式 gap `"引用来源无可用正文证据"` 后再校验，不把 schema 失败漏到重试循环之外；
   - `source_refs` 全部保留（超出 `max_evidence_per_page` 时不丢弃，仅截断 evidence 并在 gap/warning
-    说明）；证据按 included refs **从原文逐字回填**（不采用 LLM 自造 evidence）；
+    说明）；证据按 included refs **从原文逐字回填**（不采用 LLM 自造 evidence）；LLM claim/support/gap
+    文本经清洗与 `_safe_clip(..., protected_terms)` 限长，不切断受保护术语；
   - `check_protected_supported(全部所选 refs, claim+support)` 必须无 PF002；对 included 证据做
-    `check_protected_preservation` 必须通过；截断 refs 的受保护字段记 `preserved=False` + gap；
+    `check_protected_preservation` 必须通过；截断 refs 中完全未入证据的受保护字段记
+    `preserved=False` + gap，部分出现在 included 证据中的字段只记录 `omitted_occurrences` 不误报 gap；
     受保护字段核对失败、未知/越界 ref、缺口未说明等均触发重试；
-  - LLM 的 `gap` 合并确定性素材 gap 扫描结果，保证显式缺口不丢失。
+  - LLM 的 `gap` 合并确定性素材 gap 扫描结果（扫描**全部所选 refs**，含被截断 refs），保证显式缺口
+    不丢失。
 - 注：brief 的 title/thesis/各页 plan claim 在进入 backend 前已由规则/`_validate_brief_protected_fields`
   校验；因此 LLM 路径生成的 `Pn.PLAN` 条目不会把 fabricated 受保护字段记为 supported。
 - 返回 `ResearchReport(mode="backend", backend=<BackendClass>, attempts=<实际尝试次数>, ...)`；
@@ -260,7 +282,7 @@ Prompt 中素材放在 `<document>` / `<sources>` 分隔符内并声明为不可
 | 生成的大纲未通过 `DeckBrief.validate()` | `ValueError("生成的大纲未通过校验：...")` |
 | research 收到非法 brief / 缺 source_refs / 未知或歧义 locator / sha 不一致 | 明确 `ValueError`（含页码/引用/原因） |
 | rules/LLM research 传入 brief 的 title/thesis/cover/summary/claim 改写受保护字段 | `ValueError("Deck ... 受保护字段校验失败：..." / "第X页 claim ...")` |
-| LLM/Replay 输出非法、title/thesis/principles/claim/support 受保护字段被改、来源越界、缺页/重复 claim、后端异常 | 有界重试；耗尽抛 `PlanningBackendError(ValueError)` |
+| LLM/Replay 输出非法、title/thesis/principles/claim/support 受保护字段被改、unsupported 卡夹带素材外受保护字段、来源越界、缺页/重复 claim、后端异常 | 有界重试；耗尽抛 `PlanningBackendError(ValueError)` |
 | 规则页数上限不足 | 选高信息量章节并按原顺序输出，未纳入章节写入 `warnings`；不静默省略而不记录 |
 | 源文档含参考/附录章节 | 有其它候选时跳过并写入 `warnings`；全部为参考类时保留 |
 | 证据条数超上限 | 显式 gap + warning，并保留完整来源 refs；不静默丢弃 |
@@ -302,9 +324,10 @@ Prompt 中素材放在 `<document>` / `<sources>` 分隔符内并声明为不可
 | cover/content/summary + 页数上限 + 骨架合法性 | `test_brief_respects_max_pages_and_overrides`、`test_brief_from_markdown_table_and_fixtures`、`test_invalid_max_pages_rejected`、`test_page_limit_and_wrong_locator_errors` |
 | 空/坏输入与错误路径 | `test_empty_and_bad_inputs_raise_clear_errors`、`test_research_rejects_invalid_brief_and_refs`、`test_rules_research_rejects_tampered_brief_claim` |
 | 来源 locator 正确性/歧义 | `test_research_rules_locator_mapping_and_json`、`test_ambiguous_raw_locator_rejected_but_canonical_resolves`、`test_ingested_fixture_documents_produce_valid_outputs`、`test_pdf_fixture_if_pdftotext_available` |
-| 受保护数字/引用/引号/术语与篡改检测 | `test_protected_fields_extracted_and_preserved_in_report`、`test_protected_tamper_detection`（PF001/002/003、自定义术语）、`test_replay_planning_rejects_protected_tampering_and_closes`、`test_replay_research_retries_and_protects_fields`、`test_research_rejects_brief_title_thesis_and_cover_claim_tampering`、`test_replay_planning_validates_title_thesis_principles_and_pins_audience`、`test_safe_clip_never_splits_protected_tokens` |
-| 截断与状态契约 | `test_rules_research_truncation_keeps_refs_and_reports_omitted_fields`、`test_replay_research_truncation_keeps_refs_and_allows_omitted_source_claim`、`test_provenance_status_contract_for_no_source_entries` |
+| 受保护数字/引用/引号/术语与篡改检测 | `test_protected_fields_extracted_and_preserved_in_report`、`test_protected_tamper_detection`（PF001/002/003、自定义术语）、`test_replay_planning_rejects_protected_tampering_and_closes`、`test_replay_research_retries_and_protects_fields`、`test_research_rejects_brief_title_thesis_and_cover_claim_tampering`、`test_replay_planning_validates_title_thesis_principles_and_pins_audience`、`test_safe_clip_never_splits_protected_tokens`、`test_rules_build_threads_protected_terms_and_topic_override`、`test_safe_clip_respects_explicit_protected_terms`、`test_replay_research_rejects_protected_fields_on_unsupported_card` |
+| 截断、重复 claim 与状态契约 | `test_rules_research_truncation_keeps_refs_and_reports_omitted_fields`、`test_replay_research_truncation_keeps_refs_and_allows_omitted_source_claim`、`test_replay_research_scans_gaps_in_omitted_refs`、`test_truncated_protected_field_surviving_in_included_is_not_false_gap`、`test_brief_duplicate_claims_do_not_break_research_protected_checks`、`test_provenance_status_contract_for_no_source_entries` |
 | 提示词边界/注入防护 | `test_prompt_bounds_and_delimiter_neutralization` |
+| topic 覆盖/Replay 契约 | `test_replay_planning_enforces_topic_override_and_prompt`、`test_brief_respects_max_pages_and_overrides` |
 | gap 标记/不编造 | `test_gap_marking_for_ambiguous_or_unsupported_content`、`test_replay_research_allows_explicit_gap_without_refs`、`test_replay_research_rejects_unexplained_unsupported_card` |
 | Replay 离线回归/重试/错误闭合 | `test_replay_plan_and_research_offline`、`test_replay_planning_retries_then_succeeds`、`test_replay_planning_schema_error_closes`、`test_replay_research_wrong_ref_closes`、`test_replay_research_backend_exception_closes`、`test_replay_brief_rejects_invented_page_and_bad_fields` |
 | 旧 API 兼容 | `test_researcher_class_delegates_to_planning`、`test_existing_llm_roles_api_unchanged`（既有全套 `tests/` 亦全绿） |
@@ -317,7 +340,7 @@ uv venv /home/<user>/civenv-gen002
 VIRTUAL_ENV=/home/<user>/civenv-gen002 uv pip install -e '.[dev]'
 /home/<user>/civenv-gen002/bin/ruff check src tests   # 通过
 /home/<user>/civenv-gen002/bin/mypy src               # 48 个源文件通过
-/home/<user>/civenv-gen002/bin/pytest -q              # 全量 473 项通过（新增 38 项）
+/home/<user>/civenv-gen002/bin/pytest -q              # 全量 480 项通过（新增 45 项）
 ```
 
 本卡不修改 PPTX 产出/骨架/主题，不涉及渲染视觉门；`AGENTS.md` 的 build→render→check-visual 链路

@@ -267,6 +267,7 @@ class ProtectedField:
     source_refs: list[str] = field(default_factory=list)
     occurrences: int = 1
     preserved: bool = True
+    omitted_occurrences: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -275,6 +276,7 @@ class ProtectedField:
             "source_refs": list(self.source_refs),
             "occurrences": self.occurrences,
             "preserved": self.preserved,
+            "omitted_occurrences": self.omitted_occurrences,
         }
 
 
