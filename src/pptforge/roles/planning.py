@@ -118,9 +118,7 @@ _METADATA_LINE_RE = re.compile(
     r"|^(?:version|date|author|prepared\s+by|confidential)\b",
     re.IGNORECASE,
 )
-_REFERENCE_TITLE_RE = re.compile(
-    r"参考|引用|附录|references?|appendix|bibliography", re.IGNORECASE
-)
+_REFERENCE_TITLE_RE = re.compile(r"参考|引用|附录|references?|appendix|bibliography", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -149,13 +147,9 @@ def _protected_spans(text: str, protected_terms: Sequence[str]) -> list[_Span]:
     for regex in _QUOTE_RES:
         for match in regex.finditer(text):
             if match.end() > match.start():
-                raw_spans.append(
-                    _Span(match.start(), match.end(), "quote", match.group(0))
-                )
+                raw_spans.append(_Span(match.start(), match.end(), "quote", match.group(0)))
     for match in _CITATION_RE.finditer(text):
-        raw_spans.append(
-            _Span(match.start(), match.end(), "citation", match.group(0))
-        )
+        raw_spans.append(_Span(match.start(), match.end(), "citation", match.group(0)))
     for term in protected_terms:
         start = 0
         while term:
@@ -165,13 +159,9 @@ def _protected_spans(text: str, protected_terms: Sequence[str]) -> list[_Span]:
             raw_spans.append(_Span(index, index + len(term), "term", term))
             start = index + len(term)
     for match in _AUTO_TERM_RE.finditer(text):
-        raw_spans.append(
-            _Span(match.start(), match.end(), "term", match.group(0))
-        )
+        raw_spans.append(_Span(match.start(), match.end(), "term", match.group(0)))
     for match in _NUMBER_RE.finditer(text):
-        raw_spans.append(
-            _Span(match.start(), match.end(), "number", match.group(0))
-        )
+        raw_spans.append(_Span(match.start(), match.end(), "number", match.group(0)))
     raw_spans.sort(
         key=lambda span: (
             span.start,
@@ -189,9 +179,7 @@ def _protected_spans(text: str, protected_terms: Sequence[str]) -> list[_Span]:
     return accepted
 
 
-def _token_counter(
-    text: str, protected_terms: Sequence[str]
-) -> Counter[tuple[str, str]]:
+def _token_counter(text: str, protected_terms: Sequence[str]) -> Counter[tuple[str, str]]:
     counter: Counter[tuple[str, str]] = Counter()
     for span in _protected_spans(text, protected_terms):
         counter[(span.kind, span.text)] += 1
@@ -238,12 +226,8 @@ def check_protected_preservation(
     source = _token_counter(source_text, terms)
     output = _token_counter(output_text, terms)
     if not auto_terms:
-        source = Counter(
-            {k: v for k, v in source.items() if k[0] != "term" or k[1] in terms}
-        )
-        output = Counter(
-            {k: v for k, v in output.items() if k[0] != "term" or k[1] in terms}
-        )
+        source = Counter({k: v for k, v in source.items() if k[0] != "term" or k[1] in terms})
+        output = Counter({k: v for k, v in output.items() if k[0] != "term" or k[1] in terms})
     violations: list[ProtectedViolation] = []
     for kind, token in sorted(set(source) | set(output)):
         expected = source.get((kind, token), 0)
@@ -299,11 +283,7 @@ def check_protected_supported(
     output = _token_counter(generated_text, terms)
     source_keys = {key for key in source if auto_terms or key[0] != "term" or key[1] in terms}
     violations: list[ProtectedViolation] = []
-    output_keys = sorted(
-        key
-        for key in output
-        if auto_terms or key[0] != "term" or key[1] in terms
-    )
+    output_keys = sorted(key for key in output if auto_terms or key[0] != "term" or key[1] in terms)
     for kind, token in output_keys:
         if (kind, token) not in source_keys:
             violations.append(
@@ -335,9 +315,7 @@ def _one_line(
     return cleaned
 
 
-def _safe_clip(
-    text: str, limit: int, *, protected_terms: Sequence[str] = ()
-) -> str:
+def _safe_clip(text: str, limit: int, *, protected_terms: Sequence[str] = ()) -> str:
     """按长度截断但不切断受保护字段；截断时追加省略号。"""
     if limit < 1:
         raise ValueError("limit 必须 >= 1")
@@ -368,9 +346,7 @@ def _strip_locator_mentions(text: str) -> str:
     return _LOCATOR_MENTION_RE.sub(" ", text)
 
 
-_DELIMITER_RE = re.compile(
-    r"</?(?:document|sources|validation_error)\s*>", re.IGNORECASE
-)
+_DELIMITER_RE = re.compile(r"</?(?:document|sources|validation_error)\s*>", re.IGNORECASE)
 
 
 def _neutralize_delimiters(text: str) -> str:
@@ -378,11 +354,7 @@ def _neutralize_delimiters(text: str) -> str:
 
 
 def _all_source_text(index: _DocumentIndex) -> str:
-    return "\n".join(
-        item.source_text
-        for item in index.by_ref.values()
-        if item.source_text.strip()
-    )
+    return "\n".join(item.source_text for item in index.by_ref.values() if item.source_text.strip())
 
 
 def _table_text(rows: list[list[str]]) -> str:
@@ -526,9 +498,7 @@ class _DocumentIndex:
             raise ValueError("来源引用不能为空")
         if text in self.by_ref:
             return self.by_ref[text].ref
-        if re.match(
-            r"^(?:section|paragraph|table|image)#\d+(?:\.\d+)?@", text
-        ):
+        if re.match(r"^(?:section|paragraph|table|image)#\d+(?:\.\d+)?@", text):
             raise ValueError(f"来源引用不存在或定位不一致：{text}")
         matches = self.raw_locators.get(text, [])
         if len(matches) == 1:
@@ -549,9 +519,7 @@ class _DocumentIndex:
         return self.by_ref[ref_str].rows
 
 
-def _resolve_refs(
-    index: _DocumentIndex, raw_refs: Sequence[str], *, context: str
-) -> list[str]:
+def _resolve_refs(index: _DocumentIndex, raw_refs: Sequence[str], *, context: str) -> list[str]:
     if not raw_refs:
         raise ValueError(f"{context}缺少 source_refs，无法建立来源映射")
     resolved: list[str] = []
@@ -566,11 +534,7 @@ def _resolve_refs(
 
 
 def _source_text_for_refs(index: _DocumentIndex, refs: Sequence[str]) -> str:
-    parts = [
-        index.source_text_for(ref)
-        for ref in refs
-        if index.source_text_for(ref).strip()
-    ]
+    parts = [index.source_text_for(ref) for ref in refs if index.source_text_for(ref).strip()]
     return "\n".join(parts)
 
 
@@ -582,19 +546,13 @@ def _validate_brief_protected_fields(
 ) -> None:
     global_text = _all_source_text(index)
     for field_name, text in (("title", brief.title), ("thesis", brief.thesis)):
-        violations = check_protected_supported(
-            global_text, text, protected_terms=protected_terms
-        )
+        violations = check_protected_supported(global_text, text, protected_terms=protected_terms)
         if violations:
             detail = "；".join(v.message for v in violations[:3])
             raise ValueError(f"Deck {field_name} 受保护字段校验失败：{detail}")
-    for page_no, (plan, refs) in enumerate(
-        zip(brief.pages, resolved_pages, strict=True), start=1
-    ):
+    for page_no, (plan, refs) in enumerate(zip(brief.pages, resolved_pages, strict=True), start=1):
         source_text = (
-            _source_text_for_refs(index, refs)
-            if plan.page_role == "content"
-            else global_text
+            _source_text_for_refs(index, refs) if plan.page_role == "content" else global_text
         )
         claim_check = _strip_locator_mentions(plan.claim)
         violations = check_protected_supported(
@@ -602,9 +560,7 @@ def _validate_brief_protected_fields(
         )
         if violations:
             detail = "；".join(v.message for v in violations[:3])
-            raise ValueError(
-                f"第{page_no}页 claim 受保护字段校验失败：{detail}"
-            )
+            raise ValueError(f"第{page_no}页 claim 受保护字段校验失败：{detail}")
 
 
 # ---- 确定性规则 fallback：DocumentContent → DeckBrief ----
@@ -658,9 +614,7 @@ def _split_untitled_section(
 
     def flush() -> None:
         nonlocal current
-        if current is not None and (
-            current.paragraph_indices or current.table_indices
-        ):
+        if current is not None and (current.paragraph_indices or current.table_indices):
             blocks.append(current)
         current = None
 
@@ -685,9 +639,7 @@ def _split_untitled_section(
         table_title = "关键数据"
         first_table = section.tables[0]
         if first_table.rows and first_table.rows[0]:
-            header = _one_line(
-                first_table.rows[0][0], 20, protected_terms=protected_terms
-            )
+            header = _one_line(first_table.rows[0][0], 20, protected_terms=protected_terms)
             if header:
                 table_title = f"{header}数据"
         blocks.append(
@@ -728,10 +680,7 @@ def _chunk_candidate(
 ) -> list[_Candidate]:
     if not refs:
         return []
-    chunks = [
-        refs[i : i + _MAX_ITEMS_PER_PAGE]
-        for i in range(0, len(refs), _MAX_ITEMS_PER_PAGE)
-    ]
+    chunks = [refs[i : i + _MAX_ITEMS_PER_PAGE] for i in range(0, len(refs), _MAX_ITEMS_PER_PAGE)]
     candidates: list[_Candidate] = []
     for chunk_index, chunk in enumerate(chunks):
         chunk_title = title
@@ -778,11 +727,7 @@ def _find_deck_title(
         cleaned = _one_line(topic, 120, protected_terms=protected_terms)
         if not cleaned:
             raise ValueError("topic 不能为空字符串")
-        refs = (
-            [index.section_refs[1]]
-            if 1 in index.section_refs
-            else []
-        )
+        refs = [index.section_refs[1]] if 1 in index.section_refs else []
         return cleaned, refs
 
     for s_idx, section in enumerate(document.sections, start=1):
@@ -863,9 +808,10 @@ def _build_candidates(
         if section_title:
             is_title_section = section_title == deck_title
             if is_title_section and item_refs:
-                metadata_only = all(
-                    _is_metadata_paragraph(p.text) for p in section.paragraphs
-                ) and not section.tables
+                metadata_only = (
+                    all(_is_metadata_paragraph(p.text) for p in section.paragraphs)
+                    and not section.tables
+                )
                 if metadata_only:
                     continue
             if not item_refs:
@@ -894,21 +840,13 @@ def _build_candidates(
         )
         for block in blocks:
             refs: list[str] = [
-                index.paragraph_refs[(s_idx, p_idx)].ref
-                for p_idx in block.paragraph_indices
+                index.paragraph_refs[(s_idx, p_idx)].ref for p_idx in block.paragraph_indices
             ]
-            refs.extend(
-                index.table_refs[(s_idx, t_idx)].ref
-                for t_idx in block.table_indices
-            )
+            refs.extend(index.table_refs[(s_idx, t_idx)].ref for t_idx in block.table_indices)
             if block.paragraph_indices:
-                block_locator = index.paragraph_refs[
-                    (s_idx, block.paragraph_indices[0])
-                ].locator
+                block_locator = index.paragraph_refs[(s_idx, block.paragraph_indices[0])].locator
             elif block.table_indices:
-                block_locator = index.table_refs[
-                    (s_idx, block.table_indices[0])
-                ].locator
+                block_locator = index.table_refs[(s_idx, block.table_indices[0])].locator
             else:
                 block_locator = section.locator
             chunks = _chunk_candidate(
@@ -930,14 +868,8 @@ def _build_candidates(
         and not _REFERENCE_TITLE_RE.search(candidate.section_title)
     ]
     if non_reference and len(non_reference) < len(candidates):
-        skipped = [
-            candidate.title
-            for candidate in candidates
-            if candidate not in non_reference
-        ]
-        warnings.append(
-            "规则 fallback 跳过参考/附录类章节：" + "、".join(skipped[:5])
-        )
+        skipped = [candidate.title for candidate in candidates if candidate not in non_reference]
+        warnings.append("规则 fallback 跳过参考/附录类章节：" + "、".join(skipped[:5]))
         candidates = non_reference
     return candidates, warnings
 
@@ -961,16 +893,13 @@ def _derive_claim(
     paragraph_texts = [
         _claim_paragraph_text(index.evidence_for(ref), title)
         for ref in refs
-        if index.by_ref[ref].ref.kind == "paragraph"
-        and index.evidence_for(ref).strip()
+        if index.by_ref[ref].ref.kind == "paragraph" and index.evidence_for(ref).strip()
     ]
     if paragraph_texts:
         combined = " ".join(paragraph_texts)
         sentence = _first_sentence(combined)
         if sentence:
-            return _safe_clip(
-                _one_line(sentence), _CLAIM_LIMIT, protected_terms=protected_terms
-            )
+            return _safe_clip(_one_line(sentence), _CLAIM_LIMIT, protected_terms=protected_terms)
     for ref in refs:
         item = index.by_ref[ref]
         if item.ref.kind == "table" and item.rows:
@@ -979,13 +908,9 @@ def _derive_claim(
             if len(rows) > 1:
                 parts.append(" / ".join(rows[1]))
             base = f"{title}：{'；'.join(parts)}" if title else "；".join(parts)
-            return _safe_clip(
-                _one_line(base), _CLAIM_LIMIT, protected_terms=protected_terms
-            )
+            return _safe_clip(_one_line(base), _CLAIM_LIMIT, protected_terms=protected_terms)
     fallback = title or "素材要点"
-    return _safe_clip(
-        _one_line(fallback), _CLAIM_LIMIT, protected_terms=protected_terms
-    )
+    return _safe_clip(_one_line(fallback), _CLAIM_LIMIT, protected_terms=protected_terms)
 
 
 def _table_fits_contract(rows: list[list[str]]) -> bool:
@@ -1004,9 +929,7 @@ def _table_fits_contract(rows: list[list[str]]) -> bool:
     return True
 
 
-def _choose_skeleton(
-    index: _DocumentIndex, refs: Sequence[str], title: str
-) -> tuple[str, str]:
+def _choose_skeleton(index: _DocumentIndex, refs: Sequence[str], title: str) -> tuple[str, str]:
     for ref in refs:
         item = index.by_ref[ref]
         if item.ref.kind == "table" and item.rows and _table_fits_contract(item.rows):
@@ -1035,9 +958,7 @@ def _collect_gap_reasons(index: _DocumentIndex, refs: Sequence[str]) -> list[str
                 if key in seen:
                     continue
                 seen.add(key)
-                reasons.append(
-                    f"素材含{label}表述“{keyword}”（{locator}）"
-                )
+                reasons.append(f"素材含{label}表述“{keyword}”（{locator}）")
                 if len(reasons) >= _MAX_GAP_REASONS:
                     reasons.append("缺口表述超过单页上限，其余已截断")
                     return reasons
@@ -1083,9 +1004,7 @@ def _validate_planning_options(
     if not document.sections:
         raise ValueError("文档为空：没有章节内容，无法生成大纲")
     has_text = any(
-        paragraph.text.strip()
-        for section in document.sections
-        for paragraph in section.paragraphs
+        paragraph.text.strip() for section in document.sections for paragraph in section.paragraphs
     ) or any(
         cell.strip()
         for section in document.sections
@@ -1101,9 +1020,7 @@ def _validate_planning_options(
     if isinstance(max_pages, bool) or not isinstance(max_pages, int):
         raise ValueError("max_pages 必须是整数")
     if max_pages < _MIN_PAGES:
-        raise ValueError(
-            f"max_pages 至少为 {_MIN_PAGES}（cover + 至少一个 content + summary）"
-        )
+        raise ValueError(f"max_pages 至少为 {_MIN_PAGES}（cover + 至少一个 content + summary）")
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
         raise ValueError("max_attempts 必须是整数")
     if max_attempts < 1:
@@ -1122,9 +1039,7 @@ def _build_rules_brief(
 ) -> DeckBrief:
     terms = _prepare_protected_terms(protected_terms)
     index = _DocumentIndex(document)
-    deck_title, title_refs = _find_deck_title(
-        document, topic, index, protected_terms=terms
-    )
+    deck_title, title_refs = _find_deck_title(document, topic, index, protected_terms=terms)
     candidates, warnings = _build_candidates(
         document,
         index,
@@ -1162,9 +1077,7 @@ def _build_rules_brief(
     for candidate in selected:
         title = _one_line(candidate.title) or "要点"
         topic_text = _one_line(candidate.title, 60, protected_terms=terms) or "要点"
-        base_claim = _derive_claim(
-            index, candidate.refs, title, protected_terms=terms
-        )
+        base_claim = _derive_claim(index, candidate.refs, title, protected_terms=terms)
         suffix = f"重述{_zh_number(len(content_plans) + 2)}"
         claim = _unique_claim(base_claim, seen_claims, suffix)
         seen_claims.add(claim)
@@ -1202,9 +1115,7 @@ def _build_rules_brief(
     if not content_plans:
         raise ValueError("文档没有可规划的正文内容")
 
-    cover_claim = _unique_claim(
-        f"《{deck_title}》核心内容概览", seen_claims, "封面"
-    )
+    cover_claim = _unique_claim(f"《{deck_title}》核心内容概览", seen_claims, "封面")
     seen_claims.add(cover_claim)
     cover_refs = [ref.ref for ref in title_refs]
     if not cover_refs:
@@ -1224,14 +1135,10 @@ def _build_rules_brief(
 
     summary_refs = content_refs[:_MAX_SUMMARY_REFS]
     if len(content_refs) > _MAX_SUMMARY_REFS:
-        warnings.append(
-            f"结论页来源引用超过上限 {_MAX_SUMMARY_REFS}，已截断并保留前序引用"
-        )
+        warnings.append(f"结论页来源引用超过上限 {_MAX_SUMMARY_REFS}，已截断并保留前序引用")
     summary_base = "要点回顾：" + "、".join(content_topics)
     summary_claim = _unique_claim(
-        _safe_clip(
-            _one_line(summary_base), _CLAIM_LIMIT, protected_terms=terms
-        ),
+        _safe_clip(_one_line(summary_base), _CLAIM_LIMIT, protected_terms=terms),
         seen_claims,
         "结论",
     )
@@ -1344,16 +1251,17 @@ def _prompt_document_outline(
         if s_idx > _PROMPT_SECTION_LIMIT:
             truncated = True
             break
-        title = _neutralize_delimiters(
-            _safe_clip(
-                _one_line(section.title),
-                120,
-                protected_terms=protected_terms,
+        title = (
+            _neutralize_delimiters(
+                _safe_clip(
+                    _one_line(section.title),
+                    120,
+                    protected_terms=protected_terms,
+                )
             )
-        ) or "(无标题)"
-        section_line = (
-            f"[{index.section_refs[s_idx].ref}] 章节标题：{title}"
+            or "(无标题)"
         )
+        section_line = f"[{index.section_refs[s_idx].ref}] 章节标题：{title}"
         if not add_line(section_line):
             break
         items: list[tuple[str, str]] = []
@@ -1389,6 +1297,7 @@ def _prompt_document_outline(
     if truncated:
         lines.append(_PROMPT_TRUNCATION_NOTICE)
     return "\n".join(lines)
+
 
 def _parse_llm_brief(
     raw: str,
@@ -1431,9 +1340,7 @@ def _parse_llm_brief(
     if not isinstance(raw_pages, list) or not raw_pages:
         raise ValueError("Director 输出 pages 必须是非空数组")
     if len(raw_pages) > max_pages:
-        raise ValueError(
-            f"Director 输出页数 {len(raw_pages)} 超过上限 max_pages={max_pages}"
-        )
+        raise ValueError(f"Director 输出页数 {len(raw_pages)} 超过上限 max_pages={max_pages}")
     pages: list[DeckPagePlan] = []
     for page_no, raw_page in enumerate(raw_pages, start=1):
         if not isinstance(raw_page, dict):
@@ -1451,9 +1358,7 @@ def _parse_llm_brief(
         if raw_skeleton is not None and not isinstance(raw_skeleton, str):
             raise ValueError(f"第{page_no}页 skeleton 必须是字符串或 null")
         skeleton = (
-            raw_skeleton.strip()
-            if isinstance(raw_skeleton, str) and raw_skeleton.strip()
-            else None
+            raw_skeleton.strip() if isinstance(raw_skeleton, str) and raw_skeleton.strip() else None
         )
         raw_principles = raw_page.get("principles", [])
         if not isinstance(raw_principles, list) or any(
@@ -1461,9 +1366,7 @@ def _parse_llm_brief(
         ):
             raise ValueError(f"第{page_no}页 principles 必须是字符串数组")
         raw_refs = raw_page.get("source_refs")
-        if not isinstance(raw_refs, list) or any(
-            not isinstance(item, str) for item in raw_refs
-        ):
+        if not isinstance(raw_refs, list) or any(not isinstance(item, str) for item in raw_refs):
             raise ValueError(f"第{page_no}页 source_refs 必须是字符串数组")
         refs = _resolve_refs(index, raw_refs, context=f"第{page_no}页")
         note_raw = raw_page.get("note")
@@ -1495,9 +1398,7 @@ def _parse_llm_brief(
             )
             if violations:
                 detail = "；".join(v.message for v in violations[:3])
-                raise ValueError(
-                    f"第{page_no}页 {field_name} 受保护字段校验失败：{detail}"
-                )
+                raise ValueError(f"第{page_no}页 {field_name} 受保护字段校验失败：{detail}")
         plan = DeckPagePlan(
             topic=_one_line(topic, 120, protected_terms=protected_terms),
             claim=_one_line(claim, 300, protected_terms=protected_terms),
@@ -1703,9 +1604,7 @@ def _entry_protected_fields(
     all_source_text = _source_text_for_refs(index, all_refs)
     included_source_text = _source_text_for_refs(index, included_refs)
     evidence_text = "\n".join(evidence_items)
-    fields = extract_protected_fields(
-        all_source_text, protected_terms=protected_terms
-    )
+    fields = extract_protected_fields(all_source_text, protected_terms=protected_terms)
     violations = check_protected_preservation(
         included_source_text,
         evidence_text,
@@ -1713,21 +1612,14 @@ def _entry_protected_fields(
     )
     violated_keys = {(v.kind, v.token) for v in violations}
     ref_counters = {
-        ref: _token_counter(
-            index.source_text_for(ref), protected_terms
-        )
-        for ref in all_refs
+        ref: _token_counter(index.source_text_for(ref), protected_terms) for ref in all_refs
     }
     omitted_tokens: list[str] = []
     result: list[ProtectedField] = []
     for item in fields:
         key = (item.kind, item.text)
-        field_refs = [
-            ref for ref in all_refs if ref_counters[ref].get(key, 0) > 0
-        ]
-        included_count = sum(
-            ref_counters[ref].get(key, 0) for ref in included_refs
-        )
+        field_refs = [ref for ref in all_refs if ref_counters[ref].get(key, 0) > 0]
+        included_count = sum(ref_counters[ref].get(key, 0) for ref in included_refs)
         omitted_count = max(0, item.occurrences - included_count)
         lost_from_evidence = included_count == 0 and omitted_count > 0
         if lost_from_evidence and item.text not in omitted_tokens:
@@ -1742,17 +1634,13 @@ def _entry_protected_fields(
                 omitted_occurrences=omitted_count,
             )
         )
-    messages = [
-        f"受保护字段核对失败（{v.code}）：{v.message}" for v in violations
-    ]
+    messages = [f"受保护字段核对失败（{v.code}）：{v.message}" for v in violations]
     truncation_messages: list[str] = []
     if omitted_tokens:
         preview = "、".join(omitted_tokens[:5])
         if len(omitted_tokens) > 5:
             preview += " 等"
-        truncation_messages.append(
-            f"证据截断未保留受保护字段：{preview}"
-        )
+        truncation_messages.append(f"证据截断未保留受保护字段：{preview}")
     return result, messages, truncation_messages
 
 
@@ -1795,9 +1683,7 @@ def _build_evidence_bundle(
     gap_reasons: list[str] = []
     if omitted:
         locators = "、".join(index.by_ref[ref].ref.locator for ref in omitted)
-        gap_reasons.append(
-            f"证据条目超过单页上限 {max_evidence}，已截断来源：{locators}"
-        )
+        gap_reasons.append(f"证据条目超过单页上限 {max_evidence}，已截断来源：{locators}")
     return included, omitted, items, gap_reasons
 
 
@@ -1811,9 +1697,7 @@ def _research_rules(
 ) -> ResearchReport:
     resolved_pages: list[list[str]] = []
     for page_no, plan in enumerate(brief.pages, start=1):
-        resolved_pages.append(
-            _resolve_refs(index, plan.source_refs, context=f"第{page_no}页")
-        )
+        resolved_pages.append(_resolve_refs(index, plan.source_refs, context=f"第{page_no}页"))
     _validate_brief_protected_fields(index, brief, resolved_pages, protected_terms)
 
     entries: list[ProvenanceEntry] = []
@@ -1830,9 +1714,7 @@ def _research_rules(
                     claim_id=entry_id,
                     claim=claim,
                     page=page_no,
-                    source_refs=[
-                        index.by_ref[ref].ref for ref in refs
-                    ],
+                    source_refs=[index.by_ref[ref].ref for ref in refs],
                     protected_fields=[],
                     gaps=[],
                     status="supported",
@@ -1861,13 +1743,9 @@ def _research_rules(
         )
         if violations:
             detail = "；".join(v.message for v in violations[:3])
-            raise ValueError(
-                f"第{page_no}页 claim/support 受保护字段校验失败：{detail}"
-            )
-        entry_fields, field_messages, truncation_field_messages = (
-            _entry_protected_fields(
-                index, refs, included, evidence, protected_terms
-            )
+            raise ValueError(f"第{page_no}页 claim/support 受保护字段校验失败：{detail}")
+        entry_fields, field_messages, truncation_field_messages = _entry_protected_fields(
+            index, refs, included, evidence, protected_terms
         )
         gap_reasons.extend(field_messages)
         gap_reasons.extend(truncation_field_messages)
@@ -2014,6 +1892,7 @@ def _build_page_source_prompt(
         lines.append(_PROMPT_TRUNCATION_NOTICE)
     return "\n".join(lines)
 
+
 def _build_researcher_prompt(
     *,
     sources: str,
@@ -2025,7 +1904,7 @@ def _build_researcher_prompt(
         "你是 PPTForge 的 Researcher（研究专家），基于文档素材为每页主张产出 claim/evidence 卡。\n"
         f"尝试 {attempt}/{max_attempts}。\n"
         "要求：\n"
-        "1. 只输出 JSON 对象 {\"cards\": [...]}。\n"
+        '1. 只输出 JSON 对象 {"cards": [...]}。\n'
         "2. 每个 content 页至少一张卡；不得为 cover/summary 页出卡。\n"
         "3. 每张卡字段：page（1-based 页码，必须指向 content 页）、claim、support、"
         "source_refs（非空 canonical 引用数组，只能使用该页给定的允许来源；"
@@ -2068,10 +1947,7 @@ def _parse_llm_research(
     }
     if not content_pages:
         raise ValueError("brief 中没有 content 页，无法产出主张卡")
-    plan_claims = {
-        page_no: plan.claim
-        for page_no, plan in enumerate(brief.pages, start=1)
-    }
+    plan_claims = {page_no: plan.claim for page_no, plan in enumerate(brief.pages, start=1)}
     all_plan_claims = set(plan_claims.values())
 
     warnings: list[str] = []
@@ -2121,15 +1997,9 @@ def _parse_llm_research(
             else ""
         )
         raw_refs = raw_card.get("source_refs")
-        if not isinstance(raw_refs, list) or any(
-            not isinstance(item, str) for item in raw_refs
-        ):
+        if not isinstance(raw_refs, list) or any(not isinstance(item, str) for item in raw_refs):
             raise ValueError(f"主张卡{card_no} source_refs 必须是字符串数组")
-        refs = (
-            _resolve_refs(index, raw_refs, context=f"主张卡{card_no} ")
-            if raw_refs
-            else []
-        )
+        refs = _resolve_refs(index, raw_refs, context=f"主张卡{card_no} ") if raw_refs else []
         if not refs and not gap_text:
             raise ValueError(
                 f"主张卡{card_no} source_refs 为空时必须显式填写 gap（不得无依据编造）"
@@ -2137,28 +2007,20 @@ def _parse_llm_research(
         allowed = set(content_pages[page])
         for ref in refs:
             if ref not in allowed:
-                raise ValueError(
-                    f"主张卡{card_no} 引用了第{page}页规划之外的来源：{ref}"
-                )
+                raise ValueError(f"主张卡{card_no} 引用了第{page}页规划之外的来源：{ref}")
         gap_reasons: list[str] = []
         if gap_text:
             gap_reasons.append(f"模型标注缺口：{gap_text}")
         if not refs:
-            allowed_source_text = _source_text_for_refs(
-                index, content_pages[page]
-            )
+            allowed_source_text = _source_text_for_refs(index, content_pages[page])
             allowed_violations = check_protected_supported(
                 allowed_source_text,
                 _strip_locator_mentions(claim) + "\n" + support,
                 protected_terms=protected_terms,
             )
             if allowed_violations:
-                detail = "；".join(
-                    v.message for v in allowed_violations[:3]
-                )
-                raise ValueError(
-                    f"主张卡{card_no} 无来源引用但受保护字段校验失败：{detail}"
-                )
+                detail = "；".join(v.message for v in allowed_violations[:3])
+                raise ValueError(f"主张卡{card_no} 无来源引用但受保护字段校验失败：{detail}")
             gap_reasons.append("未提供来源引用（显式标记为未支持）")
             built = _BuiltCard(
                 page=page,
@@ -2177,15 +2039,11 @@ def _parse_llm_research(
                 source_refs=[],
             ).validate()
             if card_problems:
-                raise ValueError(
-                    f"主张卡{card_no} 校验失败：" + "；".join(card_problems)
-                )
+                raise ValueError(f"主张卡{card_no} 校验失败：" + "；".join(card_problems))
             parsed.append((card_no, built))
             continue
         if len(refs) > max_evidence_per_page:
-            warnings.append(
-                f"主张卡{card_no} 证据条目超过上限 {max_evidence_per_page}，已截断"
-            )
+            warnings.append(f"主张卡{card_no} 证据条目超过上限 {max_evidence_per_page}，已截断")
         included, _omitted, evidence, truncation_gaps = _build_evidence_bundle(
             index, refs, max_evidence_per_page
         )
@@ -2208,15 +2066,11 @@ def _parse_llm_research(
         if preservation:
             detail = "；".join(v.message for v in preservation[:3])
             raise ValueError(f"主张卡{card_no} 证据回填校验失败：{detail}")
-        entry_fields, field_messages, truncation_field_messages = (
-            _entry_protected_fields(
-                index, refs, included, evidence, protected_terms
-            )
+        entry_fields, field_messages, truncation_field_messages = _entry_protected_fields(
+            index, refs, included, evidence, protected_terms
         )
         if field_messages:
-            raise ValueError(
-                f"主张卡{card_no} 受保护字段核对失败：" + "；".join(field_messages)
-            )
+            raise ValueError(f"主张卡{card_no} 受保护字段核对失败：" + "；".join(field_messages))
         gap_reasons.extend(truncation_field_messages)
         gap_reasons.extend(_collect_gap_reasons(index, refs))
         if not evidence and not gap_reasons:
@@ -2242,9 +2096,7 @@ def _parse_llm_research(
             source_refs=[ref.ref for ref in built.source_refs],
         ).validate()
         if card_problems:
-            raise ValueError(
-                f"主张卡{card_no} 校验失败：" + "；".join(card_problems)
-            )
+            raise ValueError(f"主张卡{card_no} 校验失败：" + "；".join(card_problems))
         parsed.append((card_no, built))
 
     by_page: dict[int, list[_BuiltCard]] = {page: [] for page in content_pages}
@@ -2271,13 +2123,9 @@ def _research_llm(
 ) -> ResearchReport:
     resolved_pages: list[list[str]] = []
     for page_no, plan in enumerate(brief.pages, start=1):
-        resolved_pages.append(
-            _resolve_refs(index, plan.source_refs, context=f"第{page_no}页")
-        )
+        resolved_pages.append(_resolve_refs(index, plan.source_refs, context=f"第{page_no}页"))
     _validate_brief_protected_fields(index, brief, resolved_pages, protected_terms)
-    sources = _build_page_source_prompt(
-        index, brief, resolved_pages, protected_terms
-    )
+    sources = _build_page_source_prompt(index, brief, resolved_pages, protected_terms)
 
     def validate(raw: str) -> tuple[list[_BuiltCard], list[str]]:
         return _parse_llm_research(
@@ -2440,9 +2288,7 @@ def research_document(
         max_attempts=max_attempts,
         topic=topic,
     )
-    if isinstance(max_evidence_per_page, bool) or not isinstance(
-        max_evidence_per_page, int
-    ):
+    if isinstance(max_evidence_per_page, bool) or not isinstance(max_evidence_per_page, int):
         raise ValueError("max_evidence_per_page 必须是整数")
     if max_evidence_per_page < 1:
         raise ValueError("max_evidence_per_page 必须 >= 1")
@@ -2461,13 +2307,8 @@ def research_document(
         problems = brief.validate()
         if problems:
             raise ValueError("Deck 大纲校验失败：" + "；".join(problems))
-        if (
-            brief.source_sha256
-            and brief.source_sha256 != document.sha256
-        ):
-            raise ValueError(
-                "brief.source_sha256 与文档 sha256 不一致，禁止跨素材追踪来源"
-            )
+        if brief.source_sha256 and brief.source_sha256 != document.sha256:
+            raise ValueError("brief.source_sha256 与文档 sha256 不一致，禁止跨素材追踪来源")
     index = _DocumentIndex(document)
     if backend is None:
         return _research_rules(
