@@ -146,8 +146,8 @@ def test_generator_is_deterministic_and_matches_committed_corpus(
     module = _load_generator()
     first = tmp_path / "first"
     second = tmp_path / "second"
-    module.generate_all(first)
-    module.generate_all(second)
+    module.generate_corpus(first)
+    module.generate_corpus(second)
 
     rel_names = sorted(
         str(path.relative_to(first))

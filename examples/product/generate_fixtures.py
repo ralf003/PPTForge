@@ -1716,9 +1716,6 @@ def generate_all(out_dir: Path) -> list[Path]:
         path = decks_dir / deck["file"]
         _build_deck(deck, path)
         written.append(path)
-    theme_path = decks_dir / THEME_DECK_NAME
-    _build_theme_card_audit_deck(theme_path)
-    written.append(theme_path)
     md_path = docs_dir / "ai_ops_market_report.md"
     _write_text(md_path, MARKDOWN_REPORT)
     written.append(md_path)
@@ -1734,6 +1731,20 @@ def generate_all(out_dir: Path) -> list[Path]:
     return written
 
 
+def generate_theme_card_fixture(out_dir: Path) -> Path:
+    decks_dir = out_dir / "ugly_decks"
+    decks_dir.mkdir(parents=True, exist_ok=True)
+    path = decks_dir / THEME_DECK_NAME
+    _build_theme_card_audit_deck(path)
+    return path
+
+
+def generate_corpus(out_dir: Path) -> list[Path]:
+    written = generate_all(out_dir)
+    written.append(generate_theme_card_fixture(out_dir))
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1743,7 +1754,7 @@ def main(argv: list[str] | None = None) -> int:
         help="输出根目录（默认 examples/product）",
     )
     args = parser.parse_args(argv)
-    written = generate_all(args.out_dir)
+    written = generate_corpus(args.out_dir)
     for path in written:
         print(f"wrote {path}")
     return 0
