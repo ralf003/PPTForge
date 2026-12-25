@@ -1,4 +1,4 @@
-"""SV-001: Golden A/B fixture corpus integrity and reproducibility tests."""
+"""SV-001/SV-002: Golden A/B fixture corpus integrity and reproducibility tests."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from types import ModuleType
 
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.oxml.ns import qn
 
 from pptforge.refine.diagnose import diagnose_file
 from pptforge.refine.extract import extract_deck
@@ -26,6 +27,8 @@ DECK_NAMES = (
     "market_insight_ugly.pptx",
     "product_launch_ugly.pptx",
 )
+THEME_DECK_NAME = "theme_card_audit_ugly.pptx"
+ALL_DECK_NAMES = DECK_NAMES + (THEME_DECK_NAME,)
 DOC_NAMES = (
     "ai_ops_market_report.md",
     "manufacturing_upgrade_brief.txt",
@@ -143,8 +146,8 @@ def test_generator_is_deterministic_and_matches_committed_corpus(
     module = _load_generator()
     first = tmp_path / "first"
     second = tmp_path / "second"
-    module.generate_all(first)
-    module.generate_all(second)
+    module.generate_corpus(first)
+    module.generate_corpus(second)
 
     rel_names = sorted(
         str(path.relative_to(first))
@@ -152,7 +155,7 @@ def test_generator_is_deterministic_and_matches_committed_corpus(
         if path.is_file()
     )
     assert rel_names == sorted(
-        [f"ugly_decks/{name}" for name in DECK_NAMES]
+        [f"ugly_decks/{name}" for name in ALL_DECK_NAMES]
         + [f"source_docs/{name}" for name in DOC_NAMES]
     )
     for rel in rel_names:
@@ -169,10 +172,11 @@ def test_generator_is_deterministic_and_matches_committed_corpus(
     generated_docx = first / "source_docs" / "quarterly_review_2026Q3.docx"
     assert _docx_members(committed_docx) == _docx_members(generated_docx)
 
-    for name in DECK_NAMES:
+    for name in ALL_DECK_NAMES:
         committed = PRODUCT_DIR / "ugly_decks" / name
         regenerated = first / "ugly_decks" / name
         assert _pptx_signature(committed) == _pptx_signature(regenerated), name
+        assert _sha256(committed) == _sha256(regenerated), name
 
 
 def test_ugly_decks_cover_required_pathologies() -> None:
@@ -292,6 +296,162 @@ def test_ugly_decks_cover_required_pathologies() -> None:
         assert plan.needs_user == []
 
 
+def _collect_spec_strings(value) -> set[str]:
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        strings: set[str] = set()
+        for item in value.values():
+            strings |= _collect_spec_strings(item)
+        return strings
+    if isinstance(value, (list, tuple)):
+        strings = set()
+        for item in value:
+            strings |= _collect_spec_strings(item)
+        return strings
+    return set()
+
+
+def _theme_deck_visible_texts(prs) -> set[str]:
+    texts: set[str] = set()
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                for para in shape.text_frame.paragraphs:
+                    for run in para.runs:
+                        if run.text:
+                            texts.add(run.text)
+            if shape.has_table:
+                for row in shape.table.rows:
+                    for cell in row.cells:
+                        for para in cell.text_frame.paragraphs:
+                            for run in para.runs:
+                                if run.text:
+                                    texts.add(run.text)
+            if shape.has_chart:
+                chart = shape.chart
+                if chart.has_title and chart.chart_title is not None:
+                    texts.add(chart.chart_title.text_frame.text)
+                plots = list(chart.plots)
+                if plots:
+                    texts.update(str(category) for category in plots[0].categories)
+                texts.update(str(series.name) for series in chart.series)
+        if slide.has_notes_slide:
+            texts.add(slide.notes_slide.notes_text_frame.text)
+    return texts
+
+
+def test_theme_card_audit_fixture_matches_real_case_pathologies() -> None:
+    path = PRODUCT_DIR / "ugly_decks" / THEME_DECK_NAME
+    assert path.is_file()
+    prs = Presentation(str(path))
+    assert len(prs.slides) == 4
+
+    notes = [
+        slide.notes_slide.notes_text_frame.text
+        for slide in prs.slides
+        if slide.has_notes_slide
+    ]
+    assert len(notes) == 4
+    assert [note.split("：", 1)[0] for note in notes] == ["P1", "P2", "P3", "P4"]
+
+    auto_with_style: list[str] = []
+    text_bearing: list[str] = []
+    decorative: list[str] = []
+    fonts: set[str] = set()
+    sizes: set[float] = set()
+    small_label_runs = 0
+    table_count = 0
+    chart_count = 0
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if shape.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE:
+                style = shape._element.find(qn("p:style"))
+                assert style is not None, shape.name
+                assert shape._element.spPr.find(qn("a:prstGeom")) is not None
+                auto_with_style.append(shape.name)
+                has_text = bool(
+                    shape.has_text_frame and shape.text_frame.text.strip()
+                )
+                if has_text:
+                    text_bearing.append(shape.name)
+                else:
+                    decorative.append(shape.name)
+            if shape.has_text_frame:
+                for para in shape.text_frame.paragraphs:
+                    for run in para.runs:
+                        if run.font.name:
+                            fonts.add(run.font.name)
+                        if run.font.size is not None:
+                            size = round(run.font.size.pt, 2)
+                            sizes.add(size)
+                            if 9 <= size <= 13:
+                                small_label_runs += 1
+            if shape.has_table:
+                table_count += 1
+                for row in shape.table.rows:
+                    for cell in row.cells:
+                        for para in cell.text_frame.paragraphs:
+                            for run in para.runs:
+                                if run.font.name:
+                                    fonts.add(run.font.name)
+                                if run.font.size is not None:
+                                    size = round(run.font.size.pt, 2)
+                                    sizes.add(size)
+                                    if 9 <= size <= 13:
+                                        small_label_runs += 1
+            if shape.has_chart:
+                chart_count += 1
+
+    assert len(auto_with_style) >= 15
+    assert len(text_bearing) >= 3
+    assert len(decorative) >= 5
+    assert "微软雅黑" in fonts
+    assert "Consolas" in fonts
+    assert {9.0, 10.0, 11.0, 12.0, 13.0}.issubset(sizes)
+    assert small_label_runs >= 20
+    assert table_count >= 1
+    assert chart_count >= 1
+
+    with zipfile.ZipFile(path) as zf:
+        slide_xml = b"".join(
+            zf.read(name)
+            for name in zf.namelist()
+            if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)
+        )
+        assert len(re.findall(rb"<p:style[ >]", slide_xml)) >= 15
+        assert not any(name.startswith("ppt/media/") for name in zf.namelist())
+
+    report = diagnose_file(path)
+    assert report.slide_count == 4
+    st002 = sum(1 for finding in report.findings if finding.code == "ST002")
+    st001 = sum(1 for finding in report.findings if finding.code == "ST001")
+    assert st002 >= 15
+    assert st001 >= 3
+
+
+def test_theme_card_audit_fixture_has_no_private_content() -> None:
+    module = _load_generator()
+    allowed = _collect_spec_strings(module.THEME_DECK)
+    assert allowed
+    path = PRODUCT_DIR / "ugly_decks" / THEME_DECK_NAME
+    prs = Presentation(str(path))
+    visible = _theme_deck_visible_texts(prs)
+    assert visible <= allowed
+    joined = "\n".join(sorted(visible))
+    for marker in ("合成", "指标 A", "阶段 1", "说明文本"):
+        assert marker in joined
+    for text in allowed:
+        assert not re.search(
+            r"(/home/|/Users/|[A-Za-z]:\\\\|https?://|@)", text
+        ), text
+    with zipfile.ZipFile(path) as zf:
+        assert not any(name.startswith("ppt/media/") for name in zf.namelist())
+        for name in zf.namelist():
+            if name.endswith(".rels"):
+                assert b'TargetMode="External"' not in zf.read(name)
+
+
 def test_source_docs_are_valid_and_reusable() -> None:
     docs = PRODUCT_DIR / "source_docs"
     md = (docs / "ai_ops_market_report.md").read_text(encoding="utf-8")
@@ -346,7 +506,7 @@ def test_source_docs_are_valid_and_reusable() -> None:
 def test_golden_acceptance_doc_lists_corpus_and_gates() -> None:
     assert GOLDEN_DOC.is_file()
     text = GOLDEN_DOC.read_text(encoding="utf-8")
-    for name in DECK_NAMES + DOC_NAMES:
+    for name in ALL_DECK_NAMES + DOC_NAMES:
         assert name in text, name
     for keyword in (
         "RF-022",
@@ -358,5 +518,7 @@ def test_golden_acceptance_doc_lists_corpus_and_gates() -> None:
         "validate_pptx_package",
         "人评签收",
         "尚未通过",
+        "脱敏",
+        "p:style",
     ):
         assert keyword in text, keyword

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""生成 Golden 验收 A/B 可复现语料（SV-001）。
+"""生成 Golden 验收 A/B 可复现语料（SV-001 / SV-002）。
 
 产物（相对 ``examples/product/``）：
-- ``ugly_decks/*.pptx``：3 份"真实丑稿"（封面 + 4 内容 + 结论，共 6 页），覆盖
+- ``ugly_decks/*.pptx``：3 份通用"真实丑稿"（封面 + 4 内容 + 结论，共 6 页），覆盖
   乱字号/非微软雅黑/文本溢出/重叠/大片空白、原生表格（列宽/合并/样式）、原生图表、
-  带裁切/旋转图片，以及可被 ``refine optimize`` 命中的混乱文本页。
+  带裁切/旋转图片，以及可被 ``refine optimize`` 命中的混乱文本页；另加 1 份
+  脱敏真实案例等价合成丑稿 ``theme_card_audit_ugly.pptx``（4 页，多栏卡片含
+  ``<p:style>`` 主题样式引用的 AUTO_SHAPE、中文名“微软雅黑”、9–13pt 密集注释
+  标签与原生表格/图表），仅用于 RF-023 p:style 保真/optimize 回归，不含私有内容。
 - ``source_docs/*``：4 份真实素材（md / txt / 标准库 zip+XML 生成的 docx /
   标准库生成的最小 PDF），供 GEN-001 摄取、GEN-002/003 生成链路使用。
 
@@ -33,6 +36,7 @@ from pptx import Presentation
 from pptx.chart.data import ChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
@@ -44,6 +48,7 @@ DECK_NAMES = (
     "market_insight_ugly.pptx",
     "product_launch_ugly.pptx",
 )
+THEME_DECK_NAME = "theme_card_audit_ugly.pptx"
 SOURCE_DOC_NAMES = (
     "ai_ops_market_report.md",
     "manufacturing_upgrade_brief.txt",
@@ -846,6 +851,527 @@ DECKS: list[dict] = [
 ]
 
 
+THEME_DECK: dict = {
+    "file": THEME_DECK_NAME,
+    "cover": {
+        "title": "合成样例：多栏卡片与主题样式",
+        "subtitle": "通用占位文本 · 仅用于 Golden A 回归验证",
+        "tag": "合成样例标签",
+        "meta": "SYNTHETIC-ONLY / DEMO-01",
+        "footer": "合成语料 · 通用占位 · 2026-01-01",
+    },
+    "cards": {
+        "title": "多栏卡片布局（合成占位）",
+        "hint": "REF-CARDS-01",
+        "items": [
+            {
+                "name": "卡片-01-主题样式",
+                "heading": "指标 A",
+                "phase": "阶段 1",
+                "body": "说明文本占位：指标 A / 阶段 1。",
+                "note": "注释标签：说明文本占位（10pt）。",
+                "small": "说明文本：占位注释（9pt）。",
+                "ref": "TAG-A-09 / 说明文本",
+            },
+            {
+                "name": "卡片-02-主题样式",
+                "heading": "指标 B",
+                "phase": "阶段 2",
+                "body": "说明文本占位：指标 B / 阶段 2。",
+                "note": "注释标签：说明文本占位（10pt）。",
+                "small": "说明文本：占位注释（9pt）。",
+                "ref": "TAG-B-09 / 说明文本",
+            },
+            {
+                "name": "卡片-03-主题样式",
+                "heading": "指标 C",
+                "phase": "阶段 3",
+                "body": "说明文本占位：指标 C / 阶段 3。",
+                "note": "注释标签：说明文本占位（10pt）。",
+                "small": "说明文本：占位注释（9pt）。",
+                "ref": "TAG-C-09 / 说明文本",
+            },
+        ],
+        "band_line1": "说明文本：本页为通用占位内容，仅用于验证多栏卡片、主题样式引用与密集注释标签。",
+        "band_line2": "NOTE-10PT / 说明文本占位 / 无真实业务数据 / 标注 09pt",
+        "footer": "SYNTHETIC / CARDS / 合成占位",
+    },
+    "table": {
+        "title": "表格与图表占位（合成）",
+        "rows": [
+            ["项目", "阶段 1", "阶段 2", "说明"],
+            ["指标 A", "10", "20", "说明文本"],
+            ["指标 B", "20", "30", "占位文本"],
+            ["指标 C", "30", "40", "待核实"],
+        ],
+        "chart": {
+            "title": "占位指标趋势（合成）",
+            "categories": ["阶段 1", "阶段 2", "阶段 3"],
+            "series": [
+                ("指标 A", [10.0, 20.0, 30.0]),
+                ("指标 B", [15.0, 25.0, 35.0]),
+            ],
+        },
+        "band_heading": "注释说明（13pt 标注）",
+        "band_line1": "表格与图表均为原生对象；说明文本为合成占位。",
+        "band_line2": "说明标签：指标 A / 阶段 1 / 占位值（10pt）。",
+        "band_ref": "NOTE-TABLE-09 / REF-CHART-10 / 占位标签",
+        "footer": "SYNTHETIC-ONLY / 表格与图表占位",
+    },
+    "summary": {
+        "title": "结论与下一步（合成占位）",
+        "cards": [
+            {
+                "name": "结论卡片-01-主题样式",
+                "heading": "结论 A",
+                "line1": "说明文本：通用占位结论。",
+                "line2": "标注：指标 A / 阶段 1 / 阶段 2",
+                "line3": "注释：仅用于回归验证。",
+            },
+            {
+                "name": "结论卡片-02-主题样式",
+                "heading": "结论 B",
+                "line1": "说明文本：通用占位结论。",
+                "line2": "标注：指标 B / 指标 C / 占位值",
+                "line3": "注释：无真实业务数据。",
+            },
+        ],
+        "band_heading": "结论带：合成占位文本（13pt 标签）",
+        "band_line": "说明文本占位 / 指标 A / 指标 B / 阶段 1 / 阶段 2",
+        "band_ref": "CLOSING-09 / SYNTHETIC-ONLY / 占位文本",
+        "footer": "结束 · 合成占位文本 · 仅用于 Golden A 回归",
+    },
+    "notes": [
+        "P1：合成封面页——含全宽背景带、强调色条、色块与标签形状（均为带 p:style 的 AUTO_SHAPE）。",
+        "P2：多栏卡片内容页——3 个带文本卡片 + 纯装饰强调条/背景带；中文“微软雅黑”与 Consolas 标签；9–13pt 密集注释。",
+        "P3：原生表格 + 原生柱状图内容页——纯装饰背景带与 9–13pt 注释标签。",
+        "P4：结论页——2 个带文本结论卡片 + 背景带/强调条，保留 p:style 与低字号标签。",
+    ],
+}
+
+
+def _theme_run(
+    text: str,
+    *,
+    font: str = "微软雅黑",
+    size: float = 10,
+    color: str = "FFFFFF",
+    bold: bool = False,
+) -> tuple[str, str, float, str, bool]:
+    return (text, font, size, color, bold)
+
+
+def _add_theme_shape(
+    slide,
+    shape_type,
+    left: float,
+    top: float,
+    width: float,
+    height: float,
+    *,
+    name: str,
+    lines: list[tuple[str, str, float, str, bool]] | None = None,
+):
+    shape = slide.shapes.add_shape(
+        shape_type, Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    shape.name = name
+    if lines:
+        tf = shape.text_frame
+        tf.clear()
+        tf.word_wrap = True
+        tf.vertical_anchor = MSO_ANCHOR.TOP
+        for index, (text, font, size, color, bold) in enumerate(lines):
+            para = tf.paragraphs[0] if index == 0 else tf.add_paragraph()
+            para.alignment = PP_ALIGN.LEFT
+            run = para.add_run()
+            _set_run(run, text, font=font, size=size, color=color, bold=bold)
+    return shape
+
+
+def _add_theme_textbox(
+    slide,
+    left: float,
+    top: float,
+    width: float,
+    height: float,
+    lines: list[tuple[str, str, float, str, bool]],
+):
+    box = slide.shapes.add_textbox(
+        Inches(left), Inches(top), Inches(width), Inches(height)
+    )
+    tf = box.text_frame
+    tf.clear()
+    tf.word_wrap = True
+    tf.vertical_anchor = MSO_ANCHOR.TOP
+    for index, (text, font, size, color, bold) in enumerate(lines):
+        para = tf.paragraphs[0] if index == 0 else tf.add_paragraph()
+        run = para.add_run()
+        _set_run(run, text, font=font, size=size, color=color, bold=bold)
+    return box
+
+
+def _build_theme_card_audit_deck(path: Path) -> None:
+    """脱敏真实案例等价合成丑稿：p:style AUTO_SHAPE、中文雅黑名、9–13pt 标签、表格/图表。"""
+    prs = _new_deck()
+    blank = prs.slide_layouts[6]
+
+    cover = prs.slides.add_slide(blank)
+    cov = THEME_DECK["cover"]
+    _add_theme_shape(
+        cover,
+        MSO_SHAPE.RECTANGLE,
+        0,
+        5.9,
+        13.333,
+        1.6,
+        name="封面背景带-装饰-无文本",
+    )
+    _add_theme_shape(
+        cover,
+        MSO_SHAPE.RECTANGLE,
+        0.6,
+        0.8,
+        0.18,
+        2.2,
+        name="封面强调条-装饰-无文本",
+    )
+    _add_theme_shape(
+        cover,
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        9.2,
+        1.1,
+        3.2,
+        3.4,
+        name="封面色块-装饰-无文本",
+    )
+    _add_theme_shape(
+        cover,
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        0.95,
+        2.6,
+        2.6,
+        0.55,
+        name="封面标签-主题样式",
+        lines=[_theme_run(cov["tag"], size=9, bold=True)],
+    )
+    _add_theme_textbox(
+        cover,
+        0.95,
+        0.85,
+        8.0,
+        0.8,
+        [_theme_run(cov["title"], size=18, color="1F2937", bold=True)],
+    )
+    _add_theme_textbox(
+        cover,
+        0.95,
+        1.75,
+        8.0,
+        0.45,
+        [_theme_run(cov["subtitle"], size=12, color="4B5563")],
+    )
+    _add_theme_textbox(
+        cover,
+        0.95,
+        3.35,
+        5.0,
+        0.4,
+        [_theme_run(cov["meta"], size=9, font="Consolas", color="6B7280")],
+    )
+    _add_theme_textbox(
+        cover,
+        0.8,
+        6.45,
+        9.0,
+        0.4,
+        [_theme_run(cov["footer"], size=10)],
+    )
+
+    cards = prs.slides.add_slide(blank)
+    cs = THEME_DECK["cards"]
+    _add_theme_shape(
+        cards,
+        MSO_SHAPE.RECTANGLE,
+        0,
+        0,
+        13.333,
+        0.12,
+        name="顶部背景带-装饰-无文本",
+    )
+    _add_theme_textbox(
+        cards,
+        0.6,
+        0.28,
+        8.8,
+        0.6,
+        [_theme_run(cs["title"], size=16, color="1F2937", bold=True)],
+    )
+    _add_theme_textbox(
+        cards,
+        11.25,
+        0.38,
+        1.55,
+        0.35,
+        [_theme_run(cs["hint"], size=10, font="Consolas", color="6B7280")],
+    )
+    card_xs = (0.6, 4.744, 8.888)
+    for index, (x, card) in enumerate(
+        zip(card_xs, cs["items"], strict=True), start=1
+    ):
+        _add_theme_shape(
+            cards,
+            MSO_SHAPE.ROUNDED_RECTANGLE,
+            x,
+            1.25,
+            3.844,
+            3.95,
+            name=card["name"],
+            lines=[
+                _theme_run(card["heading"], size=14, bold=True),
+                _theme_run(card["phase"], size=13, bold=True),
+                _theme_run(card["body"], size=11),
+                _theme_run(card["note"], size=10),
+                _theme_run(card["small"], size=9),
+                _theme_run(card["ref"], size=9, font="Consolas"),
+            ],
+        )
+        _add_theme_shape(
+            cards,
+            MSO_SHAPE.RECTANGLE,
+            x + 0.25,
+            4.92,
+            1.2,
+            0.07,
+            name=f"卡片强调条-{index:02d}-装饰-无文本",
+        )
+    _add_theme_shape(
+        cards,
+        MSO_SHAPE.RECTANGLE,
+        0.6,
+        5.55,
+        12.13,
+        1.2,
+        name="注释背景带-装饰-无文本",
+    )
+    _add_theme_textbox(
+        cards,
+        0.9,
+        5.7,
+        11.5,
+        0.9,
+        [
+            _theme_run(cs["band_line1"], size=10),
+            _theme_run(cs["band_line2"], size=9, font="Consolas"),
+        ],
+    )
+    _add_theme_textbox(
+        cards,
+        0.9,
+        6.9,
+        8.0,
+        0.32,
+        [_theme_run(cs["footer"], size=9, font="Consolas", color="6B7280")],
+    )
+
+    table_slide = prs.slides.add_slide(blank)
+    ts = THEME_DECK["table"]
+    _add_theme_shape(
+        table_slide,
+        MSO_SHAPE.RECTANGLE,
+        0,
+        0,
+        13.333,
+        0.12,
+        name="表格页顶部背景带-装饰-无文本",
+    )
+    _add_theme_shape(
+        table_slide,
+        MSO_SHAPE.RECTANGLE,
+        0.35,
+        1.1,
+        0.12,
+        3.0,
+        name="表格页强调条-装饰-无文本",
+    )
+    _add_theme_textbox(
+        table_slide,
+        0.6,
+        0.28,
+        9.0,
+        0.6,
+        [_theme_run(ts["title"], size=16, color="1F2937", bold=True)],
+    )
+    rows = ts["rows"]
+    table_shape = table_slide.shapes.add_table(
+        len(rows),
+        len(rows[0]),
+        Inches(0.75),
+        Inches(1.35),
+        Inches(6.2),
+        Inches(2.8),
+    )
+    table_shape.name = "原生表格-合成占位"
+    table = table_shape.table
+    for idx, width in enumerate((1.4, 1.5, 1.5, 1.8)):
+        table.columns[idx].width = Inches(width)
+    for idx, height in enumerate((0.55, 0.7, 0.75, 0.8)):
+        table.rows[idx].height = Inches(height)
+    for r_idx, row in enumerate(rows):
+        for c_idx, text in enumerate(row):
+            _set_cell(
+                table.cell(r_idx, c_idx),
+                text,
+                font="微软雅黑",
+                size=10 if r_idx == 0 else 9,
+                color="1F2937",
+                bold=r_idx == 0,
+            )
+    chart_spec = ts["chart"]
+    chart_data = ChartData()
+    chart_data.categories = chart_spec["categories"]
+    for label, values in chart_spec["series"]:
+        chart_data.add_series(label, values)
+    chart_frame = table_slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED,
+        Inches(7.25),
+        Inches(1.35),
+        Inches(5.3),
+        Inches(2.8),
+        chart_data,
+    )
+    chart_frame.name = "原生图表-合成占位"
+    chart = chart_frame.chart
+    chart.has_title = True
+    chart.chart_title.text_frame.text = chart_spec["title"]
+    chart.has_legend = True
+    chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+    chart.legend.include_in_layout = False
+    chart.font.name = "微软雅黑"
+    chart.font.size = Pt(9)
+    _add_theme_shape(
+        table_slide,
+        MSO_SHAPE.RECTANGLE,
+        0.6,
+        4.55,
+        12.1,
+        1.85,
+        name="表格页注释背景带-装饰-无文本",
+    )
+    _add_theme_textbox(
+        table_slide,
+        0.9,
+        4.7,
+        11.5,
+        1.55,
+        [
+            _theme_run(ts["band_heading"], size=13, bold=True),
+            _theme_run(ts["band_line1"], size=11),
+            _theme_run(ts["band_line2"], size=10),
+            _theme_run(ts["band_ref"], size=9, font="Consolas"),
+        ],
+    )
+    _add_theme_textbox(
+        table_slide,
+        0.9,
+        6.75,
+        8.0,
+        0.32,
+        [_theme_run(ts["footer"], size=9, font="Consolas", color="6B7280")],
+    )
+
+    summary = prs.slides.add_slide(blank)
+    ss = THEME_DECK["summary"]
+    _add_theme_shape(
+        summary,
+        MSO_SHAPE.RECTANGLE,
+        0,
+        0,
+        13.333,
+        0.12,
+        name="结论页顶部背景带-装饰-无文本",
+    )
+    _add_theme_textbox(
+        summary,
+        0.6,
+        0.28,
+        9.0,
+        0.6,
+        [_theme_run(ss["title"], size=16, color="1F2937", bold=True)],
+    )
+    for index, (x, card) in enumerate(
+        zip((0.7, 6.88), ss["cards"], strict=True), start=1
+    ):
+        _add_theme_shape(
+            summary,
+            MSO_SHAPE.ROUNDED_RECTANGLE,
+            x,
+            1.35,
+            5.75,
+            2.55,
+            name=card["name"],
+            lines=[
+                _theme_run(card["heading"], size=14, bold=True),
+                _theme_run(card["line1"], size=12),
+                _theme_run(card["line2"], size=10),
+                _theme_run(card["line3"], size=9),
+            ],
+        )
+        _add_theme_shape(
+            summary,
+            MSO_SHAPE.RECTANGLE,
+            x + 0.3,
+            3.55,
+            1.4,
+            0.07,
+            name=f"结论卡片强调条-{index:02d}-装饰-无文本",
+        )
+    _add_theme_shape(
+        summary,
+        MSO_SHAPE.RECTANGLE,
+        0.7,
+        4.3,
+        11.93,
+        1.45,
+        name="结论带背景-装饰-无文本",
+    )
+    _add_theme_textbox(
+        summary,
+        1.0,
+        4.45,
+        11.3,
+        1.15,
+        [
+            _theme_run(ss["band_heading"], size=13, bold=True),
+            _theme_run(ss["band_line"], size=11),
+            _theme_run(ss["band_ref"], size=9, font="Consolas"),
+        ],
+    )
+    _add_theme_textbox(
+        summary,
+        0.8,
+        6.5,
+        9.0,
+        0.35,
+        [_theme_run(ss["footer"], size=10, color="4B5563")],
+    )
+    _add_theme_shape(
+        summary,
+        MSO_SHAPE.RECTANGLE,
+        0,
+        6.95,
+        13.333,
+        0.55,
+        name="结论页底部背景带-装饰-无文本",
+    )
+
+    for slide, note in zip(prs.slides, THEME_DECK["notes"], strict=True):
+        slide.notes_slide.notes_text_frame.text = note
+
+    prs.save(str(path))
+    _normalize_zip(path)
+
+
 def _write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
@@ -1205,6 +1731,20 @@ def generate_all(out_dir: Path) -> list[Path]:
     return written
 
 
+def generate_theme_card_fixture(out_dir: Path) -> Path:
+    decks_dir = out_dir / "ugly_decks"
+    decks_dir.mkdir(parents=True, exist_ok=True)
+    path = decks_dir / THEME_DECK_NAME
+    _build_theme_card_audit_deck(path)
+    return path
+
+
+def generate_corpus(out_dir: Path) -> list[Path]:
+    written = generate_all(out_dir)
+    written.append(generate_theme_card_fixture(out_dir))
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1214,7 +1754,7 @@ def main(argv: list[str] | None = None) -> int:
         help="输出根目录（默认 examples/product）",
     )
     args = parser.parse_args(argv)
-    written = generate_all(args.out_dir)
+    written = generate_corpus(args.out_dir)
     for path in written:
         print(f"wrote {path}")
     return 0
