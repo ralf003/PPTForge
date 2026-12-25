@@ -17,7 +17,23 @@ import yaml
 ROLES = ("cover", "section", "content", "summary")
 
 # 受支持的骨架（可复用确定性版式）；具体布局由 engine/skeletons 实现
-SKELETONS = ("track", "stat", "topology", "hero", "split", "table", "chart")
+SKELETONS = (
+    "track",
+    "stat",
+    "topology",
+    "hero",
+    "split",
+    "table",
+    "chart",
+    "flow",
+    "matrix",
+)
+
+# 流程/矩阵骨架的条目数量契约：不足或超容量都显式报错，不静默降级/截断
+FLOW_MIN_ITEMS = 3
+FLOW_MAX_ITEMS = 5
+MATRIX_MIN_ITEMS = 4
+MATRIX_MAX_ITEMS = 6
 
 # 表格骨架总行数/列数上限（含表头），避免投影可读性崩坏与版面挤压
 MAX_TABLE_ROWS = 8
@@ -90,6 +106,36 @@ class Page:
             problems.extend(self._validate_table())
         if self.skeleton == "chart":
             problems.extend(self._validate_chart())
+        if self.skeleton == "flow":
+            problems.extend(
+                self._validate_item_count("flow", FLOW_MIN_ITEMS, FLOW_MAX_ITEMS)
+            )
+        if self.skeleton == "matrix":
+            problems.extend(
+                self._validate_item_count("matrix", MATRIX_MIN_ITEMS, MATRIX_MAX_ITEMS)
+            )
+        return problems
+
+    def _validate_item_count(
+        self, skeleton: str, min_items: int, max_items: int
+    ) -> list[str]:
+        problems: list[str] = []
+        count = len(self.items)
+        if count == 0:
+            problems.append(
+                f"{skeleton} 骨架至少需要一个条目"
+                f"（该骨架至少需要 {min_items} 个条目）"
+            )
+        elif count < min_items:
+            problems.append(
+                f"{skeleton} 骨架条目不足：至少需要 {min_items} 个条目，"
+                f"收到 {count} 个"
+            )
+        if count > max_items:
+            problems.append(
+                f"{skeleton} 骨架容量上限 {max_items} 条，收到 {count} 条；"
+                "超出条目不得静默截断"
+            )
         return problems
 
     def _validate_table(self) -> list[str]:
