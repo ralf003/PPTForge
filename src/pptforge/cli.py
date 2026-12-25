@@ -293,11 +293,18 @@ def _write_outputs_atomically(outputs: Sequence[tuple[Path, str]]) -> None:
 
 
 def _refine_diagnose(args: argparse.Namespace) -> int:
-    from pptforge.refine.diagnose import diagnose_file
+    from pptforge.refine.diagnose import diagnose_file, diagnose_ir
+    from pptforge.refine.extract import extract_deck
     from pptforge.refine.report import render_markdown
 
     try:
-        report = diagnose_file(args.source, page_limit=args.page_limit)
+        if getattr(args, "preserve_theme_shapes", False):
+            report = diagnose_ir(
+                extract_deck(args.source, preserve_theme_shapes=True),
+                page_limit=args.page_limit,
+            )
+        else:
+            report = diagnose_file(args.source, page_limit=args.page_limit)
     except (FileNotFoundError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
@@ -330,6 +337,7 @@ def _refine_plan(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             strategy=args.strategy,
+            preserve_theme_shapes=args.preserve_theme_shapes,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -459,6 +467,7 @@ def _refine_transform(args: argparse.Namespace) -> int:
             template=args.template,
             content_mode=args.content_mode,
             strategy=args.strategy,
+            preserve_theme_shapes=args.preserve_theme_shapes,
             page_limit=args.page_limit,
             split_text=args.split_overflow_text,
         )
@@ -488,6 +497,7 @@ def _refine_transform(args: argparse.Namespace) -> int:
             required_protected_terms=args.protected_terms,
             split_text=args.split_overflow_text,
             strategy=args.strategy,
+            preserve_theme_shapes=args.preserve_theme_shapes,
             verify_quality=args.verify_quality,
         )
         write_transform_report(report, staging / "report.json")
@@ -611,6 +621,11 @@ def build_parser() -> argparse.ArgumentParser:
     r_diag.add_argument("--report", type=Path, default=None, help="写入 JSON 诊断报告")
     r_diag.add_argument("--markdown", type=Path, default=None, help="写入 Markdown 诊断报告")
     r_diag.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
+    r_diag.add_argument(
+        "--preserve-theme-shapes",
+        action="store_true",
+        help="opt-in：按原生对象解析 p:style 主题形状（默认旧行为报告 unsupported）",
+    )
 
     r_plan = refine_sub.add_parser("plan", help="生成可审阅改造计划（JSON）")
     r_plan.add_argument("source", type=Path, help="源 PPTX 路径（只读）")
@@ -632,7 +647,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--strategy",
         choices=("preserve", "optimize"),
         default="preserve",
-        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
+        help="优化策略：preserve 保真重建（默认）；optimize 按骨架/卡片布局重排",
+    )
+    r_plan.add_argument(
+        "--preserve-theme-shapes",
+        action="store_true",
+        help=(
+            "opt-in：原生保留 p:style 主题形状并启用卡片/多栏安全布局优化"
+            "（默认保持旧行为与旧测试契约）"
+        ),
     )
 
     r_tr = refine_sub.add_parser("transform", help="按计划重建新 PPTX 并写交付包")
@@ -667,7 +690,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--strategy",
         choices=("preserve", "optimize"),
         default="preserve",
-        help="优化策略：preserve 保真重建（默认）；optimize 文本页按骨架重排",
+        help="优化策略：preserve 保真重建（默认）；optimize 按骨架/卡片布局重排",
+    )
+    r_tr.add_argument(
+        "--preserve-theme-shapes",
+        action="store_true",
+        help=(
+            "opt-in：原生保留 p:style 主题形状并启用卡片/多栏安全布局优化"
+            "（默认保持旧行为与旧测试契约）"
+        ),
     )
     r_tr.add_argument("--page-limit", type=int, default=None, help="页数目标上限")
     r_tr.add_argument(

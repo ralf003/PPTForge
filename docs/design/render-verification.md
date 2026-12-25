@@ -165,3 +165,83 @@ CLI 打印“待渲染验证”。默认 `verify_quality=False` 行为、report 
 - 模拟渲染：视觉门通过（含每页指标/roles）、空页视觉门失败阻断、渲染失败阻断、渲染页数不一致阻断。
 - 两套 CLI（`pptforge refine transform --verify-quality` 与 `refine.cli transform --verify-quality`）：成功写 `quality` 报告并提示“待渲染验证”；硬门失败 rc=2、`错误：` 前缀、无交付产物/暂存残留。
 - 真实渲染用例 `test_verify_quality_real_render_or_explicit_unavailable`：本机 soffice/pdftoppm 可用时实际渲染 2 页小样并断言静态/OOXML/视觉门全通过；无工具环境不 skip，断言 `render/visual=unavailable` 且静态/OOXML 通过（避免 trusted-tests 跳过计数）。
+
+## 9. RF-023 p:style 主题形状保真 + 卡片/多栏 optimize + Golden A 验收（2026-12-24）
+
+### 9.1 启用方式与默认迁移方案
+
+- **原生 p:style 保真（opt-in）**：`pptforge refine plan/transform/diagnose ... --preserve-theme-shapes`
+  （对应库参数 `preserve_theme_shapes=True`）。启用后 `p:style` 主题引用的 AUTO_SHAPE 按原生
+  `autoshape` 解析并重建：保留 `lnRef`/`fillRef`/`effectRef`/`fontRef` 原始引用 XML（随基底继承
+  主题/模板）、显式 `solidFill`/`noFill`/`ln`（含 `schemeClr` 与允许的颜色变换）、带文本形状的
+  段落/run/对齐/行距（百分比与固定磅值）/段距（磅值与百分比）/项目符号（char/none/autoNum）
+  与缩进/锚点/内边距；无法安全处理的显式渐变/透明度/阴影/翻转等仍显式
+  unsupported/degraded，不静默丢。
+- **兼容红线**：默认 `preserve_theme_shapes=False` 与 `strategy=preserve` 保持旧行为与旧断言
+  （默认 extract 仍把 `p:style` 判 unsupported/degraded、不写入富文本/项目符号/背景元数据，
+  默认 transform 输出 XML 不附加锚点/边距/项目符号/ea/cs；plan JSON 不出现新字段，base-ref
+  旧测试全绿）。启用保真必须显式传 flag；plan 与 transform 的 flag 不一致会报错。
+- **optimize 扩展（opt-in 布局模式）**：`--strategy optimize --preserve-theme-shapes` 时，含
+  AUTO_SHAPE 的卡片/色块/图示页、多栏文本页、封面/结论页走新的 `preserve-layout` 骨架：
+  保留原几何/填充/线条/z-order，确定性统一字体 Microsoft YaHei（latin+ea+cs）、投影级字号
+  （下限 13pt，13–17pt 提升至 18pt 或按容量回退，>=18pt 保持）、行距/段距规范化、有效背景
+  对比度修复（背景取源页/版式/母版纯色填充或显式色块，主题填充/复杂背景未知时跳过避免误改
+  白字）、容器嵌套文本拆分至安全区域消除重叠（并避开后续装饰遮挡）；文字/数字/引用不改写；
+  无法安全容纳、非容器重叠或安全区域被遮挡时显式 `OPT-001` fallback（保留原版式，不丢内容）；目标画布更小时若优化字号
+  不能安全容纳，也会逐页回退 preserve 版式并在 report.fallbacks 显式记录 `OPT-001`
+  （不中断整个 transform；回退页逐元素保留原版式并记录 degrade/needs_user 注记）。
+  默认 `optimize`（未传 flag）保持旧行为：文本页走旧 `track` 逻辑，
+  含非文本对象（含显式/p:style AUTO_SHAPE）仍显式 `OPT-001` fallback。
+- **默认迁移方案**：当前默认 `strategy=preserve`、`preserve_theme_shapes=False` 不变；现有含
+  `p:style` 主题形状的稿件建议显式传 `--preserve-theme-shapes`（需要重排时再叠加
+  `--strategy optimize`）。待旧测试契约/文档同步升级后，再评估将 `preserve_theme_shapes`
+  默认值切换为 True；`strategy` 默认仍保留 preserve（保真优先），optimize 保持显式 opt-in。
+- **边界**：未修改 `gates/checks.py` / `gates/visual.py` / `refine/diagnose.py`（RF-025 负责字体
+  别名/ST002 口径），未新增依赖；真实私有稿与渲染 PNG 仅本地保存，不入库。
+
+### 9.2 Golden A 真实案例（私有稿，本地验收，不入库）
+
+真实案例 A：14 页，13.333×7.5in，268 个元素（text 188 + other 80 元素中 189 个为带 `p:style`
+的 AUTO_SHAPE：109 个带文本 degraded + 80 个无文本 unsupported）。
+
+- **默认旧行为**：extract 结果 `unsupported 80 / degraded 109`；`--strategy optimize` 13 个
+  content 页全部 `OPT-001` fallback。
+- **启用 `--preserve-theme-shapes` 后**：
+  - p:style 元素：189 preserved / 0 unsupported / 0 degraded（全稿 268/268 preserved，
+    unsupported 0，needs_user 0）；`p:style` 引用与显式填充/线条/文本格式原生重建。
+  - preserve 输出：覆盖 268/268，重建 14 页，OOXML 校验通过；真实渲染视觉门 **14/14 通过**。
+  - optimize 输出（`--strategy optimize --preserve-theme-shapes`）：14/14 页走 `preserve-layout`
+    （0 页 `OPT-001` fallback），覆盖 268/268、unsupported 0、needs_user 0；文本块 188→188
+    无缺失/无新增（内容/数字/引用不改写）；统计：font_normalized 188、size_changed 173、
+    spacing_normalized 175、contrast_fixed 54、detached_text 5（5 个嵌套容器文本拆至安全区域）、
+    decorations 80；`--verify-quality` 质量门 **ok=true**（static passed / ooxml passed /
+    render passed / visual passed 14/14，issues 0）。
+  - preserve 输出保持源字体名/9pt 小字/原嵌套重叠（视觉门 14/14 通过，静态门仍按源稿报
+    font/size/overlap 项，属保真预期；optimize 才做投影级规范化）。
+  - 脱敏/合成等价 fixture 在 `tests/test_refine_theme_shapes.py`（p:style autoshape、
+    schemeClr、显式填充/线条、渐变 unsupported）与 `tests/test_refine_layout_optimize.py`
+    （p:style 卡片、容器嵌套、多栏文本、微软雅黑、9–13pt 标签、代码块、表格/重叠 fallback），
+    全部为合成构造，不含私有内容。
+
+逐页视觉门与指标（110dpi；roles=`cover` + 13×`content`；源/ preserve / optimize 均 14/14 通过）：
+
+| 页 | 源墨迹 | 源空白 | preserve 墨迹/空白 | optimize 墨迹/空白 | 视觉门 |
+| --- | --- | --- | --- | --- | --- |
+| P1 | 7.1% | 50.6% | 7.5% / 50.6% | 8.0% / 48.8% | 通过 |
+| P2 | 27.7% | 10.2% | 32.4% / 9.5% | 34.8% / 9.5% | 通过 |
+| P3 | 27.3% | 9.8% | 32.8% / 9.1% | 34.8% / 9.1% | 通过 |
+| P4 | 21.3% | 8.6% | 26.3% / 8.0% | 30.2% / 8.0% | 通过 |
+| P5 | 33.0% | 8.2% | 37.5% / 7.6% | 39.9% / 7.6% | 通过 |
+| P6 | 43.4% | 9.1% | 48.2% / 8.5% | 50.4% / 8.5% | 通过 |
+| P7 | 36.1% | 10.4% | 41.0% / 9.8% | 43.6% / 9.8% | 通过 |
+| P8 | 33.9% | 5.9% | 38.5% / 5.5% | 40.8% / 5.4% | 通过 |
+| P9 | 53.9% | 7.7% | 58.3% / 7.2% | 60.4% / 6.7% | 通过 |
+| P10 | 34.6% | 7.0% | 39.5% / 6.5% | 43.3% / 6.5% | 通过 |
+| P11 | 50.4% | 9.6% | 54.9% / 9.0% | 56.0% / 9.0% | 通过 |
+| P12 | 35.8% | 8.1% | 40.5% / 7.7% | 41.5% / 7.7% | 通过 |
+| P13 | 24.4% | 16.9% | 30.8% / 16.9% | 33.3% / 14.3% | 通过 |
+| P14 | 25.2% | 20.0% | 30.5% / 20.0% | 33.8% / 17.8% | 通过 |
+
+- 逐页回看（optimize）：卡片/色块/边框/箭头/代码块/页脚均保留，嵌套容器文本拆至安全区域无
+  重叠，9–14pt 标签提升到投影级字号后无溢出/裁剪；13 个内容页墨迹均高于源稿、最大空白块
+  不增（P13/P14 空白下降），封面保留原构图与对比。
