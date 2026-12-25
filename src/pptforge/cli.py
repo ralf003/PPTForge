@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -278,11 +280,43 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
     critic: VisualCritic
     render_result: Any = None
     try:
-        raw_dpi: Any = getattr(args, "dpi", None)
+        raw_dpi: Any = getattr(args, "dpi", "110")
+        if isinstance(raw_dpi, bool):
+            raise ValueError("参数错误：DPI 必须是 72..300 的整数")
+        if isinstance(raw_dpi, int):
+            dpi_value = raw_dpi
+        elif isinstance(raw_dpi, str) and re.fullmatch(
+            r"[+-]?\d+", raw_dpi.strip()
+        ):
+            dpi_value = int(raw_dpi.strip())
+        else:
+            raise ValueError("参数错误：DPI 必须是 72..300 的整数")
         try:
-            validate_dpi(raw_dpi)
+            validate_dpi(dpi_value)
         except DesignInputError as exc:
             raise ValueError(f"参数错误：{exc}") from exc
+        args.dpi = dpi_value
+        raw_ratio: Any = getattr(args, "min_native_ratio", None)
+        min_native_ratio_value: float | None = None
+        if raw_ratio is not None:
+            if isinstance(raw_ratio, bool) or not isinstance(
+                raw_ratio, (str, int, float)
+            ):
+                raise ValueError(
+                    "参数错误：--min-native-ratio 必须是 0..1 的有限数值"
+                )
+            try:
+                ratio_value = float(raw_ratio)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "参数错误：--min-native-ratio 必须是 0..1 的有限数值"
+                ) from exc
+            if not math.isfinite(ratio_value) or not 0.0 <= ratio_value <= 1.0:
+                raise ValueError(
+                    "参数错误：--min-native-ratio 必须是 0..1 的有限数值"
+                )
+            min_native_ratio_value = ratio_value
+        args.min_native_ratio = min_native_ratio_value
         if not deck_path.is_file():
             raise DesignInputError("PPTX 文件不存在", code="pptx_missing")
         _close_output_paths(deck_path, report_path, markdown_path)
@@ -317,8 +351,8 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
                 min_native_object_ratio=0.85,
                 require_notes=True,
             )
-        if args.min_native_ratio is not None:
-            policy_overrides["min_native_object_ratio"] = args.min_native_ratio
+        if min_native_ratio_value is not None:
+            policy_overrides["min_native_object_ratio"] = min_native_ratio_value
         if args.require_notes:
             policy_overrides["require_notes"] = True
         try:
@@ -327,7 +361,7 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
             raise ValueError(f"语义门策略非法：{exc}") from exc
         gate_required = bool(
             args.require_editable
-            or args.min_native_ratio is not None
+            or min_native_ratio_value is not None
             or args.require_notes
             or args.native_mode
         )
@@ -1007,7 +1041,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过渲染（仅结构/Replay 评审；--critic vlm 不适用）",
     )
-    p_rev.add_argument("--dpi", type=int, default=110, help="渲染 DPI（默认 110；常用 150）")
+    p_rev.add_argument(
+        "--dpi",
+        type=str,
+        default="110",
+        metavar="DPI",
+        help="渲染 DPI（默认 110；常用 150；在命令入口统一校验 72..300 整数）",
+    )
     p_rev.add_argument(
         "--report",
         type=Path,
@@ -1029,10 +1069,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rev.add_argument(
         "--min-native-ratio",
-        type=float,
+        type=str,
         default=None,
         metavar="RATIO",
-        help="可编辑语义门原生对象比例下限（0..1；默认 0.80；指定即启用阻断）",
+        help="可编辑语义门原生对象比例下限（0..1；默认 0.80；指定即启用阻断；入口统一校验）",
     )
     p_rev.add_argument(
         "--require-notes",

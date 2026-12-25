@@ -631,32 +631,39 @@ def test_render_single_page_staging_and_dpi_forwarding(
     _blank_png(out_dir / "slide-1.png")
     unrelated = out_dir / "keep.txt"
     unrelated.write_text("keep", encoding="utf-8")
+    user_files = {
+        "slide-notes.png": b"USER-NOTES",
+        "slide-backup.png": b"USER-BACKUP",
+        "slide-1-old.png": b"USER-OLD",
+        "slide_extra.png": b"USER-EXTRA",
+    }
+    for name, payload in user_files.items():
+        (out_dir / name).write_bytes(payload)
     result = render_deck(deck, out_dir, dpi=150, pages=[2])
     assert calls["dpi"] == 150
     assert calls["out_dir"] != out_dir
     assert result.pages == (2,)
     assert [path.name for path in result.pngs] == ["slide-2.png"]
     assert result.contact_sheet is not None and result.contact_sheet.is_file()
-    assert sorted(path.name for path in out_dir.iterdir()) == [
-        "contact-sheet.png",
-        "keep.txt",
-        "slide-2.png",
-    ]
+    assert sorted(path.name for path in out_dir.iterdir()) == sorted(
+        ["contact-sheet.png", "keep.txt", "slide-2.png", *user_files]
+    )
     assert unrelated.read_text(encoding="utf-8") == "keep"
+    for name, payload in user_files.items():
+        assert (out_dir / name).read_bytes() == payload
     assert _sha(deck) == before
     sheet_first = (out_dir / CONTACT_SHEET_NAME).read_bytes()
     result_again = render_deck(deck, out_dir, dpi=150, pages=[1, 2])
     assert result_again.pages == (1, 2)
-    assert sorted(path.name for path in out_dir.iterdir()) == [
-        "contact-sheet.png",
-        "keep.txt",
-        "slide-1.png",
-        "slide-2.png",
-    ]
+    assert sorted(path.name for path in out_dir.iterdir()) == sorted(
+        ["contact-sheet.png", "keep.txt", "slide-1.png", "slide-2.png", *user_files]
+    )
     assert (out_dir / CONTACT_SHEET_NAME).read_bytes() != sheet_first
     sheet_second = (out_dir / CONTACT_SHEET_NAME).read_bytes()
     render_deck(deck, out_dir, dpi=150, pages=[1, 2])
     assert (out_dir / CONTACT_SHEET_NAME).read_bytes() == sheet_second
+    for name, payload in user_files.items():
+        assert (out_dir / name).read_bytes() == payload
 
 
 def test_render_invalid_arguments_and_output_dir_limits(tmp_path: Path, monkeypatch) -> None:
@@ -1243,6 +1250,62 @@ def test_vlm_invalid_json_missing_fields_unknown_rules_and_free_text(
         critic.critique(request)
     assert exc_trunc.value.code == "vlm_truncated"
 
+
+
+def test_vlm_missing_required_envelope_fields_and_invalid_types(
+    tmp_path: Path,
+) -> None:
+    request, _ = _vlm_request(tmp_path)
+    base = _vlm_payload()
+    for key in (
+        "schema_version",
+        "status",
+        "critic",
+        "confidence",
+        "dimension_scores",
+        "findings",
+    ):
+        payload = dict(base)
+        payload.pop(key)
+        with pytest.raises(CriticError) as missing:
+            _make_critic(json.dumps(payload)).critique(request)
+        assert missing.value.code == "vlm_missing_field", key
+
+    for key in ("name", "version"):
+        payload = dict(base)
+        payload["critic"] = {
+            critic_key: critic_value
+            for critic_key, critic_value in base["critic"].items()
+            if critic_key != key
+        }
+        with pytest.raises(CriticError) as missing_critic:
+            _make_critic(json.dumps(payload)).critique(request)
+        assert missing_critic.value.code == "vlm_missing_field"
+
+    invalid_cases: list[tuple[str, Any]] = [
+        ("schema_version", "1"),
+        ("schema_version", True),
+        ("schema_version", 2),
+        ("status", "weird"),
+        ("status", None),
+        ("critic", []),
+        ("critic", {}),
+        ("confidence", "0.9"),
+        ("dimension_scores", []),
+        ("findings", {}),
+    ]
+    for key, value in invalid_cases:
+        payload = dict(base)
+        if key == "critic" and value == {}:
+            payload[key] = {"name": "", "version": "1.0.0"}
+        else:
+            payload[key] = value
+        with pytest.raises(CriticError) as invalid:
+            _make_critic(json.dumps(payload)).critique(request)
+        assert invalid.value.code in (
+            "vlm_invalid_response",
+            "vlm_missing_field",
+        ), (key, value)
 
 def test_vlm_input_binding_renders_validation_and_image_compression(
     tmp_path: Path,
@@ -1876,6 +1939,52 @@ def test_cli_review_atomic_write_failure_preserves_existing(
     assert leftovers == []
 
 
+
+def test_cli_review_parameter_errors_unified_contract(
+    tmp_path: Path, capsys
+) -> None:
+    deck = _native_deck(tmp_path, name="param-contract.pptx")
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    report.write_text("OLD-REPORT", encoding="utf-8")
+    markdown.write_text("OLD-MD", encoding="utf-8")
+    base = [
+        "review",
+        str(deck),
+        "--no-render",
+        "--report",
+        str(report),
+        "--markdown",
+        str(markdown),
+    ]
+    cases = [
+        (["--dpi", "abc"], "DPI"),
+        (["--dpi", "150.5"], "DPI"),
+        (["--dpi", ""], "DPI"),
+        (["--dpi", "71"], "DPI"),
+        (["--dpi", "301"], "DPI"),
+        (["--dpi", "-5"], "DPI"),
+        (["--min-native-ratio", "abc"], "--min-native-ratio"),
+        (["--min-native-ratio", "nan"], "--min-native-ratio"),
+        (["--min-native-ratio", "inf"], "--min-native-ratio"),
+        (["--min-native-ratio", "1.5"], "--min-native-ratio"),
+        (["--min-native-ratio", "-0.1"], "--min-native-ratio"),
+        (["--min-native-ratio", ""], "--min-native-ratio"),
+        (["--profile", "unknown-profile"], "profile"),
+        (["--critic", "unknown-critic"], "--critic"),
+    ]
+    for extra, needle in cases:
+        rc, out, err = _run_cli(capsys, base + extra)
+        assert rc == 2, extra
+        assert out == "", extra
+        assert err.startswith("错误："), (extra, err)
+        assert needle in err, (extra, err)
+        assert "Traceback" not in err, extra
+        assert "usage:" not in err, extra
+        assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+        assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+    assert [path.name for path in tmp_path.iterdir() if path.name.endswith(".tmp")] == []
+
 def test_cli_review_semantic_gate_flags_and_force_fail(tmp_path: Path, capsys) -> None:
     image_only = _image_only_deck(tmp_path)
     report = tmp_path / "editable-review.json"
@@ -2243,6 +2352,93 @@ def test_cli_review_validates_dpi_even_without_render(
     assert err == ""
     payload = json.loads(valid_report.read_text(encoding="utf-8"))
     assert payload["appendix"]["render"]["dpi"] == 150
+
+
+def test_editability_report_redacts_fonts_checks_issues_and_derived_strings(
+    tmp_path: Path,
+) -> None:
+    secret = "sk-test-editability-secret-1234567890"
+    report = EditabilityReport(
+        slide_count=1,
+        fonts=[
+            "/home/alice/secret.ttf",
+            secret,
+            "C:\\Users\\alice\\font.ttf",
+        ],
+        font_family="token=fontsecret123456 /home/alice/family.ttf",
+        checks={
+            "/home/alice/check-key": {
+                "ok": False,
+                "detail": "路径 /home/alice/check.txt token=checksecret123456",
+                "secret_font": secret,
+            }
+        },
+        issues=[f"issue /home/alice/issue.txt token=issuesecret123456 {secret}"],
+        external_relationship_targets=[
+            "/home/alice/ext.txt token=extsecret123456"
+        ],
+        policy={"note": "/home/alice/policy.txt token=policysecret123456"},
+    )
+    leaked_values = (
+        "/home/alice",
+        "C:\\Users\\alice",
+        "alice",
+        secret,
+        "sk-test-editability",
+        "fontsecret123456",
+        "checksecret123456",
+        "issuesecret123456",
+        "extsecret123456",
+        "policysecret123456",
+    )
+    for container in (report.to_dict(), report.to_json()):
+        blob = (
+            container
+            if isinstance(container, str)
+            else json.dumps(container, ensure_ascii=False)
+        )
+        for leaked in leaked_values:
+            assert leaked not in blob
+    assert "alice" not in report.font_family
+    assert all("alice" not in font for font in report.fonts)
+    assert all("alice" not in issue for issue in report.issues)
+    assert all("alice" not in target for target in report.external_relationship_targets)
+    assert "<redacted-path>" in report.to_json()
+    assert "<redacted-secret>" in report.to_json()
+    assert EditabilityReport.model_validate_json(report.to_json()) == report
+
+    deck = _native_deck(tmp_path, name="redact-font.pptx")
+    prs = Presentation(str(deck))
+    mutated = False
+    for shape in prs.slides[0].shapes:
+        if not shape.has_text_frame:
+            continue
+        for paragraph in shape.text_frame.paragraphs:
+            for run in paragraph.runs:
+                if not run.text:
+                    continue
+                run.font.name = "/home/alice/secret-font.ttf"
+                r_pr = run._r.get_or_add_rPr()
+                for tag in ("ea", "cs"):
+                    child = r_pr.find(qn(f"a:{tag}"))
+                    if child is not None:
+                        child.set("typeface", secret)
+                mutated = True
+                break
+            if mutated:
+                break
+        if mutated:
+            break
+    assert mutated
+    redacted_path = tmp_path / "redact-font-saved.pptx"
+    prs.save(str(redacted_path))
+    derived = evaluate_editability(redacted_path)
+    derived_text = derived.to_json()
+    for leaked in ("/home/alice", "alice", secret):
+        assert leaked not in derived_text
+    assert all("alice" not in font for font in derived.fonts)
+    assert all(secret not in font for font in derived.fonts)
+    assert "<redacted" in derived_text
 
 def test_critique_markdown_renders_appendix_and_sanitizes_paths(tmp_path: Path) -> None:
     deck = _native_deck(tmp_path, name="md.pptx")

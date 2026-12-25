@@ -305,15 +305,52 @@ def _normalize_review_payload(payload: dict[str, Any]) -> dict[str, Any]:
         normalized.pop("error", None)
     if normalized.get("input_sha256") in (None, ""):
         normalized.pop("input_sha256", None)
-    normalized.setdefault("schema_version", REPLAY_SCHEMA_VERSION)
-    normalized.setdefault("status", "ok")
-    normalized.setdefault(
+    required_envelope = (
+        "schema_version",
+        "status",
         "critic",
-        {"name": "vlm_visual", "version": VLM_CRITIC_VERSION, "kind": "vlm"},
+        "confidence",
+        "dimension_scores",
+        "findings",
     )
-    for key in ("confidence", "dimension_scores", "findings"):
+    for key in required_envelope:
         if key not in normalized:
-            raise CriticError("vlm_missing_field", f"VLM 响应缺少字段 {key}")
+            raise CriticError("vlm_missing_field", f"VLM 响应缺少必填 envelope 字段 {key}")
+    schema_version = normalized["schema_version"]
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise CriticError("vlm_invalid_response", "VLM 响应 schema_version 必须是整数")
+    if schema_version != REPLAY_SCHEMA_VERSION:
+        raise CriticError(
+            "vlm_invalid_response",
+            f"不支持的 VLM 响应 schema_version={schema_version}",
+        )
+    status_value = normalized["status"]
+    if not isinstance(status_value, str) or status_value != "ok":
+        raise CriticError(
+            "vlm_invalid_response", "VLM 响应 status 必须是 'ok'"
+        )
+    critic_value = normalized["critic"]
+    if not isinstance(critic_value, Mapping):
+        raise CriticError("vlm_invalid_response", "VLM 响应 critic 必须是对象")
+    for critic_key in ("name", "version"):
+        if critic_key not in critic_value:
+            raise CriticError(
+                "vlm_missing_field", f"VLM 响应缺少必填 envelope 字段 critic.{critic_key}"
+            )
+        if (
+            not isinstance(critic_value[critic_key], str)
+            or not critic_value[critic_key].strip()
+        ):
+            raise CriticError(
+                "vlm_invalid_response",
+                f"VLM 响应 critic.{critic_key} 必须是非空字符串",
+            )
+    if "kind" in critic_value and (
+        not isinstance(critic_value["kind"], str) or not critic_value["kind"].strip()
+    ):
+        raise CriticError(
+            "vlm_invalid_response", "VLM 响应 critic.kind 必须是非空字符串"
+        )
     summary = normalized.get("summary")
     if summary is not None and not isinstance(summary, str):
         raise CriticError("vlm_invalid_response", "VLM 响应 summary 必须是字符串")
@@ -466,15 +503,18 @@ def _build_prompts(
             "findings 每项必须含全部 8 个字段）：",
             json.dumps(schema_example, ensure_ascii=False),
             "硬性要求：",
-            "1. 只允许使用下方规则目录中的 rule_id，且 dimension 必须与规则维度一致；"
+            "1. 必填 envelope 字段（不得省略或更改类型）：schema_version=1、"
+            "status='ok'、critic={name,version,kind}（name/version 非空）、"
+            "confidence、dimension_scores、findings。",
+            "2. 只允许使用下方规则目录中的 rule_id，且 dimension 必须与规则维度一致；"
             "page 为 1-based 页码或 null（deck 级）；severity 仅限 redline/critical/warning/info。",
-            "2. 禁止编造未观察到的页面事实；证据不足时设置 needs_human=true 并写明原因。",
-            "3. 自由文本中禁止出现绝对路径、内部 URL、API key 或凭据。",
-            "4. confidence 为 0..1 有限数；capabilities 至少包含 visual_aesthetics。",
-            "5. 不得输出 verdict 字段替代评分；评审结论由确定性聚合器根据分数/findings/红线计算。",
-            "6. summary 为可选字符串、metadata 为可选对象；其余未列顶层字段会被忽略，"
+            "3. 禁止编造未观察到的页面事实；证据不足时设置 needs_human=true 并写明原因。",
+            "4. 自由文本中禁止出现绝对路径、内部 URL、API key 或凭据。",
+            "5. confidence 为 0..1 有限数；capabilities 至少包含 visual_aesthetics。",
+            "6. 不得输出 verdict 字段替代评分；评审结论由确定性聚合器根据分数/findings/红线计算。",
+            "7. summary 为可选字符串、metadata 为可选对象；其余未列顶层字段会被忽略，"
             "findings/自由文本禁止包含绝对路径、用户名路径、密钥或 token。",
-            f"7. 若提供 input_sha256（{input_sha256 or '未提供'}），原样回写到响应 input_sha256。",
+            f"8. 若提供 input_sha256（{input_sha256 or '未提供'}），原样回写到响应 input_sha256。",
             "",
             "=== Profile rubric ===",
             _profile_prompt(request),

@@ -38,7 +38,6 @@ from pptforge.design.validation import (
     ensure_sequence,
     ensure_str,
     redact_report_text,
-    sanitize_json_value,
 )
 from pptforge.theme import (
     FONT_FAMILY,
@@ -56,6 +55,34 @@ _RASTER_EXTENSIONS = frozenset(
 )
 _IMAGE_REL_TYPE = "image"
 
+
+
+def _redact_report_value(value: Any, field: str = "report") -> Any:
+    if isinstance(value, str):
+        return redact_report_text(value)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise DesignValidationError("必须为有限数", field=field)
+        return value
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_report_value(item, f"{field}[{idx}]")
+            for idx, item in enumerate(value)
+        ]
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise DesignValidationError("键必须为字符串", field=field)
+            cleaned[redact_report_text(key)] = _redact_report_value(
+                item, f"{field}.{key}"
+            )
+        return cleaned
+    raise DesignValidationError(
+        f"不支持的报告值类型：{type(value).__name__}", field=field
+    )
 
 @dataclass(frozen=True)
 class GatePolicy:
@@ -306,18 +333,36 @@ class EditabilityReport(DesignModel):
         if self.min_font_pt is not None:
             ensure_float(self.min_font_pt, "min_font_pt", minimum=0.0)
         ensure_str(self.font_family, "font_family", allow_empty=True)
+        fonts_checked = []
         for idx, font in enumerate(ensure_sequence(self.fonts, "fonts")):
-            ensure_str(font, f"fonts[{idx}]")
+            fonts_checked.append(ensure_str(font, f"fonts[{idx}]"))
+        object.__setattr__(
+            self,
+            "fonts",
+            [redact_report_text(font) for font in fonts_checked],
+        )
+        targets_checked = []
         for idx, target in enumerate(
             ensure_sequence(
                 self.external_relationship_targets, "external_relationship_targets"
             )
         ):
-            ensure_str(target, f"external_relationship_targets[{idx}]")
+            targets_checked.append(
+                ensure_str(target, f"external_relationship_targets[{idx}]")
+            )
+        object.__setattr__(
+            self,
+            "external_relationship_targets",
+            [redact_report_text(target) for target in targets_checked],
+        )
+        object.__setattr__(
+            self, "font_family", redact_report_text(self.font_family)
+        )
         policy = ensure_mapping(self.policy, "policy")
-        sanitized_policy = sanitize_json_value(dict(policy), "policy")
+        sanitized_policy = _redact_report_value(dict(policy), "policy")
         if not isinstance(sanitized_policy, dict):
             raise DesignValidationError("必须是对象", field="policy")
+        object.__setattr__(self, "policy", sanitized_policy)
         checks = ensure_mapping(self.checks, "checks")
         sanitized_checks: dict[str, Any] = {}
         for key, value in checks.items():
@@ -325,13 +370,21 @@ class EditabilityReport(DesignModel):
                 raise DesignValidationError("check 名称必须是非空字符串", field="checks")
             if not isinstance(value, Mapping):
                 raise DesignValidationError("check 必须是对象", field=f"checks.{key}")
-            sanitized_checks[key] = sanitize_json_value(dict(value), f"checks.{key}")
+            cleaned_check = _redact_report_value(dict(value), f"checks.{key}")
+            if not isinstance(cleaned_check, dict):
+                raise DesignValidationError("必须是对象", field=f"checks.{key}")
+            sanitized_checks[redact_report_text(key)] = cleaned_check
+        object.__setattr__(self, "checks", sanitized_checks)
         issues = ensure_sequence(self.issues, "issues")
+        issues_checked = []
         for idx, issue in enumerate(issues):
-            ensure_str(issue, f"issues[{idx}]")
+            issues_checked.append(ensure_str(issue, f"issues[{idx}]"))
+        object.__setattr__(
+            self, "issues", [redact_report_text(issue) for issue in issues_checked]
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "ok": self.ok,
             "passed": self.ok,
@@ -366,10 +419,14 @@ class EditabilityReport(DesignModel):
             "external_relationships": self.external_relationships,
             "external_relationship_targets": list(self.external_relationship_targets),
             "theme_style_refs": self.theme_style_refs,
-            "policy": sanitize_json_value(dict(self.policy), "policy"),
-            "checks": sanitize_json_value(dict(self.checks), "checks"),
+            "policy": dict(self.policy),
+            "checks": dict(self.checks),
             "issues": list(self.issues),
         }
+        cleaned = _redact_report_value(payload, "report")
+        if not isinstance(cleaned, dict):
+            raise DesignValidationError("必须是对象", field="report")
+        return cleaned
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EditabilityReport:
@@ -387,12 +444,12 @@ class EditabilityReport(DesignModel):
         checks: dict[str, dict[str, Any]] = {}
         for key, value in checks_raw.items():
             mapping = ensure_mapping(value, f"checks.{key}")
-            cleaned = sanitize_json_value(dict(mapping), f"checks.{key}")
+            cleaned = _redact_report_value(dict(mapping), f"checks.{key}")
             if not isinstance(cleaned, dict):
                 raise DesignValidationError("必须是对象", field=f"checks.{key}")
-            checks[str(key)] = cleaned
+            checks[redact_report_text(str(key))] = cleaned
         policy_raw = ensure_mapping(data.get("policy", {}), "policy")
-        policy = sanitize_json_value(dict(policy_raw), "policy")
+        policy = _redact_report_value(dict(policy_raw), "policy")
         if not isinstance(policy, dict):
             raise DesignValidationError("必须是对象", field="policy")
         report = cls(

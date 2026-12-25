@@ -45,6 +45,7 @@ DEFAULT_CELL_WIDTH = 480
 DEFAULT_CELL_HEIGHT = 270
 DEFAULT_MAX_COLUMNS = 3
 
+_MANAGED_SLIDE_PNG_RE = re.compile(r"^slide-\d+\.png$")
 _SHEET_BACKGROUND = (244, 246, 250)
 _CELL_BACKGROUND = (255, 255, 255)
 _CELL_BORDER = (203, 213, 225)
@@ -311,10 +312,8 @@ create_contact_sheet = make_contact_sheet
 def _commit_render_files(
     out_dir: Path,
     staged: dict[str, Path],
-    *,
-    prune_patterns: Sequence[str],
 ) -> None:
-    """原子提交渲染产物：备份旧受管文件，失败回滚并清理。"""
+    """原子提交渲染产物：仅管理本次产物与精确匹配的 slide-<数字>.png。"""
     created_dir = not out_dir.exists()
     placed: list[Path] = []
     backups: list[tuple[Path, Path]] = []
@@ -327,14 +326,16 @@ def _commit_render_files(
         targets: dict[str, Path] = {
             name: out_dir / name for name in staged
         }
-        # 收集旧受管文件（包括本次不在输出集合里的 stale 页/contact sheet）
         managed: dict[str, Path] = {}
-        for pattern in prune_patterns:
-            for path in sorted(out_dir.glob(pattern)):
-                if path.name in targets:
-                    continue
-                if path.is_symlink() or path.is_file():
-                    managed[path.name] = path
+        for path in sorted(out_dir.iterdir()):
+            if path.name in targets:
+                continue
+            if path.name != CONTACT_SHEET_NAME and not _MANAGED_SLIDE_PNG_RE.match(
+                path.name
+            ):
+                continue
+            if path.is_symlink() or path.is_file():
+                managed[path.name] = path
         for name, target in targets.items():
             if target.is_dir() and not target.is_symlink():
                 raise DesignInputError(
@@ -374,7 +375,6 @@ def _commit_render_files(
     finally:
         if backup_root is not None:
             shutil.rmtree(backup_root, ignore_errors=True)
-
 
 def render_deck(
     pptx: str | Path,
@@ -434,11 +434,7 @@ def render_deck(
             )
             staged[CONTACT_SHEET_NAME] = sheet_path
         try:
-            _commit_render_files(
-                out_path,
-                staged,
-                prune_patterns=("slide-*.png", CONTACT_SHEET_NAME),
-            )
+            _commit_render_files(out_path, staged)
         except DesignInputError:
             raise
         except OSError as exc:
