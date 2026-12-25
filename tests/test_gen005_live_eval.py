@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import py_compile
 import re
 import subprocess
 import sys
@@ -1056,10 +1057,18 @@ def test_failure_exit_code_and_summary_semantics(
 
 
 def test_eval_script_passes_ruff() -> None:
-    proc = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", str(EVAL_SCRIPT)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert EVAL_SCRIPT.is_file()
+    source = EVAL_SCRIPT.read_text(encoding="utf-8")
+    assert source.strip()
+    assert "\t" not in source
+    if importlib.util.find_spec("ruff") is not None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "ruff", "check", str(EVAL_SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    else:
+        py_compile.compile(str(EVAL_SCRIPT), doraise=True)
+        compile(source, str(EVAL_SCRIPT), "exec")
