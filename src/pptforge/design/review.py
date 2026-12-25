@@ -26,6 +26,7 @@ from pptforge.design.critics import (
 from pptforge.design.errors import DesignInputError, DesignValidationError
 from pptforge.design.models import (
     DIMENSIONS,
+    BackendInfo,
     ContentContract,
     CriticResult,
     DeckDesignReview,
@@ -38,6 +39,7 @@ from pptforge.design.models import (
 )
 from pptforge.design.profiles import default_profile, load_profile, validate_profile
 from pptforge.design.structure import analyze_render_images, extract_structure, file_sha256
+from pptforge.design.validation import redact_report_text
 
 
 def _canonical_json_bytes(value: Any) -> bytes:
@@ -133,6 +135,21 @@ def _resolve_structure(
     return structure, None, None
 
 
+def _sanitize_finding(finding: ReviewFinding) -> ReviewFinding:
+    return ReviewFinding(
+        severity=finding.severity,
+        dimension=finding.dimension,
+        rule_id=finding.rule_id,
+        message=redact_report_text(finding.message),
+        actionable_fix=redact_report_text(finding.actionable_fix),
+        page=finding.page,
+        element=(
+            None if finding.element is None else redact_report_text(finding.element)
+        ),
+        evidence=redact_report_text(finding.evidence),
+    )
+
+
 def _compute_total(
     dimension_scores: Mapping[str, float], profile: DesignProfile
 ) -> tuple[float, list[str]]:
@@ -165,7 +182,7 @@ def _needs_human_reasons(
             reasons.append(reason)
 
     for reason in result.needs_human_reasons:
-        add(reason)
+        add(redact_report_text(reason))
     if AESTHETIC_CAPABILITY not in result.capabilities:
         add("纯视觉审美未经视觉评审（VLM/人工）覆盖，需人工确认")
     if unassessed_dimensions:
@@ -173,7 +190,10 @@ def _needs_human_reasons(
     if result.truncated:
         add("评审结果被截断或不完整")
     if result.errors:
-        add("评审器错误：" + "；".join(result.errors))
+        add(
+            "评审器错误："
+            + "；".join(redact_report_text(error) for error in result.errors)
+        )
     if confidence < profile.thresholds.min_confidence:
         add(
             f"置信度 {confidence:.2f} 低于阈值 "
@@ -255,15 +275,14 @@ def review_deck(
     render_shas: list[str] = []
     if renders is not None:
         render_list = [Path(item) for item in renders]
-        if render_list:
-            render_roles: list[str | None]
-            if roles_list is not None:
-                render_roles = list(roles_list)
-            else:
-                render_roles = [page.role for page in resolved_structure.pages]
-            render_features, render_shas = analyze_render_images(
-                render_list, slide_count, roles=render_roles
-            )
+        render_roles: list[str | None]
+        if roles_list is not None:
+            render_roles = list(roles_list)
+        else:
+            render_roles = [page.role for page in resolved_structure.pages]
+        render_features, render_shas = analyze_render_images(
+            render_list, slide_count, roles=render_roles
+        )
 
     structure_sha: str | None = None
     if pptx_sha is None:
@@ -273,6 +292,8 @@ def review_deck(
 
     if pptx_sha is not None and not render_shas and roles_list is None:
         input_sha = pptx_sha
+    elif pptx_sha is None and structure_sha is not None and not render_shas and roles_list is None:
+        input_sha = structure_sha
     else:
         manifest: dict[str, Any] = {
             "pptx_sha256": pptx_sha,
@@ -304,14 +325,25 @@ def review_deck(
             "critic.critique() 返回值必须是 CriticResult", code="invalid_critic_result"
         )
 
-    for finding in result.findings:
+    sanitized_findings = [_sanitize_finding(finding) for finding in result.findings]
+    for finding in sanitized_findings:
         if finding.page is not None and finding.page > slide_count:
             raise DesignInputError(
                 f"finding 页码 {finding.page} 超出幻灯片数 {slide_count}",
                 code="finding_page_out_of_range",
             )
 
-    findings = sorted(result.findings, key=finding_sort_key)
+    findings = sorted(sanitized_findings, key=finding_sort_key)
+    sanitized_backend = BackendInfo(
+        name=result.backend.name,
+        version=result.backend.version,
+        kind=result.backend.kind,
+        metadata=dict(result.backend.metadata),
+    )
+    capability_notes = [
+        redact_report_text(note) for note in result.capability_notes
+    ]
+    errors = [redact_report_text(error) for error in result.errors]
     redline_rule_ids = resolved_profile.redline_rule_ids
     redline_ids: set[str] = set()
     for finding in findings:
@@ -381,13 +413,13 @@ def review_deck(
         redlines=redlines,
         verdict=verdict,
         confidence=confidence,
-        backend=result.backend,
+        backend=sanitized_backend,
         page_reviews=page_reviews,
         findings=findings,
         needs_human_reasons=reasons,
-        capability_notes=list(result.capability_notes),
+        capability_notes=capability_notes,
         unassessed_dimensions=unassessed,
-        errors=list(result.errors),
+        errors=errors,
         truncated=result.truncated,
     )
     if output is not None:

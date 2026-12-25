@@ -305,6 +305,7 @@ def _review_finding(
     element: str | None = "p1-e1",
     message: str | None = None,
     evidence: str = "evidence",
+    actionable_fix: str | None = None,
 ) -> ReviewFinding:
     info = RULE_CATALOG[rule_id]
     return ReviewFinding(
@@ -312,7 +313,7 @@ def _review_finding(
         dimension=info.dimension,
         rule_id=rule_id,
         message=message or f"{rule_id} finding",
-        actionable_fix=info.actionable_fix,
+        actionable_fix=actionable_fix or info.actionable_fix,
         page=page,
         element=element,
         evidence=evidence,
@@ -1168,8 +1169,11 @@ def test_review_deck_with_png_renders(tmp_path: Path) -> None:
     assert bad_review.input_sha256 != good_review.input_sha256
 
     with pytest.raises(DesignInputError) as exc_info:
-        review_deck(deck, renders=[good, good])
+        review_deck(deck, renders=[])
     assert exc_info.value.code == "render_mismatch"
+    with pytest.raises(DesignInputError) as exc_info_len:
+        review_deck(deck, renders=[good, good])
+    assert exc_info_len.value.code == "render_mismatch"
     with pytest.raises(DesignInputError) as exc_info2:
         review_deck(deck, renders=[tmp_path / "missing.png"])
     assert exc_info2.value.code == "render_missing"
@@ -1178,6 +1182,35 @@ def test_review_deck_with_png_renders(tmp_path: Path) -> None:
     with pytest.raises(DesignInputError) as exc_info3:
         review_deck(deck, renders=[corrupt])
     assert exc_info3.value.code == "render_invalid"
+
+
+def test_review_deck_render_page_contract_and_blank_page(tmp_path: Path) -> None:
+    deck = _clean_engine_deck(tmp_path)
+    good1 = _good_png(tmp_path / "p1.png")
+    good2 = _good_png(tmp_path / "p2.png")
+    good3 = _good_png(tmp_path / "p3.png")
+    blank = _blank_png(tmp_path / "p2_blank.png")
+    roles = ["cover", "content", "summary"]
+    for renders in ([], [good1, good2], [good1, good2, good3, good1]):
+        with pytest.raises(DesignInputError) as exc_info:
+            review_deck(deck, renders=renders, roles=roles)
+        assert exc_info.value.code == "render_mismatch"
+
+    review = review_deck(
+        deck, renders=[good1, blank, good3], roles=roles, profile="consulting"
+    )
+    visual_by_page: dict[int, set[str]] = {}
+    for page in review.page_reviews:
+        visual_by_page[page.page] = {
+            finding.rule_id
+            for finding in page.findings
+            if finding.rule_id in ("VISUAL001", "VISUAL002")
+        }
+    assert visual_by_page[1] == set()
+    assert {"VISUAL001", "VISUAL002"} <= visual_by_page[2]
+    assert visual_by_page[3] == set()
+    assert {"VISUAL001", "VISUAL002"} <= set(review.redlines)
+    assert review.verdict == "fail"
 
 
 # ---------------------------------------------------------------------------
@@ -1192,6 +1225,7 @@ def test_replay_success_sanitizes_paths_and_returns_findings(tmp_path: Path) -> 
         findings=[
             _replay_finding(
                 "VIS001",
+                element="/home/alice/p1-e1",
                 evidence="see /tmp/secret.png",
                 message="构图偏弱 /home/alice/x.png",
                 actionable_fix="按网格重排 /home/alice/y.png",
@@ -1208,6 +1242,8 @@ def test_replay_success_sanitizes_paths_and_returns_findings(tmp_path: Path) -> 
     assert review.confidence == 0.88
     assert review.needs_human_reasons == []
     assert [finding.rule_id for finding in review.findings] == ["VIS001"]
+    assert review.findings[0].element == "<redacted-path>"
+    assert review.findings[0].evidence == "see <redacted-path>"
     assert review.page_reviews[0].score == 90.0
     text = review.to_json()
     assert "/tmp/secret.png" not in text
@@ -1570,6 +1606,98 @@ def test_write_review_json_is_atomic_and_preserves_target_on_failure(
     assert exc_info.value.code == "output_error"
 
 
+def test_review_deck_sanitizes_free_text_paths_and_secrets() -> None:
+    finding = _review_finding(
+        "VIS001",
+        page=1,
+        element="/home/alice/element.txt",
+        message="构图 /home/alice/msg.png token=supersecret123",
+        evidence="C:\\Users\\bob\\ev.png Bearer abcdefghijklmnop",
+        actionable_fix="api_key=sk-1234567890abcdef",
+    )
+    result = CriticResult(
+        backend=BackendInfo(
+            name="/home/alice/critic",
+            version="1.0.0 /home/alice/v",
+            kind="fake",
+            metadata={
+                "origin": "/tmp/meta.txt",
+                "secret": "ghp_abcdefghijklmnopqrstuvwxyz",
+            },
+        ),
+        findings=[finding],
+        dimension_scores={dim: 90.0 for dim in DIMENSIONS},
+        confidence=0.9,
+        coverage=list(DIMENSIONS),
+        capabilities=["visual_aesthetics"],
+        needs_human=True,
+        needs_human_reasons=[
+            "人工复核 /home/alice/reason.txt",
+            "token=anothersecret123",
+        ],
+        capability_notes=["能力说明 ~/notes.txt"],
+        errors=["错误 C:\\Users\\bob\\err.log"],
+    )
+    review = review_deck(
+        _clean_structure(), profile="consulting", critic=_StaticCritic("custom", result)
+    )
+    text = review.to_json()
+    for forbidden in (
+        "/home/alice",
+        "\\Users\\bob",
+        "/tmp/meta.txt",
+        "~/notes.txt",
+        "supersecret123",
+        "sk-1234567890abcdef",
+        "ghp_abcdefghijklmnopqrstuvwxyz",
+        "anothersecret123",
+        "abcdefghijklmnop",
+    ):
+        assert forbidden not in text, forbidden
+    assert review.findings[0].element == "<redacted-path>"
+    assert review.page_reviews[0].findings[0].element == "<redacted-path>"
+    assert "<redacted-path>" in text
+    assert "<redacted-secret>" in text
+    assert review.backend.name == "<redacted-path>"
+    assert review.backend.version == "1.0.0 <redacted-path>"
+    assert review.backend.metadata["origin"] == "<redacted-path>"
+    assert review.capability_notes == ["能力说明 <redacted-path>"]
+    assert any(
+        "人工复核 <redacted-path>" == reason
+        for reason in review.needs_human_reasons
+    )
+    assert all("C:\\Users" not in error for error in review.errors)
+
+
+def test_structure_injected_input_sha_matches_doc_and_replay_binding() -> None:
+    structure = _clean_structure()
+    canonical = json.dumps(
+        structure.to_dict(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    expected = hashlib.sha256(canonical).hexdigest()
+    first = review_deck(structure, profile="consulting")
+    second = review_deck(structure, profile="consulting")
+    assert first.input_sha256 == expected
+    assert second.input_sha256 == expected
+    with_roles = review_deck(structure, profile="consulting", roles=["content"])
+    assert with_roles.input_sha256 != expected
+    bound = _replay_payload(input_sha256=expected)
+    review = review_deck(
+        structure, profile="consulting", critic=ReplayVisualCritic.from_dict(bound)
+    )
+    assert review.verdict == "pass"
+    assert review.input_sha256 == expected
+    wrong = _replay_payload(input_sha256="0" * 64)
+    with pytest.raises(ReplayError) as exc_info:
+        review_deck(
+            structure, profile="consulting", critic=ReplayVisualCritic.from_dict(wrong)
+        )
+    assert exc_info.value.code == "replay_input_mismatch"
+
+
 def test_report_contains_no_paths_from_replay_input(tmp_path: Path) -> None:
     payload = _replay_payload(
         findings=[_replay_finding("VIS001", evidence=f"file {tmp_path}/x.png")],
@@ -1598,11 +1726,15 @@ def test_report_contains_no_paths_from_replay_input(tmp_path: Path) -> None:
     )
 
     # replay 明确要求人工确认时也不得 pass
-    human = _replay_payload(needs_human=True, needs_human_reasons=["专家要求人工复核"])
+    human = _replay_payload(
+        needs_human=True,
+        needs_human_reasons=["专家要求人工复核 /home/alice/case.txt"],
+    )
     human_review = review_deck(
         _clean_structure(),
         profile="consulting",
         critic=ReplayVisualCritic.from_dict(human),
     )
     assert human_review.verdict == "needs_human"
-    assert "专家要求人工复核" in human_review.needs_human_reasons
+    assert "专家要求人工复核 <redacted-path>" in human_review.needs_human_reasons
+    assert "/home/alice" not in human_review.to_json()

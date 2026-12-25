@@ -55,7 +55,7 @@ DeckDesignReview ──► to_json() / write_review_json()（同目录临时文�
 
 - **不静默降级**：未知 profile → `ProfileNotFoundError`（`ValueError`）；缺/坏 PPTX → `DesignInputError`；Replay 非法/缺字段/超时/未知规则码 → `ReplayError`；未知骨架式的 `ValueError` 语义贯穿。
 - **确定性**：无时间戳、无随机量、无当前时间；finding 排序、维度分数、聚合顺序均由固定常量决定；同输入同 JSON。
-- **无路径泄漏**：`DeckDesignReview` / `BackendInfo` / Replay finding 文本均不含绝对路径；`BackendInfo` 与 replay 文本统一经 `redact_paths` 脱敏，异常消息不写路径。
+- **无路径/凭据泄漏**：`DeckDesignReview` / `BackendInfo` / Replay finding 自由文本统一经 `redact_report_text` 脱敏（Unix/Windows/UNC/家目录绝对路径、`/home/<user>` 等用户名路径，以及 `sk-`/`ghp_`/`github_pat_`/`AKIA`/`Bearer`/`key=value` 等凭据模式 → `<redacted-path>` / `<redacted-secret>`）；`review_deck` 对所有 critic 返回的 findings（含 `element`）、`needs_human_reasons`、`capability_notes`、`errors` 与 `BackendInfo` 再统一脱敏，异常消息不写内部路径。
 - **只读输入**：`extract_structure`、`run_gates`、`analyze` 只读源文件；测试校验源 PPTX sha/bytes 前后一致。
 - **原子写**：`write_review_json` 在目标同目录 `mkstemp → write → fsync → os.replace`，失败清理临时文件且不破坏既有目标。
 
@@ -129,7 +129,7 @@ DeckDesignReview ──► to_json() / write_review_json()（同目录临时文�
 | `total_score` | 0..100（按 profile weights 对已评估维度加权平均） |
 | `dimension_scores` | 维度分（0..100；全部 critic 失败时可为空对象） |
 | `redlines` | 触发一票否决的 rule_id（排序去重） |
-| `backend` | `BackendInfo{name, version, kind, metadata}`（metadata 自动 JSON 校验 + 路径脱敏） |
+| `backend` | `BackendInfo{name, version, kind, metadata}`（metadata 自动 JSON 校验 + 路径/凭据模式脱敏） |
 | `findings` | 全部 finding（确定性排序） |
 | `page_reviews` | 每页 `PageReview`（1..slide_count 连续） |
 | `needs_human_reasons` | 需人工确认的显式原因 |
@@ -139,7 +139,7 @@ DeckDesignReview ──► to_json() / write_review_json()（同目录临时文�
 
 `CriticResult` 是 critic 的统一返回：`backend, findings, dimension_scores, confidence, coverage[], capabilities[], needs_human, needs_human_reasons[], capability_notes[], errors[], truncated, disagreements{}, member_backends[]`。
 
-`BackendInfo.metadata` 与 Replay 文本统一脱敏：匹配 `/home/...`、`/Users/...`、`/root/...`、`/tmp/...`、`C:\...` 等绝对路径模式替换为 `<redacted-path>`；`DeckDesignReview` 不含时间戳/随机 ID。
+`BackendInfo.metadata`、finding 的 `element/message/evidence/actionable_fix`、`needs_human_reasons`、`capability_notes`、`errors` 统一脱敏：Unix/Windows/UNC/`~/` 绝对路径（含 `/home/<user>/...`，不泄漏用户名）替换为 `<redacted-path>`；常见凭据模式（`sk-`、`ghp_`、`github_pat_`、`AKIA`、`Bearer`、`api_key=...`/`token=...`/`password=...`）替换为 `<redacted-secret>`。`DeckDesignReview` 不含时间戳/随机 ID。
 
 ### 3.3 版本化 JSON Schema
 
@@ -290,7 +290,7 @@ class VisualCritic(Protocol):
 
 - `capabilities` 默认 `["visual_aesthetics","visual_craft"]`；若 payload 显式缺少 `visual_aesthetics`，review 仍会标 `needs_human`；
 - payload 的 `needs_human=true` 与 reasons 透传，强制 `needs_human`；
-- message/evidence/actionable_fix/request_id/summary/metadata 统一路径脱敏；
+- message/evidence/actionable_fix/**element**/needs_human_reasons/request_id/summary/metadata 统一路径/凭据脱敏（review 层再统一脱敏一次）；
 - backend metadata 记录 `replay_sha256`、`schema_version`、`critic_kind`、可选 `request_id`/`input_sha256`/`replay_metadata`，不含文件路径；
 - 静态快照、不访问网络；真实 VLM adapter 只需实现同一 `VisualCritic` 协议并复用本 JSON 契约。
 
@@ -313,7 +313,7 @@ from pptforge.design import review_deck
 
 review = review_deck(
     "deck.pptx",                 # 或 DeckStructure / structure=...
-    renders=None,                # 可选：逐页 PNG 路径（数量必须等于页数）
+    renders=None,                # 可选：逐页 PNG；renders is not None 时必须恰好=页数（[] 也报错）
     profile="consulting",        # 内置 id / DesignProfile / None(默认)
     critic=None,                 # 默认 HeuristicCritic()
     protected_fields=None,       # 必须保真出现的数字/引用/专有名词
@@ -324,7 +324,7 @@ review = review_deck(
 )  # -> DeckDesignReview
 ```
 
-- `profile` 未知 → `ProfileNotFoundError`；`pptx` 缺失/损坏/空稿 → `DesignInputError(code=pptx_missing|pptx_invalid|pptx_empty)`；`renders` 数量/缺失/损坏 → `render_mismatch|render_missing|render_invalid`；`expected_notes` 页码越界 → `invalid_contract`；
+- `profile` 未知 → `ProfileNotFoundError`；`pptx` 缺失/损坏/空稿 → `DesignInputError(code=pptx_missing|pptx_invalid|pptx_empty)`；`renders` 只要 `is not None` 就必须恰好 `slide_count` 张：空列表 `[]`、少页（缺页）、多页一律 `render_mismatch`，文件缺失/损坏分别 `render_missing`/`render_invalid`（`renders=None` 缺省行为不变，不跑渲染门）；空页 PNG 由视觉门产出 `VISUAL001/002`；`expected_notes` 页码越界 → `invalid_contract`；
 - 位置参数可传 `DeckStructure`（注入结构模式，无需 PPTX）；同时传路径与 `structure` 显式报 `duplicate_input`；
 - 不修改源 PPTX；`output` 走 `write_review_json` 原子写；`load_review_json(path)` 严格读回；
 - 默认 critic 为 `HeuristicCritic()`，因此默认调用**不会**给出 `pass`（缺少 `visual_aesthetics` 能力 + 低置信），只会 `needs_human` 或 `fail`；`pass` 必须由带视觉/专家评审能力（`visual_aesthetics`）的 Replay/Composite critic 提供。
@@ -332,8 +332,8 @@ review = review_deck(
 ### 7.1 输入 sha
 
 - 仅 PPTX 路径且无 renders/roles：`input_sha256 = sha256(PPTX 文件字节)`；
-- 结构注入：`sha256(canonical_json(structure.to_dict()))`；
-- 带 renders 或 roles：`sha256(canonical_json({"pptx_sha256": ..., "render_sha256": [...], "structure_sha256": ...(仅结构注入), "roles": [...]}))`（`sort_keys=True`、紧凑分隔符、UTF-8）。
+- 纯结构注入（`renders=None` 且 `roles=None`）：`input_sha256 = sha256(canonical_json(structure.to_dict()))`（**直接**取该哈希，不再二次套 manifest；代码与测试按此公式断言，Replay 的 `input_sha256` 绑定同一值）；
+- 带 renders 或 roles：`sha256(canonical_json({"pptx_sha256": ..., "render_sha256": [...], "structure_sha256": ...(仅结构注入), "roles": [...]}))`（`sort_keys=True`、紧凑分隔符、UTF-8）；`renders=[]` 在校验阶段直接 `render_mismatch`，不进入 sha 计算。
 - 同一输入重复调用 sha 与 JSON 完全一致；无时间戳/随机量。
 
 ### 7.2 Verdict 判定（确定性）

@@ -1298,7 +1298,7 @@ class ReplayVisualCritic:
                     message=redact_paths(message),
                     actionable_fix=redact_paths(fix),
                     page=page,
-                    element=element,
+                    element=None if element is None else redact_paths(element),
                     evidence=redact_paths(evidence),
                 )
             )

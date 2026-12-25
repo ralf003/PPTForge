@@ -14,9 +14,20 @@ from typing import Any
 
 from pptforge.design.errors import DesignValidationError
 
-_ABS_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:\\[^\s\"'<>|]+"
-    r"|/(?:home|Users|root|tmp|var|etc|opt|private|mnt|workspace|srv|data)/[^\s\"'<>|]+)"
+_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|]+")
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]*")
+_UNIX_PATH_RE = re.compile(r"(?<![\w:/~])/(?:[^\s/\"'<>|]+)(?:/[^\s\"'<>|]*)*")
+_HOME_PATH_RE = re.compile(r"(?<![\w])~/[^\s\"'<>|]*")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
+_KEY_VALUE_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|access[_-]?token|secret(?:_key)?|token|password)"
+    r"\s*[:=]\s*[\"']?[^\s\"',;]{6,}[\"']?"
+)
+_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}\b"), "<redacted-secret>"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "<redacted-secret>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"), "<redacted-secret>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted-secret>"),
 )
 
 
@@ -116,9 +127,21 @@ def ensure_keys(
                 )
 
 
+def redact_report_text(text: str) -> str:
+    """统一脱敏报告自由文本：绝对路径/用户目录/凭据模式。"""
+    result = text
+    for pattern in (_UNC_PATH_RE, _WINDOWS_PATH_RE, _HOME_PATH_RE, _UNIX_PATH_RE):
+        result = pattern.sub("<redacted-path>", result)
+    for pattern, replacement in _TOKEN_PATTERNS:
+        result = pattern.sub(replacement, result)
+    result = _BEARER_RE.sub("Bearer <redacted-secret>", result)
+    result = _KEY_VALUE_RE.sub("<redacted-secret>", result)
+    return result
+
+
 def redact_paths(text: str) -> str:
-    """把报告文本里可能泄漏的绝对路径替换为占位符（保留普通斜杠内容）。"""
-    return _ABS_PATH_RE.sub("<redacted-path>", text)
+    """兼容名称：等价于 redact_report_text（路径 + 凭据模式统一脱敏）。"""
+    return redact_report_text(text)
 
 
 def sanitize_json_value(value: object, field: str = "metadata") -> Any:
