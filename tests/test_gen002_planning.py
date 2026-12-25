@@ -630,7 +630,9 @@ def test_ingested_fixture_documents_produce_valid_outputs() -> None:
 
 def test_pdf_fixture_if_pdftotext_available() -> None:
     if shutil.which("pdftotext") is None:
-        pytest.skip("需要 poppler-utils 的 pdftotext")
+        with pytest.raises(FileNotFoundError, match="poppler-utils"):
+            ingest_document(SOURCE_DOCS / "data_governance_policy_note.pdf")
+        return
     doc = ingest_document(SOURCE_DOCS / "data_governance_policy_note.pdf")
     brief = build_deck_brief(doc)
     assert brief.validate() == []

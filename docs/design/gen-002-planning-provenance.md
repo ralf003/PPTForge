@@ -260,8 +260,10 @@ Prompt 中素材放在 `<document>` / `<sources>` 分隔符内并声明为不可
 - **受保护字段是规则清单**：自动术语只覆盖大写缩写/驼峰；中文专名需 `protected_terms`；数字/引号/
   引用标记提取为保守子集，不覆盖脚注链接、图表内部数值语义等；证据逐字回填 + strict preservation
   保证被识别字段不改写，但不等于所有事实性问题自动被发现。
-- **PDF 测试环境**：真实 PDF fixture 测试依赖 `pdftotext`（CI 已装 poppler-utils，本地缺失时测试显式
-  `skip`）；其余 md/txt/docx 与构造 `DocumentContent` 测试不依赖外部工具。
+- **PDF 测试环境**：真实 PDF fixture 测试依赖 `pdftotext`；工具缺失时不 `skip`（change-harness
+  trusted tests 会把 skipped 视为失败），而是断言 GEN-001 的显式 `FileNotFoundError("...poppler-utils")`
+  错误路径并提前返回，与 `tests/test_document_ingest.py` 的处理一致；其余 md/txt/docx 与构造
+  `DocumentContent` 测试不依赖外部工具。
 - **未修改范围**：不改 `cli.py`（GEN-003）、`io/ingest.py`、`examples/**`、`pyproject.toml` 依赖、
   README/status/delivery-plan 与 C0 路径；本卡只提供库接口、schema 扩展、设计文档与离线测试，
   不宣称 `pptforge plan/generate --from` CLI 或 Golden B 验收已通过。
