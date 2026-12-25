@@ -27,6 +27,8 @@ SKELETONS = (
     "chart",
     "flow",
     "matrix",
+    "cover",
+    "summary",
 )
 
 # 流程/矩阵骨架的条目数量契约：不足或超容量都显式报错，不静默降级/截断

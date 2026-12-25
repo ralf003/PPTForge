@@ -35,6 +35,17 @@ _TEXT_FIT_LINE_FACTOR = 1.28
 _TEXT_FIT_TOL_IN = 0.10
 
 
+def _safe_bg_hex(value: str, fallback: str) -> str:
+    """Validate a 6-digit hex color; fall back to a safe dark theme color."""
+    for candidate in (value, fallback, "0B1F3A"):
+        if not isinstance(candidate, str):
+            continue
+        raw = candidate.strip()
+        if len(raw) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+            return raw.upper()
+    return "0B1F3A"
+
+
 class Renderer:
     def __init__(
         self, theme: Theme | None = None, *, use_slide_background: bool = False
@@ -78,6 +89,19 @@ class Renderer:
             strip_theme_style(rect)
         # 供骨架层按同一画布映射绘制形状/图片
         slide._pptforge_scale = (self._sx, self._sy)
+        return slide
+
+    def _add_background_slide(self, bg_color: str):
+        """Create a layout-inheriting slide with slide-level p:bg solid fill.
+
+        No full-bleed shape is added, so shape z-order/legacy extraction order
+        stays intact; invalid colors fall back to a safe dark theme color.
+        """
+        slide = self.prs.slides.add_slide(self._blank_layout)
+        slide._pptforge_scale = (self._sx, self._sy)
+        safe = _safe_bg_hex(bg_color, self.theme.palette.dark)
+        slide.background.fill.solid()
+        slide.background.fill.fore_color.rgb = _rgb(safe)
         return slide
 
     def _add_rect(
