@@ -29,6 +29,12 @@ from pptforge.gates.checks import run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.gates.visual import VisualReport, run_visual_gates
 from pptforge.generate.pages import build_deck_from_report
+from pptforge.generate.template import (
+    load_delivery_template,
+    render_template_deck,
+    resolve_template_theme,
+    template_report_payload,
+)
 from pptforge.io.ingest import DocumentContent, ingest_document
 from pptforge.roles.llm import LLMBackend
 from pptforge.roles.planning import (
@@ -59,6 +65,7 @@ class DeliveryResult:
     backend: str
     preview_dir: Path | None = None
     report_file: Path | None = None
+    template: dict[str, Any] | None = None
 
 
 def load_replay_backend(replay_path: str | Path) -> LLMBackend:
@@ -337,6 +344,7 @@ def _validate_output_location(
     out_dir: Path,
     preview_dir: Path | None,
     report_file: Path | None,
+    template: Path | None = None,
 ) -> None:
     for label, target in (("--out", out_dir), ("--preview-dir", preview_dir)):
         if target is None:
@@ -345,6 +353,11 @@ def _validate_output_location(
             raise ValueError(
                 f"源文档位于 {label} 输出树内（{label} 不能是源文档的祖先目录或包含源文档），"
                 f"违反源只读契约：{source}"
+            )
+        if template is not None and _entry_within(template, target):
+            raise ValueError(
+                f"模板位于 {label} 输出树内（{label} 不能是模板的祖先目录或包含模板），"
+                f"违反模板只读契约：{template}"
             )
     if preview_dir is not None and _paths_overlap(out_dir, preview_dir):
         raise ValueError("--preview-dir 不能与 --out 相同或互相包含，请使用独立目录")
@@ -361,6 +374,12 @@ def _validate_output_location(
             raise ValueError(
                 "--report 不能与源文档路径相同或互相包含（源文件只读）"
             )
+        if template is not None and _paths_overlap(template, report_file):
+            raise ValueError(
+                "--report 不能与模板路径相同、位于其内或作为其祖先路径（模板文件只读）"
+            )
+    if template is not None and _paths_overlap(source, template):
+        raise ValueError("--template 不能与源文档路径相同或互相包含（源文档/模板只读）")
 
     _validate_delivery_target(out_dir)
     if preview_dir is not None:
@@ -709,6 +728,7 @@ def generate_delivery(
     preview_dir: str | Path | None = None,
     report_file: str | Path | None = None,
     dpi: int = DEFAULT_DPI,
+    template: str | Path | None = None,
 ) -> DeliveryResult:
     """生成并原子提交交付包；任何硬门/渲染/提交失败都阻断且不留残留。"""
     if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi < 1:
@@ -717,12 +737,19 @@ def generate_delivery(
     out_path = Path(out_dir)
     preview_path = Path(preview_dir) if preview_dir is not None else None
     report_extra_path = Path(report_file) if report_file is not None else None
+    template_path = Path(template) if template is not None else None
     _validate_output_location(
         source=source_path,
         out_dir=out_path,
         preview_dir=preview_path,
         report_file=report_extra_path,
+        template=template_path,
     )
+    template_info = None
+    resolved_template_theme = None
+    if template_path is not None:
+        template_info = load_delivery_template(template_path)
+        resolved_template_theme = resolve_template_theme(template_info)
 
     document, research = ingest_and_plan(
         source_path,
@@ -751,7 +778,14 @@ def generate_delivery(
     with tempfile.TemporaryDirectory(prefix="pptforge-gen-") as temp_dir:
         work = Path(temp_dir)
         deck_path = work / "deck.pptx"
-        Renderer().save(deck, deck_path)
+        layout_meta: dict[str, Any] | None = None
+        if template_info is None:
+            Renderer().save(deck, deck_path)
+        else:
+            assert resolved_template_theme is not None
+            layout_meta = render_template_deck(
+                deck, template_info, resolved_template_theme.theme, deck_path
+            )
         _normalize_pptx_zip(deck_path)
 
         static_report = run_gates(Presentation(str(deck_path)))
@@ -876,6 +910,12 @@ def generate_delivery(
                 "external_dir": str(preview_path) if preview_path is not None else None,
             },
         }
+        if template_info is not None:
+            assert resolved_template_theme is not None
+            assert layout_meta is not None
+            report_payload["template"] = template_report_payload(
+                template_info, resolved_template_theme, layout_meta
+            )
         report_text = _json_text(report_payload)
         (build / "report.json").write_text(report_text, encoding="utf-8")
 
@@ -951,4 +991,5 @@ def generate_delivery(
         backend=research.backend,
         preview_dir=preview_path,
         report_file=report_extra_path,
+        template=report_payload.get("template"),
     )
