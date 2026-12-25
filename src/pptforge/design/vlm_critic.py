@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 
 from PIL import Image
 
@@ -144,6 +144,37 @@ def _looks_local(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    @staticmethod
+    def _reject(code: int) -> NoReturn:
+        raise _TransportFailure(
+            "vlm_http_error",
+            f"VLM 服务返回重定向（redirect）HTTP {code}，已拒绝跟随以保护 Authorization",
+            retryable=False,
+        )
+
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: Any,
+        headers: Any,
+        newurl: Any,
+    ) -> Any:
+        self._reject(code)
+
+    def http_error_301(
+        self, req: Any, fp: Any, code: int, msg: Any, headers: Any
+    ) -> Any:
+        self._reject(code)
+
+    http_error_302 = http_error_301
+    http_error_303 = http_error_301
+    http_error_307 = http_error_301
+    http_error_308 = http_error_301
+
+
 def _default_transport(
     url: str,
     headers: dict[str, str],
@@ -153,8 +184,9 @@ def _default_transport(
     max_response_bytes: int,
 ) -> tuple[int, bytes]:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             data = response.read(max_response_bytes + 1)
             if len(data) > max_response_bytes:
                 raise _TransportFailure(

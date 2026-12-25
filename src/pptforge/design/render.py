@@ -79,7 +79,7 @@ class RenderResult:
         }
 
 
-def _validate_dpi(dpi: int) -> int:
+def validate_dpi(dpi: int) -> int:
     if isinstance(dpi, bool) or not isinstance(dpi, int):
         raise DesignInputError("DPI 必须是整数", code="render_invalid_dpi")
     if dpi < MIN_DPI or dpi > MAX_DPI:
@@ -88,6 +88,9 @@ def _validate_dpi(dpi: int) -> int:
             code="render_invalid_dpi",
         )
     return dpi
+
+
+_validate_dpi = validate_dpi
 
 
 def _normalize_pages(pages: Sequence[int] | int | None, slide_count: int) -> tuple[int, ...]:
@@ -456,4 +459,5 @@ __all__ = [
     "make_contact_sheet",
     "render_deck",
     "render_pptx",
+    "validate_dpi",
 ]

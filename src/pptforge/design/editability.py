@@ -222,6 +222,7 @@ class EditabilityReport(DesignModel):
     fonts_missing_ea_cs: int = 0
     font_family_violations: int = 0
     noncompliant_font_runs: int = 0
+    font_runs_missing_size: int = 0
     min_font_pt: float | None = None
     below_min_font_runs: int = 0
     svg_media_count: int = 0
@@ -258,6 +259,10 @@ class EditabilityReport(DesignModel):
     def svg_only_blips(self) -> int:
         return self.svg_only_blip_count
 
+    @property
+    def runs_missing_size(self) -> int:
+        return self.font_runs_missing_size
+
     def validate(self) -> None:
         ensure_int(self.schema_version, "schema_version")
         if self.schema_version != EDITABILITY_SCHEMA_VERSION:
@@ -279,6 +284,7 @@ class EditabilityReport(DesignModel):
             "fonts_missing_ea_cs",
             "font_family_violations",
             "noncompliant_font_runs",
+            "font_runs_missing_size",
             "below_min_font_runs",
             "svg_media_count",
             "svg_only_blip_count",
@@ -350,6 +356,8 @@ class EditabilityReport(DesignModel):
             "font_family_violations": self.font_family_violations,
             "noncompliant_font_runs": self.noncompliant_font_runs,
             "fonts_compliant": self.fonts_compliant,
+            "font_runs_missing_size": self.font_runs_missing_size,
+            "runs_missing_size": self.font_runs_missing_size,
             "min_font_pt": self.min_font_pt,
             "below_min_font_runs": self.below_min_font_runs,
             "svg_media_count": self.svg_media_count,
@@ -372,6 +380,7 @@ class EditabilityReport(DesignModel):
         "picture_count",
         "native_ratio",
         "svg_only_blips",
+        "runs_missing_size",
     )
         ensure_keys(data, "editability", allowed=allowed)
         checks_raw = ensure_mapping(data.get("checks", {}), "checks")
@@ -456,6 +465,14 @@ class EditabilityReport(DesignModel):
             ),
             noncompliant_font_runs=ensure_int(
                 data.get("noncompliant_font_runs", 0), "noncompliant_font_runs", minimum=0
+            ),
+            font_runs_missing_size=ensure_int(
+                data.get(
+                    "font_runs_missing_size",
+                    data.get("runs_missing_size", 0),
+                ),
+                "font_runs_missing_size",
+                minimum=0,
             ),
             min_font_pt=(
                 None
@@ -562,6 +579,220 @@ def _font_matches(name: str | None, required: str) -> bool:
         return is_font_family_allowed(name)
     return normalize_font_name(name) == normalize_font_name(required)
 
+
+
+def _find_child(element: Any, local: str) -> Any | None:
+    if element is None:
+        return None
+    try:
+        for child in element:
+            if _local(str(getattr(child, "tag", ""))) == local:
+                return child
+    except Exception:
+        return None
+    return None
+
+
+def _children_by_local(element: Any, local: str) -> list[Any]:
+    if element is None:
+        return []
+    out: list[Any] = []
+    try:
+        for child in element:
+            if _local(str(getattr(child, "tag", ""))) == local:
+                out.append(child)
+    except Exception:
+        return []
+    return out
+
+
+def _rpr_size_pt(rpr: Any) -> float | None:
+    if rpr is None:
+        return None
+    raw = rpr.get("sz") if hasattr(rpr, "get") else None
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw) / 100.0
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _lvl_size_pt(container: Any, level: int) -> float | None:
+    if container is None:
+        return None
+    levels = [level]
+    if level != 0:
+        levels.append(0)
+    for lvl in levels:
+        lvl_elem = _find_child(container, f"lvl{lvl + 1}pPr")
+        if lvl_elem is None:
+            continue
+        size = _rpr_size_pt(_find_child(lvl_elem, "defRPr"))
+        if size is not None:
+            return size
+    def_ppr = _find_child(container, "defPPr")
+    if def_ppr is not None:
+        size = _rpr_size_pt(_find_child(def_ppr, "defRPr"))
+        if size is not None:
+            return size
+    return None
+
+
+def _tx_body_lst_size_pt(tx_body: Any, level: int) -> float | None:
+    return _lvl_size_pt(_find_child(tx_body, "lstStyle"), level)
+
+
+def _shape_style_size_pt(shape: Any, level: int) -> float | None:
+    element = _safe_attr(shape, "_element")
+    if element is None:
+        return None
+    tx_body = _find_child(element, "txBody")
+    size = _tx_body_lst_size_pt(tx_body, level)
+    if size is not None:
+        return size
+    if tx_body is None:
+        return None
+    for para in _children_by_local(tx_body, "p"):
+        p_pr = _find_child(para, "pPr")
+        if p_pr is not None:
+            size = _rpr_size_pt(_find_child(p_pr, "defRPr"))
+            if size is not None:
+                return size
+        for run_el in _children_by_local(para, "r"):
+            size = _rpr_size_pt(_find_child(run_el, "rPr"))
+            if size is not None:
+                return size
+    return None
+
+
+def _placeholder_info(shape: Any) -> tuple[int | None, str] | None:
+    try:
+        if not bool(getattr(shape, "is_placeholder", False)):
+            return None
+        fmt = shape.placeholder_format
+        idx_raw = getattr(fmt, "idx", None)
+        idx = None
+        if isinstance(idx_raw, int) and not isinstance(idx_raw, bool):
+            idx = idx_raw
+        ptype = getattr(fmt, "type", None)
+        name = str(getattr(ptype, "name", ptype) or "").upper()
+        return idx, name
+    except Exception:
+        return None
+
+
+def _owner_placeholders(owner: Any) -> list[Any]:
+    try:
+        return list(owner.placeholders)
+    except Exception:
+        pass
+    out: list[Any] = []
+    try:
+        for shape in owner.shapes:
+            try:
+                if bool(getattr(shape, "is_placeholder", False)):
+                    out.append(shape)
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return out
+
+
+def _match_placeholder(owner: Any, idx: int | None, type_name: str) -> Any | None:
+    placeholders = _owner_placeholders(owner)
+    if idx is not None:
+        for shape in placeholders:
+            try:
+                if shape.placeholder_format.idx == idx:
+                    return shape
+            except Exception:
+                continue
+    if type_name:
+        for shape in placeholders:
+            try:
+                ptype = shape.placeholder_format.type
+                name = str(getattr(ptype, "name", ptype) or "").upper()
+                if name == type_name:
+                    return shape
+            except Exception:
+                continue
+    return None
+
+
+def _master_style_name(type_name: str) -> str:
+    name = type_name.upper()
+    if name in ("DATE", "FOOTER", "SLIDE_NUMBER", "HEADER", "OTHER", ""):
+        return "otherStyle"
+    if "TITLE" in name and "SUBTITLE" not in name:
+        return "titleStyle"
+    return "bodyStyle"
+
+
+class _FontSizeResolver:
+    def __init__(self, prs: PptxPresentation, slide: Any) -> None:
+        self._pres_element = _safe_attr(prs, "_element")
+        layout = _safe_attr(slide, "slide_layout")
+        master = _safe_attr(layout, "slide_master") if layout is not None else None
+        self._layout = layout
+        self._master = master
+        self._default_style = _find_child(self._pres_element, "defaultTextStyle")
+        master_element = _safe_attr(master, "_element") if master is not None else None
+        self._master_styles = _find_child(master_element, "txStyles")
+
+    def resolve(
+        self,
+        run: Any,
+        paragraph: Any,
+        frame: Any,
+        placeholder: tuple[int | None, str] | None,
+    ) -> float | None:
+        run_element = _safe_attr(run, "_r")
+        size = _rpr_size_pt(_find_child(run_element, "rPr"))
+        if size is not None:
+            return size
+        paragraph_element = _safe_attr(paragraph, "_p")
+        p_pr = _find_child(paragraph_element, "pPr")
+        if p_pr is not None:
+            size = _rpr_size_pt(_find_child(p_pr, "defRPr"))
+            if size is not None:
+                return size
+        level_raw = _safe_attr(paragraph, "level")
+        try:
+            level = max(0, min(8, int(level_raw)))
+        except (TypeError, ValueError):
+            level = 0
+        tx_body = _safe_attr(frame, "_txBody")
+        size = _tx_body_lst_size_pt(tx_body, level)
+        if size is not None:
+            return size
+        if placeholder is not None:
+            idx, type_name = placeholder
+            if self._layout is not None:
+                layout_ph = _match_placeholder(self._layout, idx, type_name)
+                if layout_ph is not None:
+                    size = _shape_style_size_pt(layout_ph, level)
+                    if size is not None:
+                        return size
+            if self._master is not None:
+                master_ph = _match_placeholder(self._master, idx, type_name)
+                if master_ph is not None:
+                    size = _shape_style_size_pt(master_ph, level)
+                    if size is not None:
+                        return size
+            if self._master_styles is not None:
+                style = _find_child(
+                    self._master_styles, _master_style_name(type_name)
+                )
+                size = _lvl_size_pt(style, level)
+                if size is not None:
+                    return size
+        size = _lvl_size_pt(self._default_style, level)
+        if size is not None:
+            return size
+        return None
 
 def _iter_shape_frames(shape: Any) -> list[Any]:
     frames: list[Any] = []
@@ -797,6 +1028,7 @@ def _analyze_deck(
     font_family_violations = 0
     noncompliant_font_runs = 0
     below_min_font_runs = 0
+    font_runs_missing_size = 0
     min_font: float | None = None
     fonts: set[str] = set()
     non_editable_pages: list[int] = []
@@ -809,6 +1041,7 @@ def _analyze_deck(
     for page_no, slide in enumerate(slides, start=1):
         slide_text_chars = 0
         slide_image_area = 0.0
+        size_resolver = _FontSizeResolver(prs, slide)
         leaf_shapes = _iter_leaf_shapes(slide.shapes)
         for shape in leaf_shapes:
             total_objects += 1
@@ -841,6 +1074,7 @@ def _analyze_deck(
                 slide_text_chars += chars
                 if bool(_safe_attr(shape, "has_text_frame")):
                     text_shape_count += 1
+            placeholder = _placeholder_info(shape)
             for frame in _iter_shape_frames(shape):
                 try:
                     paragraphs = list(frame.paragraphs)
@@ -871,18 +1105,16 @@ def _analyze_deck(
                             font_family_violations += 1
                         if not (family_ok and ea_ok and cs_ok):
                             noncompliant_font_runs += 1
-                        font = _safe_attr(run, "font")
-                        size = _safe_attr(font, "size") if font is not None else None
-                        if size is not None:
-                            try:
-                                pt = float(size.pt)
-                            except Exception:
-                                pt = -1.0
-                            if pt > 0:
-                                if min_font is None or pt < min_font:
-                                    min_font = pt
-                                if pt < min_font_pt:
-                                    below_min_font_runs += 1
+                        effective_pt = size_resolver.resolve(
+                            run, paragraph, frame, placeholder
+                        )
+                        if effective_pt is None:
+                            font_runs_missing_size += 1
+                        else:
+                            if min_font is None or effective_pt < min_font:
+                                min_font = effective_pt
+                            if effective_pt < min_font_pt:
+                                below_min_font_runs += 1
         editable_text_chars += slide_text_chars
         picture_area += slide_image_area
         if slide_image_area > 0 and slide_text_chars == 0:
@@ -960,6 +1192,7 @@ def _analyze_deck(
         "fonts_missing_ea_cs": fonts_missing_ea_cs,
         "font_family_violations": font_family_violations,
         "noncompliant_font_runs": noncompliant_font_runs,
+        "font_runs_missing_size": font_runs_missing_size,
         "min_font_pt": round(min_font, 2) if min_font is not None else None,
         "below_min_font_runs": below_min_font_runs,
         "svg_media_count": int(package["svg_media_count"]),
@@ -1017,7 +1250,8 @@ def _evaluate_checks(
     missing_notes = list(metrics["missing_notes_pages"])
     record(
         "require_notes",
-        (not policy.require_notes) or notes_page_count >= slide_count,
+        (not policy.require_notes)
+        or (notes_page_count >= slide_count and not missing_notes),
         {
             "required": policy.require_notes,
             "notes_page_count": notes_page_count,
@@ -1059,12 +1293,27 @@ def _evaluate_checks(
     actual_min = metrics["min_font_pt"]
     has_runs = int(metrics["font_runs"]) > 0
     below = int(metrics["below_min_font_runs"])
+    missing_size = int(metrics.get("font_runs_missing_size", 0))
     if not has_runs:
         min_ok = True
+    elif missing_size > 0:
+        min_ok = False
     elif actual_min is None:
         min_ok = False
     else:
         min_ok = float(actual_min) >= policy.min_font_pt and below == 0
+    if min_ok:
+        min_message = ""
+    elif missing_size > 0:
+        min_message = (
+            f"{missing_size} 个文本 run 字号无法确定（未显式且继承链无字号定义）"
+        )
+    elif actual_min is None:
+        min_message = "文本 run 未显式设置字号，无法验证投影级字号下限"
+    else:
+        min_message = (
+            f"最小字号 {actual_min}pt 低于下限 {policy.min_font_pt:g}pt"
+        )
     record(
         "min_font_pt",
         min_ok,
@@ -1072,13 +1321,10 @@ def _evaluate_checks(
             "actual": actual_min,
             "limit": policy.min_font_pt,
             "below_min_runs": below,
+            "font_runs_missing_size": missing_size,
             "font_runs": int(metrics["font_runs"]),
         },
-        (
-            f"最小字号 {actual_min}pt 低于下限 {policy.min_font_pt:g}pt"
-            if actual_min is not None
-            else "文本 run 未显式设置字号，无法验证投影级字号下限"
-        ),
+        min_message,
     )
 
     svg_only = int(metrics["svg_only_blip_count"])
@@ -1176,6 +1422,7 @@ def evaluate_editability(
         fonts_missing_ea_cs=int(metrics["fonts_missing_ea_cs"]),
         font_family_violations=int(metrics["font_family_violations"]),
         noncompliant_font_runs=int(metrics["noncompliant_font_runs"]),
+        font_runs_missing_size=int(metrics["font_runs_missing_size"]),
         min_font_pt=metrics["min_font_pt"],
         below_min_font_runs=int(metrics["below_min_font_runs"]),
         svg_media_count=int(metrics["svg_media_count"]),
@@ -1189,6 +1436,82 @@ def evaluate_editability(
         issues=issues,
     )
 
+
+
+def _validate_adapter_pages(raw: Any, field_name: str, slide_count: int) -> list[int]:
+    seq = ensure_sequence(raw, field_name)
+    pages: set[int] = set()
+    for idx, item in enumerate(seq):
+        page_no = ensure_int(item, f"{field_name}[{idx}]", minimum=1)
+        if page_no > slide_count:
+            raise DesignInputError(
+                f"{field_name} 页码 {page_no} 超出幻灯片数 {slide_count}",
+                code="invalid_adapter_report",
+            )
+        pages.add(page_no)
+    return sorted(pages)
+
+
+def _adapter_missing_notes_pages(
+    source: Mapping[str, Any], slide_count: int
+) -> list[int]:
+    for key in ("missing_notes_pages", "notes_missing_pages"):
+        raw = source.get(key)
+        if raw is not None:
+            return _validate_adapter_pages(raw, key, slide_count)
+    present: set[int] | None = None
+    for key in ("notes_pages", "pages_with_notes", "notes_page_numbers"):
+        raw = source.get(key)
+        if raw is not None:
+            present = set(_validate_adapter_pages(raw, key, slide_count))
+            break
+    if present is None:
+        raw_map = source.get("notes_by_page")
+        if isinstance(raw_map, Sequence) and not isinstance(
+            raw_map, (str, bytes, bytearray)
+        ):
+            if len(raw_map) > slide_count:
+                raise DesignInputError(
+                    "notes_by_page 长度超出幻灯片数", code="invalid_adapter_report"
+                )
+            present = {
+                idx
+                for idx, value in enumerate(raw_map, start=1)
+                if isinstance(value, str) and value.strip()
+            }
+        elif isinstance(raw_map, Mapping):
+            present = set()
+            for key, value in raw_map.items():
+                try:
+                    page_no = int(key)
+                except (TypeError, ValueError) as exc:
+                    raise DesignInputError(
+                        "notes_by_page 页码必须是整数", code="invalid_adapter_report"
+                    ) from exc
+                if page_no < 1 or page_no > slide_count:
+                    raise DesignInputError(
+                        f"notes_by_page 页码 {page_no} 超出幻灯片数 {slide_count}",
+                        code="invalid_adapter_report",
+                    )
+                if isinstance(value, str) and value.strip():
+                    present.add(page_no)
+    if present is None:
+        return []
+    return [page for page in range(1, slide_count + 1) if page not in present]
+
+
+def _adapter_font_names(source: Mapping[str, Any]) -> list[str]:
+    names: set[str] = set()
+    for key in ("fonts", "font_families", "font_family"):
+        raw = source.get(key)
+        if isinstance(raw, str):
+            if raw.strip():
+                names.add(raw.strip())
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    names.add(item.strip())
+    return sorted(names)
 
 def editability_from_adapter_report(
     adapter_report: Mapping[str, Any],
@@ -1297,9 +1620,63 @@ def editability_from_adapter_report(
         if native_count_raw is not None
         else max(0, round(native_ratio * total_objects))
     )
-    missing_notes_pages = [
-        page for page in range(1, slide_count + 1) if notes_page_count < slide_count
-    ]
+    missing_notes_pages = _adapter_missing_notes_pages(source, slide_count)
+    font_names = _adapter_font_names(source)
+    if font_runs == 0:
+        font_family_violations = 0
+    elif not font_names:
+        font_family_violations = font_runs
+    else:
+        bad_fonts = [
+            name
+            for name in font_names
+            if not _font_matches(name, resolved_policy.require_font_family)
+        ]
+        font_family_violations = font_runs if bad_fonts else 0
+    if font_runs > 0:
+        reported_noncompliant = source.get("noncompliant_font_runs")
+        if reported_noncompliant is not None:
+            reported_bad = ensure_int(
+                reported_noncompliant, "noncompliant_font_runs", minimum=0
+            )
+            if reported_bad > 0:
+                font_family_violations = max(font_family_violations, reported_bad)
+        if (
+            source.get("fonts_compliant") is False
+            and font_family_violations == 0
+            and missing_ea == 0
+        ):
+            font_family_violations = font_runs
+    noncompliant_font_runs = max(missing_ea, font_family_violations)
+    if len(font_names) == 1:
+        font_family_value = font_names[0]
+    elif font_names:
+        font_family_value = ", ".join(font_names)
+    else:
+        font_family_value = ""
+    missing_size_raw = source.get(
+        "font_runs_missing_size", source.get("runs_missing_size")
+    )
+    if missing_size_raw is None:
+        font_runs_missing_size = (
+            font_runs if font_runs > 0 and min_font is None else 0
+        )
+    else:
+        font_runs_missing_size = ensure_int(
+            missing_size_raw, "font_runs_missing_size", minimum=0
+        )
+    below_raw = source.get("below_min_font_runs")
+    if below_raw is None:
+        below_min_font_runs = (
+            1
+            if min_font is not None
+            and float(min_font) < float(resolved_policy.min_font_pt)
+            else 0
+        )
+    else:
+        below_min_font_runs = ensure_int(
+            below_raw, "below_min_font_runs", minimum=0
+        )
     mapped_metrics: dict[str, Any] = {
         "slide_count": slide_count,
         "native_object_count": native_objects,
@@ -1315,14 +1692,15 @@ def editability_from_adapter_report(
         "notes_page_count": notes_page_count,
         "notes_chars": int(source.get("notes_chars", 0) or 0),
         "missing_notes_pages": missing_notes_pages,
-        "font_family": str(source.get("font_family", FONT_FAMILY)),
-        "fonts": [str(source.get("font_family", FONT_FAMILY))],
+        "font_family": font_family_value,
+        "fonts": font_names,
         "font_runs": font_runs,
         "fonts_missing_ea_cs": missing_ea,
-        "font_family_violations": 0,
-        "noncompliant_font_runs": missing_ea,
+        "font_family_violations": font_family_violations,
+        "noncompliant_font_runs": noncompliant_font_runs,
+        "font_runs_missing_size": font_runs_missing_size,
         "min_font_pt": min_font,
-        "below_min_font_runs": 0,
+        "below_min_font_runs": below_min_font_runs,
         "svg_media_count": int(source.get("svg_media_count", 0) or 0),
         "svg_only_blip_count": int(source.get("svg_only_blip_count", 0) or 0),
         "svg_only_blip_pages": [],
@@ -1346,14 +1724,15 @@ def editability_from_adapter_report(
         notes_page_count=notes_page_count,
         notes_chars=int(mapped_metrics["notes_chars"]),
         missing_notes_pages=missing_notes_pages,
-        font_family=str(mapped_metrics["font_family"]),
-        fonts=list(mapped_metrics["fonts"]),
+        font_family=font_family_value,
+        fonts=list(font_names),
         font_runs=font_runs,
         fonts_missing_ea_cs=missing_ea,
-        font_family_violations=0,
-        noncompliant_font_runs=missing_ea,
+        font_family_violations=font_family_violations,
+        noncompliant_font_runs=noncompliant_font_runs,
+        font_runs_missing_size=font_runs_missing_size,
         min_font_pt=min_font,
-        below_min_font_runs=0,
+        below_min_font_runs=below_min_font_runs,
         svg_media_count=int(mapped_metrics["svg_media_count"]),
         svg_only_blip_count=int(mapped_metrics["svg_only_blip_count"]),
         svg_only_blip_pages=[],

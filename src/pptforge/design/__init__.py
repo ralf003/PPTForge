@@ -86,6 +86,7 @@ from pptforge.design.render import (
     make_contact_sheet,
     render_deck,
     render_pptx,
+    validate_dpi,
 )
 from pptforge.design.report import attach_review_appendix, render_critique_markdown
 from pptforge.design.review import (
@@ -190,6 +191,7 @@ __all__ = [
     "render_deck",
     "render_pptx",
     "review_deck",
+    "validate_dpi",
     "review_json_schema",
     "schema_bundle",
     "validate_profile",

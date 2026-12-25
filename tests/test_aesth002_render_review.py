@@ -15,6 +15,8 @@ from typing import Any
 import pytest
 from PIL import Image, ImageDraw
 from pptx import Presentation
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import nsdecls, qn
 from pptx.util import Inches, Pt
 
 from pptforge import cli
@@ -41,6 +43,7 @@ from pptforge.design import (
 )
 from pptforge.design import render as render_module
 from pptforge.engine import preview as preview_module
+from pptforge.engine.fonts import set_run_font
 from pptforge.engine.renderer import render_deck as engine_render_deck
 from pptforge.models import Deck, Item, Page
 
@@ -222,6 +225,175 @@ def _external_rel_deck(tmp_path: Path) -> Path:
     target = tmp_path / "external.pptx"
     return _rewrite_zip(source, target, mutate)
 
+
+
+def _placeholder_slide_deck(
+    tmp_path: Path,
+    *,
+    name: str,
+    master_size: int | None = None,
+    layout_size: int | None = None,
+    explicit_body_pt: float | None = None,
+    explicit_title_pt: float = 32.0,
+) -> Path:
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    title = slide.shapes.title
+    assert title is not None
+    body = None
+    for placeholder in slide.placeholders:
+        if placeholder.placeholder_format.idx == 1:
+            body = placeholder
+            break
+    assert body is not None
+    title.text_frame.text = "继承字号测试标题"
+    body.text_frame.text = "继承字号测试正文"
+    for shape, explicit in ((title, explicit_title_pt), (body, explicit_body_pt)):
+        for paragraph in shape.text_frame.paragraphs:
+            for run in paragraph.runs:
+                set_run_font(run, "Microsoft YaHei")
+                if explicit is not None:
+                    run.font.size = Pt(explicit)
+    if master_size is not None:
+        master = prs.slide_masters[0]
+        tx_styles = master._element.find(qn("p:txStyles"))
+        assert tx_styles is not None
+        body_style = tx_styles.find(qn("p:bodyStyle"))
+        assert body_style is not None
+        lvl1 = body_style.find(qn("a:lvl1pPr"))
+        assert lvl1 is not None
+        def_rpr = lvl1.find(qn("a:defRPr"))
+        assert def_rpr is not None
+        def_rpr.set("sz", str(master_size))
+    if layout_size is not None:
+        layout_body = None
+        for placeholder in slide.slide_layout.placeholders:
+            if placeholder.placeholder_format.idx == body.placeholder_format.idx:
+                layout_body = placeholder
+                break
+        assert layout_body is not None
+        tx_body = layout_body._element.find(qn("p:txBody"))
+        assert tx_body is not None
+        lst_style = tx_body.find(qn("a:lstStyle"))
+        assert lst_style is not None
+        lvl1 = parse_xml(
+            f'<a:lvl1pPr {nsdecls("a")}><a:defRPr sz="{layout_size}"/></a:lvl1pPr>'
+        )
+        lst_style.append(lvl1)
+    path = tmp_path / name
+    prs.save(str(path))
+    return path
+
+
+def _textbox_default_style_deck(
+    tmp_path: Path,
+    *,
+    name: str,
+    default_size: int | None = None,
+    remove_default_style: bool = False,
+    explicit_pt: float | None = None,
+) -> Path:
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    box = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+    box.text_frame.text = "默认样式继承正文"
+    for paragraph in box.text_frame.paragraphs:
+        for run in paragraph.runs:
+            set_run_font(run, "Microsoft YaHei")
+            if explicit_pt is not None:
+                run.font.size = Pt(explicit_pt)
+    default_style = prs._element.find(qn("p:defaultTextStyle"))
+    assert default_style is not None
+    if default_size is not None:
+        lvl1 = default_style.find(qn("a:lvl1pPr"))
+        assert lvl1 is not None
+        def_rpr = lvl1.find(qn("a:defRPr"))
+        assert def_rpr is not None
+        def_rpr.set("sz", str(default_size))
+    if remove_default_style:
+        prs._element.remove(default_style)
+    path = tmp_path / name
+    prs.save(str(path))
+    return path
+
+
+def _adapter_report_base() -> dict[str, Any]:
+    return {
+        "slide_count": 3,
+        "native_object_count": 30,
+        "total_object_count": 30,
+        "native_object_ratio": 1.0,
+        "editable_text_chars": 180,
+        "notes_page_count": 1,
+        "notes_chars": 20,
+        "font_runs": 10,
+        "fonts_missing_ea_cs": 0,
+        "min_font_pt": 18.0,
+        "external_relationships": 0,
+        "svg_media_count": 0,
+        "font_family": "Microsoft YaHei",
+        "picture_count": 0,
+    }
+
+
+class _RedirectServer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.location = ""
+        self.status = 302
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length:
+                    self.rfile.read(length)
+                outer.requests.append(
+                    {
+                        "method": self.command,
+                        "path": self.path,
+                        "headers": {
+                            key.lower(): value for key, value in self.headers.items()
+                        },
+                    }
+                )
+                if self.path != "/v1/chat/completions":
+                    body = _envelope(json.dumps(_vlm_payload()))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(outer.status)
+                self.send_header("Location", outer.location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_POST = _handle
+            do_GET = _handle
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def __enter__(self) -> _RedirectServer:
+        import threading
+
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
 
 def _vlm_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -1474,6 +1646,233 @@ def test_cli_review_semantic_gate_flags_and_force_fail(tmp_path: Path, capsys) -
     )
     assert rc == 2 and err.startswith("错误：")
 
+
+
+def test_editability_resolves_inherited_font_sizes(tmp_path: Path) -> None:
+    master_small = _placeholder_slide_deck(
+        tmp_path, name="master-small.pptx", master_size=900
+    )
+    master_report = evaluate_editability(master_small)
+    assert not master_report.ok
+    assert master_report.font_runs_missing_size == 0
+    assert master_report.min_font_pt == 9.0
+    assert master_report.below_min_font_runs >= 1
+    assert not master_report.checks["min_font_pt"]["ok"]
+    assert master_report.checks["require_font_family"]["ok"]
+    assert master_report.checks["min_native_object_ratio"]["ok"]
+
+    layout_small = _placeholder_slide_deck(
+        tmp_path, name="layout-small.pptx", layout_size=900
+    )
+    layout_report = evaluate_editability(layout_small)
+    assert not layout_report.ok
+    assert layout_report.font_runs_missing_size == 0
+    assert layout_report.min_font_pt == 9.0
+    assert not layout_report.checks["min_font_pt"]["ok"]
+
+    default_small = _textbox_default_style_deck(
+        tmp_path, name="default-small.pptx", default_size=900
+    )
+    default_report = evaluate_editability(default_small)
+    assert not default_report.ok
+    assert default_report.font_runs_missing_size == 0
+    assert default_report.min_font_pt == 9.0
+    assert not default_report.checks["min_font_pt"]["ok"]
+
+    explicit_ok = _placeholder_slide_deck(
+        tmp_path,
+        name="explicit-body.pptx",
+        master_size=900,
+        explicit_body_pt=18.0,
+    )
+    ok_report = evaluate_editability(explicit_ok)
+    assert ok_report.ok
+    assert ok_report.font_runs_missing_size == 0
+    assert ok_report.min_font_pt == 18.0
+    assert ok_report.checks["min_font_pt"]["ok"]
+
+    unresolved = _textbox_default_style_deck(
+        tmp_path, name="default-missing.pptx", remove_default_style=True
+    )
+    unresolved_report = evaluate_editability(unresolved)
+    assert not unresolved_report.ok
+    assert unresolved_report.font_runs == 1
+    assert unresolved_report.font_runs_missing_size == 1
+    assert unresolved_report.runs_missing_size == 1
+    assert unresolved_report.min_font_pt is None
+    assert not unresolved_report.checks["min_font_pt"]["ok"]
+    assert unresolved_report.checks["min_font_pt"]["font_runs_missing_size"] == 1
+
+
+def test_editability_adapter_hook_fonts_and_notes_pages() -> None:
+    base = _adapter_report_base()
+    yahei = editability_from_adapter_report(base)
+    assert yahei.ok
+    assert yahei.checks["require_font_family"]["ok"] is True
+    assert yahei.font_family_violations == 0
+    assert yahei.fonts == ["Microsoft YaHei"]
+    assert yahei.missing_notes_pages == []
+
+    require_notes = GatePolicy(require_notes=True)
+    no_pages = editability_from_adapter_report(base, require_notes)
+    assert no_pages.missing_notes_pages == []
+    assert not no_pages.checks["require_notes"]["ok"]
+    assert no_pages.checks["require_notes"]["missing_pages"] == []
+
+    partial = dict(base, notes_pages=[2])
+    partial_report = editability_from_adapter_report(partial, require_notes)
+    assert partial_report.missing_notes_pages == [1, 3]
+    assert partial_report.checks["require_notes"]["missing_pages"] == [1, 3]
+    assert not partial_report.checks["require_notes"]["ok"]
+
+    explicit_missing = dict(base, missing_notes_pages=[1, 3])
+    assert (
+        editability_from_adapter_report(explicit_missing, require_notes).missing_notes_pages
+        == [1, 3]
+    )
+    by_page = dict(base, notes_by_page={1: "note", 2: "", 3: "  "})
+    assert (
+        editability_from_adapter_report(by_page, require_notes).missing_notes_pages
+        == [2, 3]
+    )
+
+    arial = editability_from_adapter_report(dict(base, font_family="Arial"))
+    assert not arial.checks["require_font_family"]["ok"]
+    assert not arial.ok
+    assert arial.font_family_violations == 10
+    assert arial.font_family == "Arial"
+
+    arial_list = dict(base)
+    arial_list.pop("font_family")
+    arial_list["fonts"] = ["Arial"]
+    arial_list_report = editability_from_adapter_report(arial_list)
+    assert not arial_list_report.checks["require_font_family"]["ok"]
+    assert arial_list_report.fonts == ["Arial"]
+
+    missing_font = dict(base)
+    missing_font.pop("font_family")
+    missing_report = editability_from_adapter_report(missing_font)
+    assert not missing_report.checks["require_font_family"]["ok"]
+    assert missing_report.font_family == ""
+    assert missing_report.fonts == []
+    assert missing_report.font_family_violations == 10
+
+    mixed = dict(base, font_family="Microsoft YaHei", fonts=["Arial"])
+    mixed_report = editability_from_adapter_report(mixed)
+    assert not mixed_report.checks["require_font_family"]["ok"]
+
+
+def test_vlm_rejects_redirects_without_forwarding_authorization(
+    tmp_path: Path,
+) -> None:
+    request, _ = _vlm_request(tmp_path)
+    secret = "sk-test-vlm-redirect-secret-1234567890"
+    for status in (301, 302, 303, 307, 308):
+        with _RedirectServer() as redirect:
+            redirect.status = status
+            redirect.location = f"http://127.0.0.1:{redirect.port}/redirect-target"
+            critic = VLMVisualCritic(
+                base_url=redirect.base_url,
+                api_key=secret,
+                model="mock",
+                max_retries=1,
+                retry_backoff=0.0,
+            )
+            with pytest.raises(CriticError) as exc_info:
+                critic.critique(request)
+            assert exc_info.value.code == "vlm_http_error"
+            assert "重定向" in str(exc_info.value)
+            assert secret not in str(exc_info.value)
+            assert len(redirect.requests) == 1
+            assert redirect.requests[0]["path"] == "/v1/chat/completions"
+            assert redirect.requests[0]["headers"]["authorization"] == f"Bearer {secret}"
+
+    with _RedirectServer() as redirect, _VLMServer() as target:
+        redirect.status = 302
+        redirect.location = target.base_url + "/chat/completions"
+        critic = VLMVisualCritic(
+            base_url=redirect.base_url,
+            api_key=secret,
+            model="mock",
+            max_retries=1,
+            retry_backoff=0.0,
+        )
+        with pytest.raises(CriticError) as cross_info:
+            critic.critique(request)
+        assert cross_info.value.code == "vlm_http_error"
+        assert "重定向" in str(cross_info.value)
+        assert len(redirect.requests) == 1
+        assert target.requests == []
+        assert secret not in str(cross_info.value)
+
+    with _RedirectServer() as redirect, _VLMServer() as target:
+        redirect.status = 307
+        redirect.location = target.base_url + "/chat/completions"
+        critic = VLMVisualCritic(
+            base_url=redirect.base_url,
+            api_key=secret,
+            model="mock",
+            max_retries=1,
+            retry_backoff=0.0,
+        )
+        with pytest.raises(CriticError) as cross_307:
+            critic.critique(request)
+        assert cross_307.value.code == "vlm_http_error"
+        assert target.requests == []
+        assert secret not in str(cross_307.value)
+
+
+def test_cli_review_validates_dpi_even_without_render(
+    tmp_path: Path, capsys
+) -> None:
+    deck = _native_deck(tmp_path, name="dpi-deck.pptx")
+    report = tmp_path / "design-review.json"
+    markdown = tmp_path / "critique.md"
+    report.write_text("OLD-REPORT", encoding="utf-8")
+    markdown.write_text("OLD-MD", encoding="utf-8")
+    for bad in ("71", "0", "301"):
+        rc, _, err = _run_cli(
+            capsys,
+            [
+                "review",
+                str(deck),
+                "--no-render",
+                "--dpi",
+                bad,
+                "--report",
+                str(report),
+                "--markdown",
+                str(markdown),
+            ],
+        )
+        assert rc == 2
+        assert err.startswith("错误：")
+        assert "DPI" in err and ("72" in err or "300" in err)
+        assert report.read_text(encoding="utf-8") == "OLD-REPORT"
+        assert markdown.read_text(encoding="utf-8") == "OLD-MD"
+
+    rc, _, err = _run_cli(
+        capsys, ["review", str(deck), "--critic", "replay", "--dpi", "10"]
+    )
+    assert rc == 2 and err.startswith("错误：") and "DPI" in err
+
+    valid_report = tmp_path / "dpi-ok.json"
+    rc, _, err = _run_cli(
+        capsys,
+        [
+            "review",
+            str(deck),
+            "--no-render",
+            "--dpi",
+            "150",
+            "--report",
+            str(valid_report),
+        ],
+    )
+    assert rc == 2
+    assert err == ""
+    payload = json.loads(valid_report.read_text(encoding="utf-8"))
+    assert payload["appendix"]["render"]["dpi"] == 150
 
 def test_critique_markdown_renders_appendix_and_sanitizes_paths(tmp_path: Path) -> None:
     deck = _native_deck(tmp_path, name="md.pptx")

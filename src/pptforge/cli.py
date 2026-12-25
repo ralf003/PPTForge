@@ -267,6 +267,7 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
         render_critique_markdown,
         render_deck,
         review_deck,
+        validate_dpi,
     )
     from pptforge.design.validation import redact_report_text
 
@@ -277,6 +278,7 @@ def _cmd_design_review(args: argparse.Namespace) -> int:
     critic: VisualCritic
     render_result: Any = None
     try:
+        validate_dpi(args.dpi)
         if not deck_path.is_file():
             raise DesignInputError("PPTX 文件不存在", code="pptx_missing")
         _close_output_paths(deck_path, report_path, markdown_path)

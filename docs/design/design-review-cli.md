@@ -74,7 +74,7 @@ pptforge review deck.pptx --no-render --native-mode          # 0.85 + 要求逐�
 | `--replay <json>` | 无 | 仅 `--critic replay` 使用；缺失/非法 JSON/缺字段/未知规则严格失败 |
 | `--render-dir <dir>` | 临时目录 | 保留逐页 PNG 与 `contact-sheet.png`；临时目录渲染后自动清理 |
 | `--no-render` | 不关闭 | 跳过渲染；不能与 `--render-dir` 或 `--critic vlm` 同用 |
-| `--dpi` | `110` | 渲染 DPI（常用 `110` / `150`；允许 72..300） |
+| `--dpi` | `110` | 渲染 DPI（常用 `110` / `150`；允许 72..300）。无论是否 `--no-render` 或 `--critic replay` 都在入口统一校验，非法值 rc=2/`错误：`，不写入非法值 |
 | `--report <json>` | 无 | 写 `design-review.json`（`DeckDesignReview` JSON + 可选 `appendix`） |
 | `--markdown <md>` | 无 | 写 `critique.md`（含 findings、语义门附录、相对化 contact sheet 路径） |
 | `--json` | 关 | stdout 仅输出评审 JSON（不混入日志） |
@@ -152,7 +152,7 @@ report.to_json()  # 确定性 JSON，无时间戳/绝对路径
 - 文本：`text_shape_count`、`editable_text_chars`（文本框与表格单元格可抽取文本）；`non_editable_text_pages` 标记“整页大图且无任何可抽取文本”的页面；`editable_text_ratio`。
 - Notes：`notes_page_count`、`notes_chars`、`missing_notes_pages`（只统计非空备注，不把 notes 字体计入字体门，避免误报引擎生成的 notes 默认字体）。
 - 字体：`fonts`、`font_family`、`font_runs`、`fonts_missing_ea_cs`、`font_family_violations`、`noncompliant_font_runs`、`fonts_compliant`；逐 run 解析 `a:latin` / `a:ea` / `a:cs` typeface，接受主题允许的 YaHei 别名；缺标签或非 YaHei 均判失败。
-- 字号：`min_font_pt`、`below_min_font_runs`；无显式字号但存在文本 run 时无法验证下限，判失败。
+- 字号：`min_font_pt`、`below_min_font_runs`、`font_runs_missing_size`（属性别名 `runs_missing_size`）。逐 run 解析**有效字号**：run 显式 `sz` → 段落 `pPr/defRPr` → shape/表格单元格 `txBody/lstStyle` 分级样式 → 占位符对应 layout 占位符样式 → master 占位符样式 → master `txStyles`（title/body/other）→ presentation `defaultTextStyle`；继承到 9–10pt 的 run 会按真实有效字号被拒。继承链仍无法确定字号的 run 计入 `font_runs_missing_size` 并判失败（不放过未知/低字号）；显式达到下限（含覆盖继承小字号）通过。
 - SVG：`svg_media_count`、`svg_only_blip_count`、`svg_only_blip_pages`；按 `a:blip` 及嵌套 `asvg:svgBlip` 引用关系判断：只有 SVG 引用且无 PNG/栅格 fallback 才判 `svg-only blip`；带 PNG fallback 的 SVG 不误报。
 - 外部关系：扫描全部 `.rels` 的 `TargetMode="External"`；`external_relationships` 计数，目标经 `redact_report_text` 脱敏后保存在 `external_relationship_targets`。
 
@@ -172,7 +172,7 @@ report.to_json()  # 确定性 JSON，无时间戳/绝对路径
 
 - 检查项 `checks` 固定顺序：`min_native_object_ratio`、`require_all_text_editable`、`require_notes`、`require_font_family`、`require_ea_font`、`min_font_pt`、`forbid_svg_only_blip`、`forbid_external_relationships`、`max_picture_area_ratio`；`ok = not issues`。`GatePolicy.from_dict` 严格校验字段/类型/范围。
 - 回归保证：`img2pptx` 式 0% 原生整页图片稿（含无 PNG fallback 的 SVG-only 整页稿）被判失败（比例、可抽取文本、SVG-only 多项不通过）；正常引擎生成的原生稿通过；既有静态门/视觉门未改动，语义门是独立 review/adapter 层检查。
-- **AESTH-003 集成 hook**：`editability_from_adapter_report(report_dict, policy=None)` 可直接消费 AESTH-003 `report.json`/指标 dict（不 import `adapters` 模块，避免与在途分支耦合）；后续集成应优先直接用 `evaluate_editability(adapter_output.pptx_path, policy)` 对最终 PPTX 复核，并将本模块 `GatePolicy` 与本卡字段对齐（AESTH-003 额外的 `run_pptforge_*` 门保持在 adapter/调用方执行）。字段差异：本模块默认 `require_notes=False`、`max_picture_area_ratio=None`，跨层复用时请显式传入一致策略（如 `GatePolicy.native()` 对齐 native 交付要求）。
+- **AESTH-003 集成 hook**：`editability_from_adapter_report(report_dict, policy=None)` 可直接消费 AESTH-003 `report.json`/指标 dict（不 import `adapters` 模块，避免与在途分支耦合）；后续集成应优先直接用 `evaluate_editability(adapter_output.pptx_path, policy)` 对最终 PPTX 复核，并将本模块 `GatePolicy` 与本卡字段对齐（AESTH-003 额外的 `run_pptforge_*` 门保持在 adapter/调用方执行）。字段差异：本模块默认 `require_notes=False`、`max_picture_area_ratio=None`，跨层复用时请显式传入一致策略（如 `GatePolicy.native()` 对齐 native 交付要求）。hook 字体判定按 `font_family` / `fonts` / `font_families`（取并集，缺失视为不匹配）与 policy `require_font_family` 比较，Arial/缺字体不会默认通过；notes 缺页列表仅在 adapter 提供逐页数据（`missing_notes_pages`/`notes_missing_pages`/`notes_pages`/`pages_with_notes`/`notes_by_page` 映射或序列）时输出，否则只报 `notes_page_count`/`slide_count` 总览并置空缺页列表，避免误报全部页。
 - 局限：仅做结构与显式 XML/关系判断，不能识别图片像素内是否包含文字、不能替代人工视觉回看；布局/母版上的 SVG-only blip 未按页号统计（外部关系与媒体统计覆盖整个包）；notes 字体不在本门检查；`theme_style` 仅报告计数不阻断。
 
 ## 5. VLM 视觉评审 Adapter
@@ -187,6 +187,7 @@ report.to_json()  # 确定性 JSON，无时间戳/绝对路径
 - 缺少配置时抛 `CriticError(code="vlm_not_configured")`，错误仅列出缺少的环境变量名，不包含任何值；CLI 输出 `错误：...` 并 rc=2，不写报告。
 - API key 只出现在内存中的 `Authorization: Bearer ...` 请求头；不写日志/报告/异常；错误消息会替换 key、替换端点 URL 并经 `redact_report_text` 脱敏路径/凭据模式。报告 backend metadata 只记录 `model`（脱敏）、图片数、尝试次数、prompt 版本、响应 sha256，不记录 base URL/key。
 - 默认超时 `60s`、重试 `max_retries=2`（最多 3 次，指数外的固定间隔 `retry_backoff=0.2s`，测试可设为 0）、响应大小上限 `2,000,000` 字节、请求体上限 `20,000,000` 字节、单页压缩上限 `2,000,000` 字节、`image_max_side=1280`、`image_quality=80`、`max_tokens=2048`。重试覆盖超时/网络错误/HTTP 429/500/502/503/504。
+- 重定向安全：自定义 `HTTPRedirectHandler` 拒绝所有 3xx（301/302/303/307/308，同源/跨源一律不跟随），直接以 `vlm_http_error` 失败；`Authorization: Bearer` 绝不转发到重定向目标。
 
 ### 5.2 请求与响应契约
 
@@ -194,7 +195,7 @@ report.to_json()  # 确定性 JSON，无时间戳/绝对路径
 - 图片压缩：Pillow 转 RGB、按最长边缩放到 `image_max_side`、JPEG 质量自适应压缩到 `max_image_bytes` 内，以 `data:image/jpeg;base64,...` 随消息发送。
 - Prompt：system 包含 profile 元数据、7 维权重、criteria 描述/正面规则/评分锚点/红线引用、positive_rules、AI-slop 禁用清单、redlines、布局/字体/颜色约束、可用规则目录（VIS*/SLOP* 的规则码/维度/修复）与 JSON 字段契约；user 包含输入 sha、逐页角色/受保护字段/结构文本摘要与逐页渲染图标签。请求 `response_format={"type":"json_object"}`、`temperature=0`。
 - 严格解析：要求 `choices[0].message.content` 是合法 JSON 对象（允许整体为单个 JSON 代码块），经规范化后由 `ReplayVisualCritic` 同一契约校验：`schema_version`、`status`、`critic`、`confidence`、7 维 `dimension_scores`（0..100）、每条 finding 的 8 字段、规则码必须在目录中且维度一致、page 范围、`input_sha256` 绑定（若响应提供必须匹配）、capabilities/needs_human 等。未校验自由文本（如仅返回 `{"verdict":"pass"}`）因缺字段被拒绝，绝不假通过。
-- 错误语义：超时 `vlm_timeout`、网络 `vlm_network_error`、HTTP 非 2xx `vlm_http_error`、响应超限 `vlm_response_too_large`、非法 JSON `vlm_invalid_json`、缺字段 `vlm_missing_field`、未知规则 `vlm_unknown_finding`、字段/类型/维度非法 `vlm_invalid_response`、输入 sha 不匹配 `vlm_input_mismatch`、截断（`finish_reason=length`/`truncated`）`vlm_truncated`。均严格失败（独立使用抛 `CriticError`；与 `CompositeCritic` 组合时由组合器记录为显式错误/needs_human，不会产生假 pass）。
+- 错误语义：超时 `vlm_timeout`、网络 `vlm_network_error`、HTTP 非 2xx 或重定向 `vlm_http_error`、响应超限 `vlm_response_too_large`、非法 JSON `vlm_invalid_json`、缺字段 `vlm_missing_field`、未知规则 `vlm_unknown_finding`、字段/类型/维度非法 `vlm_invalid_response`、输入 sha 不匹配 `vlm_input_mismatch`、截断（`finish_reason=length`/`truncated`）`vlm_truncated`。均严格失败（独立使用抛 `CriticError`；与 `CompositeCritic` 组合时由组合器记录为显式错误/needs_human，不会产生假 pass）。
 - 返回：`CriticResult(backend=BackendInfo(name="vlm_visual", kind="vlm", ...), findings=..., dimension_scores=..., confidence=..., ..)`，随后由 `review_deck` 聚合为 `DeckDesignReview`（分数/红线/阈值/置信度规则与 Replay 一致）；capability notes 明确标注模型判断仍需人工确认位。
 - 测试隔离：单元/CLI 回归使用本地 stdlib `ThreadingHTTPServer`（127.0.0.1 随机端口）或注入 `transport`，不访问真实网络、不使用真实凭据；CI 无需网络或 vision 环境。
 
@@ -210,5 +211,5 @@ report.to_json()  # 确定性 JSON，无时间戳/绝对路径
 
 ## 7. 验证与局限
 
-- 回归测试：`tests/test_aesth002_render_review.py`（无 skip/skipif），覆盖真实渲染/无工具环境分支、contact sheet 标签/边距/确定性/错误、单页与 DPI 转发、输出目录限制与失败保留、语义门 0% 原生图片稿/SVG-only/PNG fallback/notes/字体/字号/外部关系/确定性/roundtrip、VLM 本地 mock 成功/超时/重试/非法 JSON/缺字段/未知规则/响应大小/截断/输入绑定/图片压缩/密钥与路径脱敏、CLI 参数/退出码/JSON/报告与 markdown/相对 contact sheet/原子写回滚/不覆盖源与既有报告/语义门阻断/legacy spec review 兼容。
+- 回归测试：`tests/test_aesth002_render_review.py`（无 skip/skipif），覆盖真实渲染/无工具环境分支、contact sheet 标签/边距/确定性/错误、单页与 DPI 转发、输出目录限制与失败保留、语义门 0% 原生图片稿/SVG-only/PNG fallback/notes/字体/有效字号继承（master/layout/default/无法确定）/外部关系/确定性/roundtrip、adapter hook 字体与逐页 notes、VLM 本地 mock 成功/超时/重试/非法 JSON/缺字段/未知规则/响应大小/截断/输入绑定/图片压缩/密钥与路径脱敏/同源与跨源重定向拒绝、CLI 参数/退出码/无渲染 DPI 校验/JSON/报告与 markdown/相对 contact sheet/原子写回滚/不覆盖源与既有报告/语义门阻断/legacy spec review 兼容。
 - 局限：真实渲染质量依赖本机 LibreOffice 与中文字体（CI 核心质量 job 不安装 soffice，测试走环境分支断言显式 `PreviewUnavailableError`，render-preview job 负责真实渲染）；VLM 未在 CI 调用真实服务（GEN-005 live 评测另行处理）；VLM 请求/响应格式面向 OpenAI-compatible Chat Completions，不覆盖 Responses API 或厂商专有 SDK；视觉美学最终交付保留人工确认位。
