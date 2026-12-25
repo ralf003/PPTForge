@@ -167,6 +167,39 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
 - **备注**：`notes` 原样映射；缺失时生成确定性说明（页码、角色、重建方式、原生对象计数、内容口径见页面），保证 `require_notes` 通过；报告不写入备注正文。
 - **字体族**：适配器仅支持 Microsoft YaHei（latin/eastAsia/cs 同设）；输入 `font_family` 仅用于检测与 warning，不改变输出字体。
 
+### 4.1 画布与字号口径示例（`--canvas standard|wide`）
+
+以 1920×1080 px 源页面为例，两种画布的字号换算口径如下：
+
+| 源字号 px | standard 13.333×7.5in（≈144 px/in，≈0.5 pt/px） | wide 20×11.25in（96 px/in，0.75 pt/px） | 说明 |
+|---:|---|---|---|
+| 18 px（阅读型正文下限） | 9 pt → 钳制 **13 pt** | **13.5 pt** | standard 下被投影级下限抬高，密集版面相对放大 |
+| 23 px（小字说明） | 11.5 pt → 钳制 **13 pt** | **17.25 pt** | 同上；wide 保持原始相对比例 |
+| 26 px | **13 pt** | **19.5 pt** | standard 恰好达到 13pt 下限 |
+| 48 px（数据/小标题） | **24 pt** | **36 pt** | 等比缩放，无钳制 |
+| 94 px（页面大标题） | **47 pt** | **70.5 pt** | 等比缩放，无钳制 |
+| 200 px（封面主标题） | **100 pt** | **150 pt** | 等比缩放，无钳制 |
+| 376 px（超大展示字） | **188 pt** | 282 pt → 封顶 **200 pt** | 超过 200pt 上限时封顶并记录 warning |
+
+选择建议：
+
+- **阅读型 / 密集信息稿**（正文 18–23px、卡片/表格多）：优先 `--canvas wide`（20×11.25in），字号与几何同比例缩放，不会触发 13pt 下限抬升，视觉保真度与 NATIVE-001 口径一致。
+- **投影型 / 稀疏演示稿**（正文 ≥26px 或接受小字提升）：可使用默认 `--canvas standard`（13.333×7.5in）；所有字号仍满足 13pt 投影下限，但 18–23px 小字会相对版面放大约 1.4×，密集页可能触发换行/重排。
+- 自定义 16:9 画布（如 `--canvas 16x9`、`--canvas 20x11.25`）按同一公式 `pt = px × 72 / (源宽px / 画布宽in)` 计算，宽高比必须与源一致。
+
+CLI 示例：
+
+```bash
+# 读取型快照默认标准画布（13.333×7.5in）
+pptforge design html-to-pptx deck.snapshot.json --out out/standard --canvas standard
+
+# 密集/阅读型稿保真：20×11.25in
+pptforge design html-to-pptx deck.snapshot.json --out out/wide --canvas wide
+
+# 自定义 16:9 画布（16×9in）
+pptforge design html-to-pptx deck.snapshot.json --out out/deck.pptx --canvas 16x9
+```
+
 ## 5. 原生层 vs 图片层
 
 | 内容 | 输出 |

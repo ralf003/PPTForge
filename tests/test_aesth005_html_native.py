@@ -1565,6 +1565,153 @@ def test_cli_html_to_pptx_dir_file_errors(
     assert out == ""
 
 
+
+def test_canvas_contract_standard_wide_api_and_cli_smoke(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """标准/宽画布的字号换算口径与 CLI --canvas wide|standard 真实产物断言。"""
+    snapshot = {
+        "schema_version": 1,
+        "kind": "dom_snapshot",
+        "title": "画布口径",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "阅读型正文 18px",
+                        "rect": {"x": 88, "y": 100, "w": 700, "h": 34},
+                        "font_size_px": 18,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "说明 23px",
+                        "rect": {"x": 88, "y": 180, "w": 700, "h": 38},
+                        "font_size_px": 23,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "投影型正文 26px",
+                        "rect": {"x": 88, "y": 260, "w": 800, "h": 44},
+                        "font_size_px": 26,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "数据 48px",
+                        "rect": {"x": 88, "y": 360, "w": 700, "h": 80},
+                        "font_size_px": 48,
+                        "color": "#111111",
+                        "bold": True,
+                    },
+                    {
+                        "text": "页面大标题 94px",
+                        "rect": {"x": 88, "y": 500, "w": 1500, "h": 130},
+                        "font_size_px": 94,
+                        "color": "#111111",
+                        "bold": True,
+                    },
+                ],
+            }
+        ],
+    }
+    standard = snapshot_to_blueprint(snapshot, canvas="standard")
+    wide = snapshot_to_blueprint(snapshot, canvas="wide")
+    standard_sizes = [tb.font_size_pt for tb in standard.pages[0].text_blocks]
+    wide_sizes = [tb.font_size_pt for tb in wide.pages[0].text_blocks]
+    assert standard_sizes == pytest.approx([13.0, 13.0, 13.0, 24.0, 47.0], abs=0.02)
+    assert wide_sizes == pytest.approx([13.5, 17.25, 19.5, 36.0, 70.5], abs=0.02)
+    assert standard.width_in == pytest.approx(13.333)
+    assert wide.width_in == 20.0 and wide.height_in == 11.25
+    assert standard.pages[0].text_blocks[0].rect.x < wide.pages[0].text_blocks[0].rect.x
+    assert standard.pages[0].text_blocks[3].rect.w < wide.pages[0].text_blocks[3].rect.w
+
+    snapshot_path = _write_json(tmp_path / "canvas.snapshot.json", snapshot)
+    standard_dir = tmp_path / "cli-standard"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(standard_dir),
+            "--canvas",
+            "standard",
+        ],
+    )
+    assert rc == 0 and err == "" and "HTML 转原生 PPTX 完成" in out
+    standard_report = json.loads(
+        (standard_dir / "conversion_report.json").read_text(encoding="utf-8")
+    )
+    assert standard_report["canvas"]["mode"] == "standard"
+    assert standard_report["canvas"]["width_in"] == pytest.approx(13.333)
+    standard_prs = Presentation(str(standard_dir / "deck.pptx"))
+    assert standard_prs.slide_width == pytest.approx(13.333 * EMU_PER_INCH, abs=2000)
+    assert standard_prs.slide_height == pytest.approx(7.5 * EMU_PER_INCH, abs=2000)
+    standard_pptx_sizes = sorted(
+        {
+            round(run.font.size.pt, 2)
+            for slide in standard_prs.slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+            for paragraph in shape.text_frame.paragraphs
+            for run in paragraph.runs
+            if run.text and run.font.size is not None
+        }
+    )
+    assert standard_pptx_sizes == pytest.approx([13.0, 24.0, 47.0], abs=0.02)
+    assert standard_report["font_policy"]["clamped_min_blocks"] == 3
+
+    wide_pptx_path = tmp_path / "cli-wide.pptx"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(wide_pptx_path),
+            "--canvas",
+            "wide",
+        ],
+    )
+    assert rc == 0 and err == "" and "HTML 转原生 PPTX 完成" in out
+    wide_prs = Presentation(str(wide_pptx_path))
+    assert wide_prs.slide_width == pytest.approx(20.0 * EMU_PER_INCH, abs=2000)
+    assert wide_prs.slide_height == pytest.approx(11.25 * EMU_PER_INCH, abs=2000)
+    wide_pptx_sizes = sorted(
+        {
+            round(run.font.size.pt, 2)
+            for slide in wide_prs.slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+            for paragraph in shape.text_frame.paragraphs
+            for run in paragraph.runs
+            if run.text and run.font.size is not None
+        }
+    )
+    assert wide_pptx_sizes == pytest.approx([13.5, 17.25, 19.5, 36.0, 70.5], abs=0.02)
+    default_dir = tmp_path / "cli-default"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(default_dir),
+        ],
+    )
+    assert rc == 0 and err == ""
+    assert (default_dir / "deck.pptx").is_file()
+    default_report = json.loads(
+        (default_dir / "conversion_report.json").read_text(encoding="utf-8")
+    )
+    assert default_report["canvas"]["mode"] == "standard"
+
 def test_render_and_review_optional_environment(tmp_path: Path) -> None:
     snapshot_path = _write_json(tmp_path / "snap.json", _base_snapshot(tmp_path))
     result = convert_html_to_native(snapshot_path, tmp_path / "out")
