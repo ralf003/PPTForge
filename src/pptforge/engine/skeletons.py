@@ -12,7 +12,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from pptx.chart.data import CategoryChartData
-from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
@@ -124,17 +123,11 @@ def _box(slide, x: float, y: float, w: float, h: float) -> tuple[float, float, f
 
 
 def _background_slide(r: Renderer, color: str):
-    """标准 _add_slide 完成 layout 继承/per-slide setup，再将满版形状转为 slide 级 p:bg。
+    """通过 Renderer 的无形状 p:bg 建页 helper 创建幻灯片（layout 继承 + 非法色防御）。
 
     保留形状树“文本优先”的旧契约，同时让 gates/checks.py 能通过 p:bg 解析真实背景色。
     """
-    slide = r._add_slide(color)
-    bg_shape = slide.shapes[-1]
-    sp = bg_shape._element
-    sp.getparent().remove(sp)
-    slide.background.fill.solid()
-    slide.background.fill.fore_color.rgb = RGBColor.from_string(color)
-    return slide
+    return r._add_background_slide(color)
 
 
 def _no_shadow(shape) -> None:

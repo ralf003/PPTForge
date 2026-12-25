@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import colorsys
 import math
 from dataclasses import dataclass
 
+from pptx.enum.dml import MSO_FILL_TYPE
 from pptx.oxml.ns import qn
 from pptx.presentation import Presentation
 from pptx.util import Inches
@@ -82,10 +84,11 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
 
 
 def _valid_hex(value: str | None) -> str | None:
-    if value is None:
+    if not isinstance(value, str):
         return None
-    if len(value) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in value):
-        return value.upper()
+    raw = value.strip()
+    if len(raw) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+        return raw.upper()
     return None
 
 
@@ -126,58 +129,177 @@ def _theme_color_map(slide) -> dict[str, str]:
 
 
 _SCHEME_ALIASES = {
-    "bg1": "lt1",
     "tx1": "dk1",
-    "bg2": "lt2",
+    "bg1": "lt1",
     "tx2": "dk2",
+    "bg2": "lt2",
+    "dk1": "tx1",
+    "lt1": "bg1",
+    "dk2": "tx2",
+    "lt2": "bg2",
 }
+_BG_COLOR_TRANSFORMS = {"tint", "shade", "lumMod", "lumOff", "satMod"}
+_BG_ABSENT = "absent"
+_BG_SOLID = "solid"
+_BG_UNSUPPORTED = "unsupported"
 
 
-def _xml_solid_bg_hex(root, theme_colors: dict[str, str]) -> str | None:
-    """从 p:cSld/p:bg/p:bgPr/a:solidFill 解析纯色背景（srgb/sys/scheme）。"""
+def _rgb_tuple(hex_color: str) -> tuple[float, float, float]:
+    return (
+        int(hex_color[0:2], 16) / 255.0,
+        int(hex_color[2:4], 16) / 255.0,
+        int(hex_color[4:6], 16) / 255.0,
+    )
+
+
+def _rgb_hex(rgb: tuple[float, float, float]) -> str:
+    return "".join(
+        f"{max(0, min(255, round(channel * 255))):02X}" for channel in rgb
+    )
+
+
+def _apply_bg_color_transform(hex_color: str, tag: str, value: float) -> str:
+    rgb = _rgb_tuple(hex_color)
+    r, g, b = rgb
+    if tag == "tint":
+        factor = max(0.0, value / 100000.0)
+        return _rgb_hex(
+            (
+                r * factor + (1.0 - factor),
+                g * factor + (1.0 - factor),
+                b * factor + (1.0 - factor),
+            )
+        )
+    if tag == "shade":
+        factor = max(0.0, value / 100000.0)
+        return _rgb_hex((r * factor, g * factor, b * factor))
+    hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
+    if tag == "lumMod":
+        lightness = max(0.0, min(1.0, lightness * value / 100000.0))
+    elif tag == "lumOff":
+        lightness = max(0.0, min(1.0, lightness + value / 100000.0))
+    elif tag == "satMod":
+        saturation = max(0.0, min(1.0, saturation * value / 100000.0))
+    else:
+        raise ValueError(f"unsupported color transform: {tag}")
+    rgb_out = colorsys.hls_to_rgb(hue, lightness, saturation)
+    return _rgb_hex((rgb_out[0], rgb_out[1], rgb_out[2]))
+
+
+def _resolve_bg_color_element(
+    color_el, theme_colors: dict[str, str]
+) -> tuple[str | None, str | None]:
+    tag = color_el.tag.rsplit("}", 1)[-1]
+    if tag == "srgbClr":
+        base = _valid_hex(color_el.get("val"))
+    elif tag == "schemeClr":
+        key = (color_el.get("val") or "").strip()
+        candidates = [key]
+        alias = _SCHEME_ALIASES.get(key)
+        if alias:
+            candidates.append(alias)
+        base = next(
+            (
+                color
+                for candidate in candidates
+                if (color := _valid_hex(theme_colors.get(candidate))) is not None
+            ),
+            None,
+        )
+    elif tag == "sysClr":
+        base = _valid_hex(color_el.get("lastClr") or color_el.get("val"))
+    else:
+        return None, f"unsupported color model: {tag}"
+    if base is None:
+        return None, "invalid color value"
+    color = base
+    for child in color_el:
+        child_name = child.tag.rsplit("}", 1)[-1]
+        if child_name not in _BG_COLOR_TRANSFORMS:
+            return None, f"unsupported color transform: {child_name}"
+        raw_value = child.get("val")
+        try:
+            value = float(raw_value) if raw_value is not None else None
+        except ValueError:
+            value = None
+        if value is None or not math.isfinite(value):
+            return None, f"invalid color transform value: {child_name}"
+        color = _apply_bg_color_transform(color, child_name, value)
+    return color, None
+
+
+def _xml_bg_state(root, theme_colors: dict[str, str]) -> tuple[str, str | None]:
     c_sld = root.find(qn("p:cSld"))
     if c_sld is None:
-        return None
+        return _BG_ABSENT, None
     bg = c_sld.find(qn("p:bg"))
     if bg is None:
-        return None
+        return _BG_ABSENT, None
     bg_pr = bg.find(qn("p:bgPr"))
     if bg_pr is None:
-        return None
+        # bgRef or unknown p:bg representation: do not fall through to lower roots
+        return _BG_UNSUPPORTED, None
     solid = bg_pr.find(qn("a:solidFill"))
     if solid is None:
-        return None
-    for child in solid:
-        if child.tag == qn("a:srgbClr"):
-            color = _valid_hex(child.get("val"))
-        elif child.tag == qn("a:sysClr"):
-            color = _valid_hex(child.get("lastClr") or child.get("val"))
-        elif child.tag == qn("a:schemeClr"):
-            scheme = child.get("val") or ""
-            key = _SCHEME_ALIASES.get(scheme, scheme)
-            color = theme_colors.get(key)
-        else:
-            continue
-        if color is not None:
-            return color
-    return None
+        # gradFill/blipFill/patternFill/noFill on this level
+        return _BG_UNSUPPORTED, None
+    children = list(solid)
+    if len(children) != 1:
+        return _BG_UNSUPPORTED, None
+    color, reason = _resolve_bg_color_element(children[0], theme_colors)
+    if color is None or reason is not None:
+        return _BG_UNSUPPORTED, None
+    return _BG_SOLID, color
+
+
+def _full_bleed_shape_state(
+    shape, width: int, height: int
+) -> tuple[str, str | None]:
+    """Classify a full-bleed shape: not_bleed/transparent/solid/unknown."""
+    if None in (shape.left, shape.top, shape.width, shape.height):
+        return "not_bleed", None
+    if not (
+        abs(shape.left) <= _TOL_EMU
+        and abs(shape.top) <= _TOL_EMU
+        and abs(shape.width - width) <= _TOL_EMU
+        and abs(shape.height - height) <= _TOL_EMU
+    ):
+        return "not_bleed", None
+    try:
+        fill = shape.fill
+        fill_type = fill.type
+    except Exception:
+        return "unknown", None
+    if fill_type == MSO_FILL_TYPE.SOLID:
+        try:
+            color = _valid_hex(str(fill.fore_color.rgb))
+        except Exception:
+            return "unknown", None
+        if color is None:
+            return "unknown", None
+        return "solid", color
+    if fill_type is None or fill_type == MSO_FILL_TYPE.BACKGROUND:
+        if getattr(shape, "has_text_frame", False):
+            return "transparent", None
+        return "unknown", None
+    # gradient / picture / pattern fill: background unknown, stop inheritance
+    return "unknown", None
 
 
 def _slide_background_hex(slide, width: int, height: int) -> str | None:
-    """提取铺满画布的背景色：满版形状优先，其次 slide/layout/master 的 p:bg 纯色填充。"""
-    for shape in slide.shapes:
-        if shape.left is None or shape.width is None:
+    """提取页面背景色。
+
+    优先满版形状（按 z-order 顶层优先）；无满版形状时按 slide -> layout -> master
+    解析 p:bg 纯色填充。遇到 slide/layout 级不可解析背景（gradFill/blipFill/bgRef、
+    颜色变换不支持等）立即停止向下回退，避免拿低层颜色误判对比度。
+    """
+    for shape in reversed(list(slide.shapes)):
+        state, color = _full_bleed_shape_state(shape, width, height)
+        if state == "not_bleed" or state == "transparent":
             continue
-        if (
-            abs(shape.left) <= _TOL_EMU
-            and abs(shape.top) <= _TOL_EMU
-            and abs(shape.width - width) <= _TOL_EMU
-            and abs(shape.height - height) <= _TOL_EMU
-        ):
-            try:
-                return str(shape.fill.fore_color.rgb)
-            except Exception:
-                continue
+        if state == "solid":
+            return color
+        return None
     roots = []
     try:
         roots = [
@@ -189,11 +311,15 @@ def _slide_background_hex(slide, width: int, height: int) -> str | None:
         roots = []
     theme_colors: dict[str, str] | None = None
     for root in roots:
+        if root is None:
+            continue
         if theme_colors is None:
             theme_colors = _theme_color_map(slide)
-        color = _xml_solid_bg_hex(root, theme_colors)
-        if color is not None:
+        state, color = _xml_bg_state(root, theme_colors)
+        if state == _BG_SOLID:
             return color
+        if state == _BG_UNSUPPORTED:
+            return None
     return None
 
 

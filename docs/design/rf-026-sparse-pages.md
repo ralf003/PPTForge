@@ -62,8 +62,10 @@ in-place 挪动：
 
 ## 语义提取与内容保真
 
-- **cover**：按最大字号（同字号取靠上/靠左/ID 稳定排序）选标题；其余按位置排序，上半区第一个为
-  副标题，其余（含下半区）为页脚元信息行，每源元素保留为独立 `items[]` 项。
+- **cover**：先按源画布→目标画布的 box_mapper 语义（aspect-fit 居中缩放，与 layout 路径一致）映射
+  元素几何；按最大字号（同字号取映射后靠上/靠左/ID 稳定排序）选标题；其余按映射后位置排序，
+  映射后 top 小于**目标 `canvas_h / 2`** 的第一个为副标题，其余为页脚元信息行，每源元素保留为独立
+  `items[]` 项。非默认画布高度或 4:3/letterbox 模板下分类与目标坐标一致。
 - **summary**：最靠上的文本为标题，其余文本依次为结论要点行；同一源元素多段落时首段为要点名、
   其余段为说明，全部段落原样进入 spec 并以独立段落渲染。
 - 段落文本以 `\n` 在 spec 中无损连接，渲染时按段落拆分，不拼接、不改写、不截断；空文本框标记
@@ -91,8 +93,8 @@ in-place 挪动：
 | `items` | cover 为页脚元信息行；summary 为结论要点（`name`/可选 `desc`） |
 | `claim` | 当前稀疏页为 `null`（字段保留） |
 | `roles` | 源元素 ID → `title` / `subtitle` / `meta` / `point` / `empty` |
-| `elements` | 与既有 layout spec 对齐的逐元素审计项（`source_id/kind/role/actions/sizes_before_pt/sizes_after_pt/contrast_fixed/...`），保留兼容键 |
-| `stats` | 与既有 spec 对齐的统计键（`elements/text_elements/font_normalized/size_changed/spacing_normalized/contrast_fixed/detached_text/decorations`） |
+| `elements` | 与既有 layout spec 对齐的逐元素审计项（`source_id/kind/role/actions/sizes_before_pt/sizes_after_pt/contrast_fixed/...`），保留兼容键；`role="empty"` 的已移除空文本框审计诚实：`actions=[]`、`sizes_before_pt=[]`、`sizes_after_pt=[]`、所有 normalized/changed 标志为 false，不计入 rendered stats |
+| `stats` | 与既有 spec 对齐的统计键（`elements/text_elements/font_normalized/size_changed/spacing_normalized/contrast_fixed/detached_text/decorations`）；`text_elements` 按 `kind=="text"` 统计；`decorations` 为骨架实际渲染的装饰形状数（cover：竖条+规则线=2；summary：标题竖条+每条强调条+要点分隔线+title-only 规则线），不含被移除空文本框 |
 | `reason` | 语义重排说明；plan 单个元素映射备注复用 `骨架重排：…（optimize→cover/summary）` |
 
 兼容点：plan JSON 仅在 `strategy=optimize` 且稀疏重建生效时出现上述字段；transform 仍用
@@ -104,7 +106,7 @@ staging 原子提交与失败无产物逻辑未变；transform 仍按计划 `rol
 ## 本地验收结果（部分验收）
 
 环境：干净 venv `/home/10053917/civenv-rf026`；`ruff check src tests` 全通过；`mypy src` 48 文件无问题；
-`pytest` 572 passed（含新增 37 项稀疏/非文本/回退/布局继承/对比度回归测试；base 版本
+`pytest` 594 passed（含新增 59 项稀疏/非文本/回退/布局继承/对比度/背景解析/审计回归测试；base 版本
 `tests/test_refine_layout_optimize.py` 原样未改且两项 trusted 测试通过）；渲染环境
 LibreOffice 7.3.3.2 + pdftoppm，`TMPDIR=/home/10053917/tmp-rf026`。新增测试文件无任何
 `skip`/`skipif`：有渲染工具时执行真实渲染视觉门阈值断言，CI 无工具时执行确定性替代断言
@@ -161,11 +163,40 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
 4. **几何 token 化**：`_cover` 底部规则线与 `_summary` 标题-only 规则线、要点说明间距全部移入
    `COVER_LAYOUT` / `SUMMARY_LAYOUT` 并统一引用，无散落坐标常量。
 5. **静态对比度门真实生效（不改既有断言）**：恢复 `p:bg` 页面背景（不新增满版形状），扩展
-   `gates/checks.py` 的背景下沉解析（slide/layout/master `p:bgPr` pure solid fill，覆盖
-   srgb/sys/scheme；满版形状优先级保持不变）。新增输出 WCAG 对比度 ≥4.5 断言、slide/layout/master
-   三层 `p:bg` 解析与低对比报错用例、满版形状优先级不回归用例、低对比骨架直接被静态门报错用例、
-   浅色/低对比模板经 `theme_from_profile()` 安全回退默认色板并通过静态门/视觉门用例；
-   `tests/test_refine_layout_optimize.py` 已恢复为 base `11bb1b9` 原样，两项 trusted 测试原样通过。
+   `gates/checks.py` 的背景解析（详见 Round 3）；新增输出 WCAG 对比度 ≥4.5 断言、
+   slide/layout/master 三层 `p:bg` 解析与低对比报错用例、满版形状优先级不回归用例、低对比骨架
+   直接被静态门报错用例、浅色/低对比模板经 `theme_from_profile()` 安全回退默认色板并通过静态门/
+   视觉门用例；`tests/test_refine_layout_optimize.py` 恢复为 base `11bb1b9` 原样，两项 trusted
+   测试原样通过。
+
+## 评审修订对应（Round 3）
+
+1. **背景解析三态（GATE-BG-INHERIT）**：`gates/checks.py` 将 `p:bg` 解析改为
+   `absent / solid / unsupported` 三态。存在 `p:bg` 但不可解析（gradFill/blipFill/bgRef/未知
+   颜色/不支持变换）时立即停止向下回退，不误用 layout/master；slide 无 `p:bg` 时才继续
+   layout，layout 无 `p:bg` 才继续 master。DrawingML 颜色变换按 XML 顺序完整实现
+   `tint/shade/lumMod/lumOff/satMod`（支持 srgb/sys/scheme，scheme 从 master theme 解析），
+   `alpha` 及未知变换标 unsupported 停止回退。满版形状按 z-order 顶层优先，满版图片/渐变/
+   不可判定填充直接返回 unknown 停回退；透明文本框不阻断背景解析。新增回归覆盖
+   gradFill/bgRef/blipFill、layout/master 深/浅底、slide 无背景回退、满版图片、满版渐变、
+   五种颜色变换与多变换顺序、alpha/未知变换。
+2. **稀疏审计诚实化（SPARSE-STATS-AUDIT）**：`role="empty"` 条目不再计算字号变化/动作，
+   `actions=[]`、`sizes_before_pt=[]`、`sizes_after_pt=[]`、normalized/changed 均 false；
+   `text_elements` 按 `kind=="text"` 统计；`decorations` 改为按骨架实际渲染装饰形状计数
+   （cover 2；summary 标题竖条+每条强调条+分隔线+title-only 规则线），测试将计数与重建稿
+   非文本形状数逐一核对，空文本框不再混入 rendered stats。
+3. **无形状背景建页 helper（BG-SLIDE-SHAPE-COUPLING）**：`engine/renderer.py` 新增
+   `Renderer._add_background_slide()`（layout 继承 + per-slide setup + slide 级 `p:bg`，
+   不创建满版形状），非法/非 6 位 hex 颜色通过 `_safe_bg_hex()` 回退安全深色（默认色板
+   `dark` 也做校验）；骨架 `_background_slide()` 直接委托该 helper，消除对
+   `slide.shapes[-1]` 的位置耦合，不会误删 layout 占位符/额外形状。新增非 Blank layout
+   含占位符 + 额外形状用例与非法颜色串/非法主题色防御用例。
+4. **cover 画布中点与几何映射（COVER-HALF-THRESHOLD）**：`build_optimized_page()` 新增
+   `source_width_in/source_height_in`（plan/transform 传入 IR 源画布尺寸）；稀疏页先把元素
+   几何按与 layout `_map_box_values` 相同的 aspect-fit+居中+clamp 语义映射到目标画布，再以
+   目标 `canvas_h / 2` 划分 subtitle/meta。新增 13.333×10 非默认画布、4:3 源 + 10×10
+   letterbox 模板、以及直接 `_build_sparse_page_spec` 映射分类用例，验证 subtitle/meta
+   分类与目标坐标正确。
 
 ## 已知边界与遗留项
 
@@ -173,13 +204,15 @@ pptforge check-visual <out>/preview-after/slide-1.png <out>/preview-after/slide-
   几何优化语义，不会自动改成深底封面/结论页。
 - cover 元信息行上限 3 行、summary 要点上限 4 条；超出时先回退 `layout-optimize-v1`，两者都无法
   安全容纳时才显式 `OPT-001`（不截断）。多段文本按首段/其余段拆分；极端长文本可能触发回退。
-- 新骨架背景为 slide 级 `p:bg` 主题纯色（不新增满版形状），静态门对比度真实生效：`gates/checks.py`
-  在无满版形状时从 slide/layout/master 的 `p:bgPr/a:solidFill` 解析背景色（满版形状优先不变）；
-  低对比/浅色模板会由 `theme_from_profile()` 安全回退默认色板；直接用低对比 palette 渲染骨架会被
-  `run_gates` 报对比度问题（均有回归测试覆盖）。既有 `tests/test_refine_layout_optimize.py` 保持
-  base 版本不变（含 `elements[0]` 文本断言），两项 trusted 测试通过。
+- 新骨架背景为 slide 级 `p:bg` 主题纯色（不新增满版形状），静态门对比度真实生效：
+  `gates/checks.py` 以三态解析满版形状与 slide/layout/master 的 `p:bg`（含 DrawingML 颜色变换）；
+  不可解析/满版图片/渐变/alpha 等标 unknown 停止回退（跳过对比度而非拿低层颜色误判）；低对比/浅色
+  模板由 `theme_from_profile()` 安全回退默认色板；非法 hex/非法主题色由 Renderer safe helper
+  回退安全深色（均有回归测试覆盖）。既有 `tests/test_refine_layout_optimize.py` 保持 base 版本
+  不变（含 `elements[0]` 文本断言），两项 trusted 测试通过，新增测试文件无任何 skip/skipif。
 - 本地视觉复核基于 LibreOffice 7.3.3.2 渲染，字体替换与 PowerPoint 存在细微字宽差异；单行标题已留
   90% 安全余量，最终交付仍保留人工/视觉确认位。
 - 本次未改 README / docs/status / 依赖 / `.github` / `scripts` / `examples`；未改 `theme.py` 公共契约。
-  为让静态对比度门能读取 `p:bg` 背景，按评审要求扩展了 `src/pptforge/gates/checks.py` 的背景色解析
-  （满版形状优先级与现有检查均未削弱）。
+  按评审要求扩展了 `src/pptforge/gates/checks.py` 的背景解析（三态 + 颜色变换），并在
+  `src/pptforge/engine/renderer.py` 增加无形状 `p:bg` 建页 helper；满版形状优先级与现有检查均未削弱，
+  base 版本既有测试未修改。

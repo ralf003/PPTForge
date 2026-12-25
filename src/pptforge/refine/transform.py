@@ -1376,6 +1376,8 @@ def transform_deck(
                     profile_w,
                     profile_h,
                     preserve_theme_shapes=preserve_theme_shapes,
+                    source_width_in=source_w,
+                    source_height_in=source_h,
                 )
                 if expected_spec is None or expected_spec != page.optimized_page:
                     raise ValueError(
@@ -1386,6 +1388,8 @@ def transform_deck(
                     target_w,
                     target_h,
                     preserve_theme_shapes=preserve_theme_shapes,
+                    source_width_in=source_w,
+                    source_height_in=source_h,
                 )
                 if target_spec is None or target_spec != page.optimized_page:
                     raise ValueError(

@@ -1033,12 +1033,26 @@ def _semantic_lines(element: SourceElement) -> list[str]:
     return [para.text for para in element.paragraphs if para.text.strip()]
 
 
-def _element_top(element: SourceElement) -> float:
-    return float(element.top_in or 0.0)
-
-
-def _element_left(element: SourceElement) -> float:
-    return float(element.left_in or 0.0)
+def _map_sparse_box(
+    box: tuple[float, float, float, float],
+    source_w: float,
+    source_h: float,
+    canvas_w: float,
+    canvas_h: float,
+) -> tuple[float, float, float, float]:
+    """Aspect-fit + centered box mapping matching layout box_mapper semantics."""
+    left_in, top_in, width_in, height_in = box
+    if source_w <= 0 or source_h <= 0:
+        scale = 1.0
+    else:
+        scale = min(canvas_w / source_w, canvas_h / source_h)
+    offset_x = (canvas_w - source_w * scale) / 2.0
+    offset_y = (canvas_h - source_h * scale) / 2.0
+    left = min(max(0.0, offset_x + left_in * scale), max(0.0, canvas_w - 0.2))
+    top = min(max(0.0, offset_y + top_in * scale), max(0.0, canvas_h - 0.2))
+    width = max(0.2, min(width_in * scale, canvas_w - left))
+    height = max(0.2, min(height_in * scale, canvas_h - top))
+    return left, top, width, height
 
 
 def _rendered_pt(base_size: float, sx: float, sy: float, min_pt: int) -> int:
@@ -1053,6 +1067,21 @@ def _sparse_entry(
     font_normalized: bool = True,
     spacing_normalized: bool = True,
 ) -> dict[str, Any]:
+    if role == "empty":
+        return {
+            "source_id": element.id,
+            "kind": element.kind,
+            "role": role,
+            "detach_text": False,
+            "text_box": None,
+            "font_normalized": False,
+            "size_changed": False,
+            "spacing_normalized": False,
+            "contrast_fixed": False,
+            "sizes_before_pt": [],
+            "sizes_after_pt": [],
+            "actions": [],
+        }
     before_sizes = sorted(
         {
             round(float(run.size_pt), 2)
@@ -1086,18 +1115,45 @@ def _sparse_entry(
     }
 
 
-def _sparse_stats(elements: list[SourceElement], entries: list[dict[str, Any]]) -> dict[str, int]:
+def _sparse_rendered_decorations(
+    skeleton: str, item_count: int, has_claim: bool
+) -> int:
+    """Count non-text decorative shapes actually rendered by the sparse skeleton."""
+    if skeleton == COVER_OPTIMIZE_SKELETON:
+        # vertical accent bar + bottom horizontal rule
+        return 2
+    if skeleton == SUMMARY_OPTIMIZE_SKELETON:
+        # title accent bar + per-item accent bars + dividers between rows
+        count = 1 + item_count + max(0, item_count - 1)
+        if item_count == 0 and not has_claim:
+            # title-only summary divider rule
+            count += 1
+        return count
+    return 0
+
+
+def _sparse_stats(
+    elements: list[SourceElement],
+    entries: list[dict[str, Any]],
+    *,
+    skeleton: str,
+    item_count: int,
+    has_claim: bool,
+) -> dict[str, int]:
+    rendered = [entry for entry in entries if entry["role"] != "empty"]
     return {
         "elements": len(elements),
-        "text_elements": sum(1 for element in elements if element.all_text().strip()),
-        "font_normalized": sum(1 for entry in entries if entry["font_normalized"]),
-        "size_changed": sum(1 for entry in entries if entry["size_changed"]),
+        "text_elements": sum(1 for element in elements if element.kind == "text"),
+        "font_normalized": sum(1 for entry in rendered if entry["font_normalized"]),
+        "size_changed": sum(1 for entry in rendered if entry["size_changed"]),
         "spacing_normalized": sum(
-            1 for entry in entries if entry["spacing_normalized"]
+            1 for entry in rendered if entry["spacing_normalized"]
         ),
         "contrast_fixed": 0,
         "detached_text": 0,
-        "decorations": sum(1 for entry in entries if entry["role"] == "empty"),
+        "decorations": _sparse_rendered_decorations(
+            skeleton, item_count, has_claim
+        ),
     }
 
 
@@ -1105,6 +1161,8 @@ def _build_sparse_page_spec(
     slide: SourceSlide,
     canvas_w: float,
     canvas_h: float,
+    source_width_in: float | None = None,
+    source_height_in: float | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Deterministic semantic rebuild for text-only sparse cover/summary pages."""
     theme = Theme()
@@ -1112,6 +1170,12 @@ def _build_sparse_page_spec(
     min_pt = theme.layout.min_font_pt
     sx = canvas_w / SLIDE_WIDTH_IN
     sy = canvas_h / SLIDE_HEIGHT_IN
+    source_w = (
+        source_width_in if source_width_in and source_width_in > 0 else canvas_w
+    )
+    source_h = (
+        source_height_in if source_height_in and source_height_in > 0 else canvas_h
+    )
     elements = slide.flat_elements()
     non_text = [element for element in elements if element.kind != "text"]
     if non_text:
@@ -1127,9 +1191,14 @@ def _build_sparse_page_spec(
     ]
     if not nonempty:
         return None, "无有效文本"
+    mapped_boxes: dict[str, tuple[float, float, float, float]] = {}
     for element in nonempty:
-        if _element_box(element) is None:
+        box = _element_box(element)
+        if box is None:
             return None, f"元素缺少几何信息：{element.id}"
+        mapped_boxes[element.id] = _map_sparse_box(
+            box, source_w, source_h, canvas_w, canvas_h
+        )
     roles: dict[str, str] = {
         element.id: "empty"
         for element in elements
@@ -1142,8 +1211,8 @@ def _build_sparse_page_spec(
             nonempty,
             key=lambda element: (
                 -_max_font_size(element),
-                _element_top(element),
-                _element_left(element),
+                mapped_boxes[element.id][1],
+                mapped_boxes[element.id][0],
                 element.id,
             ),
         )[0]
@@ -1169,15 +1238,15 @@ def _build_sparse_page_spec(
         others = sorted(
             (element for element in nonempty if element is not title_element),
             key=lambda element: (
-                _element_top(element),
-                _element_left(element),
+                mapped_boxes[element.id][1],
+                mapped_boxes[element.id][0],
                 element.id,
             ),
         )
         upper = [
             element
             for element in others
-            if _element_top(element) < SLIDE_HEIGHT_IN / 2.0
+            if mapped_boxes[element.id][1] < canvas_h / 2.0
         ]
         lower = [element for element in others if element not in upper]
         subtitle_element: SourceElement | None = None
@@ -1250,8 +1319,8 @@ def _build_sparse_page_spec(
         ordered = sorted(
             nonempty,
             key=lambda element: (
-                _element_top(element),
-                _element_left(element),
+                mapped_boxes[element.id][1],
+                mapped_boxes[element.id][0],
                 element.id,
             ),
         )
@@ -1345,7 +1414,13 @@ def _build_sparse_page_spec(
     ]
     base_spec["roles"] = roles
     base_spec["elements"] = entries
-    base_spec["stats"] = _sparse_stats(elements, entries)
+    base_spec["stats"] = _sparse_stats(
+        elements,
+        entries,
+        skeleton=str(base_spec["skeleton"]),
+        item_count=len(base_spec["items"]),
+        has_claim=bool(base_spec.get("claim")),
+    )
     return base_spec, ""
 
 
@@ -1355,6 +1430,8 @@ def build_optimized_page(
     slide_height_in: float | None = None,
     *,
     preserve_theme_shapes: bool = False,
+    source_width_in: float | None = None,
+    source_height_in: float | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Return deterministic optimize spec for an eligible content page.
 
@@ -1395,7 +1472,13 @@ def build_optimized_page(
         and all_text_only
         and not multicolumn
     ):
-        sparse_spec, sparse_reason = _build_sparse_page_spec(slide, width, height)
+        sparse_spec, sparse_reason = _build_sparse_page_spec(
+            slide,
+            width,
+            height,
+            source_width_in=source_width_in,
+            source_height_in=source_height_in,
+        )
         if sparse_spec is not None:
             return sparse_spec, ""
         layout_spec, layout_reason = build_layout_optimized_page(slide)

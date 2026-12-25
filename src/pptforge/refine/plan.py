@@ -292,6 +292,8 @@ def build_plan(
                     canvas_w,
                     canvas_h,
                     preserve_theme_shapes=preserve_theme_shapes,
+                    source_width_in=ir.slide_width_in,
+                    source_height_in=ir.slide_height_in,
                 )
             if spec is not None:
                 optimization_spec = spec

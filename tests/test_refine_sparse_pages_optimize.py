@@ -18,11 +18,13 @@ from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 from pptforge.engine.preview import preview_pptx
-from pptforge.engine.renderer import render_deck
-from pptforge.engine.skeletons import COVER_LAYOUT, SUMMARY_LAYOUT
+from pptforge.engine.renderer import Renderer, render_deck
+from pptforge.engine.skeletons import COVER_LAYOUT, SUMMARY_LAYOUT, _background_slide
 from pptforge.gates.checks import _contrast_ratio, _slide_background_hex, run_gates
 from pptforge.gates.ooxml import validate_pptx_package
 from pptforge.gates.visual import run_visual_gates
@@ -430,6 +432,49 @@ def _assert_slide_contrast(
                 )
     assert seen > 0
     return bg_hex
+
+
+def _set_bg_xml(root, bg_xml: str) -> None:
+    c_sld = root.find(qn("p:cSld"))
+    assert c_sld is not None
+    existing = c_sld.find(qn("p:bg"))
+    if existing is not None:
+        c_sld.remove(existing)
+    bg = parse_xml(
+        '<p:bg xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"{bg_xml}</p:bg>"
+    )
+    c_sld.insert(0, bg)
+
+
+def _bg_solid_xml(color_xml: str) -> str:
+    return (
+        f"<p:bgPr><a:solidFill>{color_xml}</a:solidFill>"
+        "<a:effectLst/></p:bgPr>"
+    )
+
+
+def _canvas_cover_source(
+    tmp_path: Path,
+    width_in: float,
+    height_in: float,
+    subtitle_top: float,
+    meta_top: float,
+    name: str,
+) -> Path:
+    prs = Presentation()
+    prs.slide_width = Inches(width_in)
+    prs.slide_height = Inches(height_in)
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(cover, 0.8, 0.6, 8.0, 0.8, "非默认画布封面", size=15, bold=True)
+    _text(cover, 0.8, subtitle_top, 8.0, 0.5, "副标题文本", size=10)
+    _text(cover, 0.8, meta_top, 8.0, 0.4, "元信息日期", size=8)
+    cover.notes_slide.notes_text_frame.text = "非默认画布备注"
+    path = tmp_path / name
+    prs.save(str(path))
+    return path
 
 
 def test_sparse_plan_is_opt_in_deterministic_and_preserves_defaults(
@@ -1319,6 +1364,461 @@ def test_sparse_skeleton_geometry_is_declared_in_layout_tokens() -> None:
         "empty_rule_w",
         "empty_rule_h",
     } <= set(SUMMARY_LAYOUT)
+
+
+@pytest.mark.parametrize(
+    "label,bg_xml",
+    [
+        (
+            "gradFill",
+            "<p:bgPr><a:gradFill><a:gsLst>"
+            '<a:gs pos="0"><a:srgbClr val="F5F5F5"/></a:gs>'
+            '<a:gs pos="100000"><a:srgbClr val="F5F5F5"/></a:gs>'
+            "</a:gsLst></a:gradFill><a:effectLst/></p:bgPr>",
+        ),
+        (
+            "bgRef",
+            '<p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef>',
+        ),
+        (
+            "blipFill",
+            "<p:bgPr><a:blipFill><a:blip r:embed=\"rId1\"/>"
+            "<a:stretch><a:fillRect/></a:stretch></a:blipFill>"
+            "<a:effectLst/></p:bgPr>",
+        ),
+    ],
+)
+def test_gate_unsupported_slide_bg_does_not_fall_back_to_lower_levels(
+    label: str, bg_xml: str
+) -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    prs.slide_masters[0].background.fill.solid()
+    prs.slide_masters[0].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _set_bg_xml(slide._element, bg_xml)
+    _text(
+        slide,
+        1.0,
+        1.0,
+        8.0,
+        1.0,
+        f"白字-{label}",
+        font="Microsoft YaHei",
+        size=18,
+        color="FFFFFF",
+    )
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_gate_unsupported_layout_bg_stops_master_fallback() -> None:
+    prs = _blank_deck()
+    prs.slide_masters[0].background.fill.solid()
+    prs.slide_masters[0].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    layout = prs.slide_layouts[6]
+    _set_bg_xml(
+        layout._element,
+        "<p:bgPr><a:gradFill><a:gsLst>"
+        '<a:gs pos="0"><a:srgbClr val="F5F5F5"/></a:gs>'
+        '<a:gs pos="100000"><a:srgbClr val="F5F5F5"/></a:gs>'
+        "</a:gsLst></a:gradFill><a:effectLst/></p:bgPr>",
+    )
+    slide = prs.slides.add_slide(layout)
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+
+
+def test_gate_slide_without_bg_falls_back_to_layout_then_master() -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "112233"
+    )
+    prs.slide_masters[0].background.fill.solid()
+    prs.slide_masters[0].background.fill.fore_color.rgb = RGBColor.from_string(
+        "445566"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) == "112233"
+
+    prs2 = _blank_deck()
+    prs2.slide_masters[0].background.fill.solid()
+    prs2.slide_masters[0].background.fill.fore_color.rgb = RGBColor.from_string(
+        "445566"
+    )
+    slide2 = prs2.slides.add_slide(prs2.slide_layouts[6])
+    assert _slide_background_hex(slide2, prs2.slide_width, prs2.slide_height) == "445566"
+
+
+def test_gate_full_bleed_picture_stops_p_bg_fallback(tmp_path: Path) -> None:
+    png = _tiny_png(tmp_path / "tiny.png")
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    slide.shapes.add_picture(
+        str(png), 0, 0, prs.slide_width, prs.slide_height
+    )
+    _text(
+        slide,
+        1.0,
+        1.0,
+        8.0,
+        1.0,
+        "图片上白字",
+        font="Microsoft YaHei",
+        size=18,
+        color="FFFFFF",
+    )
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_gate_full_bleed_gradient_shape_stops_p_bg_fallback() -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    shape = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height
+    )
+    shape.fill.gradient()
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+
+
+@pytest.mark.parametrize(
+    "color_xml,expected",
+    [
+        (
+            '<a:srgbClr val="808080"><a:lumMod val="50000"/></a:srgbClr>',
+            "404040",
+        ),
+        (
+            '<a:srgbClr val="000000"><a:lumOff val="20000"/></a:srgbClr>',
+            "333333",
+        ),
+        (
+            '<a:srgbClr val="000000"><a:tint val="50000"/></a:srgbClr>',
+            "808080",
+        ),
+        (
+            '<a:srgbClr val="FFFFFF"><a:shade val="50000"/></a:srgbClr>',
+            "808080",
+        ),
+        (
+            '<a:srgbClr val="000000"><a:lumOff val="10000"/>'
+            '<a:shade val="50000"/></a:srgbClr>',
+            "0D0D0D",
+        ),
+        (
+            '<a:schemeClr val="bg1"><a:lumMod val="50000"/></a:schemeClr>',
+            "808080",
+        ),
+    ],
+)
+def test_gate_p_bg_color_transforms_in_order(
+    color_xml: str, expected: str
+) -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _set_bg_xml(slide._element, _bg_solid_xml(color_xml))
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) == expected
+
+
+@pytest.mark.parametrize(
+    "color_xml",
+    [
+        '<a:srgbClr val="FFFFFF"><a:alpha val="50000"/></a:srgbClr>',
+        '<a:srgbClr val="FFFFFF"><a:redMod val="50000"/></a:srgbClr>',
+    ],
+)
+def test_gate_p_bg_unsupported_color_transform_stops_fallback(
+    color_xml: str,
+) -> None:
+    prs = _blank_deck()
+    prs.slide_layouts[6].background.fill.solid()
+    prs.slide_layouts[6].background.fill.fore_color.rgb = RGBColor.from_string(
+        "F5F5F5"
+    )
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    _set_bg_xml(slide._element, _bg_solid_xml(color_xml))
+    _text(
+        slide,
+        1.0,
+        1.0,
+        8.0,
+        1.0,
+        "变换不支持白字",
+        font="Microsoft YaHei",
+        size=18,
+        color="FFFFFF",
+    )
+    assert _slide_background_hex(slide, prs.slide_width, prs.slide_height) is None
+    report = run_gates(prs)
+    assert not any("对比度" in issue for issue in report.issues), report.issues
+
+
+def test_sparse_stats_honest_for_empty_text_and_rendered_decorations(
+    tmp_path: Path,
+) -> None:
+    title = _text_element("p1:s1", "封面标题", top=0.8)
+    subtitle = _text_element("p1:s2", "副标题", top=1.6)
+    meta = _text_element("p1:s3", "2026-10-08", top=6.9)
+    empty_el = SourceElement(
+        id="p1:s4",
+        kind="text",
+        name="空文本框",
+        left_in=0.8,
+        top_in=4.0,
+        width_in=4.0,
+        height_in=0.4,
+        paragraphs=[
+            TextParagraph(
+                text="",
+                runs=[TextRun(text="", font_name="Arial", size_pt=12)],
+            )
+        ],
+    )
+    slide = SourceSlide(
+        index=1,
+        layout_name="Blank",
+        role_hint="cover",
+        elements=[title, subtitle, meta, empty_el],
+    )
+    spec, reason = _build_sparse_page_spec(slide, 13.333, 7.5)
+    assert spec is not None, reason
+    stats = spec["stats"]
+    assert stats["elements"] == 4
+    assert stats["text_elements"] == 4
+    empty_entries = [e for e in spec["elements"] if e["role"] == "empty"]
+    assert len(empty_entries) == 1
+    empty = empty_entries[0]
+    assert empty["font_normalized"] is False
+    assert empty["spacing_normalized"] is False
+    assert empty["size_changed"] is False
+    assert empty["sizes_before_pt"] == []
+    assert empty["sizes_after_pt"] == []
+    assert empty["actions"] == []
+    rendered = [e for e in spec["elements"] if e["role"] != "empty"]
+    assert stats["font_normalized"] == sum(
+        1 for e in rendered if e["font_normalized"]
+    )
+    assert stats["size_changed"] == sum(1 for e in rendered if e["size_changed"])
+    assert stats["spacing_normalized"] == sum(
+        1 for e in rendered if e["spacing_normalized"]
+    )
+    assert stats["decorations"] == 2
+
+    src = _sparse_source(tmp_path)
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    real_spec = plan.pages[0].optimized_page
+    assert real_spec is not None
+    assert real_spec["stats"]["decorations"] == 2
+    out = tmp_path / "out" / "sparse_empty_text.pptx"
+    transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    rebuilt = Presentation(str(out))
+    decorative = [
+        shape
+        for shape in rebuilt.slides[0].shapes
+        if not (shape.has_text_frame and shape.text_frame.text.strip())
+    ]
+    assert len(decorative) == real_spec["stats"]["decorations"]
+
+
+def test_sparse_summary_decorations_match_rendered_shapes(tmp_path: Path) -> None:
+    prs = _blank_deck()
+    cover = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(cover, 0.8, 0.8, 8.0, 0.8, "封面标题", size=24, bold=True)
+    summary = prs.slides.add_slide(prs.slide_layouts[6])
+    _text(summary, 0.8, 0.4, 8.0, 0.5, "结论", size=14, bold=True)
+    _text(summary, 0.8, 4.0, 8.0, 0.5, "结论要点一", size=12)
+    _text(summary, 0.8, 6.0, 8.0, 0.5, "结论要点二", size=12)
+    src = tmp_path / "summary_two_points.pptx"
+    prs.save(str(src))
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    summary_spec = plan.pages[1].optimized_page
+    assert summary_spec is not None
+    assert summary_spec["stats"]["text_elements"] == 3
+    assert summary_spec["stats"]["decorations"] == 4
+    out = tmp_path / "out" / "summary_two_points.pptx"
+    transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    rebuilt = Presentation(str(out))
+    decorative = [
+        shape
+        for shape in rebuilt.slides[1].shapes
+        if not (shape.has_text_frame and shape.text_frame.text.strip())
+    ]
+    assert len(decorative) == summary_spec["stats"]["decorations"]
+
+
+def test_background_slide_preserves_non_blank_layout_placeholders_and_color(
+    tmp_path: Path,
+) -> None:
+    renderer = Renderer()
+    layout = renderer.prs.slide_layouts[5]  # "Title Only" with placeholders
+    layout_name = layout.name
+    renderer._blank_layout = layout
+    slide = _background_slide(renderer, "0B1F3A")
+    assert slide.slide_layout.name == layout_name
+    placeholders = [
+        shape
+        for shape in slide.shapes
+        if getattr(shape, "is_placeholder", False)
+    ]
+    assert placeholders, "非 Blank layout 的占位符应随新页保留"
+    extra = slide.shapes.add_textbox(
+        Inches(1.0), Inches(1.0), Inches(4.0), Inches(0.6)
+    )
+    extra.text_frame.text = "额外内容"
+    _text(slide, 1.0, 2.0, 6.0, 0.6, "正文保留", font="Microsoft YaHei", size=18)
+    assert not any(
+        shape.width == renderer.prs.slide_width
+        and shape.height == renderer.prs.slide_height
+        for shape in slide.shapes
+    )
+    assert extra.text_frame.text == "额外内容"
+    assert _slide_background_hex(
+        slide, renderer.prs.slide_width, renderer.prs.slide_height
+    ) == "0B1F3A"
+    for invalid in ("ZZZZZZ", "12345", "#0B1F3A", ""):
+        bad_slide = _background_slide(renderer, invalid)
+        assert _slide_background_hex(
+            bad_slide, renderer.prs.slide_width, renderer.prs.slide_height
+        ) == Palette().dark
+
+
+def test_background_slide_invalid_theme_color_render_falls_back_safely(
+    tmp_path: Path,
+) -> None:
+    bad_palette = replace(Palette(), dark="NOTHEX")
+    bad_theme = replace(Theme(), palette=bad_palette)
+    deck = Deck(
+        title="非法颜色",
+        pages=[
+            Page(
+                role="cover",
+                skeleton="cover",
+                title="非法颜色封面",
+                subtitle="副标题",
+                items=[Item(name="2026-10-08")],
+                note="n",
+            )
+        ],
+    )
+    out = render_deck(deck, tmp_path / "invalid_color.pptx", theme=bad_theme)
+    rebuilt = Presentation(str(out))
+    assert _slide_background_hex(
+        rebuilt.slides[0], rebuilt.slide_width, rebuilt.slide_height
+    ) == Palette().dark
+
+
+def test_sparse_cover_classification_uses_target_canvas_and_mapping() -> None:
+    title = _text_element("p1:s1", "标题", top=0.8)
+    subtitle = _text_element("p1:s2", "副标题文本", top=4.2)
+    meta = _text_element("p1:s3", "元信息日期", top=8.5)
+    slide = SourceSlide(
+        index=1,
+        layout_name="Blank",
+        role_hint="cover",
+        elements=[title, subtitle, meta],
+    )
+    # 源画布 13.333x10，目标画布 10x7.5（等比缩放 0.75）：
+    # subtitle 映射 top=3.15 < 7.5/2=3.75；旧硬编码 3.75 对原坐标 4.2 会误判为 meta。
+    spec, reason = _build_sparse_page_spec(
+        slide, 10.0, 7.5, source_width_in=13.333, source_height_in=10.0
+    )
+    assert spec is not None, reason
+    assert spec["subtitle"] == "副标题文本"
+    assert spec["items"] == [{"name": "元信息日期", "desc": None}]
+    assert spec["roles"] == {
+        "p1:s1": "title",
+        "p1:s2": "subtitle",
+        "p1:s3": "meta",
+    }
+    # 源画布即目标画布（高度 10）：中点 5.0，subtitle 4.2 应归 subtitle。
+    spec2, reason2 = _build_sparse_page_spec(slide, 13.333, 10.0)
+    assert spec2 is not None, reason2
+    assert spec2["subtitle"] == "副标题文本"
+    assert spec2["items"] == [{"name": "元信息日期", "desc": None}]
+
+
+def test_sparse_cover_non_default_canvas_plan_transform(tmp_path: Path) -> None:
+    src = _canvas_cover_source(
+        tmp_path, 13.333, 10.0, subtitle_top=4.2, meta_top=8.5, name="tall.pptx"
+    )
+    plan = plan_deck(src, strategy="optimize", preserve_theme_shapes=True)
+    spec = plan.pages[0].optimized_page
+    assert spec is not None
+    assert spec["subtitle"] == "副标题文本"
+    assert spec["items"] == [{"name": "元信息日期", "desc": None}]
+    out = tmp_path / "out" / "tall.pptx"
+    report = transform_deck(
+        src, out, plan=plan, strategy="optimize", preserve_theme_shapes=True
+    )
+    assert report.coverage["preserved"] == 3
+    assert report.notes_migrated == 1
+    rebuilt = Presentation(str(out))
+    assert rebuilt.slide_height == Inches(10.0)
+    assert run_gates(rebuilt).issues == []
+    assert _texts_by_slide(out)[0] == ["非默认画布封面", "副标题文本", "元信息日期"]
+
+
+def test_sparse_cover_4x3_source_with_letterboxed_template(tmp_path: Path) -> None:
+    src = _canvas_cover_source(
+        tmp_path, 10.0, 7.5, subtitle_top=3.0, meta_top=6.6, name="cover_4x3.pptx"
+    )
+    template = Presentation()
+    template.slide_width = Inches(10)
+    template.slide_height = Inches(10)
+    template_path = tmp_path / "template_10x10.pptx"
+    template.save(str(template_path))
+    plan = plan_deck(
+        src,
+        template=template_path,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    spec = plan.pages[0].optimized_page
+    assert spec is not None
+    assert spec["subtitle"] == "副标题文本"
+    assert spec["items"] == [{"name": "元信息日期", "desc": None}]
+    out = tmp_path / "out" / "cover_4x3_letterbox.pptx"
+    report = transform_deck(
+        src,
+        out,
+        template=template_path,
+        plan=plan,
+        strategy="optimize",
+        preserve_theme_shapes=True,
+    )
+    assert report.coverage["preserved"] == 3
+    assert report.notes_migrated == 1
+    rebuilt = Presentation(str(out))
+    assert rebuilt.slide_width == Inches(10)
+    assert rebuilt.slide_height == Inches(10)
+    assert run_gates(rebuilt).issues == []
+    assert _texts_by_slide(out)[0] == ["非默认画布封面", "副标题文本", "元信息日期"]
 
 
 def test_sparse_cover_summary_gates_and_fidelity(
