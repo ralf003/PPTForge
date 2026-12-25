@@ -1,0 +1,514 @@
+{
+  "schema_version": 1,
+  "style_id": "technical",
+  "version": "1.0.0",
+  "display_name": "Technical · 技术蓝图",
+  "description": "技术蓝图/工程评审气质：石墨深底、低对比工程网格感、琥珀结论带与青色结构标注；以图号/台账/规格清单组织高密度信息，适合技术深潜与数据密集评审。",
+  "review_profile_id": "technical",
+  "provenance": {
+    "license": "MIT",
+    "origin": "PPTForge original stylepack; design principles informed by the internal OSS-002 study of general technical-blueprint/engineering-brief conventions; no third-party code, templates, brand assets or AGPL material copied",
+    "assets": "none: no images, icons, templates or font binaries are bundled",
+    "fonts_policy": "no font files bundled; output uses system Microsoft YaHei aliases (latin/ea/cs) with explicit YaHei fallbacks",
+    "source": "PPTForge AESTH-004 built-in stylepack v1"
+  },
+  "tokens": {
+    "palette": {
+      "background": "0B1116",
+      "surface": "101922",
+      "panel": "16232F",
+      "ink": "EEF1EC",
+      "muted": "93A2AD",
+      "accent": "FFB000",
+      "accent_alt": "7CC8D8",
+      "on_accent": "0B1116",
+      "rule": "2E3B46"
+    },
+    "fonts": {
+      "body": "Microsoft YaHei",
+      "display": "Microsoft YaHei",
+      "mono": "Microsoft YaHei",
+      "allowed": [
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "微软雅黑 UI"
+      ],
+      "fallbacks": [
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "微软雅黑 UI"
+      ],
+      "strategy": "原方向使用压缩体与等宽拉丁标注；本包不打包任何字体文件，PPTX 输出统一使用 Microsoft YaHei（latin/ea/cs），以字号、字重、图号标签与台账结构表达工程感，回退 Microsoft YaHei UI / 微软雅黑。"
+    },
+    "type_scale": {
+      "cover_title": 52.0,
+      "cover_sub": 22.0,
+      "section": 36.0,
+      "page_title": 32.0,
+      "item_name": 22.0,
+      "body": 18.0,
+      "caption": 14.0,
+      "footnote": 13.0,
+      "stat": 64.0
+    },
+    "type_ratio": 1.25,
+    "grid": {
+      "columns": 12,
+      "margin_x_in": 0.7,
+      "margin_y_in": 0.5,
+      "gutter_in": 0.18,
+      "baseline_in": 0.1
+    },
+    "spacing": {
+      "xs": 0.08,
+      "sm": 0.15,
+      "md": 0.28,
+      "lg": 0.48,
+      "xl": 0.8
+    },
+    "radius": {
+      "none": 0.0,
+      "sm": 0.0,
+      "md": 0.0,
+      "lg": 0.0
+    },
+    "hairline_pt": 1.0,
+    "line_rules": [
+      "发丝线只允许用于图框、角标、台账行列、规格清单与功能性分区。",
+      "内容/数据/图表/结论页必须有通栏琥珀结论带收束观点；琥珀只用于结论带与关键数值，青色用于结构/数据标注。",
+      "禁止标题下装饰线、孤立色条、圆角卡片、阴影与渐变。"
+    ],
+    "canvas_width_in": 13.333,
+    "canvas_height_in": 7.5,
+    "contrast": {
+      "min_body": 4.5,
+      "min_large": 3.0,
+      "checks": [
+        {
+          "foreground": "ink",
+          "background": "background",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "ink",
+          "background": "surface",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "muted",
+          "background": "background",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "muted",
+          "background": "surface",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "on_accent",
+          "background": "accent",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "on_accent",
+          "background": "accent_alt",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "accent",
+          "background": "background",
+          "minimum": 3.0
+        },
+        {
+          "foreground": "accent_alt",
+          "background": "background",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "ink",
+          "background": "panel",
+          "minimum": 4.5
+        }
+      ]
+    }
+  },
+  "layouts": {
+    "cover": {
+      "purpose": "工程图签式封面：图号/文档号 + 主标题 + 元数据表 + 工程图框，封面即给出图号与版本。",
+      "density": "low",
+      "slots": [
+        {
+          "slot": "doc_id",
+          "kind": "label",
+          "required": true,
+          "max_chars": 24,
+          "color_token": "accent_alt",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "cover_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "subtitle",
+          "kind": "text",
+          "required": false,
+          "max_chars": 60,
+          "color_token": "muted",
+          "size_token": "cover_sub",
+          "font_token": "body"
+        },
+        {
+          "slot": "meta_table",
+          "kind": "text",
+          "required": false,
+          "max_chars": 120,
+          "color_token": "ink",
+          "surface_token": "panel",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "figure_frame",
+          "kind": "panel",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "accent_alt",
+          "surface_token": "surface",
+          "size_token": "caption",
+          "font_token": "mono"
+        }
+      ],
+      "rules": [
+        "封面必须带图号/版本号等可追溯元数据，拒绝空泛装饰封面。",
+        "工程图框只围合结构化图/表内容，不做无意义边框套娃。"
+      ]
+    },
+    "section": {
+      "purpose": "sheet 分隔页：sheet 编号 + 标题 + 范围摘要，延续工程图签语言。",
+      "density": "low",
+      "slots": [
+        {
+          "slot": "sheet_id",
+          "kind": "label",
+          "required": true,
+          "max_chars": 16,
+          "color_token": "accent_alt",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 28,
+          "color_token": "ink",
+          "size_token": "section",
+          "font_token": "display"
+        },
+        {
+          "slot": "summary",
+          "kind": "text",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "muted",
+          "size_token": "body",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "sheet 编号必须可定位，与后续页脚/图注一致。",
+        "分隔页不放 emoji 或装饰性插图。"
+      ]
+    },
+    "content": {
+      "purpose": "流程/结构正文页：标题 + 步骤流或结构块 + 技术注记 + 通栏琥珀结论带。",
+      "density": "high",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "step_flow",
+          "kind": "text",
+          "required": true,
+          "max_chars": 180,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "body"
+        },
+        {
+          "slot": "annotations",
+          "kind": "text",
+          "required": false,
+          "max_chars": 100,
+          "color_token": "muted",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "takeaway_band",
+          "kind": "panel",
+          "required": true,
+          "max_chars": 70,
+          "color_token": "on_accent",
+          "surface_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "每页都必须有通栏琥珀结论带，明确 so-what 与代价。",
+        "线框/箭头只服务结构关系，不是卡片流；禁止圆角与阴影。"
+      ]
+    },
+    "data": {
+      "purpose": "数据台账页：双巨数 + 台账行 + 通栏琥珀结论带，数据密度高但口径清楚。",
+      "density": "high",
+      "slots": [
+        {
+          "slot": "metric_a",
+          "kind": "number",
+          "required": true,
+          "max_chars": 12,
+          "color_token": "ink",
+          "size_token": "stat",
+          "font_token": "display"
+        },
+        {
+          "slot": "metric_b",
+          "kind": "number",
+          "required": false,
+          "max_chars": 12,
+          "color_token": "accent_alt",
+          "size_token": "stat",
+          "font_token": "display"
+        },
+        {
+          "slot": "ledger_rows",
+          "kind": "text",
+          "required": true,
+          "max_chars": 140,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "body"
+        },
+        {
+          "slot": "takeaway_band",
+          "kind": "panel",
+          "required": true,
+          "max_chars": 70,
+          "color_token": "on_accent",
+          "surface_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "每个数字标注单位、时间窗与口径；未审计/草稿限定词必须保留。",
+        "台账行用真实数值与比例，禁止装饰性网格噪音。"
+      ]
+    },
+    "chart": {
+      "purpose": "图表页：标题 + 原生图表 + 技术标注 + 通栏琥珀结论带。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "chart",
+          "kind": "chart",
+          "required": true,
+          "max_chars": 1,
+          "color_token": "accent_alt",
+          "size_token": "caption"
+        },
+        {
+          "slot": "callouts",
+          "kind": "text",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "muted",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "takeaway_band",
+          "kind": "panel",
+          "required": true,
+          "max_chars": 70,
+          "color_token": "on_accent",
+          "surface_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "图表必须是原生可编辑对象，数据与单位可追溯。",
+        "结论带直接给出解读，不把结论藏在图注里。"
+      ]
+    },
+    "table": {
+      "purpose": "规格清单/表格页：标题 + 原生表格 + 图例脚注，适合接口与端点清单。",
+      "density": "high",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "table",
+          "kind": "table",
+          "required": true,
+          "max_chars": 1,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "mono"
+        },
+        {
+          "slot": "legend",
+          "kind": "footer",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "muted",
+          "size_token": "footnote",
+          "font_token": "mono"
+        }
+      ],
+      "rules": [
+        "表格用原生 table 交付，保留表头、单位与合计行口径。",
+        "禁止把表格栅格化成图片或叠满装饰边框。"
+      ]
+    },
+    "quote": {
+      "purpose": "决策/证据引用页：陈述 + 证据引用编号，适合决议登记与依据引用。",
+      "density": "low",
+      "slots": [
+        {
+          "slot": "statement",
+          "kind": "quote",
+          "required": true,
+          "max_chars": 100,
+          "color_token": "ink",
+          "size_token": "item_name",
+          "font_token": "body"
+        },
+        {
+          "slot": "evidence_ref",
+          "kind": "label",
+          "required": true,
+          "max_chars": 60,
+          "color_token": "accent_alt",
+          "size_token": "caption",
+          "font_token": "mono"
+        }
+      ],
+      "rules": [
+        "引用必须带 REF/证据编号，可追溯到出处。",
+        "不添加装饰引号图形或 emoji。"
+      ]
+    },
+    "summary": {
+      "purpose": "决议登记页：议题/结论/代价台账 + 通栏琥珀结论带，收束为待拍板事项。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 32,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "decision_rows",
+          "kind": "text",
+          "required": true,
+          "max_chars": 160,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "body"
+        },
+        {
+          "slot": "takeaway_band",
+          "kind": "panel",
+          "required": true,
+          "max_chars": 70,
+          "color_token": "on_accent",
+          "surface_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "决议页只登记已给证据支持的结论、代价与待拍板项。",
+        "通栏琥珀结论带是唯一强强调，不再叠加第二块高饱和色带。"
+      ]
+    }
+  },
+  "anti_slop": [
+    {
+      "rule_id": "SLOP001",
+      "name": "标题下装饰线",
+      "description": "标题下细线/色条属于装饰噪音；技术页用图框、图号与字号层级建立结构。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP002",
+      "name": "无意义色条",
+      "description": "孤立色条不承载信息；琥珀只用于结论带/关键数值，青色只用于结构标注。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP003",
+      "name": "默认字体敷衍",
+      "description": "显式使用 Calibri/Arial/等线等系统默认字体；全稿统一 Microsoft YaHei 并显式设置 latin/ea/cs。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP004",
+      "name": "堆叠圆角空卡片",
+      "description": "圆角空卡片破坏工程图框语言；禁止堆叠无内容卡片。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP005",
+      "name": "emoji 图标",
+      "description": "emoji 在工程评审中不专业且跨端渲染不稳；用图号、编号与几何标注替代。",
+      "severity": "redline"
+    }
+  ],
+  "style_bans": [
+    "禁止圆角、投影与渐变；图框/角标/网格线为唯一装饰语法。",
+    "琥珀色只用于结论带与关键数值，不做背景大面积铺色。",
+    "深底页不得使用黑字或低对比灰字；正文对比度必须 ≥4.5。",
+    "禁止把图表/表格栅格化为图片。",
+    "禁止在 XML 中写入未打包的外部字体名（压缩体/等宽字形只是设计意图说明）。"
+  ]
+}

@@ -1,0 +1,492 @@
+{
+  "schema_version": 1,
+  "style_id": "editorial",
+  "version": "1.0.0",
+  "display_name": "Editorial · 纸本评论",
+  "description": "纸本评论/技术刊跨页气质：暖纸底、墨色文字、单一铁锈锚点色；用超大字阶、分栏留白与实心命题面板建立层级，适合对外阅读与评审材料。",
+  "review_profile_id": "editorial",
+  "provenance": {
+    "license": "MIT",
+    "origin": "PPTForge original stylepack; design principles informed by the internal OSS-002 study of general editorial layout conventions; no third-party code, templates, brand assets or AGPL material copied",
+    "assets": "none: no images, icons, templates or font binaries are bundled",
+    "fonts_policy": "no font files bundled; output uses system Microsoft YaHei aliases (latin/ea/cs) with explicit YaHei fallbacks",
+    "source": "PPTForge AESTH-004 built-in stylepack v1"
+  },
+  "tokens": {
+    "palette": {
+      "background": "F3EEE3",
+      "surface": "FAF6EC",
+      "panel": "181511",
+      "ink": "181511",
+      "muted": "6B5F4F",
+      "accent": "B23A1E",
+      "accent_alt": "3C352B",
+      "on_accent": "FFFFFF",
+      "rule": "C9BEA9"
+    },
+    "fonts": {
+      "body": "Microsoft YaHei",
+      "display": "Microsoft YaHei",
+      "mono": "Microsoft YaHei",
+      "allowed": [
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "微软雅黑 UI"
+      ],
+      "fallbacks": [
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "微软雅黑 UI"
+      ],
+      "strategy": "原方向偏衬线/宋体与拉丁刊头；本包不打包任何字体文件，PPTX 输出统一使用 Microsoft YaHei（latin/ea/cs），以字号、字重、分栏与留白表达纸本层级，回退 Microsoft YaHei UI / 微软雅黑。"
+    },
+    "type_scale": {
+      "cover_title": 64.0,
+      "cover_sub": 24.0,
+      "section": 40.0,
+      "page_title": 34.0,
+      "item_name": 24.0,
+      "body": 18.0,
+      "caption": 14.0,
+      "footnote": 13.0,
+      "stat": 72.0
+    },
+    "type_ratio": 1.333,
+    "grid": {
+      "columns": 12,
+      "margin_x_in": 0.83,
+      "margin_y_in": 0.55,
+      "gutter_in": 0.22,
+      "baseline_in": 0.12
+    },
+    "spacing": {
+      "xs": 0.1,
+      "sm": 0.2,
+      "md": 0.38,
+      "lg": 0.65,
+      "xl": 1.0
+    },
+    "radius": {
+      "none": 0.0,
+      "sm": 0.0,
+      "md": 0.0,
+      "lg": 0.0
+    },
+    "hairline_pt": 1.0,
+    "line_rules": [
+      "发丝线只允许用于报头双线、分栏之间、表格账本分隔与拉引结论边界。",
+      "禁止标题下装饰线、孤立无意义色条、圆角卡片与阴影；高度与层级靠字号与留白。",
+      "铁锈锚点色只出现在承载核心命题或结论的实心面板/数字上，不作为装饰色条。"
+    ],
+    "canvas_width_in": 13.333,
+    "canvas_height_in": 7.5,
+    "contrast": {
+      "min_body": 4.5,
+      "min_large": 3.0,
+      "checks": [
+        {
+          "foreground": "ink",
+          "background": "background",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "ink",
+          "background": "surface",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "muted",
+          "background": "background",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "muted",
+          "background": "surface",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "on_accent",
+          "background": "accent",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "on_accent",
+          "background": "accent_alt",
+          "minimum": 4.5
+        },
+        {
+          "foreground": "accent",
+          "background": "background",
+          "minimum": 3.0
+        },
+        {
+          "foreground": "accent",
+          "background": "surface",
+          "minimum": 3.0
+        },
+        {
+          "foreground": "background",
+          "background": "panel",
+          "minimum": 4.5
+        }
+      ]
+    }
+  },
+  "layouts": {
+    "cover": {
+      "purpose": "报头式封面：先给刊头/期号，再给论点标题，右侧实心锚点面板承载全稿核心命题。",
+      "density": "low",
+      "slots": [
+        {
+          "slot": "kicker",
+          "kind": "label",
+          "required": false,
+          "max_chars": 32,
+          "color_token": "accent",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "cover_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "subtitle",
+          "kind": "text",
+          "required": false,
+          "max_chars": 60,
+          "color_token": "muted",
+          "size_token": "cover_sub",
+          "font_token": "body"
+        },
+        {
+          "slot": "thesis_panel",
+          "kind": "panel",
+          "required": true,
+          "max_chars": 90,
+          "color_token": "on_accent",
+          "surface_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "封面即给出论点：核心命题放进唯一实心锚点面板，不做装饰色条。",
+        "报头细粗双线只承担刊头结构，不作为标题下装饰线。"
+      ]
+    },
+    "section": {
+      "purpose": "章节扉页：大字号页题 + 一句导语，留白为主，作为全稿节奏停顿。",
+      "density": "low",
+      "slots": [
+        {
+          "slot": "kicker",
+          "kind": "label",
+          "required": false,
+          "max_chars": 32,
+          "color_token": "accent",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 32,
+          "color_token": "ink",
+          "size_token": "section",
+          "font_token": "display"
+        },
+        {
+          "slot": "intro",
+          "kind": "text",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "muted",
+          "size_token": "cover_sub",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "章节页只放一个主张，不堆叠目录式小卡片。",
+        "序号与刊头信息放边栏小字，不与标题争抢焦点。"
+      ]
+    },
+    "content": {
+      "purpose": "评论正文页：页题 + 主栏正文 + 边栏事实，突出单一主张。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "body",
+          "kind": "text",
+          "required": true,
+          "max_chars": 240,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "body"
+        },
+        {
+          "slot": "sidebar_facts",
+          "kind": "text",
+          "required": false,
+          "max_chars": 90,
+          "color_token": "muted",
+          "size_token": "caption",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "主栏正文控制在 12 栏网格内的阅读宽度，边栏只放事实/注释。",
+        "禁止三栏同构卡片流；页面结构随内容形态变化。"
+      ]
+    },
+    "data": {
+      "purpose": "数据对撞页：巨号数字 + 边栏事实 + 拉引结论，数字是本页视觉锚点。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "headline_number",
+          "kind": "number",
+          "required": true,
+          "max_chars": 12,
+          "color_token": "ink",
+          "size_token": "stat",
+          "font_token": "display"
+        },
+        {
+          "slot": "comparison_number",
+          "kind": "number",
+          "required": false,
+          "max_chars": 12,
+          "color_token": "accent",
+          "size_token": "stat",
+          "font_token": "display"
+        },
+        {
+          "slot": "sidebar_facts",
+          "kind": "text",
+          "required": false,
+          "max_chars": 90,
+          "color_token": "muted",
+          "size_token": "caption",
+          "font_token": "body"
+        },
+        {
+          "slot": "pull_quote",
+          "kind": "quote",
+          "required": true,
+          "max_chars": 80,
+          "color_token": "ink",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "数字必须有单位与口径注，不能只剩装饰性大数字。",
+        "对比关系用字号与排布直接表达，禁止给数据加圆角卡片容器。"
+      ]
+    },
+    "chart": {
+      "purpose": "图表评论页：标题 + 原生图表 + 拉引结论，图服务于一个可读结论。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "chart",
+          "kind": "chart",
+          "required": true,
+          "max_chars": 1,
+          "color_token": "accent",
+          "size_token": "caption"
+        },
+        {
+          "slot": "takeaway",
+          "kind": "quote",
+          "required": true,
+          "max_chars": 60,
+          "color_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "图表优先原生可编辑对象，标题即结论，单位与来源进图注/备注。",
+        "禁止在图表周围堆叠装饰色条或阴影卡片。"
+      ]
+    },
+    "table": {
+      "purpose": "账本式表格页：标题 + 原生表格 + 口径脚注，只有表头与分隔线。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 36,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "table",
+          "kind": "table",
+          "required": true,
+          "max_chars": 1,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "body"
+        },
+        {
+          "slot": "source_note",
+          "kind": "footer",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "muted",
+          "size_token": "footnote",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "表格用原生 table 交付，细线只作账本列/行分隔。",
+        "口径、来源与缺口写入脚注或备注，不压缩字号硬塞图面。"
+      ]
+    },
+    "quote": {
+      "purpose": "拉引页：大字引语 + 出处 + 上下文，用双线边界替代装饰引号图形。",
+      "density": "low",
+      "slots": [
+        {
+          "slot": "quote",
+          "kind": "quote",
+          "required": true,
+          "max_chars": 120,
+          "color_token": "ink",
+          "size_token": "section",
+          "font_token": "display"
+        },
+        {
+          "slot": "attribution",
+          "kind": "label",
+          "required": true,
+          "max_chars": 48,
+          "color_token": "accent",
+          "size_token": "caption",
+          "font_token": "mono"
+        },
+        {
+          "slot": "context",
+          "kind": "text",
+          "required": false,
+          "max_chars": 80,
+          "color_token": "muted",
+          "size_token": "caption",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "引语必须可追溯，出处与上下文缺一不可。",
+        "不添加 emoji、引号贴纸或装饰性色块。"
+      ]
+    },
+    "summary": {
+      "purpose": "评论结论页：结论条目 + 底部铁锈/深墨后果带，收束全稿。",
+      "density": "medium",
+      "slots": [
+        {
+          "slot": "title",
+          "kind": "heading",
+          "required": true,
+          "max_chars": 32,
+          "color_token": "ink",
+          "size_token": "page_title",
+          "font_token": "display"
+        },
+        {
+          "slot": "takeaways",
+          "kind": "text",
+          "required": true,
+          "max_chars": 180,
+          "color_token": "ink",
+          "size_token": "body",
+          "font_token": "body"
+        },
+        {
+          "slot": "consequence_band",
+          "kind": "panel",
+          "required": true,
+          "max_chars": 80,
+          "color_token": "on_accent",
+          "surface_token": "accent",
+          "size_token": "item_name",
+          "font_token": "body"
+        }
+      ],
+      "rules": [
+        "结论页不引入新事实，只收束已给证据与代价。",
+        "底部后果带是唯一实心锚点，禁止再加第二块竞争色块。"
+      ]
+    }
+  },
+  "anti_slop": [
+    {
+      "rule_id": "SLOP001",
+      "name": "标题下装饰线",
+      "description": "标题下方紧贴细线/色条；纸本层级靠大字阶、分栏与留白，不靠标题下划线。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP002",
+      "name": "无意义色条",
+      "description": "与内容无关联的孤立色条；铁锈色只用于承载论点的实心面板或数字。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP003",
+      "name": "默认字体敷衍",
+      "description": "显式使用 Calibri/Arial/等线等系统默认字体；全稿统一 Microsoft YaHei 并显式设置 latin/ea/cs。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP004",
+      "name": "堆叠圆角空卡片",
+      "description": "圆角容器堆叠与纸本评论气质冲突；禁止无内容承载的圆角卡片。",
+      "severity": "redline"
+    },
+    {
+      "rule_id": "SLOP005",
+      "name": "emoji 图标",
+      "description": "emoji/dingbat 破坏刊物感且跨端渲染不稳；用编号、几何或文字标签替代。",
+      "severity": "redline"
+    }
+  ],
+  "style_bans": [
+    "禁止圆角、投影、渐变与玻璃拟态。",
+    "禁止把正文排成均匀小卡片网格或三栏同构页。",
+    "禁止在 XML 中写入未打包的衬线字体名（外部字体不随包分发）。",
+    "禁止使用 emoji 或装饰引号贴纸。",
+    "禁止用铁锈色做无信息角色的细色条或背景噪点。"
+  ]
+}
