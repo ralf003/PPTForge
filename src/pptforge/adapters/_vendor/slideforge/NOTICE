@@ -1,0 +1,48 @@
+SlideForge vendored component notice
+====================================
+
+Upstream project: SlideForge
+Source URL: https://github.com/123zhaozheng/SlideForge
+Pinned commit: ba6f64ab293ec60b4e069e684168a4e3c804ec63
+Upstream license: MIT (Copyright (c) 2026 SlideForge Contributors)
+Full license text: LICENSE in this directory (copied verbatim from upstream).
+
+Files copied
+------------
+- scripts/pptx_kit.py -> src/pptforge/adapters/_vendor/slideforge/pptx_kit.py
+- LICENSE -> src/pptforge/adapters/_vendor/slideforge/LICENSE
+
+Files intentionally NOT copied
+------------------------------
+- scripts/render_pptx.py: uses PyMuPDF/fitz (AGPL-3.0 / commercial dual license);
+  PPTForge uses its own preview + gates instead.
+- scripts/generate_components.py: calls an external image API; this adapter is
+  offline by default and performs zero external image generation.
+- extract_components.py, generate_blueprint.py, edit_blueprint.py,
+  canvas_studio.py, prepare_baseboard.py, canvas_ui.html, docs, examples:
+  not needed by the native adapter and not copied.
+- No brand, template, font, or example image assets were copied.
+
+Dependency audit
+----------------
+The vendored pptx_kit.py imports only the Python standard library, python-pptx,
+and Pillow. Upstream requirements.txt lists numpy/requests/python-dotenv for
+other scripts, but pptx_kit.py does not import them. No new dependency was added
+to pyproject.toml; no AGPL component is pulled in.
+
+Modifications to the vendored file
+----------------------------------
+- Added a provenance header comment.
+- Formatting/typing updates to satisfy PPTForge ruff/mypy rules (modern type
+  annotations, line wrapping within 100 columns, Presentation class alias for
+  return/parameter annotations).
+- Moved three RGBColor(...) default-argument calls to module-level constants
+  with identical values (ruff B008).
+- _set_cell_borders inserts lnL/lnR/lnT/lnB at the start of a:tcPr in schema
+  order (before fill/cell3D/headers/extLst) to fix OOXML CT_TableCellProperties
+  child ordering for add_table_matrix (review AESTH-003 #1).
+- Added prepare_slot_image and updated add_image_slot: preserve source bytes
+  and format when no crop/mask is needed; keep JPEG as JPEG for opaque cropped
+  images; use PNG only for alpha/mask; clamp image slot height to the declared
+  bounding box instead of forcing min 0.3in (review AESTH-003 #5/#8).
+OOXML construction intent and palette values are otherwise unchanged.
