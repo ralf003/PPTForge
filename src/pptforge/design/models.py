@@ -1339,6 +1339,7 @@ class DeckDesignReview(DesignModel):
     errors: list[str] = field(default_factory=list)
     truncated: bool = False
     schema_version: int = DESIGN_SCHEMA_VERSION
+    appendix: dict[str, Any] | None = None
 
     def validate(self) -> None:
         ensure_int(self.schema_version, "schema_version")
@@ -1410,13 +1411,19 @@ class DeckDesignReview(DesignModel):
                 )
         _validate_str_list(self.errors, "errors")
         ensure_bool(self.truncated, "truncated")
+        if self.appendix is not None:
+            appendix_map = ensure_mapping(self.appendix, "appendix")
+            cleaned_appendix = sanitize_json_value(dict(appendix_map), "appendix")
+            if not isinstance(cleaned_appendix, dict):
+                raise DesignValidationError("必须是对象", field="appendix")
+            object.__setattr__(self, "appendix", cleaned_appendix)
 
     @property
     def passed(self) -> bool:
         return self.verdict == "pass"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "profile_id": self.profile_id,
             "profile_version": self.profile_version,
@@ -1440,6 +1447,9 @@ class DeckDesignReview(DesignModel):
             "errors": list(self.errors),
             "truncated": self.truncated,
         }
+        if self.appendix is not None:
+            payload["appendix"] = sanitize_json_value(self.appendix, "appendix")
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -1462,6 +1472,7 @@ class DeckDesignReview(DesignModel):
             "unassessed_dimensions",
             "errors",
             "truncated",
+            "appendix",
         )
         required = (
             "schema_version",
@@ -1527,6 +1538,13 @@ class DeckDesignReview(DesignModel):
             ),
             errors=_validate_str_list(data.get("errors", []), "errors"),
             truncated=ensure_bool(data.get("truncated", False), "truncated"),
+            appendix=(
+                None
+                if data.get("appendix") is None
+                else sanitize_json_value(
+                    dict(ensure_mapping(data["appendix"], "appendix")), "appendix"
+                )
+            ),
         )
 
 
@@ -1960,4 +1978,5 @@ class ReviewRequest:
     roles: list[str] | None = None
     pptx_path: str | Path | None = None
     input_sha256: str | None = None
+    render_paths: tuple[str | Path, ...] | None = None
 

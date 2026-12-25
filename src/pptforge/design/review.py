@@ -273,8 +273,10 @@ def review_deck(
 
     render_features = None
     render_shas: list[str] = []
+    render_paths: tuple[str | Path, ...] | None = None
     if renders is not None:
         render_list = [Path(item) for item in renders]
+        render_paths = tuple(render_list)
         render_roles: list[str | None]
         if roles_list is not None:
             render_roles = list(roles_list)
@@ -318,6 +320,7 @@ def review_deck(
         roles=roles_list,
         pptx_path=pptx_path,
         input_sha256=input_sha,
+        render_paths=render_paths,
     )
     result = active_critic.critique(request)
     if not isinstance(result, CriticResult):

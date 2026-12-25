@@ -145,6 +145,7 @@ def review_json_schema() -> dict[str, Any]:
             },
             "errors": {"type": "array", "items": {"type": "string"}},
             "truncated": {"type": "boolean"},
+            "appendix": {"type": ["object", "null"]},
         },
         "$defs": {
             "finding": _finding_def(),
