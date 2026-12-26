@@ -3661,6 +3661,240 @@ def test_live_negative_origin_shape_is_clipped(tmp_path: Path) -> None:
     assert "const x0 = Math.max(0, px);" in script
     assert "const x1 = Math.min(W, px + pw);" in script
 
+
+def test_run_size_scaling_consistent_when_block_hits_max(tmp_path: Path) -> None:
+    snapshot = {
+        "schema_version": 1,
+        "title": "run clamp consistency",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "Big small",
+                        "rect": {"x": 100, "y": 100, "w": 1200, "h": 200},
+                        "font_size_px": 376,
+                        "color": "#111111",
+                        "font_family": "Archivo",
+                        "bold": True,
+                        "runs": [
+                            {
+                                "text": "Big ",
+                                "bold": True,
+                                "color": "#111111",
+                                "font_size_px": 376,
+                                "font_family": "Archivo",
+                            },
+                            {
+                                "text": "small",
+                                "bold": True,
+                                "color": "#111111",
+                                "font_size_px": 188,
+                                "font_family": "Archivo",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    deck = html_native._parse_snapshot(snapshot)
+    canvas = html_native._resolve_snapshot_canvas("wide", 1920.0, 1080.0)
+    spec = deck.pages[0].text_blocks[0]
+    styles = html_native._build_char_styles(
+        spec, canvas.px_per_inch, 200.0, 13.0, 200.0
+    )
+    run_fs_px = styles[-1][1].fs_px
+    assert run_fs_px * 72.0 / canvas.px_per_inch == pytest.approx(141.0, abs=0.01)
+    bp = snapshot_to_blueprint(snapshot, canvas="wide")
+    block = bp.pages[0].text_blocks[0]
+    assert block.font_size_pt == pytest.approx(200.0, abs=0.01)
+    if _RICH_TEXT_SUPPORTED:
+        assert block.runs[-1].font_size_pt == pytest.approx(141.0, abs=0.01)
+    else:
+        assert "small" in block.text
+    layout = html_native._compute_layout(
+        spec,
+        block.font_size_pt,
+        canvas.px_per_inch,
+        1920.0,
+        1080.0,
+        min_pt=13.0,
+        max_pt=200.0,
+    )
+    assert layout is not None
+    assert layout.box_h >= block.font_size_pt * 1.28 / 72.0
+    policy = _layout_regression_policy()
+    result = convert_html_to_native(
+        snapshot, tmp_path / "run-clamp-out", canvas="wide", policy=policy
+    )
+    assert result.report["gates"]["static_ok"] is True
+    assert result.report["gates"]["editability_ok"] is True
+    artifact = json.loads(
+        (tmp_path / "run-clamp-out" / "blueprint.json").read_text(encoding="utf-8")
+    )
+    art_block = artifact["pages"][0]["text_blocks"][0]
+    if art_block.get("runs"):
+        assert art_block["runs"][-1]["font_size_pt"] == pytest.approx(141.0, abs=0.01)
+
+
+def test_snapshot_resource_caps_reject_excessive_inputs() -> None:
+    base_page = {
+        "role": "content",
+        "background": "#FFFFFF",
+        "text_blocks": [
+            {
+                "text": "x",
+                "rect": {"x": 10, "y": 10, "w": 100, "h": 30},
+                "font_size_px": 18,
+                "color": "#111111",
+            }
+        ],
+    }
+
+    def base_snapshot() -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "title": "caps",
+            "width_px": 1920,
+            "height_px": 1080,
+            "pages": [copy.deepcopy(base_page)],
+        }
+
+    too_many_pages = base_snapshot()
+    too_many_pages["pages"] = [copy.deepcopy(base_page) for _ in range(101)]
+    with pytest.raises(HtmlToNativeError, match="pages"):
+        snapshot_to_blueprint(too_many_pages)
+    too_wide = base_snapshot()
+    too_wide["width_px"] = 12001
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        snapshot_to_blueprint(too_wide)
+    assert exc_info.value.code == "invalid_snapshot"
+    too_tall = base_snapshot()
+    too_tall["height_px"] = 13000
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        snapshot_to_blueprint(too_tall)
+    assert exc_info.value.code == "invalid_snapshot"
+    too_many_shapes = base_snapshot()
+    too_many_shapes["pages"][0]["shapes"] = [
+        {"rect": {"x": 10, "y": 10, "w": 10, "h": 10}, "fill": "#111111"}
+        for _ in range(2001)
+    ]
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        snapshot_to_blueprint(too_many_shapes)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert "shapes" in exc_info.value.message
+    too_many_texts = base_snapshot()
+    too_many_texts["pages"] = [
+        {
+            "role": "content",
+            "background": "#FFFFFF",
+            "text_blocks": [
+                {
+                    "text": "t",
+                    "rect": {"x": 10, "y": 10, "w": 100, "h": 30},
+                    "font_size_px": 18,
+                    "color": "#111111",
+                }
+                for _ in range(1501)
+            ],
+        }
+    ]
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        snapshot_to_blueprint(too_many_texts)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert "text_blocks" in exc_info.value.message
+    too_many_total = base_snapshot()
+    too_many_total["pages"][0]["shapes"] = [
+        {"rect": {"x": 10, "y": 10, "w": 10, "h": 10}, "fill": "#111111"}
+        for _ in range(1900)
+    ]
+    too_many_total["pages"][0]["lines"] = [
+        {"x1": 0, "y1": 0, "x2": 10, "y2": 0, "color": "#111111"}
+        for _ in range(2100)
+    ]
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        snapshot_to_blueprint(too_many_total)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert "lines" in exc_info.value.message or "元素总数" in exc_info.value.message
+    script = _builtin_extractor_script()
+    assert "__CAP_" not in script
+    for marker in (
+        "PTF_LIMIT_PAGE_SIZE",
+        "PTF_LIMIT_DOM_ELEMENTS",
+        "PTF_LIMIT_GRID_LINES",
+        "PTF_LIMIT_SHAPES",
+        "PTF_LIMIT_TEXT_BLOCKS",
+        "EXTRACTOR_LIMIT",
+    ):
+        assert marker in script
+
+
+def test_live_resource_caps_reject_malicious_html(tmp_path: Path) -> None:
+    grid_html = tmp_path / "grid.html"
+    grid_html.write_text(
+        """<!doctype html><html><head><style>
+*{box-sizing:border-box;margin:0;padding:0}
+.slide{position:relative;width:1920px;height:1080px;background:#fff;overflow:hidden}
+.grid{position:absolute;left:0;top:0;width:1920px;height:1080px;
+      background:repeating-linear-gradient(#eee 0 1px, transparent 1px 2px);
+      background-size:2px 2px}
+.t{position:absolute;left:100px;top:100px;font:700 40px/1.2 sans-serif;color:#111}
+</style></head><body><div class="slide"><div class="grid"></div>
+<div class="t">Grid bomb</div></div></body></html>
+""",
+        encoding="utf-8",
+    )
+    try:
+        extract_html_snapshot(grid_html)
+    except HtmlToNativeError as exc:
+        assert exc.code in {"extractor_limit_exceeded", "html_extraction_not_available"}
+    else:
+        raise AssertionError("expected huge repeating gradient to be rejected")
+
+    many = tmp_path / "many.html"
+    many.write_text(
+        "<!doctype html><html><body><div class='slide'>"
+        + "".join("<div></div>" for _ in range(5001))
+        + "<div>text</div></div></body></html>",
+        encoding="utf-8",
+    )
+    try:
+        extract_html_snapshot(many)
+    except HtmlToNativeError as exc:
+        assert exc.code in {"extractor_limit_exceeded", "html_extraction_not_available"}
+    else:
+        raise AssertionError("expected too many DOM elements to be rejected")
+
+    huge_svg = tmp_path / "huge_svg.html"
+    huge_svg.write_text(
+        """<!doctype html><html><head><style>
+*{box-sizing:border-box;margin:0;padding:0}
+.slide{position:relative;width:1920px;height:1080px;background:#fff;overflow:hidden}
+.big{position:absolute;left:60px;top:40px}
+</style></head><body><div class="slide">
+<div class="t" style="position:absolute;left:80px;top:80px">Raster area</div>
+<svg class="big" xmlns="http://www.w3.org/2000/svg" width="1800" height="1000">
+<rect width="1800" height="1000" fill="#1E2BFF"/></svg>
+</div></body></html>
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        extract_html_snapshot(
+            huge_svg,
+            assets_dir=tmp_path / "huge_assets",
+            raster_selectors=[".big"],
+            raster_scale=8,
+        )
+    assert exc_info.value.code in {
+        "extractor_limit_exceeded",
+        "html_extraction_not_available",
+    }
+
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]
     docs = (root / "docs" / "design" / "html-native-bridge.md").read_text(

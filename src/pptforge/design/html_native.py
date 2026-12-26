@@ -81,6 +81,16 @@ DEFAULT_MAX_FONT_PT = 200.0
 DEFAULT_RASTER_SCALE = 2.0
 DEFAULT_PAGE_SELECTOR = ".slide"
 DEFAULT_EXTRACTOR_TIMEOUT_S = 180.0
+MAX_SNAPSHOT_PAGES = 100
+MAX_PAGE_DIMENSION_PX = 12000.0
+MAX_DOM_ELEMENTS = 5000
+MAX_ELEMENTS_PER_PAGE = 4000
+MAX_SHAPES_PER_PAGE = 2000
+MAX_LINES_PER_PAGE = 2000
+MAX_TEXT_BLOCKS_PER_PAGE = 1500
+MAX_IMAGES_PER_PAGE = 500
+MAX_GRID_LINES = 400
+MAX_RASTER_PIXELS = 64_000_000
 NO_SANDBOX_OPT_IN_ENV = "PPTFORGE_HTML_ALLOW_NO_SANDBOX"
 
 _NATIVE_TEXT_FIELDS = frozenset(
@@ -855,10 +865,16 @@ def _parse_snapshot(payload: Any) -> _SnapshotDeck:
     width_raw = mapping.get("width_px", mapping.get("width"))
     height_raw = mapping.get("height_px", mapping.get("height"))
     width_px = _as_float(
-        width_raw, "snapshot.width_px", exclusive_minimum=0.0, maximum=50000.0
+        width_raw,
+        "snapshot.width_px",
+        exclusive_minimum=0.0,
+        maximum=MAX_PAGE_DIMENSION_PX,
     )
     height_px = _as_float(
-        height_raw, "snapshot.height_px", exclusive_minimum=0.0, maximum=50000.0
+        height_raw,
+        "snapshot.height_px",
+        exclusive_minimum=0.0,
+        maximum=MAX_PAGE_DIMENSION_PX,
     )
     if "pages" in mapping and "slides" in mapping:
         raise _fail("invalid_snapshot", "snapshot 同时提供了 pages 与 slides")
@@ -868,7 +884,36 @@ def _parse_snapshot(payload: Any) -> _SnapshotDeck:
     pages_raw = _as_list(mapping[pages_key], f"snapshot.{pages_key}")
     if not pages_raw:
         raise _fail("invalid_snapshot", "snapshot.pages 至少需要一页")
+    if len(pages_raw) > MAX_SNAPSHOT_PAGES:
+        raise _fail(
+            "invalid_snapshot",
+            f"snapshot.pages 数量超过上限 {MAX_SNAPSHOT_PAGES}（收到 {len(pages_raw)}）",
+        )
     pages = tuple(_parse_page_spec(item, i) for i, item in enumerate(pages_raw))
+    for index, page in enumerate(pages):
+        counts = (
+            ("shapes", len(page.shapes), MAX_SHAPES_PER_PAGE),
+            ("lines", len(page.lines), MAX_LINES_PER_PAGE),
+            ("text_blocks", len(page.text_blocks), MAX_TEXT_BLOCKS_PER_PAGE),
+            ("images", len(page.images), MAX_IMAGES_PER_PAGE),
+        )
+        for name, count, limit in counts:
+            if count > limit:
+                raise _fail(
+                    "invalid_snapshot",
+                    f"pages[{index}].{name} 数量 {count} 超过上限 {limit}",
+                )
+        total = (
+            len(page.shapes)
+            + len(page.lines)
+            + len(page.text_blocks)
+            + len(page.images)
+        )
+        if total > MAX_ELEMENTS_PER_PAGE:
+            raise _fail(
+                "invalid_snapshot",
+                f"pages[{index}] 元素总数 {total} 超过上限 {MAX_ELEMENTS_PER_PAGE}",
+            )
     if not any(
         any(bool(block.text.strip()) for block in page.text_blocks) for page in pages
     ):
@@ -1424,7 +1469,7 @@ def _build_char_styles(
             run_fs_px = base_fs_px
         else:
             run_pt = _clamp(
-                run.font_size_px * _PT_PER_IN / ppi * scale_ratio, min_pt, max_pt
+                run.font_size_px * _PT_PER_IN / ppi, min_pt, max_pt
             )
             run_fs_px = run_pt * ppi / _PT_PER_IN
         spacing_src = (
@@ -1585,7 +1630,7 @@ def _compute_layout(
     for run in spec.runs:
         if run.font_size_px is not None:
             run_sizes_pt.append(
-                _clamp(run.font_size_px * _PT_PER_IN / ppi * scale_ratio, min_pt, max_pt)
+                _clamp(run.font_size_px * _PT_PER_IN / ppi, min_pt, max_pt)
             )
     effective_pt = max([pt, *run_sizes_pt]) if run_sizes_pt else pt
     fs_px = effective_pt * ppi / _PT_PER_IN
@@ -2632,7 +2677,7 @@ def _map_snapshot_page(
                     diag.font_families_used.append(run_family)
             run_size_pt: float | None = None
             if run_spec.font_size_px is not None:
-                run_nominal = run_spec.font_size_px * _PT_PER_IN / ppi * font_scale
+                run_nominal = run_spec.font_size_px * _PT_PER_IN / ppi
                 run_size_pt = round(_clamp(run_nominal, min_pt, max_pt), 2)
             run_spacing_pt = _letter_spacing_pt(
                 run_spec.letter_spacing_px, ppi, font_scale
@@ -3648,6 +3693,21 @@ EXTRACT_JS = r"""
   const sr = slide.getBoundingClientRect();
   const W = sr.width;
   const H = sr.height;
+  const LIMITS = {
+    maxElements: __CAP_MAX_DOM_ELEMENTS__,
+    maxShapes: __CAP_MAX_SHAPES__,
+    maxLines: __CAP_MAX_LINES__,
+    maxTextBlocks: __CAP_MAX_TEXT_BLOCKS__,
+    maxGridLines: __CAP_MAX_GRID_LINES__,
+    maxPageDim: __CAP_MAX_PAGE_DIM__,
+  };
+  if (!(W > 0) || !(H > 0) || W > LIMITS.maxPageDim || H > LIMITS.maxPageDim) {
+    throw new Error('PTF_LIMIT_PAGE_SIZE');
+  }
+  const allElements = slide.querySelectorAll('*');
+  if (allElements.length > LIMITS.maxElements) {
+    throw new Error('PTF_LIMIT_DOM_ELEMENTS');
+  }
   const isRaster = (el) => rasterSelectors.some((sel) => {
     try { return !!el.closest(sel); } catch (e) { return false; }
   });
@@ -3710,6 +3770,9 @@ EXTRACT_JS = r"""
     const w = x1 - x0;
     const h = y1 - y0;
     if (w <= 0.01 || h <= 0.01) return;
+    if (shapes.length >= LIMITS.maxShapes) {
+      throw new Error('PTF_LIMIT_SHAPES');
+    }
     shapes.push({
       rect: { x: +x0.toFixed(2), y: +y0.toFixed(2), w: +w.toFixed(2), h: +h.toFixed(2) },
       fill: fill || null,
@@ -3727,13 +3790,16 @@ EXTRACT_JS = r"""
     const bx = cl(x2, W);
     const by = cl(y2, H);
     if (Math.abs(ax - bx) < 0.01 && Math.abs(ay - by) < 0.01) return;
+    if (lines.length >= LIMITS.maxLines) {
+      throw new Error('PTF_LIMIT_LINES');
+    }
     lines.push({
       x1: +ax.toFixed(2), y1: +ay.toFixed(2), x2: +bx.toFixed(2), y2: +by.toFixed(2),
       color, width_px: +Math.max(0.1, widthPx).toFixed(2), dashed: !!dashed,
     });
   }
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'BR', 'LINK', 'META', 'NOSCRIPT', 'TEMPLATE']);
-  for (const el of slide.querySelectorAll('*')) {
+  for (const el of allElements) {
     const tag = el.tagName.toUpperCase();
     if (SKIP_TAGS.has(tag)) continue;
     if (el.closest('svg') || isRaster(el) || isNotes(el)) continue;
@@ -3751,6 +3817,10 @@ EXTRACT_JS = r"""
       const gc = m ? parseColor(m[0]) : null;
       const grid = parseFloat(cs.backgroundSize) || 96;
       if (gc && gc.a > 0.001 && grid >= 2) {
+        const gridLines = Math.ceil(W / grid) + Math.ceil(H / grid);
+        if (gridLines > LIMITS.maxGridLines) {
+          throw new Error('PTF_LIMIT_GRID_LINES');
+        }
         const col = toHex(blend(gc, slideBg));
         for (let gx = 0; gx < W; gx += grid) addShape(gx, 0, 1, H, col, null, 1, false, 0, false);
         for (let gy = 0; gy < H; gy += grid) addShape(0, gy, W, 1, col, null, 1, false, 0, false);
@@ -4063,6 +4133,9 @@ EXTRACT_JS = r"""
       pre: !!base.pre,
     };
     if (base.family) block.font_family = base.family;
+    if (blocks.length >= LIMITS.maxTextBlocks) {
+      throw new Error('PTF_LIMIT_TEXT_BLOCKS');
+    }
     if (blockRuns.length > 1) {
       block.runs = blockRuns.map((seg) => {
         const run = {
@@ -4320,6 +4393,15 @@ def rasterize_page_assets(browser, page, html_path, slide_index, page_no, select
             rect = info["rect"]
             if rect["w"] < 2 or rect["h"] < 2:
                 continue
+            raster_pixels = (
+                max(1, int(round(rect["w"])))
+                * max(1, int(round(rect["h"])))
+                * float(scale) ** 2
+            )
+            if raster_pixels > __CAP_MAX_RASTER_PIXELS__:
+                raise RasterError(
+                    "EXTRACTOR_LIMIT: 栅格像素面积超限", 8
+                )
             if info["isSlide"] or info["area"] >= 0.90 * info["slideArea"]:
                 raise RasterError(
                     "FULL_PAGE_RASTER: 禁止整页截图/整页位图；请只选择局部 SVG/插画元素",
@@ -4823,10 +4905,22 @@ def _builtin_extractor_script() -> str:
         + inspect.getsource(_builtin_launch_config).rstrip()
         + "\n"
     )
-    return (
+    script = (
         _BUILTIN_EXTRACTOR_SCRIPT.replace("# __SANITIZER__\n", sanitizer_source)
         .replace("# __LAUNCH_HELPERS__\n", launch_source)
     )
+    replacements = {
+        "__CAP_MAX_DOM_ELEMENTS__": str(MAX_DOM_ELEMENTS),
+        "__CAP_MAX_SHAPES__": str(MAX_SHAPES_PER_PAGE),
+        "__CAP_MAX_LINES__": str(MAX_LINES_PER_PAGE),
+        "__CAP_MAX_TEXT_BLOCKS__": str(MAX_TEXT_BLOCKS_PER_PAGE),
+        "__CAP_MAX_GRID_LINES__": str(MAX_GRID_LINES),
+        "__CAP_MAX_PAGE_DIM__": str(int(MAX_PAGE_DIMENSION_PX)),
+        "__CAP_MAX_RASTER_PIXELS__": str(MAX_RASTER_PIXELS),
+    }
+    for token, value in replacements.items():
+        script = script.replace(token, value)
+    return script
 
 
 def _sanitize_error_detail(text: str) -> str:
@@ -5173,6 +5267,14 @@ def _extract_snapshot_with_workspace(
                 ) from exc
             if proc.returncode != 0:
                 stderr = proc.stderr or ""
+                if "PTF_LIMIT_" in stderr or "EXTRACTOR_LIMIT" in stderr:
+                    detail = _sanitize_error_detail(stderr)
+                    raise _fail(
+                        "extractor_limit_exceeded",
+                        "HTML 输入超出提取资源上限"
+                        "（DOM 元素/形状/线条/文本块/网格线/页面尺寸/栅格像素面积）",
+                        [detail],
+                    )
                 if "CHROME_MISSING" in stderr or "PLAYWRIGHT_MISSING" in stderr:
                     raise _html_extraction_unavailable_error(
                         "无法启动浏览器（Chrome/Chromium 缺失或沙箱启动失败）；"
