@@ -46,6 +46,8 @@ from pptforge.design import (
     resolve_design_source,
     validate_profile_data,
 )
+from pptforge.design.critics import _filter_gate_findings_for_profile
+from pptforge.design.models import ReviewFinding
 from pptforge.design.structure import analyze_render_images
 from pptforge.engine.fonts import set_run_font
 
@@ -333,6 +335,23 @@ def test_editability_hook_empty_font_lists_fall_back_to_legacy_font_family() -> 
     assert bad.checks["require_font_family"]["ok"] is False
     assert bad.font_family_violations > 0
 
+    legacy_string = dict(report)
+    legacy_string["fonts"] = "Microsoft YaHei"
+    legacy_string["font_family"] = ""
+    legacy_ok = editability_from_adapter_report(legacy_string)
+    assert legacy_ok.fonts == ["Microsoft YaHei"]
+    assert legacy_ok.checks["require_font_family"]["ok"] is True
+
+    string_families = dict(report)
+    string_families["font_families"] = "Archivo,Newsreader"
+    string_families["font_family"] = ""
+    string_ok = editability_from_adapter_report(
+        string_families,
+        GatePolicy(allowed_font_families=("Archivo", "Newsreader")),
+    )
+    assert string_ok.fonts == ["Archivo", "Newsreader"]
+    assert string_ok.checks["require_font_family"]["ok"] is True
+
 
 def test_editability_missing_font_family_and_ea_cs_still_violation(
     tmp_path: Path,
@@ -404,6 +423,15 @@ def test_design_gate_policy_reading_projection_and_hook_tiers(
         GatePolicy(reading_min_font_pt=0.0)
     with pytest.raises(DesignValidationError):
         GatePolicy.from_dict({"font_size_mode": "other"})
+    with pytest.raises(DesignValidationError) as err:
+        GatePolicy(allowed_font_families="Archivo")  # type: ignore[arg-type]
+    assert "可为空" in str(err.value)
+    assert GatePolicy(allowed_font_families=()).allowed_families() == (
+        "Microsoft YaHei",
+    )
+    assert GatePolicy(allowed_font_families=[]).allowed_families() == (
+        "Microsoft YaHei",
+    )
 
     hook = editability_from_adapter_report(
         built.report.to_dict(), GatePolicy(font_size_mode="reading")
@@ -537,29 +565,67 @@ def test_heuristic_profile_allowed_fonts_on_pptx_path(tmp_path: Path) -> None:
 def test_pptx_reading_profile_typo002_filter_message_and_floor(
     tmp_path: Path,
 ) -> None:
-    path = _sized_pptx(tmp_path, (12.0, 8.0))
+    path = _sized_pptx(tmp_path, (10.0, 12.0, 13.0))
     structure = extract_structure(path)
     profile = validate_profile_data(_reading_profile_data())
     result = HeuristicCritic().critique(
         ReviewRequest(profile=profile, structure=structure, pptx_path=path)
     )
-    typo002 = [f for f in result.findings if f.rule_id == "TYPO002"]
-    assert len(typo002) == 1
-    assert "8.0pt" in typo002[0].message or "8pt" in typo002[0].message
+    typo002_messages = sorted(
+        f.message for f in result.findings if f.rule_id == "TYPO002"
+    )
+    assert len(typo002_messages) == 2
+    assert any("10.0pt" in message for message in typo002_messages)
+    assert any("12.0pt" in message for message in typo002_messages)
+    assert not any("13.0pt" in message for message in typo002_messages)
     typo001 = [f for f in result.findings if f.rule_id == "TYPO001"]
     assert not typo001
+
+    # Explicit reading_min_font_pt below the 13pt global hard floor is clamped
+    # identically to the structure path: 10-12.9pt still fails TYPO002.
+    clamped = HeuristicCritic().critique(
+        ReviewRequest(
+            profile=validate_profile_data(_reading_profile_data(reading_min_font_pt=5.0)),
+            structure=structure,
+            pptx_path=path,
+        )
+    )
+    clamped_messages = sorted(
+        f.message for f in clamped.findings if f.rule_id == "TYPO002"
+    )
+    assert clamped_messages == typo002_messages
 
     projection = HeuristicCritic().critique(
         ReviewRequest(
             profile=default_profile(), structure=structure, pptx_path=path
         )
     )
-    projection_messages = [
+    projection_messages = sorted(
         f.message for f in projection.findings if f.rule_id == "TYPO002"
-    ]
-    assert len(projection_messages) == 2
-    assert any("12.0pt" in message for message in projection_messages)
-    assert any("8.0pt" in message for message in projection_messages)
+    )
+    assert projection_messages == typo002_messages
+
+    # Above-floor reading relaxation still filters matching TYPO002 findings.
+    relaxed_profile = validate_profile_data(
+        _reading_profile_data(
+            min_font_pt=18,
+            min_body_pt=18,
+            min_title_pt=24,
+            reading_min_font_pt=14.0,
+        )
+    )
+    synthetic = ReviewFinding(
+        severity="critical",
+        dimension="typography",
+        rule_id="TYPO002",
+        message="字号 15.0pt 低于下限 18：'x'",
+        actionable_fix="fix",
+        page=1,
+        evidence="P1 字号 15.0pt 低于下限 18：'x'",
+    )
+    assert _filter_gate_findings_for_profile(
+        [synthetic], structure, relaxed_profile
+    ) == []
 
 
 def test_typo001_suppression_requires_observed_fonts_and_page_scope(
@@ -609,6 +675,49 @@ def test_typo001_suppression_requires_observed_fonts_and_page_scope(
         f.page for f in mixed.findings if f.rule_id == "TYPO001"
     }
     assert typo001_pages == {2}
+
+    # Allowed page + a gate finding for an unobserved risky font (e.g. chart /
+    # graphic-frame / master/layout run) must keep TYPO001; only findings whose
+    # offending fonts are observed and whitelisted are suppressed.
+    observed_structure = DeckStructure(
+        pages=[
+            PageStructure(
+                page=1,
+                elements=[
+                    _el(
+                        "p1-e1",
+                        text="Allowed page",
+                        size=32.0,
+                        fonts=("Archivo",),
+                        is_title=True,
+                    )
+                ],
+                notes="notes",
+            )
+        ]
+    )
+    allowed_finding = ReviewFinding(
+        severity="critical",
+        dimension="typography",
+        rule_id="TYPO001",
+        message="字体非Microsoft YaHei：'Allowed page' -> {'Archivo'}",
+        actionable_fix="fix",
+        page=1,
+        evidence="P1 字体非Microsoft YaHei：'Allowed page' -> {'Archivo'}",
+    )
+    unobserved_finding = ReviewFinding(
+        severity="critical",
+        dimension="typography",
+        rule_id="TYPO001",
+        message="字体非Microsoft YaHei：'chart label' -> {'Arial'}",
+        actionable_fix="fix",
+        page=1,
+        evidence="P1 字体非Microsoft YaHei：'chart label' -> {'Arial'}",
+    )
+    filtered = _filter_gate_findings_for_profile(
+        [allowed_finding, unobserved_finding], observed_structure, profile
+    )
+    assert filtered == [unobserved_finding]
 
 
 def test_reading_mode_hard_floor_and_relaxation_above_floor() -> None:

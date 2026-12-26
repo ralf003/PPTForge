@@ -42,7 +42,7 @@ NATIVE-001 暴露的原生保真/门禁问题，本轮按“小范围、高确�
 - 默认行为：`require_font_family="Microsoft YaHei"` 且接受 YaHei 别名（微软雅黑/UI 等），`font_size_mode="projection"`、`min_font_pt=13.0`。
 - 判定与报告：`require_font_family` 检查输出 `allowed_families`、`actual_families`、`fonts`、`violations`；缺失字体（无 latin/ea/cs）或任何不在白名单的字体仍是 violation。`EditabilityReport` 的 policy/checks/fonts 继续走路径脱敏（`<redacted-path>`），适配器报告在 `require_font_family` 中保留 `actual_families_by_source` 分容器证据。
 - AESTH-004 hook（不强制改 CLI）：`design_source_allowed_font_families(source)` 与 `design_source_to_gate_policy(source, base_policy=None, **overrides)`，接收 `DesignSource` / `StylePack` / `TemplateTokens` / dict 或带 `allowed/body/display/mono` 属性的 fonts 对象；提炼 `tokens.fonts.allowed`（缺失时回退 body/display/mono）。优先级：`base_policy` < source 推导值 < 显式 `overrides`（caller 传入 `allowed_font_families` 永不被 source 覆盖）。当前内置 stylepack 的 `allowed` 仍是 YaHei 体系，hook 为后续模板/风格包显式字体预留了统一入口。
-- `editability_from_adapter_report` 支持白名单、读数 `font_families` 列表（非空列表优先；列表均为空时回退拆分 legacy 逗号拼接 `font_family`）与阅读型下限。
+- `editability_from_adapter_report` 支持白名单、读数 `font_families` 列表/字符串（非空值优先；空列表/空串回退拆分 legacy 逗号拼接 `font_family`）与阅读型下限。
 
 ## 4. 阅读型 vs 投影型字号分档
 
@@ -52,7 +52,7 @@ NATIVE-001 暴露的原生保真/门禁问题，本轮按“小范围、高确�
 - **阅读型（显式开启）**：设计稿/HTML 原生转写、20×11.25in 等等效大画布；13.5pt 对应 13.333in 画布的约 9pt，仍有可读性，不应按 19.5pt 投影等效下限误判。
 - 有效阈值：`font_size_mode="reading"` 时使用 `reading_min_font_pt`；`projection` 时使用 `min_font_pt`。模式必须显式设置，不在默认路径做任何弱化；`to_dict`/`from_dict` roundtrip 保留两个字段，非法 mode 或非正数阈值显式报错。
 - 适配器与设计 `GatePolicy` 均实现 `effective_min_font_pt()`；检查详情新增 `limit`（有效阈值）与 `mode`。
-- `TypographyConstraints` 新增 `font_size_mode="projection"` 与 `reading_min_font_pt=9.0`，`effective_min_font_pt()` 供 heuristic 使用。结构回退路径强制全局硬下限 `max(MIN_RUN_SIZE=13, effective_min_font_pt())`（`reading_min_font_pt < 13` 会被 clamp 到 13，不能借 reading 档突破全稿 13pt 硬下限）；PPTX 路径中静态门 TYPO002 从 `message`/`evidence`（含结构化 `min_size_pt=`）解析字号，达到有效阅读型下限则过滤、低于阅读型下限保留；因此阅读档可把高于 13pt 的投影阈值放宽（如投影 18pt → 阅读 14pt）。
+- `TypographyConstraints` 新增 `font_size_mode="projection"` 与 `reading_min_font_pt=9.0`，`effective_min_font_pt()` 供 heuristic 使用。结构回退路径与 PPTX 静态门过滤**统一**强制执行全局硬下限 `max(MIN_RUN_SIZE=13, effective_min_font_pt())`（`reading_min_font_pt < 13` 会被 clamp 到 13，不能借 reading 档突破全稿 13pt 硬下限）：9–12.9pt 在两条路径都会被 TYPO002 标记，≥13pt 通过；PPTX 路径的 TYPO002 从 `message`/`evidence`（含结构化 `min_size_pt=`）解析字号后与 clamp 后阈值比较。因此阅读档可把高于 13pt 的投影阈值放宽（如投影 18pt → 阅读 14pt），两条路径 verdict 一致。
 - 适配器蓝图的构造校验仍保留 13pt 投影级下限（13.5pt 的 20in NATIVE 画布可直接通过）；本轮只开放门禁策略/评审 profile 的阅读型分档，未放宽蓝图构造下限。
 - 可配置示例（自定义 profile JSON，不改内置 5 套默认 profile）：
 
@@ -83,7 +83,7 @@ NATIVE-001 暴露的原生保真/门禁问题，本轮按“小范围、高确�
 - **SLOP002**：增加结构判定：同一 x/宽度的多条对齐轨道条，或同一 y 行上叠放的进度/数据填充条，视为图表/台账数据条；顶部 12% 高度且 ≤35% 画布宽的 kicker 标记视为页眉 chrome；孤立单条装饰色条仍 fail。
 - **VISUAL001/002 深色页**：结构上存在 ≥60% 画布面积且亮度 ≤90 的满版形状时认定深色满版页。仅对**结构识别的**深色页（且 `dark_full_bleed` 标志为 False）应用新放宽：若渲染门因多深色分层/面板导致背景占比不足而误报 `empty_page`，深色页墨迹 ≥5% 抑制 VISUAL001，并抑制留白告警；真实空深色页（墨迹 <5%/0%）仍 fail。既有 `dark_full_bleed=True` 路径保持原契约不变（低墨迹 + empty_page/excess_whitespace 仍报错）；浅色页阈值不变。
 - **LAYOUT004 / DENSITY001 密度**：`LayoutConstraints` 新增 `diagram_min_primitives=4` 与 `diagram_density_multiplier=4.0`。非背景、非文本的 shape/line primitive 数达到阈值时，元素/字数上限乘以 multiplier；满版背景不计入 primitive。校准依据 NATIVE-001 B/C（单页最多 50 内容元素、881 字；consulting 16/420 不足以覆盖架构图页）。纯文本堆砌页（0 primitive）仍按原上限 fail；profile 设 `diagram_density_multiplier=1.0` 或提高 `diagram_min_primitives` 可收紧/关闭放宽；`LayoutConstraints.from_dict`/`to_dict` roundtrip 校验范围 1..10。
-- **TYPO001 / TYPO002 的 profile 兼容**：heuristic 在 PPTX 路径按 profile `allowed_fonts` 过滤静态门旧 YaHei-only TYPO001，但抑制限定为“该 finding 指向的页面在结构中有非空实测字体集且全部在允许清单内”；空字体观测（vacuous）或混合/未知字体页保留 TYPO001。notes/table 等结构未完整覆盖的容器字体合规由 `evaluate_editability` / adapter policy 代理（`actual_families_by_source` 报告）。阅读型 profile 下 TYPO002 按 `message`/`evidence` 中的字号（含结构化 `min_size_pt=`）与有效阅读下限比较过滤；默认 profile 仍保持 YaHei + 13pt + 正文 18pt。
+- **TYPO001 / TYPO002 的 profile 兼容**：heuristic 在 PPTX 路径按 profile `allowed_fonts` 过滤静态门旧 YaHei-only TYPO001，但抑制收窄到**具体 finding**：从 gate finding 的 `-> {fonts}` 后缀解析 offending font names（解析失败保留），仅当这些字体均为该页结构实测字体且都在允许清单内才抑制；空观测、混合/未知字体、以及 chart/graphic-frame/master/layout 等结构未提取容器的 risky 字体会保留 TYPO001。notes/table 等结构未完整覆盖的容器字体合规由 `evaluate_editability` / adapter policy 代理（`actual_families_by_source` 报告）。阅读型 profile 下 TYPO002 按 `message`/`evidence` 中的字号（含结构化 `min_size_pt=`）与 `max(MIN_RUN_SIZE, effective reading_min)` 比较过滤；默认 profile 仍保持 YaHei + 13pt + 正文 18pt。
 
 ## 7. 本地 NATIVE-001 验证证据（不提交私有内容）
 

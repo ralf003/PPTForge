@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -374,24 +375,42 @@ def _structure_gate_findings(
     return findings, 0.05 if findings else 0.0
 
 
-def _structure_page_fonts_allowed(
-    structure: DeckStructure, page_no: int, profile: Any
-) -> bool:
+def _structure_page_observed_fonts(
+    structure: DeckStructure, page_no: int
+) -> frozenset[str] | None:
     page = next((item for item in structure.pages if item.page == page_no), None)
     if page is None:
-        return False
-    families: set[str] = set()
-    for element in page.elements:
-        if not element.text.strip() and not element.font_families:
+        return None
+    return frozenset(
+        normalize_font_name(family)
+        for element in page.elements
+        for family in element.font_families
+    )
+
+
+def _finding_offending_font_families(
+    finding: ReviewFinding,
+) -> frozenset[str] | None:
+    """Parse the offending run font names from a gate TYPO001 issue suffix."""
+    for text in (finding.evidence, finding.message):
+        if "->" not in text:
             continue
-        if element.text.strip() and not element.font_families:
-            # Unobserved text on this page: fail closed instead of vacuous allow.
-            return False
-        families.update(
-            normalize_font_name(family) for family in element.font_families
-        )
-    allowed = _allowed_fonts_normalized(profile)
-    return bool(families) and families <= allowed
+        suffix = text.rsplit("->", 1)[1].strip()
+        try:
+            parsed = ast.literal_eval(suffix)
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(parsed, (set, frozenset, list, tuple)):
+            families = {
+                normalize_font_name(item.strip())
+                for item in parsed
+                if isinstance(item, str) and item.strip()
+            }
+            if families:
+                return frozenset(families)
+        elif isinstance(parsed, str) and parsed.strip():
+            return frozenset({normalize_font_name(parsed.strip())})
+    return None
 
 
 _SIZE_ISSUE_RE = re.compile(r"字号\s+([0-9]+(?:\.[0-9]+)?)pt\s*低于下限")
@@ -416,14 +435,21 @@ def _filter_gate_findings_for_profile(
 ) -> list[ReviewFinding]:
     typography = profile.typography_constraints
     reading = typography.font_size_mode == "reading"
-    reading_min = float(typography.effective_min_font_pt())
+    reading_min = float(max(MIN_RUN_SIZE, typography.effective_min_font_pt()))
+    allowed = _allowed_fonts_normalized(profile)
     kept: list[ReviewFinding] = []
     for finding in findings:
         if finding.rule_id == "TYPO001":
-            if finding.page is not None and _structure_page_fonts_allowed(
-                structure, finding.page, profile
-            ):
-                continue
+            if finding.page is not None:
+                observed = _structure_page_observed_fonts(structure, finding.page)
+                offending = _finding_offending_font_families(finding)
+                if (
+                    offending
+                    and observed is not None
+                    and offending <= observed
+                    and offending <= allowed
+                ):
+                    continue
         if finding.rule_id == "TYPO002" and reading:
             size_pt = _finding_font_size_pt(finding)
             if size_pt is not None and size_pt >= reading_min:

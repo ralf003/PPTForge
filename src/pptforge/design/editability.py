@@ -146,7 +146,8 @@ class GatePolicy:
         raw_families = self.allowed_font_families
         if isinstance(raw_families, str) or not isinstance(raw_families, Sequence):
             raise DesignValidationError(
-                "必须是非空字符串数组", field="GatePolicy.allowed_font_families"
+                "必须是字符串数组（可为空以回退 require_font_family）",
+                field="GatePolicy.allowed_font_families",
             )
         families: list[str] = []
         for idx, item in enumerate(raw_families):
@@ -1638,18 +1639,22 @@ def _adapter_missing_notes_pages(
 
 def _adapter_font_names(source: Mapping[str, Any]) -> list[str]:
     names: set[str] = set()
+
+    def add_raw_fonts(raw: Any) -> None:
+        if isinstance(raw, str):
+            items: Sequence[Any] = raw.split(",")
+        elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+            items = raw
+        else:
+            return
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                names.add(item.strip())
+
     for key in ("fonts", "font_families"):
-        raw = source.get(key)
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
-            for item in raw:
-                if isinstance(item, str) and item.strip():
-                    names.add(item.strip())
+        add_raw_fonts(source.get(key))
     if not names:
-        raw_family = source.get("font_family")
-        if isinstance(raw_family, str) and raw_family.strip():
-            for item in raw_family.split(","):
-                if item.strip():
-                    names.add(item.strip())
+        add_raw_fonts(source.get("font_family"))
     return sorted(names)
 
 
