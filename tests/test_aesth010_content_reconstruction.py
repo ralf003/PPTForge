@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -1698,3 +1699,53 @@ def test_dead_code_definitions_removed() -> None:
         "_blocks_from_atoms",
     ):
         assert not hasattr(cs, name)
+
+
+def test_semantic_fidelity_invariants_visible_and_notes(tmp_path: Path) -> None:
+    from pptx import Presentation as PptxPresentation
+
+    src = _build_scattered_pptx(tmp_path)
+    result = outline_from_pptx(src)
+    outline = result.outline
+    visible_blob = json.dumps(
+        [
+            {
+                "title": slide.title,
+                "subtitle": slide.subtitle,
+                "kicker": slide.kicker,
+                "action_title": slide.action_title,
+                "elements": [element.to_dict() for element in slide.elements],
+            }
+            for slide in outline.slides
+        ],
+        ensure_ascii=False,
+    )
+    assert "…" not in visible_blob
+
+    visible_text = "\n".join(_visible_strings(outline))
+    notes_text = "\n".join(slide.notes for slide in outline.slides)
+    combined = visible_text + "\n" + notes_text
+    prs = PptxPresentation(str(src))
+    source_lines: list[str] = []
+    for source_slide in prs.slides:
+        for shape in source_slide.shapes:
+            if shape.has_text_frame:
+                for paragraph in shape.text_frame.paragraphs:
+                    value = paragraph.text.strip()
+                    if value:
+                        source_lines.append(value)
+    number_re = re.compile(r"\d+(?:[.,:]\d+)*[%％]?")
+    source_numbers: set[str] = set()
+    for line in source_lines:
+        if line in ("星辰科技 · 内部资料", "云原生网关年度复盘 · 架构评审"):
+            continue
+        if re.fullmatch(r"\d{1,2}", line):
+            continue
+        source_numbers.update(number_re.findall(line))
+    missing = sorted(token for token in source_numbers if token not in combined)
+    assert missing == []
+    for slide in outline.slides[1:]:
+        assert slide.notes
+        assert "原文：" in slide.notes
+    assert outline.slides[0].title == "云原生网关年度复盘"
+    assert outline.slides[0].role == "cover"

@@ -96,3 +96,11 @@
 3. 去噪的重复页眉/页脚阈值按整稿页数动态计算；仅 2 页且恰好在真实边缘带重复的正文短句可能被视作页眉/页脚（可通过调整阈值或源文本位置规避）。
 4. 可选 LLM 路径的效果依赖本地文本端点与 prompt；默认离线确定性路径保证可复现但不做开放式语义改写（标题保留源标题/行动式原文），私有稿 v3 可本地开启 LLM 进一步压缩美化。
 5. 仍无法自动解决：纯视觉审美/版式取舍需人工或 VLM 终审；代码/架构图的图形语义（箭头、连线、分组容器关系）不重建，仅重建文本语义；STYLE-002 Swiss 3 列窄卡片/多列要点对长文本的自动换行测量偏差由内容层按最窄布局预算规避，封面色块与长标题的相对叠放属于 STYLE-002 排版层（不在本卡修改 html_template），本卡仅确认标题字符未被裁切/遮挡（全部字形可见）；卡片格阵与架构图另卡 AESTH-011。
+
+
+## 8. 验收与可重复语义断言
+
+- 回归套件 `tests/test_aesth010_content_reconstruction.py` 覆盖：噪声跳过 code+计数、真实边缘带不误删高正文框、数值 KPI 保留与跳过数字归档、同 shape 去重/跨 shape KPI 网格保留、plain/stat 标题归属不丢文本、碎裂句合并、列表标记归一、容量 ≤6/要点 ≤4、超量/裁剪入 notes、fallback 保留 note/context、LLM primary-first/严格字段/宽度预算/事实精确数字集合/回退、三风格 `render_html_deck` 兼容与 `to_dict()` 稳定 schema。
+- 端到端语义保真不变量（合成 PPTX 回归）：可见 deck JSON 不含 `…`；源实质数字 token 全部出现在可见元素或 `SlideSpec.notes` 原文归档中；所有非封面页均有 notes + `原文：`；封面标题与 role 保持不变。
+- 本地私有稿 v3 smoke（只本地、不入库，2026-12-26）：14 页；每页主块最大 6（v2 最大 34、总 292→62）；三风格 `static/ooxml/semantic/policy/editability/visual` 全 true、0 issues；可见 `…` 计数 0；297/297 源实质行、38/38 数字、193/193 术语在可见+notes；notes 13/14 页（约 7.3KB），`trimmed_units=57`、`overflow_units=1`、`merged_units=53`、`page_number=13`、`repeated_header_footer=13`。
+- 限制：确定性启发式不重建图形连线；最窄 STYLE-002 布局下可见文本按完整分句/短语预算显示，详细内容归档 notes；封面标题和色块叠放属 STYLE-002 排版层；LLM 仅在显式 `semantic_llm=True` 时启用，本地无端点时未对私有稿实际调用。
