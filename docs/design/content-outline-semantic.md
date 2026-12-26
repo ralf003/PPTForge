@@ -1,6 +1,6 @@
 # AESTH-010a 内容层语义重构（确定性核心）
 
-状态：v2.0-core（2026-12-26，基线 `main` `b27e110`）。实现：`content_outline.py`+新增 `content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002/html_template/CLI/adapters/critics/C0/依赖。本核心离线：不导入 `roles.llm`/不读端点 env/不发网络；`semantic_llm`/`llm_backend` 为占位（True 忽略+warning，`llm` stats 全 0）；LLM 路径在 stacked Part 2。
+状态：v2.1-core（2026-12-26，基线 `main` `b27e110`）。实现：`content_outline.py`+新增 `content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002/html_template/CLI/adapters/critics/C0/依赖。本核心离线：不导入 `roles.llm`/不读端点 env/不发网络；`semantic_llm`/`llm_backend` 为占位（True 忽略+warning，`llm` stats 全 0）；LLM 路径在 stacked Part 2。
 
 ## 1. 去噪与归档
 - 严格边缘带：`0<height<=0.45in`、`0<size<=12pt` 且 `top/H<=0.13`/`bottom/H>=0.87`/`top/H>=0.82`；几何缺失/高正文框不算。
@@ -20,5 +20,6 @@
 - 占位回归：`outline_from_pptx(..., semantic_llm=True, llm_backend=...)` 不调用后端、`llm` stats 全 0 并记录固定 warning；`semantic_stats`/`provenance.semantic` 含 aggregate `source_units/kept_units`、`noise_skipped`、`duplicate_units`、`merged_units`、`overflow_units`、`trimmed_units`、`blocks`、`llm`（全 0）；`semantic_warnings` 仅页号/code/计数；`to_dict()` 恒输出 `semantic_warnings` list + `semantic_stats` dict（schema v1，engine 1.2.0）。
 
 ## 4. 验收与指标
+- 归档预算回归：`raw_lines` 接近 120 行/6000 字上限时，`extra`（溢出/截断 tail）仍优先保留并进入 `archive_lines`。
 - 核心回归（合成 PPTX 无 skip）：去噪/聚类/容量/notes/三风格/确定性/隐私；去重+KPI；严格边缘带；标题归属；小号 KPI/数字归档；fallback context/note；嵌套 containment；cards split cap+溢出；堆叠标题不重复。私有稿 v3 本地实测：14 页、主块 max6（总 62 vs 292）、三风格 gates 全 true/0 issues、可见 `…`=0、297/297 行+38/38 数字+193/193 术语保留。
 - 限制：不重建图形连线；最窄布局细节归档 notes；封面/色块属 STYLE-002；LLM 在 Part 2。
