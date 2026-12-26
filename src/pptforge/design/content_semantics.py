@@ -652,39 +652,48 @@ def _apply_containment(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_A
     ordered = sorted(atoms, key=lambda atom: (-atom.area, atom.order))
     parent_for: dict[int, int] = {}
     for outer in ordered:
+        if outer.consumed or id(outer) in parent_for:
+            continue
         contained = [
             inner
             for inner in atoms
             if inner is not outer
+            and not inner.consumed
             and id(inner) not in parent_for
             and inner.element_id != outer.element_id
             and _bbox_contains(outer, inner)
         ]
         if not contained:
             continue
-        if outer.kind == "plain" and len(outer.items) == 1 and len(contained) >= 1:
-            children = sorted(
-                contained, key=lambda item: (round(item.top, 2), item.left, item.order)
-            )
-            child_texts = [child.display_text() for child in children]
+        children = sorted(
+            contained, key=lambda item: (round(item.top, 2), item.left, item.order)
+        )
+        active_children: list[_Atom] = []
+        for child in children:
+            if child.consumed or id(child) in parent_for:
+                continue
+            active_children.append(child)
+        if not active_children:
+            continue
+        if outer.kind == "plain" and len(outer.items) == 1:
+            child_texts = [child.display_text() for child in active_children]
             outer.kind = "card"
             outer.label = outer.items[0]
             outer.value = _join_parts(child_texts, "；")
-            for child in children:
+            for child in active_children:
                 parent_for[id(child)] = id(outer)
                 child.consumed = True
-            merged_flag.append(len(children))
+            merged_flag.append(len(active_children))
         elif outer.kind in ("card", "stat"):
-            children = sorted(
-                contained, key=lambda item: (round(item.top, 2), item.left, item.order)
-            )
-            additions = [child.display_text() for child in children if child.display_text()]
+            additions = [
+                child.display_text() for child in active_children if child.display_text()
+            ]
             if additions:
                 outer.value = _join_parts([outer.value, *additions], "；")
-                for child in children:
+                for child in active_children:
                     parent_for[id(child)] = id(outer)
                     child.consumed = True
-                merged_flag.append(len(children))
+                merged_flag.append(len(active_children))
     return [atom for atom in atoms if not atom.consumed]
 
 
@@ -1538,9 +1547,11 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
     for index in range(len(normalized_lines) - 1):
         line = normalized_lines[index]
         if line.endswith("/"):
-            normalized_lines[index] = line[:-1].rstrip()
             nxt = normalized_lines[index + 1].lstrip()
-            normalized_lines[index + 1] = "/" + nxt if nxt else "/"
+            candidate = "/" + nxt if nxt else "/"
+            if _display_width(candidate) <= limit:
+                normalized_lines[index] = line[:-1].rstrip()
+                normalized_lines[index + 1] = candidate
     normalized_lines = [line.strip() for line in normalized_lines if line.strip()]
     if remainder and normalized_lines:
         normalized_lines[-1] = normalized_lines[-1].rstrip("，,、；;：:|｜+＋&·")
@@ -1680,6 +1691,10 @@ def _extract_archive_lines(
         out.append(line)
         total += len(line) + 1
     return tuple(out)
+
+
+def archive_lines_from_raw(raw_lines: Sequence[str]) -> tuple[str, ...]:
+    return _extract_archive_lines(raw_lines)
 
 
 def _semantic_warning_lines(
@@ -1950,23 +1965,26 @@ def reconstruct_slide_body(
                 )
             )
         pairs = _split_pairs(pairs)
-        card_count = len(cards_sorted)
+        if len(pairs) > MAX_CARDS:
+            overflow_count += len(pairs) - MAX_CARDS
+            overflow_notes.extend(_pair_bullet_text(pair) for pair in pairs[MAX_CARDS:])
+            pairs = pairs[:MAX_CARDS]
+        pair_count = len(pairs)
         pairs, trimmed = _fit_card_pairs(
             pairs,
             label_limit=CARD_LABEL_UNITS,
-            value_limit=_card_value_limit(card_count),
-            max_value_lines=2 if card_count >= 5 else 3,
+            value_limit=_card_value_limit(pair_count),
+            max_value_lines=2 if pair_count >= 5 else 3,
         )
         trimmed_count += trimmed
-        if len(pairs) <= MAX_CARDS:
-            all_cards = all(atom.kind in ("card", "code") for atom in cards_sorted)
-            if all_cards:
-                try:
-                    elements.append(SlideElement(kind="cards", pairs=tuple(pairs)))
-                    block_counts["cards"] = len(pairs)
-                    role_hint = "cards" if len(pairs) >= 2 else "content"
-                except DesignValidationError:
-                    elements = []
+        all_cards = all(atom.kind in ("card", "code") for atom in cards_sorted)
+        if all_cards:
+            try:
+                elements.append(SlideElement(kind="cards", pairs=tuple(pairs)))
+                block_counts["cards"] = len(pairs)
+                role_hint = "cards" if len(pairs) >= 2 else "content"
+            except DesignValidationError:
+                elements = []
         if not elements:
             compressed = True
             pair_items = [_pair_bullet_text(pair) for pair in pairs]
@@ -2288,23 +2306,19 @@ def _fact_tokens(text: str) -> set[str]:
 
 
 def _fact_check(source_text: str, output_text: str) -> str:
-    output_norm = _compact(output_text)
     source_tokens = _fact_tokens(source_text)
     output_tokens = _fact_tokens(output_text)
     source_numbers = {token for token in source_tokens if re.search(r"\d", token)}
     output_numbers = {token for token in output_tokens if re.search(r"\d", token)}
-    missing_numbers = sorted(
-        token for token in source_numbers if token not in output_numbers
-    )
-    missing_terms = sorted(
-        token
-        for token in source_tokens
-        if token not in source_numbers and token not in output_norm
-    )
+    source_terms = source_tokens - source_numbers
+    output_terms = output_tokens - output_numbers
+    missing_numbers = sorted(source_numbers - output_numbers)
+    missing_terms = sorted(source_terms - output_terms)
     if missing_numbers or missing_terms:
         return "facts_missing"
-    invented = sorted(token for token in output_numbers if token not in source_numbers)
-    if invented:
+    invented_numbers = sorted(output_numbers - source_numbers)
+    invented_terms = sorted(output_terms - source_terms)
+    if invented_numbers or invented_terms:
         return "facts_invented"
     return ""
 
@@ -2526,6 +2540,7 @@ __all__ = [
     "build_noise_profile",
     "clean_slide_units",
     "is_llm_enabled",
+    "archive_lines_from_raw",
     "reconstruct_slide_body",
     "resolve_llm_backend",
     "semantic_warning_lines",

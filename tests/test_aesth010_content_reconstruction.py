@@ -1556,6 +1556,13 @@ def test_fact_check_uses_exact_numeric_token_sets() -> None:
     assert _fact_check(source, "2026 年度 99.95% 可用，新增 20") == "facts_invented"
     assert _fact_check(source, "2026 年度 99.95% 可用，新增 95%") == "facts_invented"
     assert _fact_check(source, "2026 年度 99.95% 可用，新增 202") == "facts_invented"
+    assert _fact_check("API 可用性达到 99.95%", "capital 可用性达到 99.95%") == "facts_missing"
+    assert (
+        _fact_check("API 可用性达到 99.95%", "API 可用性达到 99.95% 新增 Foo")
+        == "facts_invented"
+    )
+    assert _fact_check("HTTP/SSE 与工具 ABI", "HTTP/SSE 与工具 ABI") == ""
+    assert _fact_check("HTTP/SSE 与工具 ABI", "HTTP/SSE 与工具 ABX") == "facts_missing"
 
 
 def test_fit_card_value_preserves_prefix_order_without_replacement() -> None:
@@ -1669,6 +1676,7 @@ def test_semantic_warnings_kept_when_body_empty(tmp_path: Path) -> None:
     blank = prs.slide_layouts[6]
     cover = prs.slides.add_slide(blank)
     _add_text_lines(cover, ["只有标题"], left=0.8, top=1.4, width=9.0, height=0.9, size=36)
+    _add_text_lines(cover, ["1"], left=11.8, top=7.1, width=0.6, height=0.26, size=9)
     content = prs.slides.add_slide(blank)
     _add_text_lines(content, ["只有标题页"], left=0.8, top=0.6, width=9.0, height=0.8, size=30)
     _add_text_lines(content, ["2"], left=11.8, top=7.1, width=0.6, height=0.26, size=9)
@@ -1682,8 +1690,12 @@ def test_semantic_warnings_kept_when_body_empty(tmp_path: Path) -> None:
     result = outline_from_pptx(src)
     assert any("P2: noise_skipped[page_number=1]" in item for item in result.semantic_warnings)
     assert any("P2: noise_skipped[page_number=1]" in item for item in result.warnings)
-    assert result.semantic_stats["noise_skipped"]["page_number"] == 1
+    assert result.semantic_stats["noise_skipped"]["page_number"] == 2
     assert result.outline.slides[1].role == "section"
+    cover_notes = result.outline.slides[0].notes
+    assert "原文：" in cover_notes and "1" in cover_notes
+    content_notes = result.outline.slides[1].notes
+    assert "原文：" in content_notes and "2" in content_notes
 
 
 def test_dead_code_definitions_removed() -> None:
@@ -1749,3 +1761,99 @@ def test_semantic_fidelity_invariants_visible_and_notes(tmp_path: Path) -> None:
         assert "原文：" in slide.notes
     assert outline.slides[0].title == "云原生网关年度复盘"
     assert outline.slides[0].role == "cover"
+
+
+def test_nested_containment_never_drops_inner_content() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    def shape(
+        eid: str, order: int, text: str, left: float, top: float, width: float, height: float
+    ) -> SemanticUnit:
+        return SemanticUnit(eid, "autoshape", order, 0, text, 12, left, top, width, height)
+
+    units = [
+        shape("outerA", 0, "大容器", 0.0, 0.0, 6.0, 4.0),
+        shape("middleB", 1, "中间容器", 4.0, 1.0, 4.0, 2.0),
+        shape("leafC", 2, "最内层内容", 7.0, 1.5, 1.5, 1.0),
+    ]
+    result = cs.reconstruct_slide_body(
+        units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="嵌套容器页",
+        kicker="",
+    )
+    rendered = "\n".join(_collect_strings([element.to_dict() for element in result.elements]))
+    assert "大容器" in rendered
+    assert "中间容器" in rendered
+    assert "最内层内容" in rendered
+
+
+def test_cards_split_over_capacity_caps_pairs_and_archives_overflow() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    units: list[SemanticUnit] = []
+    order = 0
+    for index in range(6):
+        row, col = divmod(index, 3)
+        left = 0.5 + col * 4.2
+        top = 1.5 + row * 2.0
+        long_value = "甲" * 305 + f"溢出标记{index}"
+        units.append(
+            SemanticUnit(
+                f"card{index}",
+                "autoshape",
+                order,
+                0,
+                f"卡片{index}",
+                14,
+                left,
+                top,
+                3.8,
+                1.5,
+            )
+        )
+        order += 1
+        units.append(
+            SemanticUnit(
+                f"card{index}",
+                "autoshape",
+                order,
+                1,
+                long_value,
+                10,
+                left,
+                top,
+                3.8,
+                1.5,
+            )
+        )
+        order += 1
+    result = cs.reconstruct_slide_body(
+        units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="超长卡片页",
+        kicker="",
+    )
+    assert result.elements and result.elements[0].kind == "cards"
+    assert len(result.elements[0].pairs) <= 6
+    assert result.stats["overflow_units"] >= 1
+    assert any("溢出标记" in line for line in result.archive_lines)
+
+
+def test_fit_card_value_slash_move_respects_width_budget() -> None:
+    from pptforge.design.content_semantics import _display_width, _fit_card_value
+
+    visible, remainder = _fit_card_value("甲" * 11 + "/；" + "乙" * 13, 26, 2)
+    lines = visible.split("\n")
+    assert len(lines) == 2
+    assert all(_display_width(line) <= 26 for line in lines)
+    assert lines[0].endswith("/")
+    assert lines[1] == "乙" * 13
+    assert "…" not in visible
+    assert remainder == ""

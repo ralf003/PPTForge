@@ -1,6 +1,6 @@
 # AESTH-010 内容层语义重构（PPTX 去噪 / 聚合 / 容量 / 可选 LLM）
 
-状态：v1.3（2026-12-26，基线 `origin/main` `b27e110`，修复四轮评审 findings + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
+状态：v1.4（2026-12-26，基线 `origin/main` `b27e110`，修复五轮评审 findings + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
 
 ## 1. 目标与边界
 
@@ -41,7 +41,7 @@
    - `plain`：其余多行/单行正文，保持完整句子条目。
 2. **碎片句子合并**：同排或紧邻上下、字号相近、前框以 `：`/`，` 结尾或后框以标点开头的文本框合并为一个完整句；不因小写英文开头误合并相邻格阵标签。
 3. **空间关系**
-   - 包含关系：大卡片/容器框内的标签/子卡片归入该卡片 value（例如 `外置状态（可换）` + `Session 事件日志/Memory/观测`；`AgentCore` 容器 + `Kernel/Agent Loop/Services`）；
+   - 包含关系：大卡片/容器框内的标签/子卡片归入该卡片 value（例如 `外置状态（可换）` + `Session 事件日志/Memory/观测`；`AgentCore` 容器 + `Kernel/Agent Loop/Services`）；按面积降序遍历时跳过已 consumed 的 outer，所有 children 仅在 parent 仍 active 时消费，嵌套容器（大包中、中包小）不丢最内层内容；
    - 紧邻下方说明：日期/阶段卡下方的说明框追加到卡 value（时间线日期 + 阶段 + 说明）；
    - 标题归属：卡片行上方单行标题/窄标题卡（宽 ≤20% 页宽且明显窄于同行卡片）作为该行/组 label，子卡片合并进该组 value；
    - 结论带：位于页面下半部、宽度 ≥72% 页宽、单行小字号结论句合并为唯一 `callout` 元素（STYLE-002 底部结论带），不占主要点计数；
@@ -60,11 +60,11 @@
 
 - 主语义块（cards pairs / bullets items / stat pairs / timeline pairs）每页 ≤6；条数安全上限：`MAX_BULLETS=4`（仍在 ≤6 契约内，避免 Swiss 5 条要点触发行高不足回退多列并溢出）；`callout` 为独立结论带，不计入主块。
 - stat / timeline / mixed cards 的 STYLE-002 校验失败或降级均转完整 `bullets`：fallback 序列化保留 `label/value/note`（`_pair_bullet_text` / `_fallback_bullet_items`），stat fallback 额外包含 context `element_text` 于可见 bullets，并强制 `compressed=True`/`needs_archive=True`，原 note 与原文进 notes 归档；不产生空主元素/role=section。可见卡片/要点保持原前缀阅读顺序，绝不以后续更长 clause 替换已选前缀（`_fit_card_value` 无 reorder 分支）。
-- 不可断超长单元（无分句/逗号分隔）由 `_bounded_grapheme_prefix` 取有界字符/grapheme 前缀（≤宽度预算，余下进 archive），不生成机械省略号，不突破 label/card/bullet 宽度预算。
+- 不可断超长单元（无分句/逗号分隔）由 `_bounded_grapheme_prefix` 取有界字符/grapheme 前缀（≤宽度预算，余下进 archive），不生成机械省略号，不突破 label/card/bullet 宽度预算；行尾 `/` 仅在下行前插后仍 ≤limit 才迁移，否则保留原行。
 - 三卡页的版式密度适配：窄标题行若含 ≥3 个源卡，末位子卡独立成卡（如架构页 6 卡）；仅有 3 卡且源文件有多条底部结论条时，把额外结论条转为第 4 张卡；避免 Swiss 3 列单行卡片留下大片空白，同时保留语义。
-- 超长条目按句子/行边界切分（`（续二）` 等后缀）并计入块数；仍超 6 条时保留阅读顺序前 6 条可见，其余完整移入 `SlideSpec.notes`。
+- 超长条目按句子/行边界切分（`（续二）` 等后缀）并计入块数；cards 分支在 `_split_pairs` 后先按 `MAX_CARDS=6` cap 并用 split 后 pair 数计算行预算，超出的 pairs 完整写入 notes 归档（不因 >6 跳过 cards 误降 bullets）；仍超 6 条时保留阅读顺序前 6 条可见，其余完整移入 `SlideSpec.notes`。
 - 可见文本超显示宽度预算时，只取完整分句/短语（括号/引号内不切分，不在词中断开、**不生成机械 `…` 省略号**；代码 comment 派生 label 也用 `_complete_prefix` 截取而非 `…`；卡片值可排 1–3 行完整分句，每行 ≤26 显示宽度，label ≤18），余下部分计入 `trimmed_units`；完整原文保留在 notes 原文归档。代码/配置块可见侧只保留关键 1–2 行（优先含 URL/端口/数字/关键标识符），整段代码完整入 notes。
-- `SlideSpec.notes` 归档：源 notes 原样开头保留；发生去噪/聚合/溢出/截断/LLM 改写时追加结构化说明（去噪计数、合并/溢出计数、来源页号）与 `原文：` 逐行完整原文（上限 120 行/6000 字防止极端膨胀），保证内容可追溯。
+- `SlideSpec.notes` 归档：源 notes 原样开头保留；发生去噪/聚合/溢出/截断/LLM 改写时追加结构化说明（去噪计数、合并/溢出计数、来源页号）与 `原文：` 逐行完整原文（上限 120 行/6000 字防止极端膨胀），保证内容可追溯；所有 slide 路径（含无 body 页与 cover/section 早返）只要 cleaning 移除/去重 units 即持久化 `cleaned_slide.raw_lines` 归档，不依赖语义 body 重建。
 - `semantic_stats` / `provenance.semantic` 记录：逐页 `source_units`（pre-clean 真实源文本单元数）与 `kept_units`（post-clean 保留数）的合计（aggregate 含两项总和，per-slide 见 `slide_map[].semantic`）、`noise_skipped` 分 code 计数、`duplicate_units`、`merged_units`、`overflow_units`、`trimmed_units`、`blocks` 分类型计数、`llm` 状态计数；`semantic_warnings` 仅含页号/固定 code/计数（如 `P2: noise_skipped[page_number=1,repeated_header_footer=1]`、`P2: trimmed_to_notes=3`），绝不含源正文/路径。
 - `ContentOutlineResult.to_dict()/to_json()` **始终输出** `semantic_warnings`（list）与 `semantic_stats`（dict），文档 outline 也输出空值以保持 schema v1 形状稳定（engine 版本 `1.2.0`）。
 - IR 几何字段（`ContentIR.slide_width_in/slide_height_in`、`SourceElement.width_in/height_in`）读取均带 `getattr(..., None)` 安全回退；缺失时使用 13.333×7.5 与 0 尺寸，不崩溃。
@@ -82,7 +82,7 @@
 - 开启方式：**必须显式** `outline_from_pptx(..., semantic_llm=True, llm_backend=...)`（或调用方 CLI flag）；环境变量 `PPTFORGE_OUTLINE_LLM` **不再自动开启**（避免 CI/宿主继承环境误把全稿正文发到外部端点）；显式启用后才复用 `pptforge.roles.llm.OpenAICompatibleBackend`（`PPTFORGE_LLM_BASE_URL`/`PPTFORGE_LLM_API_KEY`/`PPTFORGE_LLM_MODEL`），不落密钥、不写 prompt/正文到报告。
 - 默认离线：未显式传 `semantic_llm=True`（即使环境存在 `PPTFORGE_OUTLINE_LLM=1` 与 `PPTFORGE_LLM_*`）也完全不导入/不调用网络；显式要求但未配置端点时记 `llm_unavailable` 并回退离线确定性结果，不联网重试。
 - 输出契约：仅接受严格 JSON `{title, kicker, elements, notes}`；主元素恰好 1 个（`cards` 或 `bullets`），可选 1 个 `callout`，且 **primary 必须在 callout 之前**（callout-first 按 `element_order_invalid` 拒绝）；按 kind 严格限定字段：cards `{kind,pairs,title}`、bullets `{kind,items,title}`、callout `{kind,text}`（跨 kind 多余字段 `schema_invalid`）；主块 1–6（cards pairs 1–6、bullets items 1–4，与 prompt 及 `MAX_BULLETS=4` 一致）；per-item 长度与确定性显示宽度预算一致：label ≤18、card value ≤78、note ≤24、bullet item ≤82、callout ≤60 显示宽度；拒绝未知 kind/字段/超容量/空项/越界项。
-- 保真校验：`source_text` 覆盖源 title/kicker + 正文；`visible_text` 覆盖 LLM title/kicker、cards/bullets 的 element-level title 与全部 pair/item；抽取数字（含单位/百分比/年份）、引用 `[n]` 与英文术语/路径 token 要求输出全部保留；数字 token 采用规范化集合精确成员比较（源 `2026`/`99.95%` 不会被输出 `20`/`95%` 子串绕过，缺失/新增数字分别报 `facts_missing`/`facts_invented`）。source/element title 均限长 `MAX_TITLE_CHARS=120`，超限按 `title_invalid` 拒绝。任一违规即拒绝并回退确定性结果，记录固定原因码（如 `llm_rejected(facts_missing)`、`llm_rejected(capacity_exceeded)`、`llm_rejected(title_invalid)`、`llm_fallback(json_invalid)`、`llm_fallback(request_error_...)`）。
+- 保真校验：`source_text` 覆盖源 title/kicker + 正文；`visible_text` 覆盖 LLM title/kicker、cards/bullets 的 element-level title 与全部 pair/item；抽取数字（含单位/百分比/年份）、引用 `[n]` 与英文术语/路径 token 要求输出全部保留；数字 token 与非数字术语/路径 token 均采用规范化集合精确成员比较（源 `2026`/`99.95%` 不会被输出 `20`/`95%` 子串绕过；源 `API` 不会被输出 `capital` 误判保留；缺失/改写或新增数字/术语分别报 `facts_missing`/`facts_invented`）。source/element title 均限长 `MAX_TITLE_CHARS=120`，超限按 `title_invalid` 拒绝。任一违规即拒绝并回退确定性结果，记录固定原因码（如 `llm_rejected(facts_missing)`、`llm_rejected(capacity_exceeded)`、`llm_rejected(title_invalid)`、`llm_fallback(json_invalid)`、`llm_fallback(request_error_...)`）。
 - 预算与溯源：构造 `SlideElement` 前对已验证 LLM pairs/items 跑 `_fit_card_pairs`/`_trim_items_budget`（及 callout 完整前缀裁剪），被裁尾巴写入 notes 归档；LLM 生效时始终在 `SlideSpec.notes` 归档完整原文与“LLM 语义改写已应用（原文保留于备注）”，`provenance.semantic.stats.llm` 记录 applied/fallback/rejected 计数；LLM 输出的 `notes` 字段仅做长度/类型校验，不覆盖原文归档。
 
 ## 7. 已知局限

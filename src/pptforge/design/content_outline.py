@@ -32,6 +32,7 @@ from pptforge.design.content_semantics import (
     NoiseProfile,
     SemanticSlide,
     SemanticUnit,
+    archive_lines_from_raw,
     build_noise_profile,
     clean_slide_units,
     is_llm_enabled,
@@ -1163,6 +1164,9 @@ def _map_pptx_slide(
                     semantic_warnings=base_semantic_warnings,
                     semantic_stats=dict(semantic_base_stats),
                 )
+        notes = _append_clean_archive_note(
+            notes, index=index, cleaned_slide=cleaned_slide
+        )
         try:
             slide_spec = SlideSpec(
                 role=role,
@@ -1231,6 +1235,9 @@ def _map_pptx_slide(
         if not title_text:
             report.warn(f"P{index}: 源页无标题文本，以结构标题「{fallback_title}」占位")
             title_text = fallback_title
+        notes = _append_clean_archive_note(
+            notes, index=index, cleaned_slide=cleaned_slide
+        )
         try:
             slide_spec = SlideSpec(
                 role=role,
@@ -1320,6 +1327,10 @@ def _map_pptx_slide(
             )
     else:
         append_data_elements(0)
+        if semantic_result is None:
+            notes = _append_clean_archive_note(
+                notes, index=index, cleaned_slide=cleaned_slide
+            )
 
     if title_unit is not None:
         add_target(title_unit.element_id, title_unit.source_kind, "title")
@@ -1479,6 +1490,27 @@ def _map_pptx_slide(
                 ),
         semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
     )
+
+
+def _append_clean_archive_note(
+    notes: str, *, index: int, cleaned_slide: Any
+) -> str:
+    skipped = dict(getattr(cleaned_slide, "skipped_counts", {}) or {})
+    duplicate_count = int(getattr(cleaned_slide, "duplicate_count", 0) or 0)
+    if not skipped and not duplicate_count:
+        return notes
+    raw_lines = getattr(cleaned_slide, "raw_lines", ())
+    archive = archive_lines_from_raw(raw_lines)
+    if not archive:
+        return notes
+    noise_total = sum(int(count or 0) for count in skipped.values())
+    header = (
+        f"语义重构：去噪 {noise_total}；去重 {duplicate_count}；合并 0；溢出 0；"
+        f"来源：PPTX P{index}"
+    )
+    block_lines = [header, "原文：", *archive]
+    return "\n".join(part for part in [notes, *block_lines] if part)
+
 
 
 def _semantic_record_stats(
