@@ -176,6 +176,7 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
 - **几何缩放**：`px_per_inch = source_width_px / canvas_width_in`；矩形/线段/线宽均按该比例映射。标准画布 1920px 宽 → 约 144 px/in → `0.5 pt/px`；wide 画布 → 96 px/in → `0.75 pt/px`（与 NATIVE-001 一致）。
 - **字号缩放**：名义字号 `pt = font_size_px × 72 / px_per_inch`，逐块及逐 run 钳制到 `[min_font_pt, max_font_pt]`（默认 13–200pt；蓝图校验下限仍为 13pt，reading 模式放宽门禁阈值但不突破蓝图下限）；被钳制的块数进入报告与 warnings。小于下限的块/run 提升到 13pt 后重新计算框尺寸（不丢文本）。
 - **换行/重排**：使用系统微软雅黑（`PPTFORGE_MSYH_FONT` / `PPTFORGE_MSYH_BOLD_FONT` 可覆盖，缺失时回退静态门 em 估算）。多行块在度量宽度超过原列宽 5% 时合并重排；单行块在明显超出原宽（>1.5× 且原宽 ≥60px）时按原宽换行；超宽内容以保守的 NATIVE-001 同款留白公式扩展文本框后必要时换行。静态门估计高度与视觉行高同时满足。
+- **Run 感知盒宽/折行**：含显式字体族或 `runs` 的块按逐 run 的字体类别（sans/serif/mono）、字号、粗斜体与 `letter-spacing` 累计估算行宽，并结合浏览器源 bbox + 留白扩盒；单行混排（`<small>` 页码、眉标/步骤标签、多字体行内 run）保持语义单行、不拆词（换行只在空白/CJK 字符边界发生）。盒宽同时满足静态门按“段内最大 run 字号”推导的 em 容量，避免门禁把混排文本判为多行导致溢出；多行容器按行数/最大 run 字号计算高度。单行块默认垂直居中（`valign=middle`），使因行高补白增长的盒子围绕源 bbox 中心展开；同排相邻文本（flex/inline 对，如年份+Q）不参与超大展示字的纵向带自适应，避免把它们拆开/缩小；标题与顶栏小字只在小面积边缘相交时由冲突位移移动较小字号块，不压低大标题。
 - **行高**：源 `line_height` 映射到 PPTX 行距并钳制在 `0.8–1.25`，避免 1.5×+ 行距把文本推出框外；多行文本仍按 1.28/1.30 倍行高留足高度。
 - **空行/段落**：仅去除首尾空白行；内部空行（`A\n\nB`）在普通文本与 `pre` 块中均保留并计入高度/行数估算（普通文本段落间不跨空行合并）。
 - **重叠处理**：
@@ -294,7 +295,7 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 - 输入/错误路径：格式错误、未知字段、重复 ref、损坏/越界/整页图片、输出已存在/符号链接、缺父目录失败清理、临时目录无残留；
 - 外部提取器注入：callable、`.py` 脚本路径、`PPTFORGE_HTML_EXTRACTOR` 环境变量；错误脱敏；
 - **安全回归**：默认无 `--no-sandbox`（显式 `PPTFORGE_HTML_ALLOW_NO_SANDBOX` opt-in 才启用并在报告/警告记录）；恶意 `<script>`/事件处理器不执行；外部 HTTP 请求/资源被阻断（本地计数服务器为 0）；隔离栅格页清除 `<script>`/`on*`/`javascript:`；`_sanitize_active_markup` 单测覆盖 SVG 大小写保留与危险属性清理；
-- **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；可见 `.notes` 保留且仅 `data-notes`/`aside.notes`/`[data-role="notes"]` 进入 notes；`<small>` 页码与 italic/runs/多字体提取（AESTH-006a 环境下验证 PPTX run 字体/斜体/颜色/字距）；工具缺失时断言 `browser_tooling_missing` 指引；
+- **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；可见 `.notes` 保留且仅 `data-notes`/`aside.notes`/`[data-role="notes"]` 进入 notes；`<small>` 页码与 italic/runs/多字体提取（AESTH-006a 环境下验证 PPTX run 字体/斜体/颜色/字距）；混排 run/letter-spacing 盒宽不折行、flex 年份+季度对与标题不被位移/缩小；工具缺失时断言 `browser_tooling_missing` 指引；
 - **文档可移植性检查**：`docs/design/html-native-bridge.md` 不含本机绝对路径/用户名/仓外路径引用；
 - CLI：目录/文件模式、重复输出拒绝、非法画布/缺输入/非法参数 rc=2 与 `错误：` 前缀；
 - 渲染分支：存在 `soffice`/`pdftoppm` 时渲染 PNG 并交给 `review_deck`；缺失时断言显式 `PreviewUnavailableError`。
@@ -332,7 +333,7 @@ TMPDIR=/tmp/pptforge-tmp .venv/bin/pytest
 7. **实时提取**：仅支持 `.slide` 风格页容器与常见 CSS；内置提取器默认禁用页面 JavaScript 并阻断非本地网络（依赖运行时 JS 生成内容的 HTML 不会渲染动态内容）；SVG 栅格化在隔离页渲染（依赖内联/可解析样式），极端外部字体/跨文档样式可能与原页略有差异；含 HTML 文本的容器拒绝栅格化。默认启用 Chromium 沙箱，只有显式 opt-in 才关闭并在报告告警；外部提取器不受桥接沙箱/路由控制。备注只认 `data-notes`/`[data-notes]` 属性与 `aside.notes`/`[data-role="notes"]`；普通 `.notes` 保留为可见内容。内联 `<small>`/`<em>`/`<code>` 等提取为字符级 runs（不支持 run 级 line-height 独立字段，行间距仍由块级 `line_height` 控制）；极端 CSS `font-variant`/自定义字距/连字不保证逐像素一致。
 8. **图片层**：`raster_selectors` 需显式指定；不自动识别任意复杂插画；整页图片一律拒绝；图片按内容哈希复制到输出 `assets/`。
 9. **蓝图单位**：只有 `units="inches"` 的蓝图支持显式 `canvas` 重缩放；`normalized` 等非 inches 蓝图配 `canvas` 会报 `invalid_blueprint`（`canvas=None` 保留原单位与原画布）。
-10. **重叠/布局**：通用启发式（展示字带内自适应 + 冲突评分位移 + 字号回缩）不内嵌任何私有稿专用覆盖；极端自定义艺术排版可能仍需人工微调。原生形状仍由适配器 `add_box` 输出 `roundRect`（`radius=0` 时几何等同于矩形），零半径转 `rect` 的后处理留给后续 AESTH-006 与适配器协同。
+10. **重叠/布局**：通用启发式（展示字带内自适应 + 冲突评分位移 + 字号回缩）不内嵌任何私有稿专用覆盖；run 宽度按字体类别启发式估算（不加载第三方字体文件），不同字体实际字宽可能有几个百分点误差，盒宽以浏览器源 bbox + 保守留白兜底；同排 flex/inline 对按“并排”规则避免被纵向带拆开；极端自定义艺术排版可能仍需人工微调。原生形状仍由适配器 `add_box` 输出 `roundRect`（`radius=0` 时几何等同于矩形），零半径转 `rect` 的后处理留给后续 AESTH-006 与适配器协同。
 11. **预览/评审**：桥接不自动渲染或调用 VLM；`review_deck` 启发式告警不代表桥接失败。完整视觉确认由调用方按设计评审流程执行。
 
 ## 11. 与 AESTH-006 的衔接

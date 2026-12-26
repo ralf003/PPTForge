@@ -2659,12 +2659,385 @@ aside.notes{display:none}
         _check_fonts_all_yahei(prs)
 
 
+
+def test_live_layout_small_page_number_flex_year_pair_and_no_wrap(
+    tmp_path: Path,
+) -> None:
+    html_path = tmp_path / "layout_live.html"
+    html_path.write_text(
+        """<!doctype html><html><head><meta charset="utf-8"><title>Layout Live</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.slide{position:relative;width:1920px;height:1080px;background:#F7F6F1;overflow:hidden}
+.rule{position:absolute;left:88px;top:244px;width:1744px;height:4px;background:#1E2BFF}
+.label{position:absolute;left:210.8px;top:45.5px;font:700 19px/1 "Archivo",sans-serif;
+       letter-spacing:1.9px;color:#1E2BFF}
+.title{position:absolute;left:88px;top:76px;width:1800px;font:900 90px/1 "Archivo",sans-serif;
+       color:#0A0A0B;white-space:nowrap}
+.pageno{position:absolute;right:88px;top:32px;font:900 48px/1 "Archivo",sans-serif;
+        letter-spacing:-1.92px;color:#0A0A0B}
+.pageno small{font-size:18px;font-weight:600;letter-spacing:1.44px;color:#6B6B64}
+.yr{position:absolute;top:285px;display:flex;align-items:baseline;gap:8px;
+    font:900 72px/0.9 "Archivo",sans-serif;letter-spacing:-3.24px;color:#0A0A0B}
+.yr .q{font:900 40px/1 "Archivo",sans-serif;letter-spacing:-0.8px;color:#1E2BFF}
+.y1{left:88px}.y2{left:399.7px}
+.stage{position:absolute;top:390px;font:900 44px/1 "Archivo",sans-serif;color:#0A0A0B}
+.s1{left:88px}.s2{left:399.7px}
+.body{position:absolute;left:88px;top:470px;font:400 30px/1.3 "Source Han Sans CN",sans-serif;
+      color:#222222}
+</style></head><body>
+<div class="slide" data-notes="布局回归备注">
+  <div class="rule"></div>
+  <div class="label">ARCHITECTURE OVERVIEW</div>
+  <div class="title">通用路线图标题布局回归测试</div>
+  <div class="pageno">03<small>/ 14</small></div>
+  <div class="yr y1">2027<span class="q">Q1</span></div>
+  <div class="yr y2">2027<span class="q">Q2</span></div>
+  <div class="stage s1">阶段一</div>
+  <div class="stage s2">阶段二</div>
+  <div class="body">正文示例用于验证原生文本与布局稳定性。</div>
+</div></body></html>
+""",
+        encoding="utf-8",
+    )
+    policy = _layout_regression_policy()
+    out = tmp_path / "layout-live-out"
+    try:
+        result = convert_html_to_native(
+            html_path, out, canvas="wide", policy=policy
+        )
+    except HtmlToNativeError as exc:
+        assert exc.code == "browser_tooling_missing"
+        assert "snapshot" in exc.message
+        return
+    blueprint = json.loads((out / "blueprint.json").read_text(encoding="utf-8"))
+    blocks = blueprint["pages"][0]["text_blocks"]
+    texts = [block["text"] for block in blocks]
+    assert "03/ 14" in texts
+    assert all("03/\n" not in text for text in texts)
+    assert "ARCHITECTURE OVERVIEW" in texts
+    year_blocks = [block for block in blocks if block["text"] == "2027"]
+    q_blocks = [block for block in blocks if block["text"] in {"Q1", "Q2"}]
+    assert len(year_blocks) == 2 and len(q_blocks) == 2
+    for block in year_blocks:
+        assert block["font_size_pt"] == pytest.approx(54.0, abs=0.01)
+        assert block["rect"]["y"] >= 244 / 96.0
+    for block in q_blocks:
+        assert block["font_size_pt"] == pytest.approx(30.0, abs=0.01)
+    assert abs(year_blocks[0]["rect"]["y"] - year_blocks[1]["rect"]["y"]) < 0.02
+    assert abs(q_blocks[0]["rect"]["y"] - q_blocks[1]["rect"]["y"]) < 0.02
+    assert result.report["font_policy"]["shrunk_for_overlap_blocks"] == 0
+    assert result.report["gates"]["static_ok"] is True
+    assert result.report["gates"]["editability_ok"] is True
+    if _rich_policy_available():
+        pageno = next(block for block in blocks if block["text"] == "03/ 14")
+        assert pageno["font_family"] == "Archivo"
+        assert pageno.get("runs")
+        label = next(
+            block for block in blocks if block["text"] == "ARCHITECTURE OVERVIEW"
+        )
+        assert label["font_family"] == "Archivo"
+
 def test_builtin_notes_contract_selectors_and_run_markers() -> None:
     script = _builtin_extractor_script()
     assert 'aside.notes, [data-role="notes"]' in script
     assert "aside.notes, .notes" not in script
     assert "isNotes" in script and "data-notes" in script
     assert "styleKey" in script and "letterSpacing" in script and "block.runs" in script
+
+
+def _layout_regression_policy() -> dict[str, Any] | None:
+    if not _rich_policy_available():
+        return None
+    return {
+        "allowed_font_families": [
+            "Archivo",
+            "IBM Plex Mono",
+            "Newsreader",
+            "Microsoft YaHei",
+        ],
+        "font_size_mode": "reading",
+        "reading_min_font_pt": 9.0,
+        "require_notes": True,
+    }
+
+
+def test_run_width_respects_letter_spacing_small_runs_and_multiline(
+    tmp_path: Path,
+) -> None:
+    base_label = {
+        "text": "ARCHITECTURE OVERVIEW",
+        "rect": {"x": 210.8, "y": 45.5, "w": 250, "h": 21},
+        "font_size_px": 19,
+        "color": "#1E2BFF",
+        "bold": True,
+        "font_family": "Archivo",
+    }
+    spaced_label = {
+        **base_label,
+        "letter_spacing_px": 4.0,
+    }
+    snapshot = {
+        "schema_version": 1,
+        "title": "run 宽度回归",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#F7F6F1",
+                "text_blocks": [
+                    {
+                        "text": "02/ 14",
+                        "rect": {"x": 1729.06, "y": 32, "w": 102.94, "h": 52},
+                        "font_size_px": 48,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "letter_spacing_px": -1.92,
+                        "valign": "middle",
+                        "runs": [
+                            {
+                                "text": "02",
+                                "bold": True,
+                                "italic": False,
+                                "color": "#0A0A0B",
+                                "font_size_px": 48,
+                                "font_family": "Archivo",
+                                "letter_spacing_px": -1.92,
+                            },
+                            {
+                                "text": "/ 14",
+                                "bold": True,
+                                "italic": False,
+                                "color": "#6B6B64",
+                                "font_size_px": 18,
+                                "font_family": "Archivo",
+                                "letter_spacing_px": 1.44,
+                            },
+                        ],
+                    },
+                    {
+                        "text": "02 CONTENTS",
+                        "rect": {"x": 1648, "y": 32, "w": 158.6, "h": 52},
+                        "font_size_px": 34,
+                        "color": "#181511",
+                        "font_family": "Newsreader",
+                        "italic": True,
+                        "valign": "middle",
+                        "runs": [
+                            {
+                                "text": "02 ",
+                                "italic": True,
+                                "color": "#181511",
+                                "font_size_px": 34,
+                                "font_family": "Newsreader",
+                            },
+                            {
+                                "text": "CONTENTS",
+                                "italic": False,
+                                "color": "#746858",
+                                "font_size_px": 18,
+                                "font_family": "IBM Plex Mono",
+                                "letter_spacing_px": 1.62,
+                            },
+                        ],
+                    },
+                    {**base_label, "rect": {"x": 210.8, "y": 145.5, "w": 250, "h": 21}},
+                    {
+                        **spaced_label,
+                        "rect": {"x": 210.8, "y": 205.5, "w": 250, "h": 21},
+                    },
+                    {
+                        "text": "多行混排容器\nSecond line with trailing words",
+                        "rect": {"x": 210.8, "y": 300, "w": 420, "h": 60},
+                        "font_size_px": 28,
+                        "color": "#111111",
+                        "font_family": "IBM Plex Mono",
+                        "letter_spacing_px": 1.2,
+                    },
+                ],
+            }
+        ],
+    }
+    blueprint = snapshot_to_blueprint(
+        snapshot, canvas="wide", allowed_font_families=None
+    )
+    blocks = blueprint.pages[0].text_blocks
+    assert blocks[0].text == "02/ 14"
+    assert "\n" not in blocks[0].text
+    assert blocks[1].text == "02 CONTENTS"
+    assert "\n" not in blocks[1].text
+    assert blocks[2].text == "ARCHITECTURE OVERVIEW"
+    assert "\n" not in blocks[2].text
+    assert blocks[4].text == "多行混排容器\nSecond line with trailing words"
+    assert len(blocks[4].text.split("\n")) == 2
+    assert blocks[4].rect.h >= 2 * blocks[4].font_size_pt * 1.28 / 72.0 - 1e-3
+    narrow_block = blocks[2]
+    spaced_block = blocks[3]
+    assert spaced_block.text == "ARCHITECTURE OVERVIEW"
+    assert spaced_block.rect.w > narrow_block.rect.w + 0.5
+    policy = _layout_regression_policy()
+    result = convert_html_to_native(
+        snapshot, tmp_path / "run-width-out", canvas="wide", policy=policy
+    )
+    assert result.report["gates"]["static_ok"] is True
+    assert result.report["gates"]["editability_ok"] is True
+    prs = Presentation(str(result.pptx_path))
+    all_text = _all_shape_text(prs)
+    assert "02/ 14" in all_text
+    assert "02 CONTENTS" in all_text
+    assert "02\n" not in all_text
+    assert "02/\n" not in all_text
+
+
+def test_flex_year_pair_and_title_not_displaced(tmp_path: Path) -> None:
+    base = {
+        "schema_version": 1,
+        "title": "flex 配对回归",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#F7F6F1",
+                "shapes": [
+                    {
+                        "rect": {"x": 88, "y": 244, "w": 1744, "h": 4},
+                        "fill": "#1E2BFF",
+                    }
+                ],
+                "text_blocks": [
+                    {
+                        "text": "13/ 14",
+                        "rect": {"x": 1729.06, "y": 32, "w": 102.94, "h": 52},
+                        "font_size_px": 48,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "letter_spacing_px": -1.92,
+                        "valign": "middle",
+                        "runs": [
+                            {
+                                "text": "13",
+                                "bold": True,
+                                "color": "#0A0A0B",
+                                "font_size_px": 48,
+                                "font_family": "Archivo",
+                                "letter_spacing_px": -1.92,
+                            },
+                            {
+                                "text": "/ 14",
+                                "bold": True,
+                                "color": "#6B6B64",
+                                "font_size_px": 18,
+                                "font_family": "Archivo",
+                                "letter_spacing_px": 1.44,
+                            },
+                        ],
+                    },
+                    {
+                        "text": "通用路线图标题布局回归测试",
+                        "rect": {"x": 88, "y": 76, "w": 1800, "h": 130},
+                        "font_size_px": 90,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "valign": "middle",
+                    },
+                    {
+                        "text": "2027",
+                        "rect": {"x": 88, "y": 259, "w": 179.1, "h": 78},
+                        "font_size_px": 72,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "letter_spacing_px": -3.24,
+                        "valign": "middle",
+                    },
+                    {
+                        "text": "Q1",
+                        "rect": {"x": 275.1, "y": 287, "w": 58.4, "h": 43},
+                        "font_size_px": 40,
+                        "color": "#1E2BFF",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "letter_spacing_px": -0.8,
+                        "valign": "middle",
+                    },
+                    {
+                        "text": "2027",
+                        "rect": {"x": 399.7, "y": 259, "w": 179.1, "h": 78},
+                        "font_size_px": 72,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "letter_spacing_px": -3.24,
+                        "valign": "middle",
+                    },
+                    {
+                        "text": "Q2",
+                        "rect": {"x": 586.7, "y": 287, "w": 58.4, "h": 43},
+                        "font_size_px": 40,
+                        "color": "#1E2BFF",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "letter_spacing_px": -0.8,
+                        "valign": "middle",
+                    },
+                    {
+                        "text": "阶段一",
+                        "rect": {"x": 88, "y": 340.8, "w": 133.3, "h": 64},
+                        "font_size_px": 44,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "valign": "middle",
+                    },
+                    {
+                        "text": "阶段二",
+                        "rect": {"x": 399.7, "y": 340.8, "w": 133.3, "h": 64},
+                        "font_size_px": 44,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "font_family": "Archivo",
+                        "valign": "middle",
+                    },
+                ],
+            }
+        ],
+    }
+    policy = _layout_regression_policy()
+    result = convert_html_to_native(
+        base, tmp_path / "flex-out", canvas="wide", policy=policy
+    )
+    blueprint = result.blueprint
+    blocks = blueprint.pages[0].text_blocks
+    by_ref = {block.source_ref: block for block in blocks}
+    pageno = by_ref["p01.text[0]"]
+    title = by_ref["p01.text[1]"]
+    years = [by_ref["p01.text[2]"], by_ref["p01.text[4]"]]
+    quarters = [by_ref["p01.text[3]"], by_ref["p01.text[5]"]]
+    assert pageno.text == "13/ 14" and "\n" not in pageno.text
+    assert title.font_size_pt == pytest.approx(67.5, abs=0.01)
+    title_bottom = title.rect.y + title.rect.h
+    line_y = 244 / 96.0
+    assert title_bottom <= line_y + 1e-3
+    for year in years:
+        assert year.font_size_pt == pytest.approx(54.0, abs=0.01)
+        assert year.rect.y >= line_y
+    for quarter in quarters:
+        assert quarter.font_size_pt == pytest.approx(30.0, abs=0.01)
+    assert abs(years[0].rect.y - years[1].rect.y) < 0.02
+    assert abs(quarters[0].rect.y - quarters[1].rect.y) < 0.02
+    assert quarters[0].rect.x == pytest.approx(275.1 / 96.0 - 0.02, abs=0.05)
+    assert quarters[1].rect.x == pytest.approx(586.7 / 96.0 - 0.02, abs=0.05)
+    stage1 = by_ref["p01.text[6]"]
+    stage2 = by_ref["p01.text[7]"]
+    assert abs(stage1.rect.y - stage2.rect.y) < 0.02
+    assert result.report["font_policy"]["shrunk_for_overlap_blocks"] == 0
+    assert result.report["gates"]["static_ok"] is True
+    assert result.report["gates"]["editability_ok"] is True
 
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]

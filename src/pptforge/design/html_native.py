@@ -40,7 +40,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -96,6 +96,7 @@ _PT_PER_IN = 72.0
 _ASPECT_TOLERANCE = 0.005
 _EDGE_PX = 1.0
 _OVERLAP_LIMIT_IN2 = 0.08
+_DISPLAY_CONFLICT_LIMIT_IN2 = 0.25
 _SAFE_IMAGE_FORMATS: dict[str, str] = {
     "PNG": "png",
     "JPEG": "jpg",
@@ -1143,39 +1144,6 @@ def _join_lines_smart(lines: Sequence[str]) -> str:
     return joined
 
 
-def _wrap_text_px(
-    text: str, font_size_px: float, bold: bool, max_width_px: float
-) -> list[str]:
-    tokens = _WRAP_TOKEN_RE.findall(text)
-    lines: list[str] = []
-    current = ""
-    limit = max(8.0, max_width_px)
-
-    def width(value: str) -> float:
-        return _measure_text_px(value, font_size_px, bold)
-
-    for token in tokens:
-        if token.isspace():
-            if current and not current.endswith(" "):
-                current += " "
-            continue
-        candidate = current + token
-        if not current.strip() or width(candidate) <= limit:
-            current = candidate
-            continue
-        lines.append(current.rstrip())
-        current = token
-        while len(current) > 1 and width(current) > limit:
-            cut = len(current) - 1
-            while cut > 1 and width(current[:cut]) > limit:
-                cut -= 1
-            lines.append(current[:cut])
-            current = current[cut:]
-    if current.strip():
-        lines.append(current.rstrip())
-    return lines or [""]
-
-
 @dataclass
 class _PageDiagnostics:
     page: int
@@ -1336,6 +1304,160 @@ def _normalize_pt(
     return nominal, False, False
 
 
+@dataclass(frozen=True)
+class _CharStyle:
+    fs_px: float
+    family: str
+    bold: bool
+    italic: bool
+    spacing_px: float
+
+
+def _font_kind(family: str) -> str:
+    key = _font_family_key(family)
+    if any(
+        token in key
+        for token in (
+            "mono", "courier", "consolas", "menlo", "monaco", "code",
+        )
+    ):
+        return "mono"
+    if any(
+        token in key
+        for token in (
+            "serif", "newsreader", "georgia", "times", "song", "simsun",
+        )
+    ):
+        return "serif"
+    return "sans"
+
+
+def _estimate_char_px(ch: str, style: _CharStyle) -> float:
+    if ch == "\n":
+        return 0.0
+    fs = style.fs_px
+    if ch.isspace():
+        base = 0.28 * fs
+    elif ord(ch) >= 0x2E80:
+        base = fs
+    elif ord(ch) > 127:
+        base = 0.62 * fs
+    else:
+        kind = _font_kind(style.family)
+        if kind == "mono":
+            base = 0.63 * fs
+        elif kind == "serif":
+            if ch.isupper():
+                base = 0.61 * fs
+            elif ch.isdigit():
+                base = 0.56 * fs
+            elif ch.isalpha():
+                base = 0.51 * fs
+            else:
+                base = 0.33 * fs
+        else:
+            if ch.isupper():
+                base = 0.63 * fs
+            elif ch.isdigit():
+                base = 0.58 * fs
+            elif ch.isalpha():
+                base = 0.54 * fs
+            else:
+                base = 0.34 * fs
+    return max(0.0, base + style.spacing_px)
+
+
+def _char_em_px(ch: str, fs_px: float) -> float:
+    return (0.55 if ord(ch) < 128 else 1.0) * fs_px
+
+
+def _uses_estimate_metrics(spec: _TextBlockSpec) -> bool:
+    if spec.runs:
+        return True
+    if spec.font_family is None:
+        return False
+    return _font_family_key(spec.font_family) not in _YAHEI_FAMILY_KEYS
+
+
+def _build_char_styles(
+    spec: _TextBlockSpec,
+    ppi: float,
+    pt: float,
+    min_pt: float,
+    max_pt: float,
+) -> list[tuple[str, _CharStyle]]:
+    nominal_block_pt = spec.font_size_px * _PT_PER_IN / ppi
+    scale_ratio = pt / nominal_block_pt if nominal_block_pt > 0 else 1.0
+    base_fs_px = pt * ppi / _PT_PER_IN
+    base_style = _CharStyle(
+        fs_px=base_fs_px,
+        family=spec.font_family or FONT_FAMILY,
+        bold=spec.bold,
+        italic=spec.italic,
+        spacing_px=(spec.letter_spacing_px or 0.0) * scale_ratio,
+    )
+    if not spec.runs:
+        return [(ch, base_style) for ch in spec.text]
+    chars: list[tuple[str, _CharStyle]] = []
+    for run in spec.runs:
+        if run.font_size_px is None:
+            run_fs_px = base_fs_px
+        else:
+            run_pt = _clamp(
+                run.font_size_px * _PT_PER_IN / ppi * scale_ratio, min_pt, max_pt
+            )
+            run_fs_px = run_pt * ppi / _PT_PER_IN
+        spacing_src = (
+            run.letter_spacing_px
+            if run.letter_spacing_px is not None
+            else spec.letter_spacing_px
+        )
+        style = _CharStyle(
+            fs_px=run_fs_px,
+            family=run.font_family or spec.font_family or FONT_FAMILY,
+            bold=spec.bold if run.bold is None else run.bold,
+            italic=spec.italic if run.italic is None else run.italic,
+            spacing_px=(spacing_src or 0.0) * scale_ratio,
+        )
+        chars.extend((ch, style) for ch in run.text)
+    if len(chars) != len(spec.text):
+        return [(ch, base_style) for ch in spec.text]
+    return chars
+
+
+def _wrap_text_px(
+    text: str,
+    font_size_px: float,
+    bold: bool,
+    max_width_px: float,
+    *,
+    measure_fn: Callable[[str], float] | None = None,
+) -> list[str]:
+    tokens = _WRAP_TOKEN_RE.findall(text)
+    lines: list[str] = []
+    current = ""
+    limit = max(8.0, max_width_px)
+
+    def width(value: str) -> float:
+        if measure_fn is not None:
+            return measure_fn(value)
+        return _measure_text_px(value, font_size_px, bold)
+
+    for token in tokens:
+        if token.isspace():
+            if current and not current.endswith(" "):
+                current += " "
+            continue
+        candidate = current + token
+        if not current.strip() or width(candidate) <= limit:
+            current = candidate
+            continue
+        lines.append(current.rstrip())
+        current = token
+    if current.strip():
+        lines.append(current.rstrip())
+    return lines or [""]
+
 def _wrap_text_lines(
     src_lines: Sequence[str],
     font_size_px: float,
@@ -1343,10 +1465,16 @@ def _wrap_text_lines(
     wrap_w: float,
     *,
     reflow: bool,
+    measure_fn: Callable[[str], float] | None = None,
 ) -> tuple[list[str], bool]:
     output: list[str] = []
     wrapped = False
     paragraph: list[str] = []
+
+    def line_width(value: str) -> float:
+        if measure_fn is not None:
+            return measure_fn(value)
+        return _measure_text_px(value, font_size_px, bold)
 
     def flush_paragraph() -> None:
         nonlocal paragraph, wrapped
@@ -1354,12 +1482,20 @@ def _wrap_text_lines(
             return
         if reflow:
             joined = _join_lines_smart(paragraph)
-            output.extend(_wrap_text_px(joined, font_size_px, bold, wrap_w))
+            output.extend(
+                _wrap_text_px(
+                    joined, font_size_px, bold, wrap_w, measure_fn=measure_fn
+                )
+            )
             wrapped = True
         else:
             for line in paragraph:
-                if _measure_text_px(line, font_size_px, bold) > wrap_w:
-                    output.extend(_wrap_text_px(line, font_size_px, bold, wrap_w))
+                if line_width(line) > wrap_w:
+                    output.extend(
+                        _wrap_text_px(
+                            line, font_size_px, bold, wrap_w, measure_fn=measure_fn
+                        )
+                    )
                     wrapped = True
                 else:
                     output.append(line)
@@ -1398,6 +1534,7 @@ def _compute_layout(
         return None
     nominal_block_pt = spec.font_size_px * _PT_PER_IN / ppi
     scale_ratio = pt / nominal_block_pt if nominal_block_pt > 0 else 1.0
+    base_fs_px = pt * ppi / _PT_PER_IN
     run_sizes_pt: list[float] = []
     for run in spec.runs:
         if run.font_size_px is not None:
@@ -1407,34 +1544,93 @@ def _compute_layout(
     effective_pt = max([pt, *run_sizes_pt]) if run_sizes_pt else pt
     fs_px = effective_pt * ppi / _PT_PER_IN
     bold = spec.bold
-    measured = [_measure_text_px(line, fs_px, bold) for line in src_lines]
-    ems = [_em_width_px(line, fs_px) for line in src_lines]
+    custom_metrics = _uses_estimate_metrics(spec)
+    measure_fn: Callable[[str], float] | None = None
+    if custom_metrics:
+        char_styles = _build_char_styles(spec, ppi, pt, min_pt, max_pt)
+        line_units: list[list[tuple[str, _CharStyle]]] = []
+        current_units: list[tuple[str, _CharStyle]] = []
+        for ch, style in char_styles:
+            if ch == "\n":
+                line_units.append(current_units)
+                current_units = []
+            else:
+                current_units.append((ch, style))
+        line_units.append(current_units)
+        if len(line_units) != len(raw_lines):
+            base_style = _CharStyle(
+                fs_px=base_fs_px,
+                family=spec.font_family or FONT_FAMILY,
+                bold=spec.bold,
+                italic=spec.italic,
+                spacing_px=(spec.letter_spacing_px or 0.0) * scale_ratio,
+            )
+            line_units = [
+                [(ch, base_style) for ch in line] for line in raw_lines
+            ]
+        units = line_units[start:end]
+        measured = [
+            sum(_estimate_char_px(ch, style) for ch, style in unit)
+            for unit in units
+        ]
+        ems = [_em_width_px(line, fs_px) for line in src_lines]
+        base_measures = [
+            _measure_text_px(line, base_fs_px, bold) for line in src_lines
+        ]
+        total_run_width = sum(measured)
+        total_base_width = sum(base_measures)
+        width_ratio = (
+            total_run_width / total_base_width if total_base_width > 0 else 1.0
+        )
+        width_ratio = _clamp(width_ratio, 0.25, 3.0)
+
+        def measure_fn(value: str) -> float:
+            return _measure_text_px(value, base_fs_px, bold) * width_ratio
+    else:
+        measured = [_measure_text_px(line, fs_px, bold) for line in src_lines]
+        ems = [_em_width_px(line, fs_px) for line in src_lines]
     m_max = max(measured) if measured else 0.0
     em_max = max(ems) if ems else 0.0
     orig_w = max(1.0, spec.rect.w)
     orig_h = max(1.0, spec.rect.h)
     max_box_w = max(1.0, page_w - 2.0 * _EDGE_PX)
     gate_pad = 0.10 * ppi
-    # Padding scaled with the canvas coordinate system (96 px/in design units)
-    # mirrors the conservative NATIVE-001 metrics so LibreOffice text does not
-    # wrap differently than the PIL/YaHei measurement.
     unit = ppi / 96.0
-    reflow = (not spec.pre) and len(src_lines) >= 2 and m_max > orig_w * 1.05
-    single_wrap = (
-        (not spec.pre)
-        and len(src_lines) == 1
-        and orig_w >= 60.0
-        and m_max > orig_w * 1.5
-    )
+    if custom_metrics:
+        reflow = (
+            (not spec.pre)
+            and len(src_lines) >= 2
+            and m_max > orig_w * 1.6
+        )
+        single_wrap = False
+    else:
+        reflow = (
+            (not spec.pre)
+            and len(src_lines) >= 2
+            and m_max > orig_w * 1.05
+        )
+        single_wrap = (
+            (not spec.pre)
+            and len(src_lines) == 1
+            and orig_w >= 60.0
+            and m_max > orig_w * 1.5
+        )
     if reflow or single_wrap:
         box_w = min(orig_w + 14.0 * unit, max_box_w)
         wrap_w = max(8.0, box_w - 16.0 * unit)
     else:
-        desired = max(
-            orig_w + 10.0 * unit,
-            m_max * 1.07 + 30.0 * unit,
-            em_max + 19.6 * unit,
-        )
+        if custom_metrics:
+            desired = max(
+                orig_w + 16.0 * unit,
+                m_max * 1.04 + 22.0 * unit,
+                em_max + 19.6 * unit,
+            )
+        else:
+            desired = max(
+                orig_w + 10.0 * unit,
+                m_max * 1.07 + 30.0 * unit,
+                em_max + 19.6 * unit,
+            )
         box_w = min(desired, max_box_w)
         wrap_w = max(8.0, box_w - 10.0 * unit)
     wrapped = False
@@ -1442,24 +1638,40 @@ def _compute_layout(
         lines = src_lines
     elif reflow or single_wrap:
         lines, wrapped = _wrap_text_lines(
-            src_lines, fs_px, bold, wrap_w, reflow=True
+            src_lines,
+            base_fs_px,
+            bold,
+            wrap_w,
+            reflow=True,
+            measure_fn=measure_fn,
         )
     elif any(width + 8.0 * unit > box_w - 4.0 * unit for width in measured):
         lines, wrapped = _wrap_text_lines(
-            src_lines, fs_px, bold, wrap_w, reflow=False
+            src_lines,
+            base_fs_px,
+            bold,
+            wrap_w,
+            reflow=False,
+            measure_fn=measure_fn,
         )
     else:
         lines = src_lines
     if not lines:
         return None
     gate_inner = max(1.0, box_w - gate_pad)
+    if not wrapped and len(ems) == len(lines):
+        final_ems = ems
+    else:
+        final_ems = [_em_width_px(line, fs_px) for line in lines]
     n_gate = 0
-    for line in lines:
-        em_width = _em_width_px(line, fs_px)
+    for em_width in final_ems:
         n_gate += max(1, math.ceil(em_width / gate_inner - 1e-9))
     n_vis = len(lines)
     need_gate = n_gate * fs_px * 1.28
-    need_vis = n_vis * fs_px * 1.30 + 6.0 * unit
+    if custom_metrics:
+        need_vis = n_vis * fs_px * 1.28 + 2.0 * unit
+    else:
+        need_vis = n_vis * fs_px * 1.30 + 6.0 * unit
     box_h = max(need_gate, need_vis)
     if use_orig_h:
         box_h = max(box_h, orig_h)
@@ -1472,7 +1684,6 @@ def _compute_layout(
         reflowed=reflow,
         wrapped=wrapped,
     )
-
 
 def _position_box(
     spec: _TextBlockSpec,
@@ -1547,7 +1758,7 @@ def _fit_oversized_display_blocks(
     much as needed to fit that band (never below ``min_pt``). This keeps
     body/caption text intact and avoids pushing dense pages off the canvas.
     """
-    limit = _OVERLAP_LIMIT_IN2 * ppi * ppi
+    limit = max(_OVERLAP_LIMIT_IN2, _DISPLAY_CONFLICT_LIMIT_IN2) * ppi * ppi
     gap = max(1.0, 0.02 * ppi)
     moves = 0
     shrunk_unique = 0
@@ -1556,6 +1767,14 @@ def _fit_oversized_display_blocks(
         dx = min(a.x + a.w, b.x + b.w) - max(a.x, b.x)
         dy = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
         return dx, dy
+
+    def side_by_side(a: _PlacedText, b: _PlacedText) -> bool:
+        dx, dy = overlap_pair(a, b)
+        if dx <= 0 or dy <= 0:
+            return False
+        min_w = max(1.0, min(a.w, b.w))
+        min_h = max(1.0, min(a.h, b.h))
+        return dx <= 0.35 * min_w and dy >= 0.35 * min_h
 
     order = sorted(
         range(len(items)), key=lambda idx: (-items[idx].pt, items[idx].source_ref)
@@ -1573,6 +1792,8 @@ def _fit_oversized_display_blocks(
                 dx > 0
                 and dy > 0
                 and dx * dy > limit
+                and dy >= 0.40 * min(item.h, other.h)
+                and not side_by_side(item, other)
                 and item.pt >= other.pt * 1.4
             ):
                 has_conflict = True
@@ -1639,6 +1860,8 @@ def _fit_oversized_display_blocks(
                 continue
             dx, _ = overlap_pair(item, other)
             if dx <= 0.5:
+                continue
+            if side_by_side(item, other):
                 continue
             other_center = other.y + other.h / 2.0
             if other_center < item_center:
@@ -3719,7 +3942,7 @@ EXTRACT_JS = r"""
       font_weight: +base.weight,
       italic: !!base.italic,
       align: base.align || 'left',
-      valign: 'top',
+      valign: lines.length === 1 ? 'middle' : 'top',
       line_height: +Math.min(3, Math.max(0.5, lineHeight)).toFixed(3),
       letter_spacing_px: +(base.letterSpacing || 0).toFixed(2),
       pre: !!base.pre,
