@@ -144,6 +144,15 @@ class HtmlToNativeError(ValueError):
         super().__init__(f"{code}: {message}")
 
 
+@dataclass
+class _EditabilitySummary:
+    ok: bool
+    issues: list[str]
+    native_object_ratio: float
+    min_font_pt: float | None
+    mode: str = "design_gate"
+
+
 @dataclass(frozen=True)
 class CanvasSpec:
     """Resolved mapping from snapshot source pixels to PPTX inches/points."""
@@ -1992,6 +2001,55 @@ def _editability_policy_from_adapter(policy: Any) -> EditabilityGatePolicy:
         ) from exc
 
 
+def _editability_policy_can_represent(policy: Any) -> bool:
+    design_fields = frozenset(
+        getattr(EditabilityGatePolicy, "__dataclass_fields__", {}).keys()
+    )
+    allowed = tuple(getattr(policy, "allowed_font_families", ()) or ())
+    required = getattr(policy, "require_font_family", FONT_FAMILY)
+    required_key = _font_family_key(str(required))
+    nondefault = [item for item in allowed if _font_family_key(str(item)) != required_key]
+    if nondefault and "allowed_font_families" not in design_fields:
+        return False
+    mode = getattr(policy, "font_size_mode", "projection")
+    if mode != "projection" and "font_size_mode" not in design_fields:
+        return False
+    if mode == "reading":
+        if "reading_min_font_pt" not in design_fields:
+            return False
+    return True
+
+
+def _editability_from_adapter_report(adapter_report: Mapping[str, Any]) -> _EditabilitySummary:
+    gate_results = adapter_report.get("gate_results", {})
+    if not isinstance(gate_results, Mapping):
+        gate_results = {}
+    ok = True
+    issues: list[str] = []
+    for key in ("semantic", "policy"):
+        gate = gate_results.get(key)
+        if not isinstance(gate, Mapping):
+            continue
+        if not bool(gate.get("ok", True)):
+            ok = False
+        raw_issues = gate.get("issues", [])
+        if isinstance(raw_issues, Sequence) and not isinstance(
+            raw_issues, (str, bytes, bytearray)
+        ):
+            for item in raw_issues:
+                cleaned = redact_report_text(str(item))
+                if cleaned not in issues:
+                    issues.append(cleaned)
+    min_font = adapter_report.get("min_font_pt")
+    return _EditabilitySummary(
+        ok=ok,
+        issues=issues,
+        native_object_ratio=float(adapter_report.get("native_object_ratio", 0.0) or 0.0),
+        min_font_pt=float(min_font) if isinstance(min_font, (int, float)) else None,
+        mode="adapter_semantic_fallback",
+    )
+
+
 def _optional_override(value: Any, name: str, *, allow_empty: bool = False) -> str | None:
     if value is None:
         return None
@@ -3193,6 +3251,7 @@ def _build_conversion_report(
             "ooxml_ok": ooxml_ok,
             "semantic_ok": semantic_ok,
             "editability_ok": bool(getattr(editability, "ok", False)),
+            "editability_mode": getattr(editability, "mode", "design_gate"),
             "editability_issues": list(getattr(editability, "issues", [])),
             "editability_native_object_ratio": getattr(
                 editability, "native_object_ratio", None
@@ -5139,17 +5198,6 @@ def convert_html_to_native(
         staged_pptx = pkg_dir / "deck.pptx"
         if not staged_pptx.is_file():
             raise _fail("adapter_failed", "适配器未生成 deck.pptx")
-        editability_policy = _editability_policy_from_adapter(adapter_policy)
-        try:
-            editability = evaluate_editability(staged_pptx, policy=editability_policy)
-        except Exception as exc:
-            raise _fail(
-                "editability_gate_failed",
-                f"可编辑语义门执行失败：{_sanitize_error_detail(str(exc))}",
-            ) from exc
-        if not editability.ok:
-            issues = [redact_report_text(str(item)) for item in editability.issues]
-            raise _fail("editability_gate_failed", "可编辑语义门未通过", issues)
         adapter_report: dict[str, Any] | None = None
         if adapter_output.report is not None:
             adapter_report = dict(adapter_output.report.to_dict())
@@ -5163,6 +5211,22 @@ def convert_html_to_native(
             if not isinstance(loaded, Mapping):
                 raise _fail("adapter_report_error", "适配器 report.json 结构非法")
             adapter_report = dict(loaded)
+        if _editability_policy_can_represent(adapter_policy):
+            try:
+                editability_policy = _editability_policy_from_adapter(adapter_policy)
+                editability: Any = evaluate_editability(
+                    staged_pptx, policy=editability_policy
+                )
+            except Exception as exc:
+                raise _fail(
+                    "editability_gate_failed",
+                    f"可编辑语义门执行失败：{_sanitize_error_detail(str(exc))}",
+                ) from exc
+        else:
+            editability = _editability_from_adapter_report(adapter_report)
+        if not editability.ok:
+            issues = [redact_report_text(str(item)) for item in editability.issues]
+            raise _fail("editability_gate_failed", "可编辑语义门未通过", issues)
         output_sha = _sha256_file(staged_pptx)
         security, security_warnings = _security_report(
             source_report_kind, extractor
