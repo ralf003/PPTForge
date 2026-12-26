@@ -6,13 +6,13 @@ Part 1（`AESTH-005a`）实现核心离线桥接：DOM snapshot JSON / mapping �
 
 - 模块 `src/pptforge/design/html_native.py`，从 `pptforge.design` 导出 `HtmlToNativeError`、`HtmlNativeResult`、`convert_html_to_native`、`snapshot_to_blueprint`。
 - 产物一律经 `SlideForgeNativeAdapter.build`（静态/OOXML/语义/策略门），随后默认 `evaluate_editability` 复验，再原子发布；无新增依赖，不绕过适配器。
-- `convert_html_to_native(source, out, *, canvas=None, title=None, author=None, min_font_pt=13.0, max_font_pt=200.0, policy=None, base_dir=None)`：`source` 支持 snapshot JSON、NativeDeckBlueprint JSON/对象、mapping；`out` 为目录包（`deck.pptx`、`editable_map.json`、`report.json`、`blueprint.json`、`conversion_report.json`、可选 `assets/`）或 `.pptx` 文件（单文件原子写，报告在 `result.report`）。
+- `convert_html_to_native(source, out, *, canvas=None, title=None, author=None, min_font_pt=13.0, max_font_pt=200.0, policy=None, base_dir=None)`：`policy` 同时用于适配器门与映射后的 `evaluate_editability` 复验（含 allowed fonts/reading/min native 等，修复旧默认策略阻断非 YaHei/reading 蓝图）；`source` 支持 snapshot JSON、NativeDeckBlueprint JSON/对象、mapping；`out` 为目录包（`deck.pptx`、`editable_map.json`、`report.json`、`blueprint.json`、`conversion_report.json`、可选 `assets/`）或 `.pptx` 文件（单文件原子写，报告在 `result.report`）。
 - `snapshot_to_blueprint(snapshot, *, canvas=None, title=None, author=None, min_font_pt=13.0, max_font_pt=200.0)` 为纯确定性映射。
 
 ## 2. 输入契约
 
 Snapshot 顶层：`schema_version=1`、`kind="dom_snapshot"`、`title`、`author`、`width_px`/`height_px`（别名 `width`/`height`）、`pages`（别名 `slides`）。每页：`role`、`background`、`notes`、`shapes`、`lines`、`text_blocks`（别名 `blocks`）、`images`。字段：
-shape `rect{x,y,w,h},fill,line_color,line_width_px,dashed,radius_px,kind,shadow`；line `x1,y1,x2,y2,color,width_px,dashed`；text `text,rect,font_size_px,color,bold,font_weight,font_family,align,valign,line_height,pre`；image `path,rect,fit(contain|stretch|cover),alt,raster_scale`。坐标为源像素；颜色 `#RGB`/`#RRGGBB`；图片路径必须相对 `base_dir`（无绝对路径/`..`）；严格校验未知字段、类型、颜色、尺寸、重复 `source_ref`、至少一个非空可编辑文本；整页图片（≥90% 页面）报 `full_page_raster_forbidden`。
+shape `rect{x,y,w,h},fill,line_color,line_width_px,dashed,radius_px,kind,shadow`；line `x1,y1,x2,y2,color,width_px,dashed`；text `text,rect,font_size_px,color,bold,font_weight,font_family,italic,align,valign,line_height,pre,letter_spacing_px,runs[]`（run: `text,bold,italic,color,font_family,font_size_px,letter_spacing_px`，拼接须等于块 `text`）；image `path,rect,fit(contain|stretch|cover),alt,raster_scale`。坐标为源像素；颜色 `#RGB`/`#RRGGBB`；图片路径必须相对 `base_dir`（无绝对路径/`..`）；严格校验未知字段、类型、颜色、尺寸、重复 `source_ref`、至少一个非空可编辑文本；整页图片（≥90% 页面）报 `full_page_raster_forbidden`。
 
 Blueprint：`canvas=None` 保留原画布与单位；仅 `units="inches"` 支持显式 `canvas` 等比缩放并重新校验；非 inches 配显式 `canvas` 报 `invalid_blueprint`；缺失备注补写确定性页面说明；其余语义原样保留。
 
@@ -22,7 +22,7 @@ Blueprint：`canvas=None` 保留原画布与单位；仅 `units="inches"` 支持
 - 几何/字号：`px_per_inch = source_width_px / canvas_width_in`（1920px→standard≈144 px/in→0.5pt/px；wide→96 px/in→0.75pt/px）；`pt = font_size_px × 72 / px_per_inch` 钳制 `[13,200]pt` 并计数告警，不丢文本。示例：18px→13pt/13.5pt，26px→13pt/19.5pt，48px→24pt/36pt，94px→47pt/70.5pt，376px→188pt/200pt（standard/wide）；阅读型密集稿建议 `--canvas wide`。
 - 换行/重排：系统微软雅黑度量（`PPTFORGE_MSYH_FONT`/`PPTFORGE_MSYH_BOLD_FONT` 可覆盖，缺失回退 em）；保守留白公式；仅裁剪首尾空白行，内部空行与 `pre` 空行保留并计高；`line_height` 钳制 PPTX 行距 0.8–1.25。
 - 重叠/对比度：超大展示字在上下文本垂直带内自适应并必要时缩小（≥13pt）；其余按“候选位移后总重叠面积最小”移动，残余冲突按 0.92 步长收缩或静态门拦截；对比度按中心与 Z 序有效背景计算 WCAG，同时评估向白/向黑候选并取实际更高对比度方向（黑白分界约 0.179 而非 0.45）。
-- 样式/字体/备注：阴影一律 `shadow=False` 告警；适配器清除 `<p:style>`/阴影（最终无 `<p:style>`、无 `<a:outerShdw>`）；输出统一 Microsoft YaHei（latin/eastAsia/cs）；`notes` 映射/自动补齐，报告不写备注正文。
+- 样式/字体/备注：阴影一律 `shadow=False` 告警；适配器清除 `<p:style>`/阴影（最终无 `<p:style>`、无 `<a:outerShdw>`）。默认策略输出 Microsoft YaHei（latin/eastAsia/cs）并回退源 `font_family`；当 `policy` 提供 `allowed_font_families`（AESTH-006a 接口）时，块/run 的 `font_family` 在白名单内透传，块/run 的 `bold`/`italic`/`color`/`font_size`/`letter_spacing_px` 透传为 `NativeTextBlock`/`NativeTextRun`（旧适配器安全降级并在 `font_policy.rich_text_supported=false` 标注）；块盒宽按最大 run 字号保守留白，内联 `<small>` 页码不折行。`notes` 映射/自动补齐，报告不写备注正文（Part 2 的 HTML 提取只把 `data-notes`/`aside.notes`/`[data-role="notes"]` 当备注，普通 `.notes` 为可见内容）。
 
 ## 4. 原生层 vs 图片层与报告
 

@@ -1,6 +1,4 @@
-"""HTML deck → NativeDeckBlueprint → native editable PPTX bridge (AESTH-005).
-
-AESTH-005a core bridge (Part 1): deterministic offline conversion from a
+"""AESTH-005a core bridge (Part 1): deterministic offline conversion from a
 structured DOM snapshot JSON / mapping or NativeDeckBlueprint into
 :class:`NativeDeckBlueprint` and then native editable PPTX via
 ``SlideForgeNativeAdapter.build``.
@@ -37,6 +35,7 @@ from typing import Any, Literal, cast
 
 from PIL import Image, ImageFont, UnidentifiedImageError
 
+from pptforge.adapters import blueprint as _blueprint_module
 from pptforge.adapters.blueprint import (
     NativeDeckBlueprint,
     NativeImage,
@@ -54,10 +53,11 @@ from pptforge.adapters.errors import (
     BlueprintValidationError,
 )
 from pptforge.adapters.slideforge_native import SlideForgeNativeAdapter
+from pptforge.design.editability import GatePolicy as EditabilityGatePolicy
 from pptforge.design.editability import evaluate_editability
 from pptforge.design.validation import redact_report_text
 from pptforge.models import ROLES
-from pptforge.theme import FONT_FAMILY, is_font_family_allowed
+from pptforge.theme import FONT_FAMILY
 
 SNAPSHOT_SCHEMA_VERSION = 1
 CONVERSION_REPORT_SCHEMA_VERSION = 1
@@ -66,6 +66,15 @@ CANVAS_STANDARD_IN: tuple[float, float] = (13.333, 7.5)
 CANVAS_WIDE_IN: tuple[float, float] = (20.0, 11.25)
 DEFAULT_MIN_FONT_PT = 13.0
 DEFAULT_MAX_FONT_PT = 200.0
+
+_NATIVE_TEXT_FIELDS = frozenset(
+    getattr(NativeTextBlock, "__dataclass_fields__", {}).keys()
+)
+_NATIVE_TEXT_RUN_CLS: Any = getattr(_blueprint_module, "NativeTextRun", None)
+_RICH_TEXT_SUPPORTED = bool(
+    _NATIVE_TEXT_RUN_CLS is not None
+    and {"font_family", "italic", "runs", "char_spacing_pt"} <= _NATIVE_TEXT_FIELDS
+)
 
 _PT_PER_IN = 72.0
 _ASPECT_TOLERANCE = 0.005
@@ -198,6 +207,17 @@ class _LineSpec:
 
 
 @dataclass(frozen=True)
+class _TextRunSpec:
+    text: str
+    bold: bool | None = None
+    italic: bool | None = None
+    color: str | None = None
+    font_size_px: float | None = None
+    font_family: str | None = None
+    letter_spacing_px: float | None = None
+
+
+@dataclass(frozen=True)
 class _TextBlockSpec:
     text: str
     rect: _RectPx
@@ -210,6 +230,9 @@ class _TextBlockSpec:
     line_height: float
     pre: bool
     source_ref: str | None
+    italic: bool = False
+    letter_spacing_px: float | None = None
+    runs: tuple[_TextRunSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -474,6 +497,74 @@ def _normalize_valign(value: Any, context: str) -> str:
     raise _fail("invalid_snapshot", f"{context} 必须是 top/middle/bottom，收到 {value!r}")
 
 
+def _parse_text_run(value: Any, context: str) -> _TextRunSpec:
+    mapping = _require_mapping(value, context)
+    allowed = {
+        "text",
+        "bold",
+        "italic",
+        "color",
+        "font_family",
+        "font_size_px",
+        "font_weight",
+        "letter_spacing_px",
+    }
+    _reject_unknown(mapping, allowed, context)
+    raw_text = _required(mapping, "text", context)
+    if not isinstance(raw_text, str) or raw_text == "":
+        raise _fail("invalid_snapshot", f"{context}.text 必须是非空字符串")
+    raw_bold = mapping.get("bold")
+    bold: bool | None = None
+    if raw_bold is not None:
+        bold = _as_bool(raw_bold, f"{context}.bold")
+    raw_weight = mapping.get("font_weight")
+    if raw_weight is not None:
+        weight = _as_float(
+            raw_weight, f"{context}.font_weight", minimum=1.0, maximum=1000.0
+        )
+        if bold is None:
+            bold = weight >= 600.0
+    raw_italic = mapping.get("italic")
+    italic: bool | None = None
+    if raw_italic is not None:
+        italic = _as_bool(raw_italic, f"{context}.italic")
+    color = (
+        _normalize_color(mapping.get("color"), f"{context}.color", allow_none=True)
+        if mapping.get("color") is not None
+        else None
+    )
+    font_family: str | None = None
+    if mapping.get("font_family") is not None:
+        font_family = _as_str(mapping["font_family"], f"{context}.font_family")
+    raw_size = mapping.get("font_size_px")
+    font_size_px: float | None = None
+    if raw_size is not None:
+        font_size_px = _as_float(
+            raw_size,
+            f"{context}.font_size_px",
+            exclusive_minimum=0.0,
+            maximum=5000.0,
+        )
+    raw_spacing = mapping.get("letter_spacing_px")
+    letter_spacing_px: float | None = None
+    if raw_spacing is not None:
+        letter_spacing_px = _as_float(
+            raw_spacing,
+            f"{context}.letter_spacing_px",
+            minimum=-1000.0,
+            maximum=1000.0,
+        )
+    return _TextRunSpec(
+        text=raw_text,
+        bold=bold,
+        italic=italic,
+        color=color,
+        font_size_px=font_size_px,
+        font_family=font_family,
+        letter_spacing_px=letter_spacing_px,
+    )
+
+
 def _parse_text_spec(value: Any, context: str) -> _TextBlockSpec:
     mapping = _require_mapping(value, context)
     allowed = {
@@ -489,6 +580,9 @@ def _parse_text_spec(value: Any, context: str) -> _TextBlockSpec:
         "line_height",
         "pre",
         "source_ref",
+        "italic",
+        "letter_spacing_px",
+        "runs",
     }
     _reject_unknown(mapping, allowed, context)
     text = _as_str(_required(mapping, "text", context), f"{context}.text", allow_empty=True)
@@ -521,6 +615,28 @@ def _parse_text_spec(value: Any, context: str) -> _TextBlockSpec:
         else 1.2
     )
     pre = _as_bool(mapping.get("pre"), f"{context}.pre")
+    italic = _as_bool(mapping.get("italic"), f"{context}.italic")
+    raw_spacing = mapping.get("letter_spacing_px")
+    letter_spacing_px: float | None = None
+    if raw_spacing is not None:
+        letter_spacing_px = _as_float(
+            raw_spacing,
+            f"{context}.letter_spacing_px",
+            minimum=-1000.0,
+            maximum=1000.0,
+        )
+    raw_runs = mapping.get("runs", [])
+    runs = tuple(
+        _parse_text_run(item, f"{context}.runs[{index}]")
+        for index, item in enumerate(_as_list(raw_runs, f"{context}.runs"))
+    )
+    if runs:
+        joined_runs = "".join(run.text for run in runs)
+        if joined_runs != text:
+            raise _fail(
+                "invalid_snapshot",
+                f"{context}.runs 拼接文本与 text 不一致",
+            )
     return _TextBlockSpec(
         text=text,
         rect=rect,
@@ -533,6 +649,9 @@ def _parse_text_spec(value: Any, context: str) -> _TextBlockSpec:
         line_height=line_height,
         pre=pre,
         source_ref=_optional_source_ref(mapping, context),
+        italic=italic,
+        letter_spacing_px=letter_spacing_px,
+        runs=runs,
     )
 
 
@@ -1052,6 +1171,15 @@ class _PageDiagnostics:
     contrast_adjusted_blocks: int = 0
     shadow_cleared: int = 0
     normalized_font_blocks: int = 0
+    normalized_font_runs: int = 0
+    passed_through_font_blocks: int = 0
+    passed_through_font_runs: int = 0
+    input_run_blocks: int = 0
+    input_run_segments: int = 0
+    italic_runs: int = 0
+    letter_spacing_runs: int = 0
+    contrast_adjusted_runs: int = 0
+    font_families_used: list[str] = field(default_factory=list)
     notes_synthesized: bool = False
     notes_chars: int = 0
 
@@ -1074,6 +1202,15 @@ class _PageDiagnostics:
             "contrast_adjusted_blocks": self.contrast_adjusted_blocks,
             "shadow_cleared": self.shadow_cleared,
             "normalized_font_blocks": self.normalized_font_blocks,
+            "normalized_font_runs": self.normalized_font_runs,
+            "passed_through_font_blocks": self.passed_through_font_blocks,
+            "passed_through_font_runs": self.passed_through_font_runs,
+            "input_run_blocks": self.input_run_blocks,
+            "input_run_segments": self.input_run_segments,
+            "italic_runs": self.italic_runs,
+            "letter_spacing_runs": self.letter_spacing_runs,
+            "contrast_adjusted_runs": self.contrast_adjusted_runs,
+            "font_families_used": list(self.font_families_used),
             "notes_synthesized": self.notes_synthesized,
             "notes_chars": self.notes_chars,
         }
@@ -1221,6 +1358,8 @@ def _compute_layout(
     page_h: float,
     *,
     use_orig_h: bool = True,
+    min_pt: float = DEFAULT_MIN_FONT_PT,
+    max_pt: float = DEFAULT_MAX_FONT_PT,
 ) -> _TextLayout | None:
     raw_lines = [line.replace("\r", "") for line in spec.text.split("\n")]
     start = 0
@@ -1232,7 +1371,16 @@ def _compute_layout(
     src_lines = raw_lines[start:end]
     if not src_lines:
         return None
-    fs_px = pt * ppi / _PT_PER_IN
+    nominal_block_pt = spec.font_size_px * _PT_PER_IN / ppi
+    scale_ratio = pt / nominal_block_pt if nominal_block_pt > 0 else 1.0
+    run_sizes_pt: list[float] = []
+    for run in spec.runs:
+        if run.font_size_px is not None:
+            run_sizes_pt.append(
+                _clamp(run.font_size_px * _PT_PER_IN / ppi * scale_ratio, min_pt, max_pt)
+            )
+    effective_pt = max([pt, *run_sizes_pt]) if run_sizes_pt else pt
+    fs_px = effective_pt * ppi / _PT_PER_IN
     bold = spec.bold
     measured = [_measure_text_px(line, fs_px, bold) for line in src_lines]
     ems = [_em_width_px(line, fs_px) for line in src_lines]
@@ -1663,6 +1811,171 @@ def _effective_bg(
     return page_bg
 
 
+def _font_family_key(name: str) -> str:
+    return re.sub(r"[\s\"']+", "", name).casefold()
+
+
+_YAHEI_FAMILY_KEYS = frozenset(
+    _font_family_key(item)
+    for item in (
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "微软雅黑 UI",
+    )
+)
+
+
+def _policy_font_settings(policy: Any) -> tuple[tuple[str, ...], str]:
+    allowed_fn = getattr(policy, "allowed_families", None)
+    raw: Any
+    if callable(allowed_fn):
+        raw = allowed_fn()
+    else:
+        raw = [getattr(policy, "require_font_family", FONT_FAMILY)]
+    families: list[str] = []
+    if isinstance(raw, str):
+        raw = [raw]
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                families.append(item.strip())
+    if not families:
+        families = [FONT_FAMILY]
+    lookup = {_font_family_key(item): item for item in families}
+    fallback = families[0]
+    required = getattr(policy, "require_font_family", FONT_FAMILY)
+    if isinstance(required, str) and required.strip():
+        key = _font_family_key(required)
+        if key in lookup:
+            fallback = lookup[key]
+        elif key in _YAHEI_FAMILY_KEYS:
+            for candidate_key, candidate_name in lookup.items():
+                if candidate_key in _YAHEI_FAMILY_KEYS:
+                    fallback = candidate_name
+                    break
+    return tuple(families), fallback
+
+
+def _resolve_font_family(
+    source_family: str | None,
+    allowed_families: Sequence[str],
+    fallback_family: str,
+) -> tuple[str, bool]:
+    if not source_family:
+        return fallback_family, False
+    lookup = {_font_family_key(item): item for item in allowed_families}
+    key = _font_family_key(source_family)
+    if key in lookup:
+        return lookup[key], False
+    if key in _YAHEI_FAMILY_KEYS:
+        for candidate_key, candidate_name in lookup.items():
+            if candidate_key in _YAHEI_FAMILY_KEYS:
+                return candidate_name, False
+    return fallback_family, True
+
+
+def _letter_spacing_pt(
+    letter_spacing_px: float | None,
+    ppi: float,
+    scale: float = 1.0,
+) -> float | None:
+    if letter_spacing_px is None:
+        return None
+    value = letter_spacing_px * _PT_PER_IN / ppi * scale
+    return round(_clamp(value, -20.0, 200.0), 2)
+
+
+def _remap_runs_to_text(
+    runs: Sequence[_TextRunSpec],
+    original_text: str,
+    final_text: str,
+) -> list[_TextRunSpec]:
+    if not runs:
+        return []
+    if original_text == final_text:
+        return list(runs)
+    nonws: list[tuple[str, int]] = []
+    for index, run in enumerate(runs):
+        for ch in run.text:
+            if not ch.isspace():
+                nonws.append((ch, index))
+    original_nonws = "".join(ch for ch, _ in nonws)
+    final_nonws = "".join(ch for ch in final_text if not ch.isspace())
+    if original_nonws != final_nonws:
+        return []
+    segments: list[tuple[str, int]] = []
+    cursor = 0
+    last_index = nonws[0][1] if nonws else 0
+    for ch in final_text:
+        if ch.isspace():
+            if not segments and cursor < len(nonws):
+                style_index = nonws[cursor][1]
+            else:
+                style_index = last_index
+        else:
+            if cursor >= len(nonws) or nonws[cursor][0] != ch:
+                return []
+            style_index = nonws[cursor][1]
+            cursor += 1
+            last_index = style_index
+        if segments and segments[-1][1] == style_index:
+            segments[-1] = (segments[-1][0] + ch, style_index)
+        else:
+            segments.append((ch, style_index))
+    result: list[_TextRunSpec] = []
+    for text_segment, style_index in segments:
+        base = runs[style_index]
+        result.append(
+            _TextRunSpec(
+                text=text_segment,
+                bold=base.bold,
+                italic=base.italic,
+                color=base.color,
+                font_size_px=base.font_size_px,
+                font_family=base.font_family,
+                letter_spacing_px=base.letter_spacing_px,
+            )
+        )
+    if "".join(run.text for run in result) != final_text:
+        return []
+    return result
+
+
+def _editability_policy_from_adapter(policy: Any) -> EditabilityGatePolicy:
+    design_fields = frozenset(
+        getattr(EditabilityGatePolicy, "__dataclass_fields__", {}).keys()
+    )
+    kwargs: dict[str, Any] = {}
+    for name in (
+        "min_native_object_ratio",
+        "require_all_text_editable",
+        "require_notes",
+        "require_font_family",
+        "require_ea_font",
+        "min_font_pt",
+        "forbid_svg_only_blip",
+        "forbid_external_relationships",
+        "max_picture_area_ratio",
+        "allowed_font_families",
+        "font_size_mode",
+        "reading_min_font_pt",
+    ):
+        if name not in design_fields or not hasattr(policy, name):
+            continue
+        value = getattr(policy, name)
+        if name == "allowed_font_families":
+            value = tuple(str(item) for item in (value or ()))
+        kwargs[name] = value
+    try:
+        return EditabilityGatePolicy(**kwargs)
+    except Exception as exc:
+        raise _fail(
+            "invalid_policy",
+            f"无法将适配器策略映射到可编辑语义门：{exc}",
+        ) from exc
+
+
 def _optional_override(value: Any, name: str, *, allow_empty: bool = False) -> str | None:
     if value is None:
         return None
@@ -1679,6 +1992,8 @@ def _map_snapshot_page(
     canvas: CanvasSpec,
     min_pt: float,
     max_pt: float,
+    allowed_families: Sequence[str] = (FONT_FAMILY,),
+    fallback_family: str = FONT_FAMILY,
 ) -> tuple[
     NativePageBlueprint,
     _PageDiagnostics,
@@ -1809,8 +2124,16 @@ def _map_snapshot_page(
         if not text_spec.text.strip():
             skip("text", ref, "空白文本块")
             continue
-        if text_spec.font_family is not None and not is_font_family_allowed(text_spec.font_family):
-            diag.normalized_font_blocks += 1
+        block_family, block_family_normalized = _resolve_font_family(
+            text_spec.font_family, allowed_families, fallback_family
+        )
+        if text_spec.font_family is not None:
+            if block_family_normalized:
+                diag.normalized_font_blocks += 1
+            else:
+                diag.passed_through_font_blocks += 1
+        if block_family not in diag.font_families_used:
+            diag.font_families_used.append(block_family)
         pt, clamped_min, clamped_max = _normalize_pt(
             text_spec.font_size_px, ppi, min_pt, max_pt
         )
@@ -1818,7 +2141,16 @@ def _map_snapshot_page(
             diag.clamped_min_font_blocks += 1
         if clamped_max:
             diag.clamped_max_font_blocks += 1
-        layout = _compute_layout(text_spec, pt, ppi, page_w, page_h, use_orig_h=True)
+        layout = _compute_layout(
+            text_spec,
+            pt,
+            ppi,
+            page_w,
+            page_h,
+            use_orig_h=True,
+            min_pt=min_pt,
+            max_pt=max_pt,
+        )
         if layout is None:
             skip("text", ref, "空白文本块")
             continue
@@ -1831,7 +2163,14 @@ def _map_snapshot_page(
                 if new_pt >= pt:
                     break
                 next_layout = _compute_layout(
-                    text_spec, new_pt, ppi, page_w, page_h, use_orig_h=False
+                    text_spec,
+                    new_pt,
+                    ppi,
+                    page_w,
+                    page_h,
+                    use_orig_h=False,
+                    min_pt=min_pt,
+                    max_pt=max_pt,
                 )
                 if next_layout is None:
                     break
@@ -1882,19 +2221,113 @@ def _map_snapshot_page(
         if color != item.spec.color:
             diag.contrast_adjusted_blocks += 1
         line_spacing = _clamp(item.spec.line_height, 0.8, 1.25)
-        native_texts.append(
-            NativeTextBlock(
-                text=item.layout.text,
-                rect=rect_in,
-                source_ref=item.source_ref,
-                font_size_pt=round(item.pt, 2),
-                color=color,
-                bold=item.spec.bold,
-                align=item.spec.align,  # type: ignore[arg-type]
-                valign=item.spec.valign,  # type: ignore[arg-type]
-                line_spacing=round(line_spacing, 3),
-            )
+        block_family, _ = _resolve_font_family(
+            item.spec.font_family, allowed_families, fallback_family
         )
+        if block_family not in diag.font_families_used:
+            diag.font_families_used.append(block_family)
+        nominal_block_pt = item.spec.font_size_px * _PT_PER_IN / ppi
+        font_scale = item.pt / nominal_block_pt if nominal_block_pt > 0 else 1.0
+        block_spacing_pt = _letter_spacing_pt(
+            item.spec.letter_spacing_px, ppi, font_scale
+        )
+        remapped_runs = _remap_runs_to_text(
+            item.spec.runs, item.spec.text, item.layout.text
+        )
+        if item.spec.runs:
+            diag.input_run_blocks += 1
+            diag.input_run_segments += len(item.spec.runs)
+        native_runs: list[Any] = []
+        run_texts: list[str] = []
+        for run_spec in remapped_runs:
+            if not run_spec.text:
+                continue
+            run_family = block_family
+            if run_spec.font_family is not None:
+                run_family, run_family_normalized = _resolve_font_family(
+                    run_spec.font_family, allowed_families, block_family
+                )
+                if run_family_normalized:
+                    diag.normalized_font_runs += 1
+                else:
+                    diag.passed_through_font_runs += 1
+                if run_family not in diag.font_families_used:
+                    diag.font_families_used.append(run_family)
+            run_size_pt: float | None = None
+            if run_spec.font_size_px is not None:
+                run_nominal = run_spec.font_size_px * _PT_PER_IN / ppi * font_scale
+                run_size_pt = round(_clamp(run_nominal, min_pt, max_pt), 2)
+            run_spacing_pt = _letter_spacing_pt(
+                run_spec.letter_spacing_px, ppi, font_scale
+            )
+            run_bold = (
+                run_spec.bold if run_spec.bold is not None else None
+            )
+            run_italic = (
+                run_spec.italic if run_spec.italic is not None else None
+            )
+            run_color: str | None = None
+            if run_spec.color is not None:
+                run_color = _fix_contrast(
+                    run_spec.color,
+                    background,
+                    run_size_pt if run_size_pt is not None else item.pt,
+                    bool(run_bold if run_bold is not None else item.spec.bold),
+                )
+                if run_color != run_spec.color:
+                    diag.contrast_adjusted_runs += 1
+            effective_italic = (
+                run_italic if run_italic is not None else item.spec.italic
+            )
+            if effective_italic:
+                diag.italic_runs += 1
+            effective_spacing = (
+                run_spec.letter_spacing_px
+                if run_spec.letter_spacing_px is not None
+                else item.spec.letter_spacing_px
+            )
+            if effective_spacing not in (None, 0.0):
+                diag.letter_spacing_runs += 1
+            if _NATIVE_TEXT_RUN_CLS is not None:
+                native_runs.append(
+                    _NATIVE_TEXT_RUN_CLS(
+                        text=run_spec.text,
+                        bold=run_bold,
+                        italic=run_italic,
+                        color=run_color,
+                        font_family=run_family,
+                        font_size_pt=run_size_pt,
+                        char_spacing_pt=run_spacing_pt,
+                    )
+                )
+            run_texts.append(run_spec.text)
+        if not remapped_runs:
+            if item.spec.italic:
+                diag.italic_runs += 1
+            if item.spec.letter_spacing_px not in (None, 0.0):
+                diag.letter_spacing_runs += 1
+        if "".join(run_texts) != item.layout.text:
+            native_runs = []
+        block_kwargs: dict[str, Any] = {
+            "text": item.layout.text,
+            "rect": rect_in,
+            "source_ref": item.source_ref,
+            "font_size_pt": round(item.pt, 2),
+            "color": color,
+            "bold": item.spec.bold,
+            "align": item.spec.align,
+            "valign": item.spec.valign,
+            "line_spacing": round(line_spacing, 3),
+        }
+        if "font_family" in _NATIVE_TEXT_FIELDS:
+            block_kwargs["font_family"] = block_family
+        if "italic" in _NATIVE_TEXT_FIELDS:
+            block_kwargs["italic"] = item.spec.italic
+        if "char_spacing_pt" in _NATIVE_TEXT_FIELDS:
+            block_kwargs["char_spacing_pt"] = block_spacing_pt
+        if "runs" in _NATIVE_TEXT_FIELDS and native_runs:
+            block_kwargs["runs"] = native_runs
+        native_texts.append(NativeTextBlock(**block_kwargs))
 
     native_images: list[NativeImage] = []
     for idx, image_spec in enumerate(page.images):
@@ -1960,7 +2393,8 @@ def _map_snapshot_page(
     return page_bp, diag, skipped, raster_scales
 
 
-def _aggregate_policy_counts(pages: Sequence[_PageDiagnostics]) -> dict[str, int]:
+def _aggregate_policy_counts(pages: Sequence[_PageDiagnostics]) -> dict[str, Any]:
+    families = sorted({item for p in pages for item in p.font_families_used})
     return {
         "clamped_min_blocks": sum(p.clamped_min_font_blocks for p in pages),
         "clamped_max_blocks": sum(p.clamped_max_font_blocks for p in pages),
@@ -1970,14 +2404,25 @@ def _aggregate_policy_counts(pages: Sequence[_PageDiagnostics]) -> dict[str, int
         "shrunk_for_overlap_blocks": sum(p.shrunk_for_overlap_blocks for p in pages),
         "shrunk_for_fit_blocks": sum(p.shrunk_for_fit_blocks for p in pages),
         "contrast_adjusted_blocks": sum(p.contrast_adjusted_blocks for p in pages),
+        "contrast_adjusted_runs": sum(p.contrast_adjusted_runs for p in pages),
         "shadow_cleared": sum(p.shadow_cleared for p in pages),
         "normalized_font_blocks": sum(p.normalized_font_blocks for p in pages),
+        "normalized_font_runs": sum(p.normalized_font_runs for p in pages),
+        "passed_through_font_blocks": sum(
+            p.passed_through_font_blocks for p in pages
+        ),
+        "passed_through_font_runs": sum(p.passed_through_font_runs for p in pages),
+        "input_run_blocks": sum(p.input_run_blocks for p in pages),
+        "input_run_segments": sum(p.input_run_segments for p in pages),
+        "italic_runs": sum(p.italic_runs for p in pages),
+        "letter_spacing_runs": sum(p.letter_spacing_runs for p in pages),
+        "font_families_output": families,
         "notes_synthesized_pages": sum(1 for p in pages if p.notes_synthesized),
     }
 
 
 def _policy_warnings(
-    counts: Mapping[str, int], min_pt: float, max_pt: float
+    counts: Mapping[str, Any], min_pt: float, max_pt: float
 ) -> list[str]:
     warnings: list[str] = []
     clamped_min = int(counts.get("clamped_min_blocks", 0))
@@ -2011,9 +2456,11 @@ def _policy_warnings(
     if shadows:
         warnings.append(f"已清除 {shadows} 个阴影（无阴影/清除主题样式规则）")
     fonts = int(counts.get("normalized_font_blocks", 0))
-    if fonts:
+    font_runs = int(counts.get("normalized_font_runs", 0))
+    if fonts or font_runs:
         warnings.append(
-            f"字体族按适配器能力统一为 {FONT_FAMILY}（涉及 {fonts} 个文本块）"
+            "字体族按允许清单回退默认字体（涉及 "
+            f"{fonts} 个文本块 / {font_runs} 个富文本 run）"
         )
     notes = int(counts.get("notes_synthesized_pages", 0))
     if notes:
@@ -2029,6 +2476,8 @@ def _snapshot_to_outcome(
     author: str | None,
     min_font_pt: float,
     max_font_pt: float,
+    allowed_families: Sequence[str] = (FONT_FAMILY,),
+    fallback_family: str = FONT_FAMILY,
 ) -> _ConversionOutcome:
     deck_spec = _parse_snapshot(snapshot)
     min_value, max_value = _validate_font_bounds(min_font_pt, max_font_pt)
@@ -2045,7 +2494,13 @@ def _snapshot_to_outcome(
     raster_scales: dict[tuple[int, int], float] = {}
     for page_index, page_spec in enumerate(deck_spec.pages, start=1):
         page_bp, diag, page_skipped, page_raster = _map_snapshot_page(
-            page_spec, page_index, canvas_spec, min_value, max_value
+            page_spec,
+            page_index,
+            canvas_spec,
+            min_value,
+            max_value,
+            allowed_families,
+            fallback_family,
         )
         pages.append(page_bp)
         diagnostics.append(diag)
@@ -2068,7 +2523,9 @@ def _snapshot_to_outcome(
         "min_font_pt": min_value,
         "max_font_pt": max_value,
         "scale_pt_per_px": round(canvas_spec.pt_per_px, 6),
-        "font_family_output": FONT_FAMILY,
+        "font_family_output": fallback_family,
+        "allowed_font_families": list(allowed_families),
+        "rich_text_supported": _RICH_TEXT_SUPPORTED,
         **counts,
     }
     return _ConversionOutcome(
@@ -2090,6 +2547,7 @@ def snapshot_to_blueprint(
     author: str | None = None,
     min_font_pt: float = DEFAULT_MIN_FONT_PT,
     max_font_pt: float = DEFAULT_MAX_FONT_PT,
+    allowed_font_families: Sequence[str] | None = None,
 ) -> NativeDeckBlueprint:
     """Convert a structured DOM snapshot mapping into a NativeDeckBlueprint.
 
@@ -2099,6 +2557,22 @@ def snapshot_to_blueprint(
     ``[min_font_pt, max_font_pt]``, overflow is wrapped/grown without dropping
     text, and shadows are cleared.
     """
+    families: tuple[str, ...]
+    if allowed_font_families is not None:
+        families = tuple(
+            item.strip()
+            for item in allowed_font_families
+            if isinstance(item, str) and item.strip()
+        )
+        if not families:
+            families = (FONT_FAMILY,)
+    else:
+        families = (FONT_FAMILY,)
+    fallback = families[0]
+    for item in families:
+        if _font_family_key(item) in _YAHEI_FAMILY_KEYS:
+            fallback = item
+            break
     return _snapshot_to_outcome(
         snapshot,
         canvas=canvas,
@@ -2106,6 +2580,8 @@ def snapshot_to_blueprint(
         author=author,
         min_font_pt=min_font_pt,
         max_font_pt=max_font_pt,
+        allowed_families=families,
+        fallback_family=fallback,
     ).blueprint
 
 
@@ -2251,6 +2727,22 @@ def _blueprint_to_outcome(
             for block in page.text_blocks:
                 scale_rect(block.rect)
                 block.font_size_pt = scale_font(block.font_size_pt, page_index)
+                block_any = cast(Any, block)
+                if getattr(block_any, "char_spacing_pt", None) is not None:
+                    block_any.char_spacing_pt = round(
+                        _clamp(float(block_any.char_spacing_pt) * sx, -20.0, 200.0), 2
+                    )
+                runs_attr = getattr(block_any, "runs", None)
+                if isinstance(runs_attr, list):
+                    for run in runs_attr:
+                        run_size = getattr(run, "font_size_pt", None)
+                        if run_size is not None:
+                            run.font_size_pt = scale_font(float(run_size), page_index)
+                        run_spacing = getattr(run, "char_spacing_pt", None)
+                        if run_spacing is not None:
+                            run.char_spacing_pt = round(
+                                _clamp(float(run_spacing) * sx, -20.0, 200.0), 2
+                            )
             for shape in page.shapes:
                 scale_rect(shape.rect)
                 shape.font_size_pt = scale_font(shape.font_size_pt, page_index)
@@ -2322,6 +2814,32 @@ def _blueprint_to_outcome(
             )
             diag.notes_synthesized = True
         diag.notes_chars = len(page.notes.strip())
+        for block in page.text_blocks:
+            block_any = cast(Any, block)
+            family = getattr(block_any, "font_family", None) or FONT_FAMILY
+            if family not in diag.font_families_used:
+                diag.font_families_used.append(family)
+            runs_attr = getattr(block_any, "runs", None)
+            runs_list = runs_attr if isinstance(runs_attr, list) else []
+            if runs_list:
+                diag.input_run_blocks += 1
+                diag.input_run_segments += len(runs_list)
+                for run in runs_list:
+                    run_family = getattr(run, "font_family", None)
+                    if run_family and run_family not in diag.font_families_used:
+                        diag.font_families_used.append(run_family)
+                    run_italic = getattr(run, "italic", None)
+                    if run_italic is True or (
+                        run_italic is None and bool(getattr(block_any, "italic", False))
+                    ):
+                        diag.italic_runs += 1
+                    if getattr(run, "char_spacing_pt", None) not in (None, 0, 0.0):
+                        diag.letter_spacing_runs += 1
+            else:
+                if bool(getattr(block_any, "italic", False)):
+                    diag.italic_runs += 1
+                if getattr(block_any, "char_spacing_pt", None) not in (None, 0, 0.0):
+                    diag.letter_spacing_runs += 1
         diagnostics.append(diag)
     problems = bp.validate()
     if problems:
@@ -2333,6 +2851,7 @@ def _blueprint_to_outcome(
         "scale_pt_per_px": None,
         "font_scale": round(font_scale, 6),
         "font_family_output": FONT_FAMILY,
+        "rich_text_supported": _RICH_TEXT_SUPPORTED,
         **counts,
     }
     warnings = _policy_warnings(counts, min_value, max_value) + warnings_extra
@@ -2914,6 +3433,7 @@ def convert_html_to_native(
     author_override = _optional_override(author, "author", allow_empty=True)
     min_value, max_value = _validate_font_bounds(min_font_pt, max_font_pt)
     adapter_policy = _resolve_adapter_policy(policy, min_value)
+    allowed_families, fallback_family = _policy_font_settings(adapter_policy)
     source_kind, payload, source_path = _load_source(source, base_dir)
     if base_dir is not None:
         base_dir_path = Path(base_dir)
@@ -2930,6 +3450,8 @@ def convert_html_to_native(
             author=author_override,
             min_font_pt=min_value,
             max_font_pt=max_value,
+            allowed_families=allowed_families,
+            fallback_family=fallback_family,
         )
     elif source_kind == "blueprint":
         source_bp = (
@@ -3019,8 +3541,9 @@ def convert_html_to_native(
         staged_pptx = pkg_dir / "deck.pptx"
         if not staged_pptx.is_file():
             raise _fail("adapter_failed", "适配器未生成 deck.pptx")
+        editability_policy = _editability_policy_from_adapter(adapter_policy)
         try:
-            editability = evaluate_editability(staged_pptx)
+            editability = evaluate_editability(staged_pptx, policy=editability_policy)
         except Exception as exc:
             raise _fail(
                 "editability_gate_failed",

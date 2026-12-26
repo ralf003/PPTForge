@@ -24,6 +24,7 @@ from pptforge.adapters import (
     NativeShape,
     NativeTextBlock,
 )
+from pptforge.adapters.contract import GatePolicy as AdapterGatePolicy
 from pptforge.adapters.errors import BlueprintValidationError
 from pptforge.adapters.slideforge_native import SlideForgeNativeAdapter
 from pptforge.design import (
@@ -37,10 +38,13 @@ from pptforge.design import (
     snapshot_to_blueprint,
 )
 from pptforge.design.html_native import (
+    _RICH_TEXT_SUPPORTED,
     DEFAULT_MAX_FONT_PT,
     DEFAULT_MIN_FONT_PT,
     _contrast_ratio,
+    _editability_policy_from_adapter,
     _fix_contrast,
+    _policy_font_settings,
 )
 from pptforge.design.validation import redact_report_text
 from pptforge.gates.checks import run_gates
@@ -1094,6 +1098,47 @@ def test_image_validation_and_full_page_forbidden(tmp_path: Path) -> None:
     assert exc_info.value.code == "full_page_raster_forbidden"
 
 
+def test_overlap_repair_moves_text_without_loss(tmp_path: Path) -> None:
+    snapshot = {
+        "schema_version": 1,
+        "title": "重叠修复",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "重叠块 A",
+                        "rect": {"x": 100, "y": 700, "w": 400, "h": 50},
+                        "font_size_px": 28,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "重叠块 B",
+                        "rect": {"x": 110, "y": 710, "w": 400, "h": 50},
+                        "font_size_px": 28,
+                        "color": "#111111",
+                    },
+                ],
+            }
+        ],
+    }
+    result = convert_html_to_native(snapshot, tmp_path / "overlap-out")
+    blocks = result.blueprint.pages[0].text_blocks
+    first, second = blocks[0], blocks[1]
+    overlap_w = min(first.rect.x + first.rect.w, second.rect.x + second.rect.w) - max(
+        first.rect.x, second.rect.x
+    )
+    overlap_h = min(first.rect.y + first.rect.h, second.rect.y + second.rect.h) - max(
+        first.rect.y, second.rect.y
+    )
+    assert max(0.0, overlap_w) * max(0.0, overlap_h) <= 0.08 + 1e-6
+    text = _all_shape_text(Presentation(str(result.pptx_path)))
+    assert "重叠块 A" in text and "重叠块 B" in text
+    assert result.report["gates"]["static_ok"] is True
+
 def test_cli_html_to_pptx_dir_file_errors(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1380,10 +1425,12 @@ def test_blank_lines_preserved_in_pre_and_plain_text(tmp_path: Path) -> None:
     assert result.report["gates"]["static_ok"] is True
 
 
-def test_overlap_repair_moves_text_without_loss(tmp_path: Path) -> None:
-    snapshot = {
+
+def _rich_snapshot() -> dict[str, Any]:
+    return {
         "schema_version": 1,
-        "title": "重叠修复",
+        "kind": "dom_snapshot",
+        "title": "富文本测试",
         "width_px": 1920,
         "height_px": 1080,
         "pages": [
@@ -1392,35 +1439,355 @@ def test_overlap_repair_moves_text_without_loss(tmp_path: Path) -> None:
                 "background": "#FFFFFF",
                 "text_blocks": [
                     {
-                        "text": "重叠块 A",
-                        "rect": {"x": 100, "y": 700, "w": 400, "h": 50},
-                        "font_size_px": 28,
+                        "text": "04/ 14",
+                        "rect": {"x": 1500, "y": 900, "w": 180, "h": 60},
+                        "font_size_px": 34,
                         "color": "#111111",
+                        "bold": True,
+                        "font_family": "IBM Plex Mono",
+                        "runs": [
+                            {
+                                "text": "04",
+                                "bold": True,
+                                "italic": False,
+                                "color": "#111111",
+                                "font_size_px": 34,
+                                "font_family": "IBM Plex Mono",
+                                "letter_spacing_px": 0,
+                            },
+                            {
+                                "text": "/ 14",
+                                "bold": False,
+                                "italic": False,
+                                "color": "#111111",
+                                "font_size_px": 18,
+                                "font_family": "IBM Plex Mono",
+                                "letter_spacing_px": 0,
+                            },
+                        ],
                     },
                     {
-                        "text": "重叠块 B",
-                        "rect": {"x": 110, "y": 710, "w": 400, "h": 50},
-                        "font_size_px": 28,
+                        "text": "Code italic tail",
+                        "rect": {"x": 100, "y": 100, "w": 900, "h": 100},
+                        "font_size_px": 48,
+                        "color": "#0A0A0B",
+                        "bold": True,
+                        "italic": False,
+                        "font_family": "IBM Plex Mono",
+                        "letter_spacing_px": 2,
+                        "runs": [
+                            {
+                                "text": "Code ",
+                                "bold": True,
+                                "italic": False,
+                                "color": "#0A0A0B",
+                                "font_size_px": 48,
+                                "font_family": "IBM Plex Mono",
+                                "letter_spacing_px": 2,
+                            },
+                            {
+                                "text": "italic",
+                                "bold": True,
+                                "italic": True,
+                                "color": "#B22222",
+                                "font_size_px": 32,
+                                "font_family": "Newsreader",
+                                "letter_spacing_px": 0,
+                            },
+                            {
+                                "text": " tail",
+                                "bold": True,
+                                "italic": False,
+                                "color": "#0A0A0B",
+                                "font_size_px": 48,
+                                "font_family": "IBM Plex Mono",
+                                "letter_spacing_px": 2,
+                            },
+                        ],
+                    },
+                    {
+                        "text": "可见备注区正文",
+                        "rect": {"x": 100, "y": 320, "w": 700, "h": 70},
+                        "font_size_px": 30,
                         "color": "#111111",
+                        "italic": True,
+                        "font_family": "Newsreader",
+                        "letter_spacing_px": 1,
                     },
                 ],
             }
         ],
     }
-    result = convert_html_to_native(snapshot, tmp_path / "overlap-out")
-    blocks = result.blueprint.pages[0].text_blocks
-    first, second = blocks[0], blocks[1]
-    overlap_w = min(first.rect.x + first.rect.w, second.rect.x + second.rect.w) - max(
-        first.rect.x, second.rect.x
-    )
-    overlap_h = min(first.rect.y + first.rect.h, second.rect.y + second.rect.h) - max(
-        first.rect.y, second.rect.y
-    )
-    assert max(0.0, overlap_w) * max(0.0, overlap_h) <= 0.08 + 1e-6
-    text = _all_shape_text(Presentation(str(result.pptx_path)))
-    assert "重叠块 A" in text and "重叠块 B" in text
-    assert result.report["gates"]["static_ok"] is True
 
+
+def _rich_policy_available() -> bool:
+    adapter_fields = set(getattr(AdapterGatePolicy, "__dataclass_fields__", {}))
+    design_fields = set(getattr(GatePolicy, "__dataclass_fields__", {}))
+    return bool(
+        _RICH_TEXT_SUPPORTED
+        and {"allowed_font_families", "font_size_mode", "reading_min_font_pt"}
+        <= adapter_fields
+        and {
+            "allowed_font_families",
+            "font_size_mode",
+            "reading_min_font_pt",
+        }
+        <= design_fields
+    )
+
+
+def _assert_pptx_rich_runs(
+    pptx_path: Path, note_text: str = "可见备注区正文"
+) -> None:
+    prs = Presentation(str(pptx_path))
+    frames = [
+        shape.text_frame
+        for slide in prs.slides
+        for shape in slide.shapes
+        if shape.has_text_frame and shape.text_frame.text
+    ]
+    page_frame = next(frame for frame in frames if "04/ 14" in frame.text)
+    assert "04/ 14" in page_frame.text and "\n" not in page_frame.text
+    page_runs = [run for paragraph in page_frame.paragraphs for run in paragraph.runs]
+    assert [run.text for run in page_runs] == ["04", "/ 14"]
+    assert page_runs[0].font.name == "IBM Plex Mono"
+    assert page_runs[1].font.name == "IBM Plex Mono"
+    assert page_runs[0].font.size is not None
+    assert page_runs[1].font.size is not None
+    assert page_runs[0].font.size.pt > page_runs[1].font.size.pt
+    rich_frame = next(frame for frame in frames if "Code italic tail" in frame.text)
+    rich_runs = [
+        run for paragraph in rich_frame.paragraphs for run in paragraph.runs
+    ]
+    assert [run.text for run in rich_runs] == ["Code ", "italic", " tail"]
+    assert [run.font.name for run in rich_runs] == [
+        "IBM Plex Mono",
+        "Newsreader",
+        "IBM Plex Mono",
+    ]
+    assert rich_runs[1].font.italic is True
+    assert rich_runs[0].font.italic is not True
+    assert str(rich_runs[1].font.color.rgb) == "B22222"
+    assert rich_runs[0].font.size is not None and rich_runs[1].font.size is not None
+    assert rich_runs[0].font.size.pt > rich_runs[1].font.size.pt
+    note_frame = next(frame for frame in frames if note_text in frame.text)
+    note_runs = [run for paragraph in note_frame.paragraphs for run in paragraph.runs]
+    assert note_runs[0].font.italic is True
+    assert note_runs[0].font.name == "Newsreader"
+    spacing_values: list[str] = []
+    for run in rich_runs:
+        rpr = run._r.find(
+            "{http://schemas.openxmlformats.org/drawingml/2006/main}rPr"
+        )
+        if rpr is not None and rpr.get("spc") is not None:
+            spacing_values.append(str(rpr.get("spc")))
+    assert any(value not in ("0", "-0") for value in spacing_values)
+
+
+def test_snapshot_rich_text_runs_italic_fonts_and_small_page_number(
+    tmp_path: Path,
+) -> None:
+    snapshot = _rich_snapshot()
+    blueprint = snapshot_to_blueprint(snapshot)
+    blocks = blueprint.pages[0].text_blocks
+    assert blocks[0].text == "04/ 14"
+    assert "\n" not in blocks[0].text
+    assert blocks[1].text == "Code italic tail"
+    assert blocks[2].text == "可见备注区正文"
+    if _RICH_TEXT_SUPPORTED:
+        block0 = blocks[0]
+        block1 = blocks[1]
+        block2 = blocks[2]
+        assert getattr(block0, "font_family", None) == "Microsoft YaHei"
+        assert block0.runs
+        assert block1.runs
+        assert block2.italic is True
+    rich_policy = _rich_policy_available()
+    policy = (
+        {
+            "allowed_font_families": [
+                "Microsoft YaHei",
+                "IBM Plex Mono",
+                "Newsreader",
+            ],
+            "font_size_mode": "reading",
+            "reading_min_font_pt": 13.0,
+        }
+        if rich_policy
+        else None
+    )
+    snapshot_path = _write_json(tmp_path / "rich.snapshot.json", snapshot)
+    result = convert_html_to_native(snapshot_path, tmp_path / "rich-out", policy=policy)
+    report = result.report
+    assert report["text_editable"] is True
+    assert report["gates"]["editability_ok"] is True
+    stats = report["font_policy"]
+    assert stats["input_run_blocks"] == 2
+    assert stats["input_run_segments"] == 5
+    assert stats["italic_runs"] >= 2
+    assert stats["letter_spacing_runs"] >= 3
+    text = _all_shape_text(Presentation(str(result.pptx_path)))
+    assert "04/ 14" in text
+    assert "Code italic tail" in text
+    assert "可见备注区正文" in text
+    if rich_policy:
+        assert stats["rich_text_supported"] is True
+        assert set(stats["font_families_output"]) >= {
+            "IBM Plex Mono",
+            "Newsreader",
+        }
+        assert stats["passed_through_font_blocks"] >= 2
+        assert stats["passed_through_font_runs"] >= 3
+        _assert_pptx_rich_runs(result.pptx_path)
+    else:
+        assert stats["rich_text_supported"] is False
+        assert stats["font_families_output"] == ["Microsoft YaHei"]
+        assert stats["normalized_font_blocks"] >= 1
+        assert stats["normalized_font_runs"] >= 1
+        _check_fonts_all_yahei(Presentation(str(result.pptx_path)))
+
+
+def test_editability_policy_mapping_and_reading_fonts(tmp_path: Path) -> None:
+    base_policy = AdapterGatePolicy()
+    mapped = _editability_policy_from_adapter(base_policy)
+    assert mapped.min_native_object_ratio == base_policy.min_native_object_ratio
+    assert mapped.require_notes == base_policy.require_notes
+    assert mapped.require_font_family == base_policy.require_font_family
+    assert mapped.min_font_pt == base_policy.min_font_pt
+    families, fallback = _policy_font_settings(base_policy)
+    assert families == ("Microsoft YaHei",)
+    assert fallback == "Microsoft YaHei"
+    if _rich_policy_available():
+        allowed = ["Newsreader", "IBM Plex Mono", "Microsoft YaHei"]
+        custom = AdapterGatePolicy(
+            allowed_font_families=allowed,
+            font_size_mode="reading",
+            reading_min_font_pt=11.0,
+        )
+        mapped_custom = _editability_policy_from_adapter(custom)
+        assert tuple(mapped_custom.allowed_font_families) == tuple(allowed)
+        assert mapped_custom.font_size_mode == "reading"
+        assert mapped_custom.reading_min_font_pt == 11.0
+        assert mapped_custom.effective_min_font_pt() == 11.0
+        custom_families, custom_fallback = _policy_font_settings(custom)
+        assert custom_families == tuple(allowed)
+        assert custom_fallback == "Microsoft YaHei"
+        blueprint_payload = {
+            "title": "非 YaHei 蓝图",
+            "width_in": 13.333,
+            "height_in": 7.5,
+            "units": "inches",
+            "pages": [
+                {
+                    "title": None,
+                    "subtitle": None,
+                    "role": "content",
+                    "background": "#FFFFFF",
+                    "shapes": [],
+                    "lines": [],
+                    "images": [],
+                    "tables": [],
+                    "charts": [],
+                    "notes": "非 YaHei 备注",
+                    "text_blocks": [
+                        {
+                            "text": "Serif Mono",
+                            "rect": {"x": 1.0, "y": 1.0, "w": 8.0, "h": 1.0},
+                            "source_ref": "p1.text[0]",
+                            "font_size_pt": 24.0,
+                            "color": "#111111",
+                            "bold": False,
+                            "font_family": "Newsreader",
+                            "italic": True,
+                            "char_spacing_pt": 1.5,
+                            "runs": [
+                                {
+                                    "text": "Serif ",
+                                    "bold": False,
+                                    "italic": True,
+                                    "color": "#111111",
+                                    "font_family": "Newsreader",
+                                    "font_size_pt": 24.0,
+                                    "char_spacing_pt": 1.5,
+                                },
+                                {
+                                    "text": "Mono",
+                                    "bold": True,
+                                    "italic": False,
+                                    "color": "#B22222",
+                                    "font_family": "IBM Plex Mono",
+                                    "font_size_pt": 18.0,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        bp_path = _write_json(tmp_path / "font.blueprint.json", blueprint_payload)
+        with pytest.raises(HtmlToNativeError) as exc_info:
+            convert_html_to_native(bp_path, tmp_path / "default-font-out")
+        assert exc_info.value.code in {"policy_failed", "editability_gate_failed"}
+        allowed_out = convert_html_to_native(
+            bp_path,
+            tmp_path / "allowed-font-out",
+            policy={
+                "allowed_font_families": allowed,
+                "font_size_mode": "reading",
+                "reading_min_font_pt": 11.0,
+            },
+        )
+        assert allowed_out.report["gates"]["adapter_policy_ok"] is True
+        assert allowed_out.report["gates"]["editability_ok"] is True
+        prs = Presentation(str(allowed_out.pptx_path))
+        runs = [
+            run
+            for slide in prs.slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+            for paragraph in shape.text_frame.paragraphs
+            for run in paragraph.runs
+            if run.text
+        ]
+        fonts = {run.font.name for run in runs}
+        assert "Newsreader" in fonts and "IBM Plex Mono" in fonts
+        assert any(run.font.italic is True for run in runs if run.text == "Serif ")
+    else:
+        assert "allowed_font_families" not in {
+            *getattr(mapped, "__dataclass_fields__", {})
+        }
+        fake_policy = type(
+            "FakePolicy",
+            (),
+            {
+                "min_native_object_ratio": 0.85,
+                "require_all_text_editable": True,
+                "require_notes": True,
+                "require_font_family": "Custom Font",
+                "require_ea_font": True,
+                "min_font_pt": 14.0,
+                "forbid_svg_only_blip": True,
+                "forbid_external_relationships": True,
+                "max_picture_area_ratio": 0.5,
+                "allowed_font_families": ["Custom Font"],
+                "font_size_mode": "reading",
+                "reading_min_font_pt": 10.0,
+            },
+        )()
+        mapped_fake = _editability_policy_from_adapter(fake_policy)
+        assert mapped_fake.min_native_object_ratio == 0.85
+        assert mapped_fake.require_font_family == "Custom Font"
+        assert mapped_fake.require_notes is True
+        assert mapped_fake.min_font_pt == 14.0
+        assert mapped_fake.max_picture_area_ratio == 0.5
+        snapshot = _rich_snapshot()
+        with pytest.raises(HtmlToNativeError) as exc_info:
+            convert_html_to_native(
+                snapshot,
+                tmp_path / "unsupported-policy",
+                policy={"allowed_font_families": ["Archivo"]},
+            )
+        assert exc_info.value.code == "invalid_policy"
 
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]
@@ -1442,6 +1809,7 @@ def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     assert "html_extraction_not_available" in docs
     assert "AESTH-005b" in docs
     assert "--canvas wide" in docs
+    assert "runs" in docs and "allowed_font_families" in docs
     tests_text = Path(__file__).resolve().read_text(encoding="utf-8")
     for token in (home_prefix, "1005" + "3917", "civenv-" + "aesth005", "tmp-" + "aesth005"):
         assert token not in tests_text
@@ -1476,4 +1844,3 @@ def test_html_input_requires_part2_extraction(
     assert err.startswith("错误：")
     assert "AESTH-005b" in err
     assert not cli_out.exists()
-
