@@ -13,7 +13,7 @@
 - 可见文本不生成 `…`：按显示宽度（CJK=2,ASCII=1）取完整分句，括号/引号内不切分；行尾 `/` 仅当下一行前插后 ≤limit 才迁移；不可断超长单元用 `_bounded_grapheme_prefix` 有界前缀（余下归档）；保持前缀顺序。
 
 ## 3. 容量、降级、统计
-- `MAX_PAGE_BLOCKS=6`、`MAX_CARDS=6`、`MAX_BULLETS=4`（避免 Swiss 5 条回退多列）、`MAX_ITEM_CHARS=300`、`MAX_TITLE_CHARS=120`；卡片值每行 ≤26（≥5 卡 2 行、≤4 卡 3 行），label ≤18，要点 ≤52–86，时间线值 ≤60，stat label ≤70/text ≤80/note >24 移 notes，callout ≤60。
+- `MAX_PAGE_BLOCKS=6`、`MAX_CARDS=6`、`MAX_BULLETS=4`（避免 Swiss 5 条回退多列）、`MAX_ITEM_CHARS=300`、`MAX_TITLE_CHARS=120`；卡片值每行 ≤26（≥5 卡 2 行、≤4 卡 3 行），label ≤18，要点 ≤52–86，时间线值 ≤60，stat label ≤70/text ≤80/note >24 用 `_trim_to_width` 保留 ≤24 前缀可见并将尾入 notes 归档（不整条清空），callout ≤60。
 - cards `_split_pairs` 后 cap `MAX_CARDS`、溢出入 notes、用 split 后 pair 数算行预算；仅真校验失败/混合才 fallback bullets。stat/timeline/mixed 降级 bullets 保留 label/value/note，stat fallback 含 context `element_text`，强制 `compressed/needs_archive`。
 - 占位回归：`outline_from_pptx(..., semantic_llm=True, llm_backend=...)` 不调用后端、`llm` stats 全 0 并记录固定 warning；`semantic_stats`/`provenance.semantic` 含 aggregate `source_units/kept_units`、`noise_skipped`、`duplicate_units`、`merged_units`、`overflow_units`、`trimmed_units`、`blocks`、`llm`（全 0）；`semantic_warnings` 仅页号/code/计数；`to_dict()` 恒输出 `semantic_warnings` list + `semantic_stats` dict（schema v1，engine 1.2.0）。
 

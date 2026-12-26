@@ -1530,6 +1530,7 @@ def _fit_card_pairs(
     label_limit: int,
     value_limit: int,
     max_value_lines: int,
+    trimmed_notes: list[str] | None = None,
 ) -> tuple[list[LabelValue], int]:
     out: list[LabelValue] = []
     trimmed = 0
@@ -1539,10 +1540,13 @@ def _fit_card_pairs(
         note = pair.note
         note_tail = ""
         if note and _display_width(note) > STAT_NOTE_UNITS:
-            note_tail = note
-            note = ""
+            note, note_tail = _trim_to_width(note, STAT_NOTE_UNITS)
         if label_tail or value_tail or note_tail:
             trimmed += 1
+            if trimmed_notes is not None:
+                for tail in (label_tail, value_tail, note_tail):
+                    if tail:
+                        trimmed_notes.append(tail)
         out.append(
             LabelValue(
                 label=label or pair.label,
@@ -1558,6 +1562,7 @@ def _trim_pair_budget(
     *,
     label_limit: int = CARD_LABEL_UNITS,
     value_limit: int,
+    trimmed_notes: list[str] | None = None,
 ) -> tuple[list[LabelValue], int]:
     out: list[LabelValue] = []
     trimmed = 0
@@ -1567,10 +1572,13 @@ def _trim_pair_budget(
         note = pair.note
         note_tail = ""
         if note and _display_width(note) > STAT_NOTE_UNITS:
-            note_tail = note
-            note = ""
+            note, note_tail = _trim_to_width(note, STAT_NOTE_UNITS)
         if label_tail or value_tail or note_tail:
             trimmed += 1
+            if trimmed_notes is not None:
+                for tail in (label_tail, value_tail, note_tail):
+                    if tail:
+                        trimmed_notes.append(tail)
         out.append(
             LabelValue(
                 label=label or pair.label,
@@ -1820,7 +1828,10 @@ def reconstruct_slide_body(
             )
         pairs = _split_pairs(pairs)
         pairs, trimmed = _trim_pair_budget(
-            pairs, label_limit=STAT_LABEL_UNITS, value_limit=60
+            pairs,
+            label_limit=STAT_LABEL_UNITS,
+            value_limit=60,
+            trimmed_notes=overflow_notes,
         )
         trimmed_count += trimmed
         if len(pairs) > MAX_CARDS:
@@ -1873,7 +1884,10 @@ def reconstruct_slide_body(
             for atom in cards_sorted[:MAX_CARDS]
         ]
         pairs, trimmed = _trim_pair_budget(
-            pairs, label_limit=CARD_LABEL_UNITS, value_limit=TIMELINE_VALUE_UNITS
+            pairs,
+            label_limit=CARD_LABEL_UNITS,
+            value_limit=TIMELINE_VALUE_UNITS,
+            trimmed_notes=overflow_notes,
         )
         trimmed_count += trimmed
         try:
@@ -1923,6 +1937,7 @@ def reconstruct_slide_body(
             label_limit=CARD_LABEL_UNITS,
             value_limit=_card_value_limit(pair_count),
             max_value_lines=2 if pair_count >= 5 else 3,
+            trimmed_notes=overflow_notes,
         )
         trimmed_count += trimmed
         all_cards = all(atom.kind in ("card", "code") for atom in cards_sorted)
