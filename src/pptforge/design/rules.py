@@ -44,7 +44,8 @@ _RULES = (
         "typography",
         "critical",
         "字体不合规",
-        "字体不在风格允许清单内（非 Microsoft YaHei / 微软雅黑及其别名）",
+        "字体不在风格允许清单内（默认 Microsoft YaHei / 微软雅黑别名；"
+        "profile 可配置 allowed_fonts）",
         "将 latin/eastAsia/cs 字体统一设为 Microsoft YaHei（微软雅黑）",
     ),
     _rule(
