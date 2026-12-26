@@ -459,7 +459,9 @@ def test_snapshot_to_blueprint_standard_mapping_and_policy(tmp_path: Path) -> No
     assert "页码：2" in page2.notes
     assert "内容口径见页面" in page2.notes
     assert blueprint.validate() == []
-
+    wide = snapshot_to_blueprint(snapshot, canvas="wide")
+    assert wide.width_in == 20.0 and wide.height_in == 11.25
+    assert wide.pages[0].text_blocks[1].font_size_pt == pytest.approx(150.0, abs=0.01)
 
 def test_snapshot_to_blueprint_wide_custom_canvas_and_font_clamps(
     tmp_path: Path,
@@ -3894,6 +3896,85 @@ def test_live_resource_caps_reject_malicious_html(tmp_path: Path) -> None:
         "extractor_limit_exceeded",
         "html_extraction_not_available",
     }
+
+
+def test_overlap_repair_moves_text_without_loss(tmp_path: Path) -> None:
+    snapshot = {
+        "schema_version": 1,
+        "title": "重叠修复",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "重叠块 A",
+                        "rect": {"x": 100, "y": 700, "w": 400, "h": 50},
+                        "font_size_px": 28,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "重叠块 B",
+                        "rect": {"x": 110, "y": 710, "w": 400, "h": 50},
+                        "font_size_px": 28,
+                        "color": "#111111",
+                    },
+                ],
+            }
+        ],
+    }
+    result = convert_html_to_native(snapshot, tmp_path / "overlap-out")
+    blocks = result.blueprint.pages[0].text_blocks
+    first, second = blocks[0], blocks[1]
+    overlap_w = min(first.rect.x + first.rect.w, second.rect.x + second.rect.w) - max(
+        first.rect.x, second.rect.x
+    )
+    overlap_h = min(first.rect.y + first.rect.h, second.rect.y + second.rect.h) - max(
+        first.rect.y, second.rect.y
+    )
+    assert max(0.0, overlap_w) * max(0.0, overlap_h) <= 0.08 + 1e-6
+    text = _all_shape_text(Presentation(str(result.pptx_path)))
+    assert "重叠块 A" in text and "重叠块 B" in text
+    assert result.report["gates"]["static_ok"] is True
+
+
+def test_html_input_requires_part2_extraction(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PPTFORGE_HTML_EXTRACTOR", raising=False)
+    monkeypatch.setenv(
+        "PPTFORGE_HTML_EXTRACTOR_PYTHON", str(tmp_path / "missing-python")
+    )
+    html_path = tmp_path / "deck.html"
+    html_path.write_text(
+        "<html><body><div class='slide'>hi</div></body></html>", encoding="utf-8"
+    )
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(html_path, tmp_path / "html-out")
+    assert exc_info.value.code == "html_extraction_not_available"
+    assert "AESTH-005b" in exc_info.value.message
+    assert "snapshot" in exc_info.value.message
+    assert not (tmp_path / "html-out").exists()
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            "<html><body><div class='slide'>hi</div></body></html>",
+            tmp_path / "html-text-out",
+        )
+    assert exc_info.value.code == "html_extraction_not_available"
+    cli_out = tmp_path / "cli-html-out"
+    rc, out, err = _run_cli(
+        capsys,
+        ["design", "html-to-pptx", str(html_path), "--out", str(cli_out)],
+    )
+    assert rc == 2
+    assert out == ""
+    assert err.startswith("错误：")
+    assert "AESTH-005b" in err
+    assert not cli_out.exists()
 
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]
