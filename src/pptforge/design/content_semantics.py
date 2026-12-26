@@ -6,8 +6,8 @@
 编号与装饰符号。无法可靠合并或超量的内容完整保留在 SlideSpec.notes 的
 原文归档中，并输出脱敏的结构化统计/警告（不含源正文）。
 
-可选 LLM 语义重构仅通过 ``PPTFORGE_OUTLINE_LLM=1`` 或显式参数开启，
-后端使用 ``roles.llm.OpenAICompatibleBackend``（PPTFORGE_LLM_* 环境变量）；
+可选 LLM 语义重构仅通过显式参数 ``semantic_llm=True``（或调用方 CLI flag）开启，
+后端使用 ``roles.llm.OpenAICompatibleBackend``（PPTFORGE_LLM_* 环境变量仅作显式启用后的端点配置）；
 默认完全离线确定性；LLM 输出经严格 schema/容量/事实保留校验，不通过
 即回退确定性结果并记录固定原因码。不写密钥、不落 prompt/正文到报告。
 """
@@ -206,9 +206,8 @@ def _is_isolated_number(unit: SemanticUnit, slide_index: int, slide_height: floa
         return False
     edge = _is_edge_band(unit, slide_height)
     leading_zero = candidate.startswith("0") and len(candidate) > 1
-    small = 0 < unit.size <= 14.0
     matches_page = candidate == str(slide_index)
-    return edge or leading_zero or small or matches_page
+    return edge or leading_zero or matches_page
 
 
 def clean_slide_units(
@@ -233,19 +232,23 @@ def clean_slide_units(
         normalized_key = _norm_text(text)
         if normalized_key in profile.repeated_texts and _is_edge_band(unit, slide_height):
             skipped["repeated_header_footer"] += 1
+            if re.search(r"\d", text):
+                raw_lines.append(text)
             continue
-        if _is_page_number(text) and (
-            _is_edge_band(unit, slide_height) or _PAGE_NUMBER_FULL_RE.match(text)
-        ):
+        if _is_page_number(text) and _is_edge_band(unit, slide_height):
             skipped["page_number"] += 1
+            raw_lines.append(text)
             continue
         if _is_isolated_number(unit, slide_index, slide_height):
             skipped["isolated_number"] += 1
+            raw_lines.append(text)
             continue
         has_word = bool(re.search(r"[\w\u4e00-\u9fff]", text))
         has_code_punct = bool(re.search(r"[{}\[\]();=<>]", text))
         if not has_word and not has_code_punct:
             skipped["decorative_symbol"] += 1
+            if re.search(r"\d", text):
+                raw_lines.append(text)
             continue
         cleaned = text
         bullet_marked = unit.bullet_marked or bool(_LIST_MARKER_RE.match(cleaned))
@@ -288,10 +291,7 @@ def clean_slide_units(
 
 
 def is_llm_enabled(explicit: bool | None) -> bool:
-    if explicit is not None:
-        return bool(explicit)
-    raw = os.environ.get("PPTFORGE_OUTLINE_LLM", "").strip().casefold()
-    return raw in _LLM_TRUE_VALUES
+    return bool(explicit) if explicit is not None else False
 
 
 def resolve_llm_backend(
@@ -571,8 +571,10 @@ def _shape_atoms(shape_id: str, paragraphs: list[_Paragraph]) -> list[_Atom]:
         code_label = ""
         if texts[0].startswith(("//", "#")):
             code_label = texts[0].lstrip("/# ").strip()
-            if len(code_label) > 60:
-                code_label = code_label[:59] + "…"
+            if len(code_label) > CARD_LABEL_UNITS:
+                code_label, _ = _complete_prefix(
+                    code_label, CARD_LABEL_UNITS, split_colon=True
+                )
         return [
             _Atom(
                 kind="code",
@@ -753,46 +755,43 @@ def _attach_headings(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Ato
             continue
         min_top = min(atom.top for atom in candidates)
         row_candidates = [atom for atom in candidates if atom.top - min_top <= 0.35]
+        group_key = f"h:{heading.order}:{heading.element_id}"
         if len(row_candidates) > 1:
             left_aligned = abs(heading.left - min(atom.left for atom in row_candidates)) <= 0.5
-            group_key = f"h:{heading.order}:{heading.element_id}"
-            if left_aligned:
-                for atom in row_candidates:
-                    _apply_heading(atom, text)
-                    atom.group_id = group_key
-                heading.consumed = True
-                merged_flag.append(len(row_candidates))
-                continue
-            aligned = [
+            chosen = row_candidates if left_aligned else [
                 atom
                 for atom in row_candidates
                 if min(atom.right, heading.right) - max(atom.left, heading.left)
                 >= min(atom.width, heading.width) * 0.4
-            ]
-            for atom in aligned or row_candidates[:1]:
-                _apply_heading(atom, text)
-                atom.group_id = group_key
-            heading.consumed = True
-            merged_flag.append(len(aligned or row_candidates[:1]))
+            ] or row_candidates[:1]
+            applied = 0
+            for atom in chosen:
+                if _apply_heading(atom, text):
+                    atom.group_id = group_key
+                    applied += 1
+            if applied:
+                heading.consumed = True
+                merged_flag.append(applied)
             continue
         target = row_candidates[0]
-        _apply_heading(target, text)
-        target.group_id = f"h:{heading.order}:{heading.element_id}"
-        heading.consumed = True
-        merged_flag.append(1)
+        if _apply_heading(target, text):
+            target.group_id = group_key
+            heading.consumed = True
+            merged_flag.append(1)
     return [atom for atom in atoms if not atom.consumed]
 
 
-def _apply_heading(atom: _Atom, heading_text: str) -> None:
-    if atom.kind in ("card", "stat", "code"):
-        if atom.kind == "stat":
-            if not atom.note:
-                atom.note = atom.label
-            atom.label = heading_text
-            return
-        if atom.kind == "code":
-            atom.label = heading_text
-            return
+def _apply_heading(atom: _Atom, heading_text: str) -> bool:
+    if atom.kind == "stat":
+        old_label = atom.label
+        if old_label and old_label != heading_text:
+            atom.note = _join_parts([old_label, atom.note], "；")
+        atom.label = heading_text
+        return True
+    if atom.kind == "code":
+        atom.label = heading_text
+        return True
+    if atom.kind == "card":
         old_label = atom.label
         old_value = atom.value
         atom.label = heading_text
@@ -800,12 +799,16 @@ def _apply_heading(atom: _Atom, heading_text: str) -> None:
             atom.value = f"{old_label}：{old_value}" if old_value else old_label
         else:
             atom.value = old_value
-        return
-    if atom.kind == "plain" and len(atom.items) == 1:
+        return True
+    if atom.kind == "plain":
+        if not atom.items:
+            return False
         atom.kind = "card"
         atom.label = heading_text
-        atom.value = atom.items[0]
+        atom.value = _join_parts(atom.items, "；")
         atom.items = ()
+        return True
+    return False
 
 
 def _attach_below(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:

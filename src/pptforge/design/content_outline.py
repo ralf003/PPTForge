@@ -1653,6 +1653,8 @@ def outline_from_pptx(
     duplicate_total = 0
     overflow_total = 0
     trimmed_total = 0
+    source_total = 0
+    kept_total = 0
     llm_counts = {"applied": 0, "fallback": 0, "rejected": 0}
     for item in mapped:
         for warning in item.semantic_warnings:
@@ -1673,6 +1675,8 @@ def outline_from_pptx(
         duplicate_total += int(stats.get("duplicate_units", 0) or 0)
         overflow_total += int(stats.get("overflow_units", 0) or 0)
         trimmed_total += int(stats.get("trimmed_units", 0) or 0)
+        source_total += int(stats.get("source_units", 0) or 0)
+        kept_total += int(stats.get("kept_units", 0) or 0)
         llm_status = str(stats.get("llm_status", "not_used"))
         if llm_status in llm_counts:
             llm_counts[llm_status] += 1
@@ -1682,6 +1686,8 @@ def outline_from_pptx(
         "schema_version": SEMANTIC_SCHEMA_VERSION,
         "engine_version": SEMANTIC_ENGINE_VERSION,
         "max_page_blocks": 6,
+        "source_units": source_total,
+        "kept_units": kept_total,
         "noise_skipped": dict(sorted(noise_totals.items())),
         "duplicate_units": duplicate_total,
         "merged_units": merged_total,

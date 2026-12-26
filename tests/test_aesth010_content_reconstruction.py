@@ -1110,3 +1110,218 @@ def test_llm_fact_check_includes_title_kicker_and_element_titles(
     assert rejected.outline.slides[1].title == "2026 年度核心发现"
     assert rejected.semantic_stats["llm"]["rejected"] >= 1
     assert any("llm_rejected(title_invalid)" in item for item in rejected.semantic_warnings)
+
+
+def test_heading_applies_to_multi_paragraph_plain_and_preserves_stat_label() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    def u(
+        eid: str,
+        order: int,
+        idx: int,
+        text: str,
+        size: float,
+        top: float,
+        left: float = 1.0,
+        width: float = 4.0,
+        height: float = 0.4,
+    ) -> SemanticUnit:
+        return SemanticUnit(eid, "text", order, idx, text, size, left, top, width, height)
+
+    plain_units = [
+        u("head1", 0, 0, "章节标题", 12, 1.0, width=3.0, height=0.3),
+        u("body1", 1, 0, "第一段正文内容。", 12, 1.75, width=4.0),
+        u("body1", 2, 1, "第二段正文内容。", 12, 2.25, width=4.0),
+    ]
+    plain_result = cs.reconstruct_slide_body(
+        plain_units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="页面标题",
+        kicker="",
+    )
+    assert plain_result.elements
+    plain_text = "\n".join(_collect_strings(plain_result.elements[0].to_dict()))
+    assert "章节标题" in plain_text
+    assert "第一段正文内容" in plain_text
+    assert "第二段正文内容" in plain_text
+
+    stat_units = [
+        u("head2", 0, 0, "补充标题", 12, 1.0, width=3.0, height=0.3),
+        u("stat1", 1, 0, "现在", 11, 1.75, left=1.0, width=4.0, height=0.5),
+        u("stat1", 2, 1, "424 MB", 32, 2.35, left=1.0, width=3.0, height=0.6),
+        u("stat1", 3, 2, "关掉 18 个插件", 10, 3.05, left=1.0, width=4.0, height=0.4),
+        u("stat2", 4, 0, "拆开之后", 11, 1.75, left=5.5, width=4.0, height=0.5),
+        u("stat2", 5, 1, "3.5 MB", 32, 2.35, left=5.5, width=3.0, height=0.6),
+        u("stat2", 6, 2, "带服务 8.6MB", 10, 3.05, left=5.5, width=4.0, height=0.4),
+    ]
+    stat_result = cs.reconstruct_slide_body(
+        stat_units,
+        slide_index=2,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="统计标题",
+        kicker="",
+    )
+    stat_element = next(element for element in stat_result.elements if element.kind == "stat")
+    first = stat_element.pairs[0]
+    assert first.label == "补充标题"
+    assert "现在" in first.note
+    assert "关掉 18 个插件" in first.note
+    assert cs._apply_heading(cs._Atom(kind="plain", items=()), "H") is False
+
+
+def test_small_numeric_units_preserved_and_discarded_numbers_archived(tmp_path: Path) -> None:
+    from pptforge.design.content_semantics import NoiseProfile, SemanticUnit, clean_slide_units
+
+    units = [
+        SemanticUnit("kpi", "text", 0, 0, "8", 12, 1.0, 4.2, 0.5, 0.3),
+        SemanticUnit("ratio", "text", 1, 0, "12/14", 12, 1.8, 4.2, 1.0, 0.3),
+        SemanticUnit("page", "text", 2, 0, "2", 9, 11.8, 7.2, 0.4, 0.26),
+        SemanticUnit("frac", "text", 3, 0, "2/14", 9, 11.8, 7.1, 0.6, 0.26),
+        SemanticUnit("chapter", "text", 4, 0, "03", 14, 0.3, 4.2, 0.5, 0.4),
+    ]
+    cleaned = clean_slide_units(
+        units,
+        slide_index=2,
+        profile=NoiseProfile(),
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    kept = [unit.text for unit in cleaned.kept]
+    assert "8" in kept
+    assert "12/14" in kept
+    assert "2" not in kept
+    assert "2/14" not in kept
+    assert "03" not in kept
+    assert cleaned.skipped_counts.get("page_number") == 2
+    assert cleaned.skipped_counts.get("isolated_number") == 1
+    assert "2" in cleaned.raw_lines
+    assert "2/14" in cleaned.raw_lines
+    assert "03" in cleaned.raw_lines
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    prs.core_properties.title = "小号指标"
+    prs.core_properties.author = "测试"
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["小号指标"], left=0.8, top=1.4, width=9.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["小号指标页"], left=0.8, top=0.6, width=9.0, height=0.8, size=30)
+    _add_text_lines(
+        content,
+        ["覆盖 12 个业务域", "可用性 99.95%"],
+        left=0.8,
+        top=1.9,
+        width=8.5,
+        height=1.4,
+        size=20,
+    )
+    _add_text_lines(content, ["8"], left=0.8, top=4.2, width=0.5, height=0.3, size=12)
+    _add_text_lines(content, ["12/14"], left=1.8, top=4.2, width=1.0, height=0.3, size=12)
+    summary = prs.slides.add_slide(blank)
+    _add_text_lines(summary, ["下一步行动"], left=0.8, top=0.6, width=8.5, height=0.8, size=30)
+    _add_text_lines(
+        summary, ["继续推进 20 个业务域"], left=0.8, top=1.8, width=8.5, height=0.8, size=20
+    )
+    src = tmp_path / "small_kpi.pptx"
+    prs.save(str(src))
+    result = outline_from_pptx(src)
+    text = "\n".join(_collect_strings(result.outline.to_dict()))
+    assert "8" in text
+    assert "12/14" in text
+    assert "覆盖 12 个业务域" in text
+
+
+def test_aggregate_semantic_stats_include_source_and_kept_totals(tmp_path: Path) -> None:
+    src = _build_scattered_pptx(tmp_path)
+    result = outline_from_pptx(src)
+    records = [
+        record["semantic"]
+        for record in result.provenance["slide_map"]
+        if "semantic" in record
+    ]
+    assert result.semantic_stats["source_units"] == sum(
+        int(item.get("source_units", 0)) for item in records
+    )
+    assert result.semantic_stats["kept_units"] == sum(
+        int(item.get("kept_units", 0)) for item in records
+    )
+    assert result.semantic_stats["source_units"] >= result.semantic_stats["kept_units"]
+    assert result.provenance["semantic"]["stats"]["source_units"] == result.semantic_stats[
+        "source_units"
+    ]
+    assert result.provenance["semantic"]["stats"]["kept_units"] == result.semantic_stats[
+        "kept_units"
+    ]
+
+
+def test_ambient_llm_env_does_not_enable_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pptforge.design.content_semantics import is_llm_enabled
+    from pptforge.roles import llm as llm_module
+
+    src = _build_simple_content_pptx(tmp_path)
+    monkeypatch.setenv("PPTFORGE_OUTLINE_LLM", "1")
+    monkeypatch.setenv("PPTFORGE_LLM_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("PPTFORGE_LLM_MODEL", "test-model")
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("network backend must not be constructed")
+
+    monkeypatch.setattr(llm_module, "default_backend", _boom)
+    assert is_llm_enabled(None) is False
+    assert is_llm_enabled(False) is False
+    assert is_llm_enabled(True) is True
+    result = outline_from_pptx(src)
+    assert result.semantic_stats["llm"]["enabled"] is False
+    assert result.semantic_stats["llm"]["available"] is False
+    assert result.semantic_stats["llm"]["applied"] == 0
+    assert result.semantic_stats["llm"]["fallback"] == 0
+
+
+def test_code_comment_label_never_contains_visible_ellipsis(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    prs.core_properties.title = "代码标签"
+    prs.core_properties.author = "测试"
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["代码标签"], left=0.8, top=1.4, width=9.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["代码标签页"], left=0.8, top=0.6, width=9.0, height=0.8, size=30)
+    comment = (
+        "// 这是一个非常非常长的代码注释标签用于验证不会在可见标签中出现机械省略号"
+        "并且会被完整前缀截取"
+    )
+    _add_text_lines(
+        content,
+        [comment, "pub trait ContextProvider {", "fn assemble(&self) {", "}"],
+        left=0.8,
+        top=1.8,
+        width=8.5,
+        height=2.4,
+        size=9,
+    )
+    summary = prs.slides.add_slide(blank)
+    _add_text_lines(summary, ["下一步行动"], left=0.8, top=0.6, width=8.5, height=0.8, size=30)
+    _add_text_lines(
+        summary, ["继续推进 20 个业务域"], left=0.8, top=1.8, width=8.5, height=0.8, size=20
+    )
+    src = tmp_path / "code_label.pptx"
+    prs.save(str(src))
+    result = outline_from_pptx(src)
+    slide = result.outline.slides[1]
+    visible_blob = json.dumps(
+        [element.to_dict() for element in slide.elements], ensure_ascii=False
+    )
+    assert "…" not in visible_blob
+    all_blob = json.dumps(slide.to_dict(), ensure_ascii=False)
+    assert "ContextProvider" in all_blob
+    assert "代码注释标签" in all_blob
