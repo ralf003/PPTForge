@@ -23,14 +23,14 @@ NATIVE-001 暴露的原生保真/门禁问题，本轮按“小范围、高确�
 - 新增 `NativeTextRun`：`text` + 可选 `bold` / `italic` / `color` / `font_family` / `font_size_pt` / `char_spacing_pt`；`None` 表示继承块/形状样式。
 - 扩展 `NativeTextBlock` 与 `NativeShape`：可选 `font_family`、`italic`、`runs[]`、`char_spacing_pt`。
 - 扩展 `NativePageBlueprint`：`title_font_family` / `subtitle_font_family` / `title_italic` / `subtitle_italic`；`NativeTable.font_family`；`NativeDeckBlueprint.font_family`（作为未指定文本/备注的 deck 级默认，未设置则仍为 Microsoft YaHei）。
-- 校验：字体名非空且不含控制字符；`runs` 非空时 `"".join(run.text) == text`；run 字号遵循 13–200pt；字符间距 -20..200pt；旧 JSON 缺省字段解析为 `None/False/[]`，`to_dict`/`from_dict`/`to_json` roundtrip 一致。
-- 适配器渲染：每个 run 写入 latin/ea/cs 三个 `typeface`（显式 family 优先，否则 block/shape/page/deck 默认，最后 Microsoft YaHei）；支持 `b`/`i`/颜色/字号与 OOXML `spc`（1/100 pt）；标题、副标题、文本框、形状文本、表格单元格与 notes 均覆盖。
+- 校验：字体名非空、不含任何 C0/DEL 控制字符（`ord(ch) < 0x20` 或 `0x7f`）且禁止首尾空白；`runs` 非空时 `"".join(run.text) == text`；run 字号遵循 13–200pt；字符间距 -20..200pt；旧 JSON 缺省字段解析为 `None/False/[]`，`to_dict`/`from_dict`/`to_json` roundtrip 一致。
+- 适配器渲染：每个 run 写入 latin/ea/cs 三个 `typeface`（显式 family 优先，否则 block/shape/page/deck 默认，最后 Microsoft YaHei）；支持 `b`/`i`/颜色/字号与 OOXML `spc`（1/100 pt）；标题、副标题、文本框、形状文本、表格单元格与 notes 均覆盖。斜体仅在显式 `True` 或 run 显式覆盖时写 `i="1"`/`i="0"`，legacy 默认调用不写 italic 属性（保持旧 XML 兼容）。
 - 语义门 `_run_font_ok` 改为校验“latin/ea/cs 三者均存在、彼此一致且与 run 声明一致”，不再把 YaHei 硬编码进语义门。
 
 ### 2.2 适配器报告与静态门分工
 
 - `AdapterReport` 新增 `font_families[]`（实测并集，排序），保留旧 `font_family` 字段。
-- 静态门 `run_gates` 的旧版“字体非 Microsoft YaHei”条目在适配器内记入 `gate_results["static"]["policy_handled_issues"]`，不再直接阻断；字体族白名单由 `GatePolicy.require_font_family` / `allowed_font_families` 统一裁决（默认仍为 Microsoft YaHei）。语义门继续阻断缺失/不一致的 ea/cs 标签。
+- 静态门与字体策略分工（无中文 prose 正则、无损交接）：适配器在独立副本上把 run typeface 规范化为静态门期望的 YaHei 后运行 `run_gates`，只保留非字体静态检查且任何残留静态问题仍直接阻断；字体族白名单完全由结构化 `GatePolicy.require_font_family` / `allowed_font_families` 对实测 `font_families` 裁决（默认仍为 Microsoft YaHei）。`_analyze_deck` 遍历 slide 文本框、NativeTable 单元格与 notes 全部 run，并在策略检查详情输出 `actual_families_by_source = {"slides", "tables", "notes"}`；`gate_results["static"]` 记录 `font_family_check="delegated_to_require_font_family"` 与 `font_probe_normalized_runs`。`_render_deck` 以 `try/finally` 覆盖初始设置后的全部路径，异常时也恢复调用前全局默认字体（原值空/缺失回退 YaHei）。语义门继续阻断缺失/不一致的 ea/cs 标签。
 - 旧默认 YaHei 输出与旧测试不变；显式非 YaHei 蓝图需显式策略（例如 `GatePolicy(allowed_font_families=["Archivo", ...])`），默认策略仍会给出 `policy_failed`。
 
 ## 3. 字体策略（GatePolicy / editability / 设计来源）
@@ -40,7 +40,7 @@ NATIVE-001 暴露的原生保真/门禁问题，本轮按“小范围、高确�
   - `font_size_mode`：`"projection"`（默认）| `"reading"`。
   - `reading_min_font_pt`：阅读型下限，默认 `9.0`。
 - 默认行为：`require_font_family="Microsoft YaHei"` 且接受 YaHei 别名（微软雅黑/UI 等），`font_size_mode="projection"`、`min_font_pt=13.0`。
-- 判定与报告：`require_font_family` 检查输出 `allowed_families`、`actual_families`、`fonts`、`violations`；缺失字体（无 latin/ea/cs）或任何不在白名单的字体仍是 violation。`EditabilityReport` 的 policy/checks/fonts 继续走路径脱敏（`<redacted-path>`），适配器报告的 `policy_handled_issues` 保留静态门原始证据。
+- 判定与报告：`require_font_family` 检查输出 `allowed_families`、`actual_families`、`fonts`、`violations`；缺失字体（无 latin/ea/cs）或任何不在白名单的字体仍是 violation。`EditabilityReport` 的 policy/checks/fonts 继续走路径脱敏（`<redacted-path>`），适配器报告在 `require_font_family` 中保留 `actual_families_by_source` 分容器证据。
 - AESTH-004 hook（不强制改 CLI）：`design_source_allowed_font_families(source)` 与 `design_source_to_gate_policy(source, base_policy=None, **overrides)`，接收 `DesignSource` / `StylePack` / `TemplateTokens` / dict；提炼 `tokens.fonts.allowed`（缺失时回退 body/display/mono）。当前内置 stylepack 的 `allowed` 仍是 YaHei 体系，hook 为后续模板/风格包显式字体预留了统一入口。
 - `editability_from_adapter_report` 支持白名单、读数 `font_families` 列表（多字体不再把逗号拼接的 `font_family` 当作单个族名）与阅读型下限。
 
@@ -94,8 +94,8 @@ NATIVE-001 暴露的原生保真/门禁问题，本轮按“小范围、高确�
 | B heuristic（consulting，含渲染） | fail 64.0；LAYOUT004×13、DENSITY001×10，红线 LAYOUT004 | `needs_human` 100.0；findings 0，红线 0 |
 | C heuristic（consulting，含渲染） | fail 45.2；SLOP001×5、SLOP002×1、VISUAL001×1、HIER002/003/004、LAYOUT004×14、DENSITY001×13，红线 4 类 | `needs_human` 98.6；仅 TYPO004 P9（正文最大 17.25pt < 18pt），红线 0；SLOP/VISUAL/HIER/LAYOUT/DENSITY 误报均消失 |
 | C heuristic（自定义 reading profile：`font_size_mode=reading, min_body_pt=13, min_title_pt=20`） | — | `needs_human` 100.0；findings 0 |
-| B blueprint 重建（临时设置 deck `font_family="Archivo"`，policy 允许 Archivo） | — | 14 页、669/669 native（100%）、实测字体 Archivo、`fonts_missing_ea_cs=0`、OOXML ok；静态门移交字体条目 549；preset 仅 rect×575/line×94（无 roundRect） |
-| C blueprint 重建（同上） | — | 14 页、1317/1318 native（99.92%，1 张 raster 图片）、实测字体 Archivo、`fonts_missing_ea_cs=0`、OOXML ok；静态门移交字体条目 577；preset 仅 rect×1079/line×239（无 roundRect） |
+| B blueprint 重建（临时设置 deck `font_family="Archivo"`，policy 允许 Archivo） | — | 14 页、669/669 native（100%）、实测字体 Archivo、`fonts_missing_ea_cs=0`、OOXML ok；静态门字体归一化探针通过（normalized runs=563，`font_family_check=delegated_to_require_font_family`）；preset 仅 rect×575/line×94（无 roundRect） |
+| C blueprint 重建（同上） | — | 14 页、1317/1318 native（99.92%，1 张 raster 图片）、实测字体 Archivo、`fonts_missing_ea_cs=0`、OOXML ok；静态门字体归一化探针通过（normalized runs=591）；preset 仅 rect×1079/line×239（无 roundRect） |
 | B/C 重建稿结构 heuristic（reading profile，`allowed_fonts=["Archivo"]`） | — | 两稿 findings 均为 0（无 SLOP/HIER/LAYOUT/DENSITY/TYPO 误报） |
 | 显式字体/富文本/斜体/spc 回归 | — | 新测试验证 Archivo / IBM Plex Sans / IBM Plex Mono / Newsreader 写入 latin/ea/cs、`i="1"`、`b="1"`、`spc="50"/"150"`、notes 字体、表格字体与 OOXML 合法 |
 | radius=0 回归 | 旧实现输出 ROUNDED_RECTANGLE adj=0 | `add_box(radius=0)` 输出 `RECTANGLE`/`rect` 且无 `avLst`；`radius>0` 输出 `roundRect` 带 adj 值；结构提取不误报空圆角卡片 |
@@ -118,4 +118,4 @@ python3 -m pytest
 pptforge build examples/sample_spec.yaml -o /tmp/check.pptx
 ```
 
-干净 venv：`uv venv /home/10053917/civenv-aesth006` + `uv pip install -e '.[dev]'` 后在 stacked Part 2 上运行 ruff / mypy / pytest 全绿：852 tests passed（Part 1 `tests/test_aesth006_adapter_fidelity.py` 6 tests + Part 2 `tests/test_aesth006_native_fidelity.py` 11 tests，合计 17 个 AESTH-006 新测试，覆盖原 #161 全部语义；无 skip、无新增依赖）。
+干净 venv：`uv venv /home/10053917/civenv-aesth006` + `uv pip install -e '.[dev]'` 后在 stacked Part 2 上运行 ruff / mypy / pytest 全绿：862 tests passed（Part 1 `tests/test_aesth006_adapter_fidelity.py` 16 tests + Part 2 `tests/test_aesth006_native_fidelity.py` 11 tests，合计 27 个 AESTH-006 新测试，覆盖原 #161 全部语义与评审回归；无 skip、无新增依赖）。
