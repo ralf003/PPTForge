@@ -1522,18 +1522,20 @@ def _rich_snapshot() -> dict[str, Any]:
 
 def _rich_policy_available() -> bool:
     adapter_fields = set(getattr(AdapterGatePolicy, "__dataclass_fields__", {}))
-    design_fields = set(getattr(GatePolicy, "__dataclass_fields__", {}))
     return bool(
         _RICH_TEXT_SUPPORTED
         and {"allowed_font_families", "font_size_mode", "reading_min_font_pt"}
         <= adapter_fields
-        and {
-            "allowed_font_families",
-            "font_size_mode",
-            "reading_min_font_pt",
-        }
-        <= design_fields
     )
+
+
+def _design_policy_full() -> bool:
+    design_fields = set(getattr(GatePolicy, "__dataclass_fields__", {}))
+    return {
+        "allowed_font_families",
+        "font_size_mode",
+        "reading_min_font_pt",
+    } <= design_fields
 
 
 def _assert_pptx_rich_runs(
@@ -1665,10 +1667,14 @@ def test_editability_policy_mapping_and_reading_fonts(tmp_path: Path) -> None:
             reading_min_font_pt=11.0,
         )
         mapped_custom = _editability_policy_from_adapter(custom)
-        assert tuple(mapped_custom.allowed_font_families) == tuple(allowed)
-        assert mapped_custom.font_size_mode == "reading"
-        assert mapped_custom.reading_min_font_pt == 11.0
-        assert mapped_custom.effective_min_font_pt() == 11.0
+        if _design_policy_full():
+            assert tuple(mapped_custom.allowed_font_families) == tuple(allowed)
+            assert mapped_custom.font_size_mode == "reading"
+            assert mapped_custom.reading_min_font_pt == 11.0
+            assert mapped_custom.effective_min_font_pt() == 11.0
+        else:
+            assert mapped_custom.require_font_family == custom.require_font_family
+            assert mapped_custom.min_native_object_ratio == custom.min_native_object_ratio
         custom_families, custom_fallback = _policy_font_settings(custom)
         assert custom_families == tuple(allowed)
         assert custom_fallback == "Microsoft YaHei"
@@ -1739,6 +1745,8 @@ def test_editability_policy_mapping_and_reading_fonts(tmp_path: Path) -> None:
         )
         assert allowed_out.report["gates"]["adapter_policy_ok"] is True
         assert allowed_out.report["gates"]["editability_ok"] is True
+        expected_mode = "design_gate" if _design_policy_full() else "adapter_semantic_fallback"
+        assert allowed_out.report["gates"]["editability_mode"] == expected_mode
         prs = Presentation(str(allowed_out.pptx_path))
         runs = [
             run
