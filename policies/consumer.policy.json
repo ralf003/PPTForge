@@ -19,14 +19,19 @@
     "risk_overrides[docs/roadmap.md]"
   ],
   "risk_overrides": {
+    ".change-harness/**": "R1",
+    "Makefile": "R2",
     "README.md": "R0",
     "docs/design/**": "R0",
-    "docs/reviews/**": "R0",
-    "docs/status.md": "R0",
     "docs/plan.json": "R0",
+    "docs/reviews/**": "R0",
     "docs/roadmap.md": "R0",
+    "docs/status.md": "R0",
+    "examples/**": "R1",
+    "profiles/**": "R2",
+    "pyproject.toml": "R2",
+    "scripts/**": "R2",
     "src/pptforge/**": "R2",
-    "tests/**": "R1",
-    "examples/**": "R1"
+    "tests/**": "R1"
   }
 }
