@@ -375,6 +375,8 @@ class LayoutConstraints(DesignModel):
     allow_decorative_bars: bool = False
     allow_title_underline: bool = False
     allow_emoji_icons: bool = False
+    diagram_min_primitives: int = 4
+    diagram_density_multiplier: float = 4.0
 
     def validate(self) -> None:
         ensure_int(self.max_elements_per_page, "max_elements_per_page", minimum=1, maximum=200)
@@ -395,6 +397,18 @@ class LayoutConstraints(DesignModel):
             "allow_emoji_icons",
         ):
             ensure_bool(getattr(self, attr), attr)
+        ensure_int(
+            self.diagram_min_primitives,
+            "diagram_min_primitives",
+            minimum=1,
+            maximum=500,
+        )
+        ensure_float(
+            self.diagram_density_multiplier,
+            "diagram_density_multiplier",
+            minimum=1.0,
+            maximum=10.0,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -406,6 +420,8 @@ class LayoutConstraints(DesignModel):
             "allow_decorative_bars": self.allow_decorative_bars,
             "allow_title_underline": self.allow_title_underline,
             "allow_emoji_icons": self.allow_emoji_icons,
+            "diagram_min_primitives": self.diagram_min_primitives,
+            "diagram_density_multiplier": self.diagram_density_multiplier,
         }
 
     @classmethod
@@ -419,6 +435,8 @@ class LayoutConstraints(DesignModel):
             "allow_decorative_bars",
             "allow_title_underline",
             "allow_emoji_icons",
+            "diagram_min_primitives",
+            "diagram_density_multiplier",
         )
         ensure_keys(data, "layout_constraints", allowed=allowed)
         defaults = cls()
@@ -463,6 +481,20 @@ class LayoutConstraints(DesignModel):
                 data.get("allow_emoji_icons", defaults.allow_emoji_icons),
                 "layout_constraints.allow_emoji_icons",
             ),
+            diagram_min_primitives=ensure_int(
+                data.get("diagram_min_primitives", defaults.diagram_min_primitives),
+                "layout_constraints.diagram_min_primitives",
+                minimum=1,
+                maximum=500,
+            ),
+            diagram_density_multiplier=ensure_float(
+                data.get(
+                    "diagram_density_multiplier", defaults.diagram_density_multiplier
+                ),
+                "layout_constraints.diagram_density_multiplier",
+                minimum=1.0,
+                maximum=10.0,
+            ),
         )
 
 
@@ -474,6 +506,13 @@ class TypographyConstraints(DesignModel):
     min_title_pt: int = 24
     min_title_body_ratio: float = 1.25
     max_font_families: int = 1
+    font_size_mode: str = "projection"
+    reading_min_font_pt: float = 9.0
+
+    def effective_min_font_pt(self) -> float:
+        if self.font_size_mode == "reading":
+            return float(self.reading_min_font_pt)
+        return float(self.min_font_pt)
 
     def validate(self) -> None:
         _validate_str_list(self.allowed_fonts, "allowed_fonts", allow_empty_list=False)
@@ -491,6 +530,16 @@ class TypographyConstraints(DesignModel):
             maximum=5.0,
         )
         ensure_int(self.max_font_families, "max_font_families", minimum=1, maximum=10)
+        if self.font_size_mode not in ("projection", "reading"):
+            raise DesignValidationError(
+                "font_size_mode 必须是 projection 或 reading", field="font_size_mode"
+            )
+        ensure_float(
+            self.reading_min_font_pt,
+            "reading_min_font_pt",
+            exclusive_minimum=0.0,
+            maximum=200.0,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -500,6 +549,8 @@ class TypographyConstraints(DesignModel):
             "min_title_pt": self.min_title_pt,
             "min_title_body_ratio": self.min_title_body_ratio,
             "max_font_families": self.max_font_families,
+            "font_size_mode": self.font_size_mode,
+            "reading_min_font_pt": self.reading_min_font_pt,
         }
 
     @classmethod
@@ -511,6 +562,8 @@ class TypographyConstraints(DesignModel):
             "min_title_pt",
             "min_title_body_ratio",
             "max_font_families",
+            "font_size_mode",
+            "reading_min_font_pt",
         )
         ensure_keys(data, "typography_constraints", required=("allowed_fonts",), allowed=allowed)
         fonts = _validate_str_list(
@@ -547,6 +600,16 @@ class TypographyConstraints(DesignModel):
                 "typography_constraints.max_font_families",
                 minimum=1,
                 maximum=10,
+            ),
+            font_size_mode=ensure_str(
+                data.get("font_size_mode", "projection"),
+                "typography_constraints.font_size_mode",
+            ),
+            reading_min_font_pt=ensure_float(
+                data.get("reading_min_font_pt", 9.0),
+                "typography_constraints.reading_min_font_pt",
+                exclusive_minimum=0.0,
+                maximum=200.0,
             ),
         )
 

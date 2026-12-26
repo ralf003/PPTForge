@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 import posixpath
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -49,6 +50,7 @@ EDITABILITY_SCHEMA_VERSION = 1
 DEFAULT_MIN_NATIVE_OBJECT_RATIO = 0.80
 NATIVE_MODE_MIN_NATIVE_OBJECT_RATIO = 0.85
 DEFAULT_MIN_FONT_PT = 13.0
+DEFAULT_READING_MIN_FONT_PT = 9.0
 
 _RASTER_EXTENSIONS = frozenset(
     {"png", "jpg", "jpeg", "jfif", "gif", "bmp", "tif", "tiff", "webp"}
@@ -97,6 +99,9 @@ class GatePolicy:
     forbid_svg_only_blip: bool = True
     forbid_external_relationships: bool = True
     max_picture_area_ratio: float | None = None
+    allowed_font_families: tuple[str, ...] = ()
+    font_size_mode: str = "projection"
+    reading_min_font_pt: float = DEFAULT_READING_MIN_FONT_PT
 
     def __post_init__(self) -> None:
         for name in (
@@ -138,6 +143,43 @@ class GatePolicy:
                 raise DesignValidationError(
                     "必须在 0..1", field="GatePolicy.max_picture_area_ratio"
                 )
+        raw_families = self.allowed_font_families
+        if isinstance(raw_families, str) or not isinstance(raw_families, Sequence):
+            raise DesignValidationError(
+                "必须是非空字符串数组", field="GatePolicy.allowed_font_families"
+            )
+        families: list[str] = []
+        for idx, item in enumerate(raw_families):
+            if not isinstance(item, str) or not item.strip():
+                raise DesignValidationError(
+                    "必须是非空字符串", field=f"GatePolicy.allowed_font_families[{idx}]"
+                )
+            families.append(item.strip())
+        object.__setattr__(self, "allowed_font_families", tuple(families))
+        if self.font_size_mode not in ("projection", "reading"):
+            raise DesignValidationError(
+                "必须是 projection 或 reading", field="GatePolicy.font_size_mode"
+            )
+        reading = self.reading_min_font_pt
+        if isinstance(reading, bool) or not isinstance(reading, (int, float)):
+            raise DesignValidationError(
+                "必须是数值", field="GatePolicy.reading_min_font_pt"
+            )
+        reading_number = float(reading)
+        if not math.isfinite(reading_number) or reading_number <= 0:
+            raise DesignValidationError(
+                "必须是正有限数", field="GatePolicy.reading_min_font_pt"
+            )
+
+    def effective_min_font_pt(self) -> float:
+        if self.font_size_mode == "reading":
+            return float(self.reading_min_font_pt)
+        return float(self.min_font_pt)
+
+    def allowed_families(self) -> tuple[str, ...]:
+        if self.allowed_font_families:
+            return self.allowed_font_families
+        return (self.require_font_family,)
 
     @classmethod
     def native(cls, **overrides: Any) -> GatePolicy:
@@ -164,6 +206,9 @@ class GatePolicy:
                 if self.max_picture_area_ratio is None
                 else float(self.max_picture_area_ratio)
             ),
+            "allowed_font_families": list(self.allowed_font_families),
+            "font_size_mode": self.font_size_mode,
+            "reading_min_font_pt": float(self.reading_min_font_pt),
         }
 
     @classmethod
@@ -183,6 +228,9 @@ class GatePolicy:
                 "forbid_svg_only_blip",
                 "forbid_external_relationships",
                 "max_picture_area_ratio",
+                "allowed_font_families",
+                "font_size_mode",
+                "reading_min_font_pt",
             ),
         )
         known: dict[str, Any] = {}
@@ -220,6 +268,24 @@ class GatePolicy:
                 None
                 if raw is None
                 else ensure_float(raw, "policy.max_picture_area_ratio", minimum=0.0, maximum=1.0)
+            )
+        if "allowed_font_families" in data:
+            raw_families = ensure_sequence(
+                data["allowed_font_families"], "policy.allowed_font_families"
+            )
+            known["allowed_font_families"] = tuple(
+                ensure_str(item, f"policy.allowed_font_families[{idx}]")
+                for idx, item in enumerate(raw_families)
+            )
+        if "font_size_mode" in data:
+            known["font_size_mode"] = ensure_str(
+                data["font_size_mode"], "policy.font_size_mode"
+            )
+        if "reading_min_font_pt" in data:
+            known["reading_min_font_pt"] = ensure_float(
+                data["reading_min_font_pt"],
+                "policy.reading_min_font_pt",
+                exclusive_minimum=0.0,
             )
         return cls(**known)
 
@@ -635,6 +701,10 @@ def _font_matches(name: str | None, required: str) -> bool:
     if normalize_font_name(required) == normalize_font_name(FONT_FAMILY):
         return is_font_family_allowed(name)
     return normalize_font_name(name) == normalize_font_name(required)
+
+
+def _font_matches_allowed(name: str | None, allowed: Sequence[str]) -> bool:
+    return any(_font_matches(name, target) for target in allowed)
 
 
 
@@ -1061,7 +1131,9 @@ def _analyze_deck(
     *,
     required_font_family: str,
     min_font_pt: float,
+    allowed_font_families: Sequence[str] | None = None,
 ) -> dict[str, Any]:
+    allowed_families = tuple(allowed_font_families or (required_font_family,))
     slides = list(prs.slides)
     if not slides:
         raise DesignInputError("PPTX 不包含任何幻灯片", code="pptx_empty")
@@ -1151,11 +1223,11 @@ def _analyze_deck(
                         present = [value for value in faces.values() if value]
                         fonts.update(present)
                         family_ok = all(
-                            _font_matches(value, required_font_family)
+                            _font_matches_allowed(value, allowed_families)
                             for value in present
                         ) and bool(faces["latin"])
-                        ea_ok = _font_matches(faces["ea"], required_font_family)
-                        cs_ok = _font_matches(faces["cs"], required_font_family)
+                        ea_ok = _font_matches_allowed(faces["ea"], allowed_families)
+                        cs_ok = _font_matches_allowed(faces["cs"], allowed_families)
                         if not (ea_ok and cs_ok):
                             fonts_missing_ea_cs += 1
                         if not family_ok:
@@ -1319,18 +1391,21 @@ def _evaluate_checks(
     )
 
     family_violations = int(metrics["font_family_violations"])
+    allowed_families = list(policy.allowed_families())
     record(
         "require_font_family",
         family_violations == 0,
         {
             "expected": policy.require_font_family,
+            "allowed_families": allowed_families,
             "actual": metrics["font_family"],
+            "actual_families": list(metrics["fonts"]),
             "fonts": list(metrics["fonts"]),
             "violations": family_violations,
             "font_runs": int(metrics["font_runs"]),
         },
         (
-            f"{family_violations} 个 run 缺少或未使用字体 {policy.require_font_family!r}，"
+            f"{family_violations} 个 run 缺少或未使用允许字体 {allowed_families!r}，"
             f"detected={metrics['fonts']}"
         ),
     )
@@ -1351,6 +1426,7 @@ def _evaluate_checks(
     has_runs = int(metrics["font_runs"]) > 0
     below = int(metrics["below_min_font_runs"])
     missing_size = int(metrics.get("font_runs_missing_size", 0))
+    font_limit = policy.effective_min_font_pt()
     if not has_runs:
         min_ok = True
     elif missing_size > 0:
@@ -1358,7 +1434,7 @@ def _evaluate_checks(
     elif actual_min is None:
         min_ok = False
     else:
-        min_ok = float(actual_min) >= policy.min_font_pt and below == 0
+        min_ok = float(actual_min) >= font_limit and below == 0
     if min_ok:
         min_message = ""
     elif missing_size > 0:
@@ -1366,17 +1442,19 @@ def _evaluate_checks(
             f"{missing_size} 个文本 run 字号无法确定（未显式且继承链无字号定义）"
         )
     elif actual_min is None:
-        min_message = "文本 run 未显式设置字号，无法验证投影级字号下限"
+        min_message = "文本 run 未显式设置字号，无法验证字号下限"
     else:
         min_message = (
-            f"最小字号 {actual_min}pt 低于下限 {policy.min_font_pt:g}pt"
+            f"最小字号 {actual_min}pt 低于下限 {font_limit:g}pt"
+            f"（mode={policy.font_size_mode}）"
         )
     record(
         "min_font_pt",
         min_ok,
         {
             "actual": actual_min,
-            "limit": policy.min_font_pt,
+            "limit": font_limit,
+            "mode": policy.font_size_mode,
             "below_min_runs": below,
             "font_runs_missing_size": missing_size,
             "font_runs": int(metrics["font_runs"]),
@@ -1455,7 +1533,8 @@ def evaluate_editability(
         prs,
         path,
         required_font_family=resolved_policy.require_font_family,
-        min_font_pt=float(resolved_policy.min_font_pt),
+        min_font_pt=resolved_policy.effective_min_font_pt(),
+        allowed_font_families=resolved_policy.allowed_families(),
     )
     checks, issues = _evaluate_checks(resolved_policy, metrics)
     return EditabilityReport(
@@ -1559,14 +1638,19 @@ def _adapter_missing_notes_pages(
 
 def _adapter_font_names(source: Mapping[str, Any]) -> list[str]:
     names: set[str] = set()
-    for key in ("fonts", "font_families", "font_family"):
+    has_list = False
+    for key in ("fonts", "font_families"):
         raw = source.get(key)
-        if isinstance(raw, str):
-            if raw.strip():
-                names.add(raw.strip())
-        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+            has_list = True
             for item in raw:
                 if isinstance(item, str) and item.strip():
+                    names.add(item.strip())
+    if not has_list:
+        raw_family = source.get("font_family")
+        if isinstance(raw_family, str) and raw_family.strip():
+            for item in raw_family.split(","):
+                if item.strip():
                     names.add(item.strip())
     return sorted(names)
 
@@ -1670,10 +1754,11 @@ def editability_from_adapter_report(
     elif not font_names:
         font_family_violations = font_runs
     else:
+        allowed_families = resolved_policy.allowed_families()
         bad_fonts = [
             name
             for name in font_names
-            if not _font_matches(name, resolved_policy.require_font_family)
+            if not _font_matches_allowed(name, allowed_families)
         ]
         font_family_violations = font_runs if bad_fonts else 0
     if font_runs > 0:
@@ -1713,7 +1798,7 @@ def editability_from_adapter_report(
         below_min_font_runs = (
             1
             if min_font is not None
-            and float(min_font) < float(resolved_policy.min_font_pt)
+            and float(min_font) < resolved_policy.effective_min_font_pt()
             else 0
         )
     else:
@@ -1788,13 +1873,87 @@ def editability_from_adapter_report(
     )
 
 
+def _source_attr(source: Any, key: str, default: Any = None) -> Any:
+    if isinstance(source, Mapping):
+        return source.get(key, default)
+    return getattr(source, key, default)
+
+
+def design_source_allowed_font_families(source: Any) -> list[str]:
+    """Extract the allowed font whitelist from an AESTH-004 design source/stylepack.
+
+    Accepts ``DesignSource``, ``StylePack``, ``TemplateTokens`` or their dict
+    forms without importing those modules (avoids coupling/circular imports).
+    """
+    tokens = _source_attr(source, "tokens", source)
+    fonts = _source_attr(tokens, "fonts", None)
+    if fonts is None:
+        return []
+    names: list[str] = []
+    if isinstance(fonts, Mapping):
+        allowed = fonts.get("allowed")
+        if isinstance(allowed, Sequence) and not isinstance(
+            allowed, (str, bytes, bytearray)
+        ):
+            names.extend(
+                item.strip()
+                for item in allowed
+                if isinstance(item, str) and item.strip()
+            )
+        if not names:
+            for key in ("body", "display", "mono"):
+                value = fonts.get(key)
+                if isinstance(value, str) and value.strip():
+                    names.append(value.strip())
+    elif isinstance(fonts, Sequence) and not isinstance(
+        fonts, (str, bytes, bytearray)
+    ):
+        names.extend(
+            item.strip()
+            for item in fonts
+            if isinstance(item, str) and item.strip()
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        normalized = normalize_font_name(name)
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        deduped.append(name)
+    return deduped
+
+
+def design_source_to_gate_policy(
+    source: Any,
+    *,
+    base_policy: GatePolicy | None = None,
+    **overrides: Any,
+) -> GatePolicy:
+    """Build a GatePolicy whose allowed font whitelist comes from design tokens.
+
+    This is the opt-in hook for AESTH-004 template/stylepack sources; CLI
+    behavior is unchanged unless callers pass the resulting policy explicitly.
+    """
+    base = base_policy if isinstance(base_policy, GatePolicy) else GatePolicy()
+    values = base.to_dict()
+    values.update(overrides)
+    families = design_source_allowed_font_families(source)
+    if families:
+        values["allowed_font_families"] = families
+    return GatePolicy.from_dict(values)
+
+
 __all__ = [
     "DEFAULT_MIN_FONT_PT",
     "DEFAULT_MIN_NATIVE_OBJECT_RATIO",
+    "DEFAULT_READING_MIN_FONT_PT",
     "EDITABILITY_SCHEMA_VERSION",
     "NATIVE_MODE_MIN_NATIVE_OBJECT_RATIO",
     "EditabilityReport",
     "GatePolicy",
+    "design_source_allowed_font_families",
+    "design_source_to_gate_policy",
     "editability_from_adapter_report",
     "evaluate_editability",
 ]
