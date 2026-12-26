@@ -1921,3 +1921,88 @@ def test_section_early_return_archives_skipped_chrome_notes(tmp_path: Path) -> N
     assert "原文：" in section_slide.notes
     assert "7" in section_slide.notes
     assert any("noise_skipped[page_number=1]" in item for item in result.semantic_warnings)
+
+def test_stat_note_over_budget_keeps_visible_prefix_and_archives_tail() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    def u(
+        eid: str,
+        order: int,
+        idx: int,
+        text: str,
+        size: float,
+        top: float,
+        left: float,
+    ) -> SemanticUnit:
+        return SemanticUnit(eid, "text", order, idx, text, size, left, top, 4.5, 0.5)
+
+    units = [
+        u("head", 0, 0, "补充标题", 12, 1.0, 1.0),
+        u("stat1", 1, 0, "现在（常驻 Node 进程）", 11, 1.75, 1.0),
+        u("stat1", 2, 1, "424 MB", 32, 2.35, 1.0),
+        u("stat1", 3, 2, "关掉 18 个插件后仍有 400MB", 10, 3.05, 1.0),
+        u("stat2", 4, 0, "拆开之后", 11, 1.75, 6.5),
+        u("stat2", 5, 1, "3.5 MB", 32, 2.35, 6.5),
+        u("stat2", 6, 2, "带服务 8.6MB", 10, 3.05, 6.5),
+    ]
+    result = cs.reconstruct_slide_body(
+        units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="统计页",
+        kicker="",
+    )
+    stat_element = next(element for element in result.elements if element.kind == "stat")
+    first = stat_element.pairs[0]
+    assert first.label == "补充标题"
+    assert first.note
+    assert "现在" in first.note
+    assert cs._display_width(first.note) <= cs.STAT_NOTE_UNITS
+    assert result.needs_archive is True
+    assert any("400MB" in line for line in result.archive_lines)
+
+def test_provenance_fallback_target_when_semantic_elements_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.errors import DesignValidationError
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    prs.core_properties.title = "provenance"
+    prs.core_properties.author = "测试"
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["provenance"], left=0.8, top=1.4, width=9.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["正文页"], left=0.8, top=0.6, width=9.0, height=0.8, size=30)
+    _add_text_lines(
+        content,
+        ["第一段正文", "第二段正文"],
+        left=0.8,
+        top=1.8,
+        width=8.5,
+        height=1.6,
+        size=20,
+    )
+    summary = prs.slides.add_slide(blank)
+    _add_text_lines(summary, ["下一步行动"], left=0.8, top=0.6, width=8.5, height=0.8, size=30)
+    _add_text_lines(
+        summary, ["继续推进 20 个业务域"], left=0.8, top=1.8, width=8.5, height=0.8, size=20
+    )
+    src = tmp_path / "provenance_fallback.pptx"
+    prs.save(str(src))
+
+    def _reject(*args: Any, **kwargs: Any) -> Any:
+        raise DesignValidationError("forced", field="elements")
+
+    monkeypatch.setattr(cs, "SlideElement", _reject)
+    result = outline_from_pptx(src)
+    record = next(item for item in result.provenance["slide_map"] if item["slide"] == 2)
+    all_targets = [
+        target for mapping in record["mappings"] for target in mapping["targets"]
+    ]
+    assert "elements[0:bullets]" in all_targets

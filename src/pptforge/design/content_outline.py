@@ -1301,12 +1301,14 @@ def _map_pptx_slide(
             llm_enabled=semantic_llm,
             llm_backend=llm_backend,
         )
+        body_target_kind = "bullets"
         if semantic_result.elements:
             elements.extend(semantic_result.elements)
-            assign_text_targets(body_units, 0, semantic_result.elements[0].kind)
+            body_target_kind = semantic_result.elements[0].kind
             append_data_elements(len(elements))
         else:
             append_data_elements(0)
+        assign_text_targets(body_units, 0, body_target_kind)
         if semantic_result.title:
             title_override = semantic_result.title
         if semantic_result.kicker:

@@ -56,7 +56,7 @@
 
 ## 4. 容量与溢出
 
-常量（`content_semantics.py`）：`MAX_PAGE_BLOCKS=6`、`MAX_CARDS=6`、`MAX_BULLETS=4`（≤6 契约内，避免 Swiss 5 条行高触发多列回退）、`MAX_ITEM_CHARS=300`、`MAX_CALLOUT_CHARS=360`、`MAX_TITLE_CHARS=120`；另按显示宽度（CJK/全角=2，ASCII=1）控制可见长度：卡片值每行 ≤26（≥5 卡可排 2 行完整分句；≤4 卡可排 3 行），卡片 label ≤18，要点条按数量 ≤52–86，时间线值 ≤60，统计 label ≤70 / text ≤80 / note >24 移入 notes，结论带 ≤60 且保留完整分句；不生成机械省略号，超预算只保留完整分句/短语，余下进 notes。
+常量（`content_semantics.py`）：`MAX_PAGE_BLOCKS=6`、`MAX_CARDS=6`、`MAX_BULLETS=4`（≤6 契约内，避免 Swiss 5 条行高触发多列回退）、`MAX_ITEM_CHARS=300`、`MAX_CALLOUT_CHARS=360`、`MAX_TITLE_CHARS=120`；另按显示宽度（CJK/全角=2，ASCII=1）控制可见长度：卡片值每行 ≤26（≥5 卡可排 2 行完整分句；≤4 卡可排 3 行），卡片 label ≤18，要点条按数量 ≤52–86，时间线值 ≤60，统计 label ≤70 / text ≤80 / note >24 用 `_trim_to_width` 保留 ≤24 前缀可见、尾入 notes 归档（不整条清空），结论带 ≤60 且保留完整分句；不生成机械省略号，超预算只保留完整分句/短语，余下进 notes。
 
 - 主语义块（cards pairs / bullets items / stat pairs / timeline pairs）每页 ≤6；条数安全上限：`MAX_BULLETS=4`（仍在 ≤6 契约内，避免 Swiss 5 条要点触发行高不足回退多列并溢出）；`callout` 为独立结论带，不计入主块。
 - stat / timeline / mixed cards 的 STYLE-002 校验失败或降级均转完整 `bullets`：fallback 序列化保留 `label/value/note`（`_pair_bullet_text` / `_fallback_bullet_items`），stat fallback 额外包含 context `element_text` 于可见 bullets，并强制 `compressed=True`/`needs_archive=True`，原 note 与原文进 notes 归档；不产生空主元素/role=section。可见卡片/要点保持原前缀阅读顺序，绝不以后续更长 clause 替换已选前缀（`_fit_card_value` 无 reorder 分支）。
@@ -65,6 +65,7 @@
 - 超长条目按句子/行边界切分（`（续二）` 等后缀）并计入块数；cards 分支在 `_split_pairs` 后先按 `MAX_CARDS=6` cap 并用 split 后 pair 数计算行预算，超出的 pairs 完整写入 notes 归档（不因 >6 跳过 cards 误降 bullets）；仍超 6 条时保留阅读顺序前 6 条可见，其余完整移入 `SlideSpec.notes`。
 - 可见文本超显示宽度预算时，只取完整分句/短语（括号/引号内不切分，不在词中断开、**不生成机械 `…` 省略号**；代码 comment 派生 label 也用 `_complete_prefix` 截取而非 `…`；卡片值可排 1–3 行完整分句，每行 ≤26 显示宽度，label ≤18），余下部分计入 `trimmed_units`；完整原文保留在 notes 原文归档。代码/配置块可见侧只保留关键 1–2 行（优先含 URL/端口/数字/关键标识符），整段代码完整入 notes。
 - `SlideSpec.notes` 归档：源 notes 原样开头保留；发生去噪/聚合/溢出/截断/LLM 改写时追加结构化说明（去噪计数、合并/溢出计数、来源页号）与 `原文：` 逐行完整原文（上限 120 行/6000 字防止极端膨胀），保证内容可追溯；所有 slide 路径（含无 body 页与 cover/section 早返）只要 cleaning 移除/去重 units 即持久化 `cleaned_slide.raw_lines` 归档，不依赖语义 body 重建。
+- provenance：body units 的 targets 始终赋值；semantic elements 为空时 fallback `elements[0:bullets]`，不丢映射。
 - `semantic_stats` / `provenance.semantic` 记录：逐页 `source_units`（pre-clean 真实源文本单元数）与 `kept_units`（post-clean 保留数）的合计（aggregate 含两项总和，per-slide 见 `slide_map[].semantic`）、`noise_skipped` 分 code 计数、`duplicate_units`、`merged_units`、`overflow_units`、`trimmed_units`、`blocks` 分类型计数、`llm` 状态计数；`semantic_warnings` 仅含页号/固定 code/计数（如 `P2: noise_skipped[page_number=1,repeated_header_footer=1]`、`P2: trimmed_to_notes=3`），绝不含源正文/路径。
 - `ContentOutlineResult.to_dict()/to_json()` **始终输出** `semantic_warnings`（list）与 `semantic_stats`（dict），文档 outline 也输出空值以保持 schema v1 形状稳定（engine 版本 `1.2.0`）。
 - IR 几何字段（`ContentIR.slide_width_in/slide_height_in`、`SourceElement.width_in/height_in`）读取均带 `getattr(..., None)` 安全回退；缺失时使用 13.333×7.5 与 0 尺寸，不崩溃。
