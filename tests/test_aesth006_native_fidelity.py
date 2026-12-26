@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -199,6 +200,58 @@ def _archivo_pptx(tmp_path: Path) -> Path:
     return path
 
 
+def _sized_pptx(tmp_path: Path, sizes: tuple[float, ...]) -> Path:
+    path = tmp_path / "sized.pptx"
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    bg = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), prs.slide_width, prs.slide_height
+    )
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = RGBColor(247, 246, 241)
+    bg.line.fill.background()
+    for index, size in enumerate(sizes):
+        box = slide.shapes.add_textbox(
+            Inches(0.8), Inches(0.8 + index * 1.5), Inches(6.0), Inches(0.8)
+        )
+        run = box.text_frame.paragraphs[0].add_run()
+        run.text = f"字号 {size}pt 样本"
+        run.font.size = Pt(size)
+        run.font.color.rgb = RGBColor(10, 10, 11)
+        set_run_font(run, "Archivo")
+    slide.notes_slide.notes_text_frame.text = "sized notes"
+    prs.save(str(path))
+    return path
+
+
+def _two_font_pptx(tmp_path: Path) -> Path:
+    path = tmp_path / "two-fonts.pptx"
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    for family, text in (("Archivo", "允许字体页"), ("Arial", "不允许字体页")):
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        bg = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), prs.slide_width, prs.slide_height
+        )
+        bg.fill.solid()
+        bg.fill.fore_color.rgb = RGBColor(247, 246, 241)
+        bg.line.fill.background()
+        box = slide.shapes.add_textbox(
+            Inches(0.8), Inches(1.0), Inches(8.0), Inches(0.9)
+        )
+        run = box.text_frame.paragraphs[0].add_run()
+        run.text = text
+        run.font.size = Pt(18.0)
+        run.font.color.rgb = RGBColor(10, 10, 11)
+        set_run_font(run, family)
+        slide.notes_slide.notes_text_frame.text = f"{family} notes"
+    prs.save(str(path))
+    return path
+
+
 # ---------------------------------------------------------------------------
 # 1) Design editability font policy / hook / redaction
 # ---------------------------------------------------------------------------
@@ -250,6 +303,35 @@ def test_design_editability_font_policy_hook_and_redaction(tmp_path: Path) -> No
     payload_text = json.dumps(redacted.to_dict(), ensure_ascii=False)
     assert "/home/alice" not in payload_text
     assert "<redacted-path>" in payload_text
+
+
+def test_editability_hook_empty_font_lists_fall_back_to_legacy_font_family() -> None:
+    report = {
+        "slide_count": 1,
+        "native_object_ratio": 1.0,
+        "editable_text_chars": 10,
+        "notes_page_count": 1,
+        "font_runs": 5,
+        "fonts_missing_ea_cs": 0,
+        "min_font_pt": 18.0,
+        "external_relationships": 0,
+        "fonts": [],
+        "font_families": [],
+        "font_family": "Archivo,Newsreader",
+    }
+    ok = editability_from_adapter_report(
+        report,
+        GatePolicy(allowed_font_families=("Archivo", "Newsreader")),
+    )
+    assert ok.fonts == ["Archivo", "Newsreader"]
+    assert ok.checks["require_font_family"]["ok"] is True
+    assert ok.checks["require_font_family"]["actual_families"] == [
+        "Archivo",
+        "Newsreader",
+    ]
+    bad = editability_from_adapter_report(report)
+    assert bad.checks["require_font_family"]["ok"] is False
+    assert bad.font_family_violations > 0
 
 
 def test_editability_missing_font_family_and_ea_cs_still_violation(
@@ -394,7 +476,9 @@ def test_design_profile_reading_mode_allowed_fonts_and_diagnostics() -> None:
         ReviewRequest(profile=profile, structure=small_body)
     ).findings
     reading_ids = {finding.rule_id for finding in reading_findings}
-    assert "TYPO002" not in reading_ids
+    # 12pt is below the global MIN_RUN_SIZE=13pt hard floor, so reading mode
+    # still flags it on the structure path; TYPO004 uses the profile min_body.
+    assert "TYPO002" in reading_ids
     assert "TYPO004" not in reading_ids
 
     too_small = DeckStructure(
@@ -450,6 +534,174 @@ def test_heuristic_profile_allowed_fonts_on_pptx_path(tmp_path: Path) -> None:
     assert "TYPO001" in {finding.rule_id for finding in default_result.findings}
 
 
+def test_pptx_reading_profile_typo002_filter_message_and_floor(
+    tmp_path: Path,
+) -> None:
+    path = _sized_pptx(tmp_path, (12.0, 8.0))
+    structure = extract_structure(path)
+    profile = validate_profile_data(_reading_profile_data())
+    result = HeuristicCritic().critique(
+        ReviewRequest(profile=profile, structure=structure, pptx_path=path)
+    )
+    typo002 = [f for f in result.findings if f.rule_id == "TYPO002"]
+    assert len(typo002) == 1
+    assert "8.0pt" in typo002[0].message or "8pt" in typo002[0].message
+    typo001 = [f for f in result.findings if f.rule_id == "TYPO001"]
+    assert not typo001
+
+    projection = HeuristicCritic().critique(
+        ReviewRequest(
+            profile=default_profile(), structure=structure, pptx_path=path
+        )
+    )
+    projection_messages = [
+        f.message for f in projection.findings if f.rule_id == "TYPO002"
+    ]
+    assert len(projection_messages) == 2
+    assert any("12.0pt" in message for message in projection_messages)
+    assert any("8.0pt" in message for message in projection_messages)
+
+
+def test_typo001_suppression_requires_observed_fonts_and_page_scope(
+    tmp_path: Path,
+) -> None:
+    path = _archivo_pptx(tmp_path)
+    profile = validate_profile_data(_reading_profile_data())
+
+    # Gate has a TYPO001 for Archivo, but observed structure fonts are empty:
+    # vacuous subset must NOT suppress the violation.
+    no_font_structure = DeckStructure(
+        pages=[
+            PageStructure(
+                page=1,
+                elements=[
+                    _el(
+                        "p1-e1",
+                        text="Unknown font",
+                        size=32.0,
+                        fonts=(),
+                        is_title=True,
+                    )
+                ],
+                notes="notes",
+            )
+        ]
+    )
+    empty_obs = HeuristicCritic().critique(
+        ReviewRequest(
+            profile=profile,
+            structure=no_font_structure,
+            pptx_path=path,
+        )
+    )
+    assert "TYPO001" in {f.rule_id for f in empty_obs.findings}
+
+    mixed_path = _two_font_pptx(tmp_path)
+    mixed_structure = extract_structure(mixed_path)
+    mixed = HeuristicCritic().critique(
+        ReviewRequest(
+            profile=profile,
+            structure=mixed_structure,
+            pptx_path=mixed_path,
+        )
+    )
+    typo001_pages = {
+        f.page for f in mixed.findings if f.rule_id == "TYPO001"
+    }
+    assert typo001_pages == {2}
+
+
+def test_reading_mode_hard_floor_and_relaxation_above_floor() -> None:
+    data = _reading_profile_data(reading_min_font_pt=5.0)
+    below_floor_profile = validate_profile_data(data)
+    structure = DeckStructure(
+        pages=[
+            PageStructure(
+                page=1,
+                elements=[
+                    _el("p1-e1", text="标题句子", size=32.0, is_title=True),
+                    _el(
+                        "p1-e2",
+                        left=0.8,
+                        top=2.0,
+                        width=10.5,
+                        height=0.9,
+                        text="低于硬下限",
+                        size=12.0,
+                        fonts=("Microsoft YaHei",),
+                        is_title=False,
+                    ),
+                ],
+                notes="备注",
+            )
+        ]
+    )
+    below_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(ReviewRequest(profile=below_floor_profile, structure=structure))
+        .findings
+    }
+    assert "TYPO002" in below_ids
+
+    relaxed_data = _reading_profile_data(
+        min_font_pt=18,
+        min_body_pt=18,
+        min_title_pt=24,
+        reading_min_font_pt=14.0,
+    )
+    reading_profile = validate_profile_data(relaxed_data)
+    projection_data = dict(relaxed_data)
+    projection_data["typography_constraints"] = dict(
+        relaxed_data["typography_constraints"], font_size_mode="projection"
+    )
+    projection_profile = validate_profile_data(projection_data)
+    mid_structure = DeckStructure(
+        pages=[
+            PageStructure(
+                page=1,
+                elements=[
+                    _el("p1-e1", text="标题句子", size=32.0, is_title=True),
+                    _el(
+                        "p1-e2",
+                        left=0.8,
+                        top=2.0,
+                        width=10.5,
+                        height=0.9,
+                        text="投影 18pt 到阅读 14pt",
+                        size=16.0,
+                        fonts=("Microsoft YaHei",),
+                        is_title=False,
+                    ),
+                ],
+                notes="备注",
+            )
+        ]
+    )
+    projection_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(
+            ReviewRequest(profile=projection_profile, structure=mid_structure)
+        )
+        .findings
+    }
+    reading_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(ReviewRequest(profile=reading_profile, structure=mid_structure))
+        .findings
+    }
+    assert "TYPO002" in projection_ids
+    assert "TYPO002" not in reading_ids
+    with pytest.raises(DesignValidationError):
+        TypographyConstraints(
+            allowed_fonts=["Microsoft YaHei"],
+            font_size_mode="reading",
+            reading_min_font_pt=0.0,
+        ).validate()
+
+
 # ---------------------------------------------------------------------------
 # 4) AESTH-004 design source compatibility hook
 # ---------------------------------------------------------------------------
@@ -471,10 +723,47 @@ def test_design_source_font_hook_stylepack_and_dict(tmp_path: Path) -> None:
     assert source_policy.reading_min_font_pt == 10.0
     assert "Microsoft YaHei" in source_policy.allowed_families()
 
-    custom = design_source_to_gate_policy(
-        {"tokens": {"fonts": {"allowed": ["Archivo", "Newsreader"]}}}
-    )
+    custom_source = {"tokens": {"fonts": {"allowed": ["Archivo", "Newsreader"]}}}
+    custom = design_source_to_gate_policy(custom_source)
     assert custom.allowed_families() == ("Archivo", "Newsreader")
+    base_policy = GatePolicy(allowed_font_families=("BaseFont",))
+    source_wins = design_source_to_gate_policy(
+        custom_source, base_policy=base_policy
+    )
+    assert source_wins.allowed_families() == ("Archivo", "Newsreader")
+    override_wins = design_source_to_gate_policy(
+        custom_source,
+        allowed_font_families=("OverrideFont", "OverrideMono"),
+    )
+    assert override_wins.allowed_families() == ("OverrideFont", "OverrideMono")
+    assert design_source_allowed_font_families(source)
+
+    object_source = SimpleNamespace(
+        tokens=SimpleNamespace(
+            fonts=SimpleNamespace(
+                allowed=["Archivo", "Newsreader"],
+                body="Archivo",
+                display="Newsreader",
+                mono="IBM Plex Mono",
+            )
+        )
+    )
+    assert design_source_allowed_font_families(object_source) == [
+        "Archivo",
+        "Newsreader",
+    ]
+    attrs_only = SimpleNamespace(
+        tokens=SimpleNamespace(
+            fonts=SimpleNamespace(
+                body="Archivo", display="Newsreader", mono="IBM Plex Mono"
+            )
+        )
+    )
+    assert design_source_allowed_font_families(attrs_only) == [
+        "Archivo",
+        "Newsreader",
+        "IBM Plex Mono",
+    ]
 
     desk = _simple_reading_deck()
     built = build_from_blueprint(desk, tmp_path / "style-hook")
@@ -795,6 +1084,155 @@ def test_heuristic_real_slop_and_empty_page_still_fail() -> None:
         .findings
     }
     assert "VISUAL001" in dark_ids
+
+
+def test_dark_full_bleed_existing_path_not_relaxed() -> None:
+    title = _el("p1-e1", text="季度增长来自留存", size=32.0, is_title=True)
+    body = _el(
+        "p1-e2",
+        left=0.8,
+        top=2.0,
+        width=10.5,
+        height=0.9,
+        text="留存提升 12%",
+        size=18.0,
+        is_title=False,
+    )
+    light_structure = DeckStructure(
+        pages=[PageStructure(page=1, elements=[title, body], notes="备注")]
+    )
+    flag_render = RenderFeatures(
+        pages=[
+            PageRenderFeatures(
+                page=1,
+                role="content",
+                ink_ratio=0.03,
+                max_empty_ratio=0.85,
+                empty_page=True,
+                excess_whitespace=True,
+                dark_full_bleed=True,
+            )
+        ]
+    )
+    flag_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(
+            ReviewRequest(
+                profile=default_profile(),
+                structure=light_structure,
+                render_features=flag_render,
+            )
+        )
+        .findings
+    }
+    assert "VISUAL001" in flag_ids
+    assert "VISUAL002" in flag_ids
+
+    dark_page = PageStructure(
+        page=1,
+        elements=[
+            _el(
+                "p1-bg",
+                kind="shape",
+                left=0.0,
+                top=0.0,
+                width=13.333,
+                height=7.5,
+                text="",
+                size=None,
+                fonts=(),
+                is_title=False,
+                fill_color="0B1116",
+            ),
+            title,
+            body,
+        ],
+        notes="备注",
+    )
+    dark_structure = DeckStructure(pages=[dark_page])
+    low_structural = RenderFeatures(
+        pages=[
+            PageRenderFeatures(
+                page=1,
+                role="content",
+                ink_ratio=0.03,
+                max_empty_ratio=0.85,
+                empty_page=True,
+                excess_whitespace=True,
+                dark_full_bleed=False,
+            )
+        ]
+    )
+    low_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(
+            ReviewRequest(
+                profile=default_profile(),
+                structure=dark_structure,
+                render_features=low_structural,
+            )
+        )
+        .findings
+    }
+    assert "VISUAL001" in low_ids
+
+    good_structural = RenderFeatures(
+        pages=[
+            PageRenderFeatures(
+                page=1,
+                role="content",
+                ink_ratio=0.148,
+                max_empty_ratio=0.52,
+                empty_page=True,
+                excess_whitespace=True,
+                dark_full_bleed=False,
+            )
+        ]
+    )
+    good_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(
+            ReviewRequest(
+                profile=default_profile(),
+                structure=dark_structure,
+                render_features=good_structural,
+            )
+        )
+        .findings
+    }
+    assert "VISUAL001" not in good_ids
+    assert "VISUAL002" not in good_ids
+
+    both_render = RenderFeatures(
+        pages=[
+            PageRenderFeatures(
+                page=1,
+                role="content",
+                ink_ratio=0.03,
+                max_empty_ratio=0.85,
+                empty_page=True,
+                excess_whitespace=True,
+                dark_full_bleed=True,
+            )
+        ]
+    )
+    both_ids = {
+        f.rule_id
+        for f in HeuristicCritic()
+        .critique(
+            ReviewRequest(
+                profile=default_profile(),
+                structure=dark_structure,
+                render_features=both_render,
+            )
+        )
+        .findings
+    }
+    assert "VISUAL001" in both_ids
+    assert "VISUAL002" in both_ids
 
 
 def test_profile_density_overrides_keep_text_only_checks_strict() -> None:

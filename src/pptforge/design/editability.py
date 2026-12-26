@@ -1638,15 +1638,13 @@ def _adapter_missing_notes_pages(
 
 def _adapter_font_names(source: Mapping[str, Any]) -> list[str]:
     names: set[str] = set()
-    has_list = False
     for key in ("fonts", "font_families"):
         raw = source.get(key)
         if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
-            has_list = True
             for item in raw:
                 if isinstance(item, str) and item.strip():
                     names.add(item.strip())
-    if not has_list:
+    if not names:
         raw_family = source.get("font_family")
         if isinstance(raw_family, str) and raw_family.strip():
             for item in raw_family.split(","):
@@ -1913,6 +1911,21 @@ def design_source_allowed_font_families(source: Any) -> list[str]:
             for item in fonts
             if isinstance(item, str) and item.strip()
         )
+    else:
+        allowed_obj = _source_attr(fonts, "allowed", None)
+        if isinstance(allowed_obj, Sequence) and not isinstance(
+            allowed_obj, (str, bytes, bytearray)
+        ):
+            names.extend(
+                item.strip()
+                for item in allowed_obj
+                if isinstance(item, str) and item.strip()
+            )
+        if not names:
+            for key in ("body", "display", "mono"):
+                value = _source_attr(fonts, key, None)
+                if isinstance(value, str) and value.strip():
+                    names.append(value.strip())
     deduped: list[str] = []
     seen: set[str] = set()
     for name in names:
@@ -1937,10 +1950,10 @@ def design_source_to_gate_policy(
     """
     base = base_policy if isinstance(base_policy, GatePolicy) else GatePolicy()
     values = base.to_dict()
-    values.update(overrides)
     families = design_source_allowed_font_families(source)
-    if families:
+    if families and "allowed_font_families" not in overrides:
         values["allowed_font_families"] = families
+    values.update(overrides)
     return GatePolicy.from_dict(values)
 
 

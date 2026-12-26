@@ -314,7 +314,7 @@ def _structure_gate_findings(
     allowed = _allowed_fonts_normalized(profile)
     typography = profile.typography_constraints
     if typography.font_size_mode == "reading":
-        min_font = float(typography.effective_min_font_pt())
+        min_font = float(max(MIN_RUN_SIZE, typography.effective_min_font_pt()))
     else:
         min_font = float(max(MIN_RUN_SIZE, int(typography.min_font_pt)))
     tol = _TOL_IN
@@ -374,18 +374,39 @@ def _structure_gate_findings(
     return findings, 0.05 if findings else 0.0
 
 
-def _structure_fonts_allowed(structure: DeckStructure, profile: Any) -> bool:
+def _structure_page_fonts_allowed(
+    structure: DeckStructure, page_no: int, profile: Any
+) -> bool:
+    page = next((item for item in structure.pages if item.page == page_no), None)
+    if page is None:
+        return False
+    families: set[str] = set()
+    for element in page.elements:
+        if not element.text.strip() and not element.font_families:
+            continue
+        if element.text.strip() and not element.font_families:
+            # Unobserved text on this page: fail closed instead of vacuous allow.
+            return False
+        families.update(
+            normalize_font_name(family) for family in element.font_families
+        )
     allowed = _allowed_fonts_normalized(profile)
-    families = {
-        normalize_font_name(family)
-        for page in structure.pages
-        for element in page.elements
-        for family in element.font_families
-    }
-    return not families or families <= allowed
+    return bool(families) and families <= allowed
 
 
-_SIZE_ISSUE_RE = re.compile(r"字号\s+([0-9]+(?:\.[0-9]+)?)pt\s+低于下限")
+_SIZE_ISSUE_RE = re.compile(r"字号\s+([0-9]+(?:\.[0-9]+)?)pt\s*低于下限")
+_MIN_SIZE_EVIDENCE_RE = re.compile(r"(?:^|\s)min_size_pt=([0-9]+(?:\.[0-9]+)?)")
+
+
+def _finding_font_size_pt(finding: ReviewFinding) -> float | None:
+    for text in (finding.message, finding.evidence):
+        match = _SIZE_ISSUE_RE.search(text)
+        if match is not None:
+            return float(match.group(1))
+    match = _MIN_SIZE_EVIDENCE_RE.search(finding.evidence)
+    if match is not None:
+        return float(match.group(1))
+    return None
 
 
 def _filter_gate_findings_for_profile(
@@ -394,16 +415,18 @@ def _filter_gate_findings_for_profile(
     profile: Any,
 ) -> list[ReviewFinding]:
     typography = profile.typography_constraints
-    fonts_allowed = _structure_fonts_allowed(structure, profile)
     reading = typography.font_size_mode == "reading"
     reading_min = float(typography.effective_min_font_pt())
     kept: list[ReviewFinding] = []
     for finding in findings:
-        if finding.rule_id == "TYPO001" and fonts_allowed:
-            continue
+        if finding.rule_id == "TYPO001":
+            if finding.page is not None and _structure_page_fonts_allowed(
+                structure, finding.page, profile
+            ):
+                continue
         if finding.rule_id == "TYPO002" and reading:
-            match = _SIZE_ISSUE_RE.search(finding.evidence)
-            if match is not None and float(match.group(1)) >= reading_min:
+            size_pt = _finding_font_size_pt(finding)
+            if size_pt is not None and size_pt >= reading_min:
                 continue
         kept.append(finding)
     return kept
@@ -1230,7 +1253,9 @@ class HeuristicCritic:
                     structure, pages_by_no[page_rf.page]
                 )
             )
-            is_dark = bool(page_rf.dark_full_bleed or structural_dark)
+            structural_dark_relax = bool(
+                structural_dark and not page_rf.dark_full_bleed
+            )
             if page_rf.dark_full_bleed:
                 max_empty = 1.01
                 min_ink = min(min_ink, 0.01)
@@ -1243,7 +1268,7 @@ class HeuristicCritic:
                 min_ink = min(min_ink, _DARK_STRUCTURE_MIN_INK)
             empty_flag = page_rf.empty_page is True
             below_dark_floor = (
-                is_dark
+                structural_dark_relax
                 and page_rf.ink_ratio is not None
                 and page_rf.ink_ratio >= min_ink
             )
@@ -1281,7 +1306,7 @@ class HeuristicCritic:
                         ),
                     )
                 )
-            if page_rf.excess_whitespace is True and not is_dark:
+            if page_rf.excess_whitespace is True and not structural_dark_relax:
                 if page_rf.max_empty_ratio is not None:
                     message = (
                         f"存在大片留白：最大空白块占 {page_rf.max_empty_ratio:.1%}"
