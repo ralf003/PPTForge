@@ -17,6 +17,7 @@ from pptforge.design.html_template import (
     DeckOutline,
     SlideElement,
     SlideSpec,
+    _wrapped_line_count,
     outline_to_snapshot,
     render_html_deck,
 )
@@ -479,6 +480,86 @@ def test_aesth008_three_styles_statement_gate_warnings_determinism_redaction(
     redesign_source(source, second, style_id="swiss", canvas="wide")
     for name in FIXED_PACKAGE_FILES:
         assert (first / name).read_bytes() == (second / name).read_bytes(), name
+
+
+def test_aesth008_sparse_long_bullet_wraps_without_overflow(tmp_path: Path) -> None:
+    long_item = (
+        "数据采集接口标准不统一，部分老旧设备需要增加网关，一线班组培训需要覆盖六个车间约二百四十人，"
+        "项目进度依赖信息技术与生产部门联合排期，并需避免与年度检修窗口冲突，同时保留充分的回滚与验收缓冲。"
+    )
+    outline = DeckOutline(
+        title="长条目换行测试",
+        slides=(
+            SlideSpec(role="cover", title="长条目换行测试"),
+            SlideSpec(
+                role="key-points",
+                title="稀疏要点长条目",
+                elements=(
+                    SlideElement(
+                        kind="bullets",
+                        items=(long_item, "覆盖 12 个业务域"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    snapshot = outline_to_snapshot(outline, "swiss")
+    page = snapshot["pages"][1]
+    blocks = [block for block in page["text_blocks"] if block["text"] == long_item]
+    assert len(blocks) == 1
+    block = blocks[0]
+    rect = block["rect"]
+    size = int(block["font_size_px"])
+    lines = _wrapped_line_count(long_item, rect["w"], size)
+    assert lines >= 2
+    assert rect["h"] >= lines * size * 1.3 - 0.5
+    assert rect["y"] + rect["h"] <= 964.0 + 0.5
+    assert rect["y"] >= 0.0
+    out_dir = tmp_path / "long-bullet-native"
+    result = convert_html_to_native(snapshot, out_dir, canvas="wide")
+    report = result.report
+    assert report["gates"]["static_ok"] is True
+    assert report["gates"]["editability_ok"] is True
+    texts, _ = _extract_pptx_text(result.pptx_path)
+    assert "".join(long_item.split()) in "".join(texts.split())
+
+
+def test_aesth008_section_long_title_wraps_within_max_height(tmp_path: Path) -> None:
+    title = (
+        "三、竞争格局与关键数据以及未来三年产品演进路线图与重点投入方向"
+        "和跨团队协同治理机制建设说明"
+    )
+    outline = DeckOutline(
+        title="长章节标题测试",
+        slides=(
+            SlideSpec(role="cover", title="长章节标题测试"),
+            SlideSpec(role="section", title=title, elements=()),
+        ),
+    )
+    snapshot = outline_to_snapshot(outline, "swiss")
+    page = snapshot["pages"][1]
+    blocks = [block for block in page["text_blocks"] if block["text"] == title]
+    assert len(blocks) == 1
+    block = blocks[0]
+    rect = block["rect"]
+    size = int(block["font_size_px"])
+    lines = _wrapped_line_count(title, rect["w"], size)
+    assert lines >= 2
+    assert rect["h"] >= lines * size * 1.05 - 0.5
+    assert rect["h"] <= 260.0 + 0.5
+    assert rect["x"] >= 0.0
+    assert rect["x"] + rect["w"] <= 1920.0 + 0.5
+    shapes = page["shapes"]
+    assert shapes
+    panel = shapes[0]["rect"]
+    assert rect["y"] + rect["h"] <= panel["y"] + panel["h"] + 0.5
+    out_dir = tmp_path / "long-title-native"
+    result = convert_html_to_native(snapshot, out_dir, canvas="wide")
+    report = result.report
+    assert report["gates"]["static_ok"] is True
+    assert report["gates"]["editability_ok"] is True
+    texts, _ = _extract_pptx_text(result.pptx_path)
+    assert "".join(title.split()) in "".join(texts.split())
 
 
 def test_aesth008_error_unknown_style_and_canvas_no_artifacts(tmp_path: Path) -> None:

@@ -3893,8 +3893,8 @@ class _SwissStyle(_BaseStyle):
             role="section-number",
         )
         title_w = max(120.0, w - panel_w - panel_gap)
-        max_h = min(420.0, panel_h - 40.0)
-        size = self.fit(
+        max_h = min(260.0, panel_h - 40.0)
+        single_size = self.fit(
             slide.title,
             title_w,
             max_h,
@@ -3903,7 +3903,25 @@ class _SwissStyle(_BaseStyle):
             1.05,
             single_line=True,
         )
-        title_h = _round_int(size * 1.05) + 2
+        widest_line = max(
+            (_line_width_px(line, float(single_size)) for line in slide.title.split("\n")),
+            default=0.0,
+        )
+        single_fits = (
+            widest_line <= title_w * 0.94 and single_size * 1.05 <= max_h * 0.98
+        )
+        if single_fits:
+            size = single_size
+        else:
+            size = self.fit(
+                slide.title,
+                title_w,
+                max_h,
+                self.type["cover_title"],
+                self.type["caption"],
+                1.05,
+            )
+        title_h = self.fit_height(slide.title, title_w, size, 1.05, max_h=max_h)
         cursor: float = panel_y + max(0.0, (panel_h - title_h) / 2 - self.d(10))
         s.text(
             x,
@@ -4091,78 +4109,114 @@ class _SwissStyle(_BaseStyle):
             num_w = min(160.0, max(112.0, w * 0.09))
             num_gap = self.d(14)
             body_w = max(80.0, w - num_w - num_gap)
-            pad = self.d(22)
+            pad = self.d(20)
             inner_h = max(24.0, row_h - 2 * pad)
-            body_wrap_w = body_w
-            for idx, item in enumerate(element.items):
-                row_y = y + idx * row_h
-                s.hline(
-                    x,
-                    row_y,
-                    w,
-                    "accent" if idx == 0 else "ink",
-                    max(3.0, float(self.ctx.hairline_px) + 1.0),
-                    role="point-rule",
-                )
-                num = f"{idx + 1:02d}"
-                num_size = self.fit(
-                    num,
-                    num_w,
-                    inner_h,
-                    self.type["page_title"],
-                    self.type["caption"],
-                    1.0,
-                    single_line=True,
-                )
-                b_size = self.fit(
+            line_height = 1.3
+            min_px = self.type["footnote"]
+            max_px = self.type["page_title"]
+            multi_wrap_w = body_w * 0.92
+            rows_layout: list[tuple[int, float]] = []
+            rows_fit = True
+            for item in element.items:
+                single_size = self.fit(
                     item,
-                    body_wrap_w,
-                    inner_h,
-                    self.type["page_title"],
-                    self.type["footnote"],
-                    1.2,
-                    single_line=True,
-                )
-                body_h = min(inner_h, _round_int(b_size * 1.2) + 2)
-                block_y = row_y + pad
-                s.shape(
-                    x,
-                    block_y,
-                    num_w,
-                    inner_h,
-                    fill="accent",
-                    role="point-number-block",
-                )
-                s.text(
-                    x,
-                    block_y,
-                    num_w,
-                    inner_h,
-                    num,
-                    font="display",
-                    size=num_size,
-                    color="on_accent",
-                    weight=self.weights["heading"],
-                    align="center",
-                    valign="middle",
-                    line_height=1.05,
-                    role="point-number",
-                )
-                body_y = row_y + max(pad, (row_h - body_h) / 2)
-                s.text(
-                    x + num_w + num_gap,
-                    body_y,
                     body_w,
-                    body_h,
-                    item,
-                    font="body",
-                    size=b_size,
-                    color="ink",
-                    weight=self.weights["body"],
-                    line_height=1.3,
-                    role="point",
+                    inner_h,
+                    max_px,
+                    min_px,
+                    line_height,
+                    single_line=True,
                 )
-            return
+                widest = max(
+                    (_line_width_px(line, float(single_size)) for line in item.split("\n")),
+                    default=0.0,
+                )
+                single_ok = (
+                    widest <= body_w * 0.94 and single_size * line_height <= inner_h * 0.98
+                )
+                if single_ok:
+                    b_size = single_size
+                    needed = self.fit_height(item, body_w, b_size, line_height)
+                    if needed > inner_h:
+                        rows_fit = False
+                        break
+                    body_h = needed
+                else:
+                    b_size = self.fit(
+                        item,
+                        multi_wrap_w,
+                        inner_h,
+                        max_px,
+                        min_px,
+                        line_height,
+                    )
+                    needed = self.fit_height(item, multi_wrap_w, b_size, line_height)
+                    if needed > inner_h:
+                        rows_fit = False
+                        break
+                    body_h = needed
+                rows_layout.append((b_size, body_h))
+            if rows_fit:
+                for idx, item in enumerate(element.items):
+                    b_size, body_h = rows_layout[idx]
+                    row_y = y + idx * row_h
+                    s.hline(
+                        x,
+                        row_y,
+                        w,
+                        "accent" if idx == 0 else "ink",
+                        max(3.0, float(self.ctx.hairline_px) + 1.0),
+                        role="point-rule",
+                    )
+                    num = f"{idx + 1:02d}"
+                    num_size = self.fit(
+                        num,
+                        num_w,
+                        inner_h,
+                        self.type["page_title"],
+                        self.type["caption"],
+                        1.0,
+                        single_line=True,
+                    )
+                    block_y = row_y + pad
+                    s.shape(
+                        x,
+                        block_y,
+                        num_w,
+                        inner_h,
+                        fill="accent",
+                        role="point-number-block",
+                    )
+                    s.text(
+                        x,
+                        block_y,
+                        num_w,
+                        inner_h,
+                        num,
+                        font="display",
+                        size=num_size,
+                        color="on_accent",
+                        weight=self.weights["heading"],
+                        align="center",
+                        valign="middle",
+                        line_height=1.05,
+                        role="point-number",
+                    )
+                    body_y = row_y + max(pad, (row_h - body_h) / 2)
+                    s.text(
+                        x + num_w + num_gap,
+                        body_y,
+                        body_w,
+                        body_h,
+                        item,
+                        font="body",
+                        size=b_size,
+                        color="ink",
+                        weight=self.weights["body"],
+                        line_height=line_height,
+                        role="point",
+                    )
+                return
         if n <= 12:
             cols = 2 if n in (2, 4) else min(int(self.layout["bullets_columns"]), n)
             rows = math.ceil(n / cols)

@@ -48,7 +48,7 @@ ContentOutlineResult(outline=DeckOutline, provenance, warnings, unsupported)
 真实旧 PPT 常把一页塞入大量要点（如实测 14 页私有稿中单页 34 条）。AESTH-008 起先在版式层消化密度，仅在仍存在文本框重叠时才续页：
 
 - **swiss 密集要点（>12 条）**：自适应多栏流式布局（按估算高度在 3/4/5 栏中选择，字号从正文 36px 逐档降到 footnote 26px；列顶与列间细线构成可见网格；编号与正文横向并列），不再使用固定行高网格。实测 34/31 条单页在一个 content 区域内完成转换，不触发续页；`report.outline.slides` 保持 14。
-- **editorial 密集要点（>12 条）**：2 栏流式布局 + 实心强调色编号块，字号自适应；**swiss 稀疏要点（<=6 条）**：全宽编号行 + 强调色编号块 + 顶部细线；**单文本页**：standalone statement 布局（大字号、垂直居中、实心面板承载正文）。所有布局文本均为原生可编辑文本框/形状。
+- **editorial 密集要点（>12 条）**：2 栏流式布局 + 实心强调色编号块，字号自适应；**swiss 稀疏要点（<=6 条）**：全宽编号行 + 强调色编号块 + 顶部细线，正文先尝试单行安全宽度拟合，长条目回退多行 `fit` 并用 `fit_height` 按实际换行计算框高（不超过行内可用高度，必要时回退 3 栏网格避免溢出）；**单文本页**：standalone statement 布局（大字号、垂直居中、实心面板承载正文）；**swiss section**：标题用多行 `fit` + `fit_height(max_h=260)`（短标题仍可单行安全拟合），按实际换行高度设置标题框。所有布局文本均为原生可编辑文本框/形状。
 - 仅当首次原生转换仍因文本框重叠失败时触发回退；依次尝试每页上限 **24、18、12、8** 条（容量高于旧 12/8，避免把 14 页密集稿放大到 31 页）；分块按页数均衡（如 34 条上限 24 → 17+17 两页）；续页使用 `dataclasses.replace` 保留 `SlideElement`/`SlideSpec`/`DeckOutline` 全部现有与扩展字段（含 notes/subtitle/action_title/kicker 及未来/子类字段）；
 - 只拆分"单 elements 且 kind=bullets、条数超上限"的 slide：保留原 role/notes/action_title/subtitle/kicker 与全部条目顺序；首个续页保留原标题，后续页标题追加 `（续N）`；
 - 拆分后重新 `outline_to_snapshot` + `convert_html_to_native`，HTML/outline.json 均以最终大纲为准；
@@ -226,14 +226,14 @@ pptforge redesign <source> --out <dir> [options]
 | 私有稿 swiss | **14**（v1 31） | passed（0 issue） | 19.2%–34.2% / 29.7%（cover） | 1.0 / 1.0 | 14/14 | 19.32 | needs_human 100.0 | 194 = 未映射源元素 189（decoration_not_preserved 109 + unsupported_shape 80）+ 转换 5 |
 | 私有稿 editorial | 14 | passed（0 issue） | 15.7%–28.4% / 23.6% | 1.0 / 1.0 | 14/14 | 19.5 | needs_human 100.0 | 193 = 未映射源元素 189 + 转换 4 |
 | 私有稿 technical | 14 | passed（0 issue） | 9.7%–25.6% / 31.7%（深底豁免） | 1.0 / 1.0 | 14/14 | 17.94 | needs_human 100.0 | 193 = 未映射源元素 189 + 转换 4 |
-| doc-md（AIOps 报告）swiss | 14 | passed | 19.9%–38.2% / 34.2% | 1.0 / 1.0 | 14/14 | 20.25 | needs_human 96.4 | 3（转换提示） |
-| doc-txt（制造升级说明）swiss | 15 | passed | 15.9%–39.5% / 27.6% | 1.0 / 1.0 | 15/15 | 21.0 | needs_human 92.8 | 3（转换提示） |
+| doc-md（AIOps 报告）swiss | 14 | passed | 19.9%–38.2% / 34.2% | 1.0 / 1.0 | 14/14 | 20.25 | needs_human 98.2 | 3（转换提示） |
+| doc-txt（制造升级说明）swiss | 15 | passed | 15.9%–39.5% / 27.6% | 1.0 / 1.0 | 15/15 | 21.0 | needs_human 94.6 | 3（转换提示） |
 | doc-docx（季度复盘）swiss | 11 | passed | 15.9%–40.5% / 26.3% | 1.0 / 1.0 | 11/11 | 20.25 | needs_human 96.4 | 3（转换提示） |
-| doc-pdf（数据治理说明）swiss | 13 | passed | 17.2%–33.8% / 26.9% | 1.0 / 1.0 | 13/13 | 21.0 | needs_human 94.6 | 3（转换提示） |
+| doc-pdf（数据治理说明）swiss | 13 | passed | 16.8%–33.8% / 26.9% | 1.0 / 1.0 | 13/13 | 21.0 | needs_human 94.6 | 3（转换提示） |
 
 - v1 私有稿对照：swiss 14→31 页且 visual issues=13、editorial visual issues=1、technical visual issues=0；v2 均 14 页、0 issue、review 仍为 `needs_human`（不伪装 pass）。
 - 私有稿 189 个非文本 "other" 装饰形状由 AESTH-007a 记为 `content.unsupported`，按 `by_reason` 汇总在 `warnings_summary`；正文/数字/notes 经 adapter editability 与 semantic 门核对（notes 14/14、native=1.0、editable_text_ratio=1.0）。
-- 文档输入 v2 的 review 仅剩风格层级提示 `HIER003`（advisory，非阻断，verdict 仍为 needs_human；最高分稿件为 96.4，非 100）；不把 advisory 伪报为 pass。
+- 文档输入 v2 的 review 仅剩风格层级提示 `HIER003`（advisory，非阻断，verdict 仍为 needs_human；最高分稿件为 98.2，非 100）；不把 advisory 伪报为 pass。
 - 本机未验证 PowerPoint 桌面端渲染；预览 PNG 依赖本机 LibreOffice/pdftoppm。模板/源品牌母版仍未注入（见 §3/§7）。
 
 ### 6.3 验证命令
