@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -795,3 +797,103 @@ def test_redesign_report_contains_no_paths_or_private_text(
         assert "/home/" not in warning
     for item in result.report["limitations"]:
         assert "/home/" not in item
+
+def test_redesign_report_tmp_symlink_preseed_attack_ignored(
+    synthetic_source: Path, tmp_path: Path
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    victim = shared / "victim.txt"
+    victim.write_bytes(b"victim-secret-content")
+    victim.chmod(0o600)
+    before_bytes = victim.read_bytes()
+    before_mode = victim.stat().st_mode & 0o777
+    report_target = shared / "report.json"
+    predicted = shared / f".{report_target.name}.redesign-{os.getpid()}.tmp"
+    predicted.symlink_to(victim)
+    out_dir = tmp_path / "out"
+    result = redesign_source(
+        synthetic_source,
+        out_dir,
+        style_id="swiss",
+        canvas="wide",
+        report_path=report_target,
+    )
+    assert result.report_json.is_file()
+    assert report_target.is_file()
+    assert report_target.read_bytes() == (out_dir / "report.json").read_bytes()
+    assert (report_target.stat().st_mode & 0o777) == 0o644
+    assert victim.read_bytes() == before_bytes
+    assert (victim.stat().st_mode & 0o777) == before_mode
+    assert predicted.is_symlink()
+    unexpected = [
+        path.name
+        for path in shared.iterdir()
+        if path.name not in {"victim.txt", "report.json", predicted.name}
+    ]
+    assert unexpected == []
+
+
+def test_redesign_report_tmp_failure_cleanup_preserves_existing_report_and_out(
+    synthetic_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    report_target = shared / "report.json"
+    report_target.write_bytes(b"old-report")
+    report_target.chmod(0o600)
+    out_dir = tmp_path / "out-rollback"
+    real_replace = os.replace
+    state = {"failed": False}
+
+    def flaky_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        if not state["failed"] and Path(dst) == report_target:
+            state["failed"] = True
+            raise OSError("simulated report replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(redesign_module.os, "replace", flaky_replace)
+    with pytest.raises(RedesignError) as excinfo:
+        redesign_source(
+            synthetic_source,
+            out_dir,
+            style_id="swiss",
+            canvas="wide",
+            report_path=report_target,
+        )
+    assert excinfo.value.code == "redesign_output_error"
+    assert state["failed"] is True
+    assert report_target.read_bytes() == b"old-report"
+    assert (report_target.stat().st_mode & 0o777) == 0o600
+    assert not out_dir.exists()
+    leftovers = [
+        path.name
+        for path in shared.iterdir()
+        if path.name.startswith(f".{report_target.name}.redesign-")
+    ]
+    assert leftovers == []
+
+
+def test_redesign_report_temp_creation_is_unique_under_concurrency(tmp_path: Path) -> None:
+    source = tmp_path / "source-report.json"
+    source.write_bytes(b'{"ok": true}\n')
+    target = tmp_path / "nested-report.json"
+
+    def create(_index: int) -> Path:
+        return redesign_module._write_report_temp(source, target)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        paths = list(pool.map(create, range(4)))
+    try:
+        assert len({path.name for path in paths}) == 4
+        for path in paths:
+            assert path.parent == tmp_path
+            assert path.is_file() and not path.is_symlink()
+            assert path.read_bytes() == source.read_bytes()
+            assert (path.stat().st_mode & 0o777) == 0o644
+        assert not target.exists()
+    finally:
+        for path in paths:
+            path.unlink(missing_ok=True)

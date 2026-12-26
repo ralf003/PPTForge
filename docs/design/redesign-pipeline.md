@@ -123,6 +123,7 @@ pptforge redesign <source> --out <dir> [options]
 - 所有抽取/转换/评审/渲染在系统临时目录完成；全部硬门通过后才进入提交。任何失败都不触碰 `--out` / `--report`。
 - 提交前预检：`--out` 不是符号链接/文件；受管文件名（固定 7 文件 + `contact-sheet.png`）不得被目录/符号链接占用；已有 `preview/` 只允许包含 `slide-N.png` 或 `contact-sheet.png`，否则拒绝覆盖；`--report` 必须在交付目录外、不是符号链接/目录、不能等于源文件。
 - 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；失败清理 staging/备份/新建空父目录。
+- `--report` 临时文件使用 `tempfile.mkstemp(prefix=f'.<name>.redesign-', suffix='.tmp', dir=<report 父目录>)` 以 O_EXCL 创建唯一随机文件，经 fd 写入 + `fchmod(0o644)` + `fsync` 后 `os.replace` 原子提交；备份使用 `mkdtemp` 唯一目录；不调用会跟随 symlink 的 `shutil.copyfile`/`os.chmod` 于可预测路径，预置 PID 可预测 symlink 不会写穿受害者文件。
 - 源文件全程只读（测试核对 sha256 不变）；`--out` 不得包含源文件。
 
 ## 5. 交付包 schema

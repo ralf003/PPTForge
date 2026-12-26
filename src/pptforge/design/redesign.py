@@ -1007,6 +1007,48 @@ def _cleanup_created_dirs(dirs: Sequence[Path]) -> None:
             pass
 
 
+def _write_report_temp(source_report: Path, report_target: Path) -> Path:
+    """在 report 目标同目录以 O_EXCL 唯一临时文件写入副本（不跟随预置 symlink）。"""
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{report_target.name}.redesign-",
+            suffix=".tmp",
+            dir=str(report_target.parent),
+        )
+    except OSError as exc:
+        raise RedesignError(
+            f"创建报告临时文件失败：{redact_report_text(str(exc))}",
+            code="redesign_output_error",
+        ) from exc
+    temp_path = Path(temp_name)
+    try:
+        out_handle = os.fdopen(fd, "wb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        with out_handle:
+            with source_report.open("rb") as in_handle:
+                shutil.copyfileobj(in_handle, out_handle)
+            out_handle.flush()
+            os.fchmod(out_handle.fileno(), 0o644)
+            os.fsync(out_handle.fileno())
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return temp_path
+
+
 def _commit_package(
     pkg: Path,
     out_path: Path,
@@ -1024,6 +1066,7 @@ def _commit_package(
     commit_stage: Path | None = None
     backup_out: Path | None = None
     report_backup: Path | None = None
+    report_backup_dir: Path | None = None
     report_tmp: Path | None = None
     placed: list[Path] = []
     backups: list[tuple[Path, Path]] = []
@@ -1060,15 +1103,15 @@ def _commit_package(
                 placed.append(target)
         if report_target is not None:
             created_dirs.extend(_ensure_parents(report_target.parent))
-            report_tmp = report_target.parent / (
-                f".{report_target.name}.redesign-{os.getpid()}.tmp"
-            )
-            shutil.copyfile(pkg / "report.json", report_tmp)
-            os.chmod(report_tmp, 0o644)
-            if report_target.exists():
-                report_backup = report_target.parent / (
-                    f".{report_target.name}.redesign-bak-{os.getpid()}"
+            report_tmp = _write_report_temp(pkg / "report.json", report_target)
+            if report_target.exists() or report_target.is_symlink():
+                report_backup_dir = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{report_target.name}.redesign-bak-",
+                        dir=str(report_target.parent),
+                    )
                 )
+                report_backup = report_backup_dir / report_target.name
                 os.replace(report_target, report_backup)
             os.replace(report_tmp, report_target)
             report_tmp = None
@@ -1088,7 +1131,9 @@ def _commit_package(
                     os.replace(bak, target)
             except OSError:
                 pass
-        if report_backup is not None and report_backup.exists():
+        if report_backup is not None and (
+            report_backup.exists() or report_backup.is_symlink()
+        ):
             try:
                 os.replace(report_backup, report_target)  # type: ignore[arg-type]
             except OSError:
@@ -1114,11 +1159,11 @@ def _commit_package(
                 report_tmp.unlink()
             except OSError:
                 pass
-        if report_backup is not None:
-            try:
-                report_backup.unlink()
-            except OSError:
-                pass
+        if report_backup_dir is not None and (
+            report_backup is None
+            or not (report_backup.exists() or report_backup.is_symlink())
+        ):
+            shutil.rmtree(report_backup_dir, ignore_errors=True)
         if backup_out is not None:
             shutil.rmtree(backup_out, ignore_errors=True)
         if commit_stage is not None:
