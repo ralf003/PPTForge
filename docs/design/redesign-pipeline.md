@@ -61,18 +61,20 @@ pptforge redesign <source> --out <dir> [options]
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
 | `<source>` | 必填 | `.pptx` / `.md` / `.txt` / `.docx` / `.pdf`（只读；缺失/空/损坏/不支持扩展名显式报错） |
+
 | `--out DIR` | 必填 | 交付目录；成功时原子替换受管交付文件并保留无关用户文件；失败不产生/不覆盖已有交付；不能包含源文件 |
-| `--style editorial\|swiss\|technical` | 自动 | 不传时按优先级自动解析（见 §3）；无显式风格且无模板/源品牌时预设回退 `swiss`；未知值 rc=2 |
-| `--template PPTX` | 无 | 用户模板（只读）；最高优先级解析 provenance；**当前不会注入任意模板母版/主题**，限制写入 report/design-review，不假装已套用 |
-| `--canvas standard\|wide` | `wide` | `standard=13.333×7.5in` / `wide=20×11.25in`（默认与已验 wide 口径一致）；未知值 rc=2 |
+| `--style editorial\|swiss\|technical` | 自动 | 不传时按优先级自动解析（见 §3）；无显式风格且无模板/源品牌时预设回退 `swiss`；未知值由 `get_stylepack`/`resolve_design_source` 校验并 rc=2（不使用 argparse choices） |
+| `--template PPTX` | 无 | 用户模板（只读；拒绝位于 `--out` 内或与 `--report` 同路径）；最高优先级解析 provenance；**当前不会注入任意模板母版/主题**，限制写入 report/design-review，不假装已套用 |
+| `--canvas standard\|wide` | `wide` | `standard=13.333×7.5in` / `wide=20×11.25in`（默认与已验 wide 口径一致）；未知值由 `_validate_canvas` 校验并 rc=2（不使用 argparse choices） |
 | `--preview` | 关 | 用现有 render/preview（soffice→pdftoppm）生成逐页 PNG + contact sheet；工具缺失显式报错 rc=2，不产生交付 |
-| `--dpi N` | `110` | 预览 DPI（72..300；非法 rc=2） |
+| `--dpi N` | `110` | 预览 DPI（72..300；CLI 解析整数后由 `validate_dpi` 校验，非整数/越界 rc=2） |
 | `--profile NAME` | 自动映射 | 覆盖评审 profile（内置 editorial/consulting/swiss/technical/executive）；未知值 rc=2 |
 | `--report FILE` | 无 | 额外写 `report.json` 副本（必须在交付目录外、不能是源文件）；与交付同事务提交/回滚 |
 | `--json` | 关 | stdout 只输出纯 JSON 摘要（含 ok/status/style/origin/slides/quality_ok/review_verdict/warnings/limitations/artifacts）；失败时 stdout 为空 |
 
 - 成功：rc=0；普通模式输出完成摘要、质量门结论、评审 verdict、限制、预览路径（如启用）。
-- 所有失败（参数错误、缺失/空/损坏/不支持输入、未知 style/profile、非法 canvas/dpi、模板错误、adapter 硬门失败、可编辑语义门失败、渲染工具缺失/渲染失败、提交失败）：rc=2，stderr 以 `错误：` 开头。
+- 所有失败（参数错误、缺失/空/损坏/不支持输入、未知 style/profile、非法 canvas/dpi、模板错误、模板/源只读冲突、adapter 硬门失败、可编辑语义门失败、渲染工具缺失/渲染失败、提交失败）：rc=2，stderr 以 `错误：` 开头，stdout 为空。
+- `redesign` 的 `--style`/`--canvas` 不使用 argparse `choices`，`--dpi` 以字符串接收后在 `_cmd_redesign` 解析，`--out` 缺失也在 `_cmd_redesign` 显式报错；非法参数均经命令错误处理返回 2，不输出 argparse usage/不抛出 `SystemExit`（`main` 仍保留对解析器 `SystemExit` 的统一兜底）。
 - 旧命令（`build/doctor/plan/generate/refine/design html-to-pptx` 等）行为与旧测试不变。
 
 ## 3. 设计来源优先级与限制
@@ -124,6 +126,9 @@ pptforge redesign <source> --out <dir> [options]
 - 提交前预检：`--out` 不是符号链接/文件；受管文件名（固定 7 文件 + `contact-sheet.png`）不得被目录/符号链接占用；已有 `preview/` 只允许包含 `slide-N.png` 或 `contact-sheet.png`，否则拒绝覆盖；`--report` 必须在交付目录外、不是符号链接/目录、不能等于源文件。
 - 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；成功覆盖已有 `--report` 后删除唯一备份目录（无 `.<name>.redesign-bak-*` 隐藏目录残留）；失败清理 staging/临时文件/备份目录并恢复旧 report/out，仅当回滚恢复备份本身失败时保留备份目录以便人工恢复；失败清理新建空父目录。
 - `--report` 临时文件使用 `tempfile.mkstemp(prefix=f'.<name>.redesign-', suffix='.tmp', dir=<report 父目录>)` 以 O_EXCL 创建唯一随机文件，经 fd 写入 + `fchmod(0o644)` + `fsync` 后 `os.replace` 原子提交；备份使用 `mkdtemp` 唯一目录；不调用会跟随 symlink 的 `shutil.copyfile`/`os.chmod` 于可预测路径，预置 PID 可预测 symlink 不会写穿受害者文件。
+- 模板只读保护：`--template` 路径纳入 `_resolve_out_paths` 校验，拒绝模板位于 `--out` 树内（含受管名如 `out/deck.pptx`）或 `--report` 与模板同路径，与源文件只读规则一致；校验失败不触碰模板/输出。
+- 失败清理顺序：`_commit_package` 在 `finally` 中先清理 report 临时文件、备份目录、staging/备份目录，再清理本次新建的空父目录；仅在回滚恢复报告备份本身失败而保留备份时跳过父目录清理，避免残留新建父目录或误删待恢复备份。
+- `design-review.json` 统一脱敏：写入交付包前对 `write_review_json` 输出做 `sanitize_json_value` round-trip 并用 `DeckDesignReview.from_dict` 重新校验 schema 后再写出，与 `report.json`/`conversion-report.json` 一样不含绝对路径/凭据模式。
 - 源文件全程只读（测试核对 sha256 不变）；`--out` 不得包含源文件。
 
 ## 5. 交付包 schema

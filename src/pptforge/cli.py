@@ -1015,6 +1015,18 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
     from pptforge.design.redesign import RedesignError, redesign_source
     from pptforge.design.validation import redact_report_text
 
+    if args.out is None:
+        print("错误：参数错误：缺少必填参数 --out DIR", file=sys.stderr)
+        return 2
+    try:
+        dpi_value = int(str(args.dpi).strip())
+    except (TypeError, ValueError):
+        print(
+            "错误：参数错误：--dpi 必须为 72..300 的整数"
+            f"（收到 {redact_report_text(str(args.dpi))}）",
+            file=sys.stderr,
+        )
+        return 2
     try:
         result = redesign_source(
             args.source,
@@ -1024,7 +1036,7 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
             canvas=args.canvas,
             preview=args.preview,
             profile=args.profile,
-            dpi=args.dpi,
+            dpi=dpi_value,
             report_path=args.report,
         )
     except (RedesignError, ValueError, OSError, PreviewUnavailableError) as exc:
@@ -1598,14 +1610,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_redesign.add_argument(
         "--out",
         type=Path,
-        required=True,
+        default=None,
         metavar="DIR",
-        help="交付目录（原子提交；替换受管交付文件并保留无关文件；失败不覆盖已有交付）",
+        help="交付目录（必填；原子提交；替换受管交付文件并保留无关文件；失败不覆盖已有交付）",
     )
     p_redesign.add_argument(
         "--style",
-        choices=("editorial", "swiss", "technical"),
         default=None,
+        metavar="editorial|swiss|technical",
         help="内置风格（默认自动解析：源稿品牌/模板优先；无显式风格时渲染回退 swiss）",
     )
     p_redesign.add_argument(
@@ -1621,8 +1633,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_redesign.add_argument(
         "--canvas",
-        choices=("standard", "wide"),
         default="wide",
+        metavar="standard|wide",
         help=(
             "PPTX 画布：standard=13.333×7.5in / wide=20×11.25in"
             "（默认 wide，与已验 wide 口径一致）"
@@ -1635,9 +1647,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_redesign.add_argument(
         "--dpi",
-        type=int,
-        default=110,
-        help="--preview 渲染 DPI（72..300，默认 110）",
+        default="110",
+        metavar="N",
+        help="--preview 渲染 DPI（72..300，默认 110；非法值由命令校验并返回 rc=2）",
     )
     p_redesign.add_argument(
         "--profile",

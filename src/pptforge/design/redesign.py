@@ -61,7 +61,7 @@ from pptforge.design.html_template import (
     outline_to_snapshot,
     render_html_deck,
 )
-from pptforge.design.models import DesignProfile
+from pptforge.design.models import DeckDesignReview, DesignProfile
 from pptforge.design.profiles import load_profile
 from pptforge.design.render import CONTACT_SHEET_NAME, RenderResult, render_deck, validate_dpi
 from pptforge.design.report import attach_review_appendix
@@ -269,6 +269,8 @@ def _resolve_out_paths(
     source_path: Path,
     out_dir: str | Path,
     report_path: str | Path | None,
+    *,
+    template_path: str | Path | None = None,
 ) -> tuple[Path, Path | None]:
     try:
         out_path = Path(out_dir)
@@ -293,6 +295,23 @@ def _resolve_out_paths(
             "输出目录不能包含源文件（源文件只读）",
             code="redesign_output_contains_source",
         )
+    template_resolved: Path | None = None
+    if template_path is not None:
+        try:
+            template = Path(template_path)
+        except (TypeError, ValueError) as exc:
+            raise RedesignError("模板路径非法", code="redesign_output_invalid") from exc
+        if not str(template).strip():
+            raise RedesignError("模板路径不能为空", code="redesign_output_invalid")
+        try:
+            template_resolved = template.resolve()
+        except OSError as exc:
+            raise RedesignError("无法解析模板路径", code="redesign_output_invalid") from exc
+        if template_resolved == out_resolved or template_resolved.is_relative_to(out_resolved):
+            raise RedesignError(
+                "输出目录不能包含模板文件（模板只读）",
+                code="redesign_output_contains_template",
+            )
     target: Path | None = None
     if report_path is not None:
         try:
@@ -313,6 +332,10 @@ def _resolve_out_paths(
             raise RedesignError("无法解析 --report 路径", code="redesign_output_invalid") from exc
         if target_resolved == source_resolved:
             raise RedesignError("--report 不能与源文件同路径", code="redesign_output_invalid")
+        if template_resolved is not None and target_resolved == template_resolved:
+            raise RedesignError(
+                "--report 不能与模板同路径（模板只读）", code="redesign_output_invalid"
+            )
         if target_resolved == out_resolved or target_resolved.is_relative_to(out_resolved):
             raise RedesignError(
                 "--report 不能位于交付目录内（避免重复/覆盖事务冲突）",
@@ -901,7 +924,26 @@ def _write_package_files(
         newline="\n",
     )
     design_review = pkg / "design-review.json"
-    shutil.copyfile(review_json_path, design_review)
+    try:
+        raw_review_payload = json.loads(review_json_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_review_payload, Mapping):
+            raise RedesignError("review 输出结构非法", code="redesign_output_error")
+        cleaned_review_payload = sanitize_json_value(raw_review_payload, "design_review")
+        if not isinstance(cleaned_review_payload, Mapping):
+            raise RedesignError("review 脱敏结果结构非法", code="redesign_output_error")
+        sanitized_review = DeckDesignReview.from_dict(dict(cleaned_review_payload))
+        design_review.write_text(
+            _json_text(sanitized_review.to_dict()),
+            encoding="utf-8",
+            newline="\n",
+        )
+    except RedesignError:
+        raise
+    except (OSError, json.JSONDecodeError, DesignValidationError, ValueError) as exc:
+        raise RedesignError(
+            f"review 输出脱敏校验失败：{redact_report_text(str(exc))}",
+            code="redesign_output_error",
+        ) from exc
     if native.editable_map_path is None or not native.editable_map_path.is_file():
         raise RedesignError("原生转换未产出 editable_map.json", code="redesign_output_error")
     editable_map = pkg / "editable-map.json"
@@ -1206,7 +1248,6 @@ def _commit_package(
                     out_path.rmdir()
             except OSError:
                 pass
-        _cleanup_created_dirs(created_dirs)
         if isinstance(exc, RedesignError):
             raise
         if isinstance(exc, OSError):
@@ -1231,6 +1272,14 @@ def _commit_package(
             shutil.rmtree(backup_out, ignore_errors=True)
         if commit_stage is not None:
             shutil.rmtree(commit_stage, ignore_errors=True)
+        preserve_report_backup = (
+            not committed
+            and report_backup_dir is not None
+            and report_backup is not None
+            and (report_backup.exists() or report_backup.is_symlink())
+        )
+        if not committed and not preserve_report_backup:
+            _cleanup_created_dirs(created_dirs)
 
 
 def _require_report_quality_ok(report: Mapping[str, Any]) -> None:
@@ -1269,7 +1318,11 @@ def redesign_source(
     except DesignInputError as exc:
         raise RedesignError(str(exc), code="redesign_invalid_dpi") from exc
     source_path, source_format = _validate_source_path(source)
-    out_path, report_target = _resolve_out_paths(source_path, out_dir, report_path)
+    if style_id is not None:
+        get_stylepack(style_id)
+    out_path, report_target = _resolve_out_paths(
+        source_path, out_dir, report_path, template_path=template_path
+    )
     _preflight_existing_package(out_path)
     if preview and not _preview_tools_available():
         raise RedesignError(

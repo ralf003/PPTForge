@@ -8,6 +8,7 @@ import os
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from pptforge.design import html_native
 from pptforge.design import redesign as redesign_module
 from pptforge.design.content_outline import outline_from_pptx
 from pptforge.design.html_template import DeckOutline, SlideElement, SlideSpec
+from pptforge.design.models import ReviewFinding
 from pptforge.design.redesign import (
     FIXED_PACKAGE_FILES,
     RedesignError,
@@ -503,6 +505,13 @@ def test_redesign_template_priority_provenance_and_limitations(
     assert explicit_report["design"]["render_style"] == "technical"
     assert any("模板" in item and "未将" in item for item in explicit_report["limitations"])
     assert result.design_review_json.is_file()
+    report_text = (out_dir / "report.json").read_text(encoding="utf-8")
+    review_text = (out_dir / "design-review.json").read_text(encoding="utf-8")
+    for text in (report_text, review_text):
+        assert str(tmp_path) not in text
+        assert str(template) not in text
+        assert template.name not in text
+        assert "/home/" not in text
 
 
 def test_redesign_branded_source_theme_limitations(synthetic_source: Path, tmp_path: Path) -> None:
@@ -1196,3 +1205,200 @@ def test_redesign_deck_zip_is_canonical_and_time_stable(
         assert archive.namelist() == ["[Content_Types].xml", "a.txt", "b.txt"]
         assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
         assert archive.read("a.txt") == b"alpha"
+
+def test_redesign_cli_argument_errors_return_rc2_without_systemexit(
+    synthetic_source: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases: list[tuple[list[str], Path | None]] = [
+        (
+            [
+                "redesign",
+                str(synthetic_source),
+                "--out",
+                str(tmp_path / "bad-style"),
+                "--style",
+                "unknown",
+            ],
+            tmp_path / "bad-style",
+        ),
+        (
+            [
+                "redesign",
+                str(synthetic_source),
+                "--out",
+                str(tmp_path / "bad-canvas"),
+                "--canvas",
+                "square",
+            ],
+            tmp_path / "bad-canvas",
+        ),
+        (
+            [
+                "redesign",
+                str(synthetic_source),
+                "--out",
+                str(tmp_path / "bad-dpi"),
+                "--dpi",
+                "abc",
+            ],
+            tmp_path / "bad-dpi",
+        ),
+        (
+            [
+                "redesign",
+                str(synthetic_source),
+                "--out",
+                str(tmp_path / "range-dpi"),
+                "--dpi",
+                "999",
+            ],
+            tmp_path / "range-dpi",
+        ),
+        (
+            [
+                "redesign",
+                str(synthetic_source),
+                "--out",
+                str(tmp_path / "bad-profile"),
+                "--profile",
+                "unknown",
+            ],
+            tmp_path / "bad-profile",
+        ),
+        (
+            ["redesign", str(synthetic_source), "--style", "swiss"],
+            None,
+        ),
+    ]
+    for argv, out_dir in cases:
+        rc, out, err = _run_cli(capsys, argv)
+        assert rc == 2, argv
+        assert out == "", argv
+        assert err.startswith("错误："), (argv, err)
+        assert "usage:" not in err, (argv, err)
+        if out_dir is not None:
+            assert not out_dir.exists(), argv
+
+
+def test_redesign_commit_failure_cleans_newly_created_parent_dirs(
+    synthetic_source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "newparent"
+    out_dir = root / "nested" / "out"
+    report_target = root / "nested" / "report.json"
+    real_replace = os.replace
+    state = {"failed": False}
+
+    def flaky_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        if not state["failed"] and Path(dst) == report_target:
+            state["failed"] = True
+            raise OSError("simulated report replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(redesign_module.os, "replace", flaky_replace)
+    with pytest.raises(RedesignError) as excinfo:
+        redesign_source(
+            synthetic_source,
+            out_dir,
+            style_id="swiss",
+            canvas="wide",
+            report_path=report_target,
+        )
+    assert excinfo.value.code == "redesign_output_error"
+    assert state["failed"] is True
+    assert not root.exists()
+
+
+def test_redesign_template_read_only_protected(
+    synthetic_source: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    template = tmp_path / "template.pptx"
+    template.write_bytes(synthetic_source.read_bytes())
+    original = template.read_bytes()
+    out_dir = tmp_path / "out-report-template"
+    with pytest.raises(RedesignError) as excinfo:
+        redesign_source(
+            synthetic_source,
+            out_dir,
+            style_id="swiss",
+            template_path=template,
+            report_path=template,
+        )
+    assert excinfo.value.code == "redesign_output_invalid"
+    assert template.read_bytes() == original
+    assert not out_dir.exists()
+    out_contains = tmp_path / "out-contains-template"
+    out_contains.mkdir()
+    managed_template = out_contains / "deck.pptx"
+    managed_template.write_bytes(original)
+    with pytest.raises(RedesignError) as excinfo2:
+        redesign_source(
+            synthetic_source,
+            out_contains,
+            style_id="swiss",
+            template_path=managed_template,
+        )
+    assert excinfo2.value.code == "redesign_output_contains_template"
+    assert managed_template.read_bytes() == original
+    assert not (out_contains / "deck.html").exists()
+    cli_out = tmp_path / "out-cli-template-report"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "redesign",
+            str(synthetic_source),
+            "--out",
+            str(cli_out),
+            "--style",
+            "swiss",
+            "--template",
+            str(template),
+            "--report",
+            str(template),
+        ],
+    )
+    assert rc == 2
+    assert out == ""
+    assert err.startswith("错误：")
+    assert template.read_bytes() == original
+    assert not cli_out.exists()
+
+
+def test_redesign_design_review_json_is_redacted_from_paths_and_secrets(
+    synthetic_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_review = redesign_module.review_deck
+    leaked_path = f"{tmp_path}/private/source.pptx"
+    leaked_token = "sk-abcdefghijklmnop1234"
+
+    def wrapped_review(pptx: Path, *, profile: Any = None, **kwargs: Any) -> Any:
+        review = real_review(pptx, profile=profile, **kwargs)
+        finding = ReviewFinding(
+            severity="warning",
+            dimension="content",
+            rule_id="SLOP001",
+            message=f"泄漏路径 {leaked_path} 与密钥 {leaked_token}",
+            actionable_fix="移除 token=supersecret123456 并检查 /home/private/file.txt",
+            page=1,
+            evidence="Bearer abcdefghijklmnopqrstuvwxyz",
+        )
+        return dataclass_replace(review, findings=[*review.findings, finding])
+
+    monkeypatch.setattr(redesign_module, "review_deck", wrapped_review)
+    out_dir = tmp_path / "out-redacted-review"
+    redesign_source(synthetic_source, out_dir, style_id="swiss", canvas="wide")
+    review_text = (out_dir / "design-review.json").read_text(encoding="utf-8")
+    assert str(tmp_path) not in review_text
+    assert leaked_path not in review_text
+    assert leaked_token not in review_text
+    assert "supersecret123456" not in review_text
+    assert "abcdefghijklmnopqrstuvwxyz" not in review_text
+    assert "<redacted-path>" in review_text
+    assert "<redacted-secret>" in review_text
+    loaded = load_review_json(out_dir / "design-review.json")
+    assert loaded.verdict in ("needs_human", "fail")
+    assert loaded.appendix is not None
