@@ -1,0 +1,232 @@
+# AESTH-007b：一条命令端到端重设计交付流水线
+
+- 日期：2026-12-26
+- 分支：`agent/aesth007b-redesign-cli-20261226-1350`
+- 基线：`origin/main` `8218b48`（STYLE-002 #167、AESTH-005a/005b #164/#166、AESTH-006a/b #163/#165、AESTH-007a #169、AESTH-001..004 已合）
+- 范围：`src/pptforge/design/redesign.py`、`src/pptforge/design/__init__.py`（薄导出）、`src/pptforge/cli.py`（新增 `redesign`）、`tests/test_aesth007b_redesign_pipeline.py`、本文件。
+- 不变量：不新增依赖（仍仅 python-pptx / PyYAML / Pillow）、不改 adapters/editability/critics 核心逻辑、不改旧测试、源文件只读、无联网/LLM/浏览器依赖。
+
+## 1. 目标与总体架构
+
+把旧 PPT / 文档一条命令重设计成可交付包：`DeckOutline` → 内置三风格（editorial/swiss/technical）HTML + 原生可编辑 PPTX → 设计评审 / 可编辑语义门 / 质量门 → 原子交付包。
+
+```
+source (.pptx | .md/.txt/.docx/.pdf，只读)
+  │  AESTH-007a outline_from_pptx / outline_from_document（asset_dir=None，不导出私有资产）
+  ▼
+ContentOutlineResult(outline=DeckOutline, provenance, warnings, unsupported)
+  │
+  ├─ AESTH-004/006b resolve_design_source(template, source_deck, style=explicit, default=swiss)
+  │    priority: user_template > user_style > source_theme > preset_style
+  │    → DesignSource (provenance/notices/metadata/tokens) + render_style_id + review profile
+  │    → design_source_allowed_font_families + design_source_to_gate_policy（fonts/reading/size）
+  ▼
+离线主路径（无浏览器/无 Playwright）
+  outline_to_snapshot(outline, render_style_id)  ──▶ STYLE-002 规范 snapshot
+  render_html_deck(outline, render_style_id)    ──▶ deck.html（1920×1080，data-notes，无脚本/无外链标签）
+  convert_html_to_native(snapshot, canvas, policy) ──▶ 原生可编辑 deck.pptx（snapshot 输入）
+  ▼
+验证与评审
+  adapter gates（static / ooxml / semantic / policy）
+  evaluate_editability(deck.pptx, policy=design_source_to_gate_policy(...))
+  review_deck(deck.pptx, profile=design_source_to_review_profile(...)) → design-review.json + appendix
+  可选 --preview：soffice→pdftoppm 渲染 PNG + contact sheet；visual gate 指标记录（非阻断）
+  ▼
+原子交付包 out_dir/：deck.pptx、deck.html、outline.json、design-review.json、
+  editable-map.json、conversion-report.json、report.json、[preview/、contact-sheet.png]
+```
+
+### 1.1 离线主路径与 live HTML 路径
+
+- 默认主路径完全离线：直接使用 STYLE-002 的 `outline_to_snapshot(outline, style_id)` 生成规范 snapshot，交给 AESTH-005a/b 的 `convert_html_to_native(snapshot, out_dir, canvas=..., policy=...)`，**不需要浏览器、Playwright 或网络**。
+- 同时调用 `render_html_deck(outline, style_id)` 产出独立静态 `deck.html`（1920×1080，样式内联，含 `data-notes`），供预览/审阅/后续 live HTML 交付。
+- AESTH-005b 的 HTML/blueprint 输入路径未在默认主路径使用，也未在本次新增 live 浏览器提取；后续若需要 live HTML 截图/交互审阅，可在不改交付包契约的前提下作为可选前置步骤接入。
+
+### 1.2 超密要点页确定性续页（重叠回退）
+
+真实旧 PPT 常把一页塞入大量要点；STYLE-002 固定网格在极端条数下可能让原生文本框重叠，触发 adapter 质量门 `quality_gate_failed`（"文本框重叠"）。
+
+- 仅当首次原生转换因文本框重叠失败时触发回退；依次尝试每页上限 12、8 条；
+- 只拆分"单 elements 且 kind=bullets、条数超上限"的 slide：保留原 role/notes/action_title/subtitle/kicker 与全部条目顺序；首个续页保留原标题，后续页标题追加 `（续N）`；
+- 拆分后重新 `outline_to_snapshot` + `convert_html_to_native`，HTML/outline.json 均以最终大纲为准；
+- `report.outline.adapted=true`、`report.outline.adaptations` 记录 `{page, items, pages}`（只含结构计数，不含正文），limitations/warnings 明确标注；
+- 回退后仍失败则按常规质量门失败处理（rc=2，无残留）。非重叠门禁失败不触发此回退。
+
+## 2. 主 CLI 契约
+
+```bash
+pptforge redesign <source> --out <dir> [options]
+```
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `<source>` | 必填 | `.pptx` / `.md` / `.txt` / `.docx` / `.pdf`（只读；缺失/空/损坏/不支持扩展名显式报错） |
+| `--out DIR` | 必填 | 交付目录；成功时原子替换受管交付文件并保留无关用户文件；失败不产生/不覆盖已有交付；不能包含源文件 |
+| `--style editorial\|swiss\|technical` | 自动 | 不传时按优先级自动解析（见 §3）；无显式风格且无模板/源品牌时预设回退 `swiss`；未知值 rc=2 |
+| `--template PPTX` | 无 | 用户模板（只读）；最高优先级解析 provenance；**当前不会注入任意模板母版/主题**，限制写入 report/design-review，不假装已套用 |
+| `--canvas standard\|wide` | `wide` | `standard=13.333×7.5in` / `wide=20×11.25in`（默认与已验 wide 口径一致）；未知值 rc=2 |
+| `--preview` | 关 | 用现有 render/preview（soffice→pdftoppm）生成逐页 PNG + contact sheet；工具缺失显式报错 rc=2，不产生交付 |
+| `--dpi N` | `110` | 预览 DPI（72..300；非法 rc=2） |
+| `--profile NAME` | 自动映射 | 覆盖评审 profile（内置 editorial/consulting/swiss/technical/executive）；未知值 rc=2 |
+| `--report FILE` | 无 | 额外写 `report.json` 副本（必须在交付目录外、不能是源文件）；与交付同事务提交/回滚 |
+| `--json` | 关 | stdout 只输出纯 JSON 摘要（含 ok/status/style/origin/slides/quality_ok/review_verdict/warnings/limitations/artifacts）；失败时 stdout 为空 |
+
+- 成功：rc=0；普通模式输出完成摘要、质量门结论、评审 verdict、限制、预览路径（如启用）。
+- 所有失败（参数错误、缺失/空/损坏/不支持输入、未知 style/profile、非法 canvas/dpi、模板错误、adapter 硬门失败、可编辑语义门失败、渲染工具缺失/渲染失败、提交失败）：rc=2，stderr 以 `错误：` 开头。
+- 旧命令（`build/doctor/plan/generate/refine/design html-to-pptx` 等）行为与旧测试不变。
+
+## 3. 设计来源优先级与限制
+
+复用 AESTH-004 `resolve_design_source(template_path, source_deck_path, style_id, default_style="swiss")`：
+
+1. **用户模板**：提供合法 `.pptx` 模板时解析其 provenance（sha256、母版/版式/主题/画布/Logo/字体等 metadata 与 notices）；优先于显式风格；
+2. **显式风格**：`--style editorial|swiss|technical`（无模板时生效）；
+3. **源稿品牌**：输入为 `.pptx` 且检测到非 Office 默认品牌主题时解析 source_theme；
+4. **内置预设**：无上述来源时回退内置 `swiss`（文档输入无源 PPT 品牌时走此路径）。
+
+当前 STYLE-002 HTML 模板引擎**只接受内置三风格 tokens**，不能注入任意模板/源稿的母版、版式、主题色、字体：
+
+- 对 `user_template` / `source_theme`：`report.design.origin` 如实记录解析结果与完整 `design_source` provenance；`report.design.render_style` 记录实际渲染使用的内置风格（无显式风格时回退 `swiss`；模板+显式 `--style` 时显式风格仅作为渲染风格）；`limitations` 与 `warnings` 明确声明**未注入模板/源稿母版/主题色/字体、不声称已套用外观**；design-review appendix 同步记录。
+- 没有静默降级：模板/源文件缺失或损坏由 `resolve_design_source`/输入校验显式报错；模板解析 notices（如 DS006/DS007）保留在 `design.notices`。
+- 评审 profile：默认 `design_source_to_review_profile(design_source)`（user_style/preset 映射对应 stylepack profile；template/source_theme 映射 consulting；`--profile` 可覆盖）；adapter/design 门禁策略通过 `design_source_allowed_font_families` + `design_source_to_gate_policy` 带入 allowed_font_families、font_size_mode（projection/reading）、reading_min_font_pt 与字号下限，避免默认 YaHei heuristic 误杀真实字体。
+
+## 4. 质量门、评审与失败语义
+
+### 4.1 阻断硬门（任一失败 → rc=2，无交付残留/不覆盖已有交付）
+
+- 输入/输出路径/参数校验；
+- 源文件抽取与大纲校验（AESTH-007a）；
+- 原生转换 adapter gates：`static_ok`、`ooxml_ok`、`semantic_ok`、`adapter_policy_ok`（`convert_html_to_native` 自身失败会直接抛 `HtmlToNativeError`）；
+- 可编辑语义门：`evaluate_editability(deck.pptx, policy=design_source_to_gate_policy(...))`（文本可编辑比例、原生对象比例、notes 覆盖、字体白名单/字号分档等）；
+- `--preview` 渲染可用性：缺 soffice/pdftoppm 或渲染失败 → rc=2；页数与大纲不一致 → rc=2；
+- 交付包提交事务失败 → 回滚并 rc=2。
+
+### 4.2 设计评审（离线 heuristic，advisory 记录）
+
+- 调用 `review_deck(deck.pptx, profile=...)` 生成 `design-review.json`，并通过 `attach_review_appendix` 写入 `design_source`、provenance（源/格式/摘要/OUTLINE sha/渲染风格/画布/引擎版本）、limitations、adaptations、可编辑门结果、渲染摘要。
+- 离线 `HeuristicCritic` 无 VLM/人工视觉确认，verdict 典型为 `needs_human`（置信度 < 0.70）；实测 STYLE-002 表格/装饰形状在 editorial/technical 可能触发 `SLOP002` 启发式假阳性（合成表格用例已复现），因此 **review verdict 不阻断交付**：
+  - `report.quality.design_review.blocking=false`、`advisory=true`；
+  - verdict=fail 时如实写入 `report.review.verdict`、`report.quality.design_review.ok=false`、limitations 与 warnings，要求人工复核 `design-review.json`；
+  - 不把 review 伪报为 pass。
+- 阻断判据始终是 §4.1 的 adapter gates + 可编辑语义门。
+
+### 4.3 `--preview` 视觉门（如实记录，不假通过）
+
+- 渲染 PNG/contact sheet 后运行现有 `run_visual_gates`（按最终 outline 角色映射 cover/section/summary/content），指标写入 `report.quality.visual` / `report.preview.visual`（status=`passed|issues`、ok、issues、逐页 ink_ratio/max_empty_ratio）。
+- 真实私有稿实测：轻量纸本风格（editorial/swiss）在 wide 画布上部分页面墨迹约 11%–15%，低于旧视觉门 15% 下限（swiss 拆页后 13 项告警、13.1%–14.9%）；属于旧阈值对 STYLE-002 浅色风格的标定偏差，本次**不弱化/不改动视觉门阈值**，也不把视觉门标为 passed：
+  - `visual.blocking=false`，`visual.ok=false` 如实记录，limitations/warnings 明确提示"未声称视觉门通过"；
+  - 未使用 `--preview` 时 `visual.status="not_run"`，limitations 明确未执行视觉门；
+  - 是否将视觉门提升为某风格/画布下的硬门，需后续按真实语料重新标定阈值后单独决策。
+
+### 4.4 原子交付与不覆盖语义
+
+- 所有抽取/转换/评审/渲染在系统临时目录完成；全部硬门通过后才进入提交。任何失败都不触碰 `--out` / `--report`。
+- 提交前预检：`--out` 不是符号链接/文件；受管文件名（固定 7 文件 + `contact-sheet.png`）不得被目录/符号链接占用；已有 `preview/` 只允许包含 `slide-N.png` 或 `contact-sheet.png`，否则拒绝覆盖；`--report` 必须在交付目录外、不是符号链接/目录、不能等于源文件。
+- 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；失败清理 staging/备份/新建空父目录。
+- 源文件全程只读（测试核对 sha256 不变）；`--out` 不得包含源文件。
+
+## 5. 交付包 schema
+
+固定文件（全部确定性写入，JSON 为 `ensure_ascii=False, sort_keys=True, indent=2` + 末尾换行）：
+
+| 文件 | schema / 内容 |
+| --- | --- |
+| `deck.pptx` | STYLE-002 snapshot 离线转换的原生可编辑 PPTX（画布默认 20×11.25in wide；全部文字/数字/表格文本/图表数据/notes 原生可编辑；字体由 design source policy 允许） |
+| `deck.html` | STYLE-002 静态 HTML：1920×1080、样式内联、`data-pptf-style`、`data-notes`（每页）、无 `<script>`/无外链资源标签 |
+| `outline.json` | 最终渲染所用 `DeckOutline.to_dict()`（纯 STYLE-002 大纲 schema；可直接 `DeckOutline.from_dict`；若触发超密续页则为拆分后大纲） |
+| `design-review.json` | `DeckDesignReview` schema + `appendix`：`design_source`、`provenance`、`limitations`、`editability`、`semantic_gate`、`render`、`adaptations`、`warnings_count` |
+| `editable-map.json` | AESTH-005a/b adapter editable map（`schema_version=1`、`adapter=slideforge_native`、逐页/逐元素原生映射；源转换为 `editable_map.json` 后规范命名为 `editable-map.json`） |
+| `conversion-report.json` | AESTH-005b 转换报告（`bridge=html_native`、`source.kind=snapshot`、gates、native_ratio/text_editable、warnings、skipped、font_policy 等） |
+| `report.json` | 交付总报告（见下） |
+| `preview/slide-N.png` + `preview/contact-sheet.png` | 仅 `--preview`：真实渲染逐页 PNG 与联系表 |
+| `contact-sheet.png` | 仅 `--preview`：contact sheet 的包根副本（便于直接定位） |
+
+`report.json` 关键字段：
+
+```json
+{
+  "schema_version": 1,
+  "engine_version": "1.0.0",
+  "command": "redesign",
+  "status": "passed",
+  "versions": {"pptforge": "...", "redesign_engine": "1.0.0", "content_outline_engine": "...", "html_template_engine": "...", "stylepack": "..."},
+  "source": {"format": "pptx|md|txt|docx|pdf", "sha256": "...", "bytes": 123, "source_slides": 14},
+  "design": {
+    "origin": "user_template|user_style|source_theme|preset_style",
+    "style_id": "swiss|null", "style_version": "...",
+    "render_style": "swiss", "render_style_version": "1.0.0",
+    "profile_id": "swiss", "profile_version": "...",
+    "canvas": {"mode": "wide", "width_in": 20.0, "height_in": 11.25},
+    "design_source": {"...": "AESTH-004 DesignSource.to_dict()"},
+    "notices": [{"code": "...", "level": "...", "message": "..."}]
+  },
+  "outline": {"slides": 31, "roles": ["cover", "..."], "sha256": "...", "adapted": true, "adaptations": [{"page": 2, "items": 34, "pages": 3}], "html_canvas_px": {"width": 1920, "height": 1080}},
+  "content": {"source": {}, "warnings": [], "unsupported": []},
+  "conversion": {"native_ratio": 1.0, "text_editable": true, "editable_text_ratio": 1.0, "editable_text_chars": 8683, "gates": {}, "skipped": [], "warnings": [], "metrics": {}, "font_policy": {}},
+  "quality": {
+    "ok": true, "blocking": true,
+    "blocking_gates": ["adapter.static", "adapter.ooxml", "adapter.semantic", "adapter.policy", "editability"],
+    "static": {"ok": true}, "ooxml": {"ok": true}, "semantic": {"ok": true}, "policy": {"ok": true},
+    "editability": {"ok": true, "native_object_ratio": 1.0, "editable_text_ratio": 1.0, "notes_page_count": 31, "missing_notes_pages": [], "min_font_pt": 19.32, "fonts": ["Microsoft YaHei"], "font_family_violations": 0, "issues": [], "policy": {}},
+    "design_review": {"ok": true, "verdict": "needs_human", "blocking": false, "advisory": true, "heuristic_needs_human": true},
+    "visual": {"status": "passed|issues|not_run", "ok": true, "blocking": false, "issues": [], "pages": []}
+  },
+  "review": {"profile_id": "...", "verdict": "...", "total_score": 100.0, "confidence": 0.6, "redlines": [], "findings": 0, "critical_findings": 0, "needs_human_reasons": [], "input_sha256": "..."},
+  "preview": {"rendered": true, "dpi": 110, "pages": [1, 2], "files": ["slide-1.png", "slide-2.png"], "contact_sheet": "preview/contact-sheet.png", "persisted": true, "visual": {}},
+  "artifacts": {
+    "deck": {"path": "deck.pptx", "sha256": "...", "bytes": 0},
+    "html": {"path": "deck.html", "sha256": "...", "bytes": 0},
+    "outline": {"path": "outline.json", "sha256": "...", "bytes": 0},
+    "design_review": {"path": "design-review.json", "sha256": "...", "bytes": 0},
+    "editable_map": {"path": "editable-map.json", "sha256": "...", "bytes": 0},
+    "conversion_report": {"path": "conversion-report.json", "sha256": "...", "bytes": 0},
+    "report": {"path": "report.json"},
+    "preview": {"path": "preview", "files": [{"path": "preview/slide-1.png", "sha256": "...", "bytes": 0}]},
+    "contact_sheet": {"path": "contact-sheet.png", "sha256": "...", "bytes": 0}
+  },
+  "limitations": ["..."],
+  "warnings": ["..."]
+}
+```
+
+- 报告与 JSON 附录统一脱敏：不含内部临时/staging/绝对路径、不含源正文/标题/备注文本；`report.source` 仅格式/sha256/字节数/源页数；`report.design.design_source` 仅结构化 provenance/metadata/tokens；`content.content.warnings`/`unsupported` 仅结构化映射信息；`report.json` 中不包含交付目录路径。`Limitations` 记录模板/源品牌边界、图片占位、图表类型重绘、续页、评审/视觉门说明。
+- 确定性：无时间戳、随机量、临时路径；同一输入/参数重复运行，固定 JSON 与 `deck.pptx`/`deck.html` 字节一致（`--preview` PNG 字节依赖本机 LibreOffice/pdftoppm 版本，不承诺跨机一致）。
+
+## 6. 本地验证记录（不提交私有内容/产物）
+
+### 6.1 合成回归
+
+`tests/test_aesth007b_redesign_pipeline.py`（无 skip）覆盖：合成 PPTX（cover/content/table/chart/notes/summary）端到端交付包与全部 schema；三风格；确定性；md/txt 文档输入；模板来源优先级与限制；源稿品牌 source_theme 限制；`--preview`（注入 fake render 工具，不依赖本机 soffice 即可测）；错误输入与硬门失败 rc=2/无残留/已有交付不被覆盖；预览工具缺失阻断；CLI `--json`/`--report`/重跑替换受管文件并清理 stale preview；超密要点续页保真；outline 纯 schema；源位于输出树拒绝；报告脱敏。
+
+### 6.2 真实私有稿本地 smoke（仅本地 `/home/.../PPTForge_demo/redesign-v1` 等，不入库）
+
+输入：一份 14 页真实架构汇报 PPTX（只读）。输出包未入库，仅记录指标：
+
+| 风格 | 页数 | 结果 | native_ratio | 可编辑文本 | notes | 字体 | review | 备注 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| editorial | 14 | rc=0 | 1.0 | 1.0 | 全页 | Microsoft YaHei | needs_human 100.0，findings 0 | 未预览 |
+| technical | 14 | rc=0 | 1.0 | 1.0 | 全页 | Microsoft YaHei | needs_human 100.0，findings 0 | 未预览 |
+| swiss | 31（14→31 续页） | rc=0，`--preview` | 1.0 | 1.0（8683 字符） | 31/31 | Microsoft YaHei（min 19.32pt，违规 0） | needs_human 100.0，findings 0 | 13 项视觉门告警（墨迹 13.1%–14.9% < 15%，非阻断） |
+
+- swiss 完整预览产物：31 张 2200×1238 PNG（wide 画布 110 DPI） + `preview/contact-sheet.png` + 根 `contact-sheet.png`（1520×3486）；`deck.html` 288,821 字节、31 处 `data-notes`、无 `<script>`/无外链资源标签（源文本中的 URL 仅作为正文转义文本保留）。人工快速回看 contact sheet：页面网格/页码/标题/要点清晰，无空页；浅色纸本小字号密集页墨迹低于旧视觉门阈值属标定偏差。
+- 输入源 189 个非文本"other"装饰形状被 AESTH-007a 记为 unsupported（文本/数字/表格/图表/notes 保留）；报告 warnings 共 195 条（结构化，含续页、转换、视觉提示）。
+- 源文件哈希在测试中核对不变；报告/评审无本机绝对路径与源正文。
+
+### 6.3 验证命令
+
+```bash
+/home/10053917/civenv-aesth007b/bin/ruff check src tests
+/home/10053917/civenv-aesth007b/bin/mypy src
+/home/10053917/civenv-aesth007b/bin/pytest
+```
+
+## 7. 已知边界与残余限制
+
+1. 用户模板/源稿品牌仅解析 provenance 与优先级，不注入母版/版式/主题色/字体（STYLE-002 仅内置三风格 tokens）；不静默假称已套用。
+2. 图片元素仅保留 STYLE-002 占位框 + 相对路径文本，不导出/内嵌源图片二进制；图表按 STYLE-002 原生柱/条重绘，原图表类型不保留（数据保留）；源稿非文本装饰形状可能被记为 unsupported。
+3. 超密要点页会确定性续页拆分（上限 12/8 条），页数与源稿不再一一对应；条目/顺序/notes 全量保留。
+4. 离线 HeuristicCritic 不替代人工/VLM 审美确认；其 `SLOP002` 对 STYLE-002 表格/装饰形状可能假阳性（editorial/technical 合成表格用例复现），当前为 advisory，不阻断硬门，需人工复核 design-review。
+5. 视觉门阈值（内容页墨迹 ≥15%、最大空白 ≤28%）源自旧流水线，对 STYLE-002 浅色纸本风格偏严；`--preview` 如实记录 issues 且不标为通过，阈值标定与是否升级为硬门留待后续独立决策。
+6. 默认无 live HTML/浏览器提取路径；`deck.html` 为静态独立审阅产物。预览 PNG 字节依赖本机 LibreOffice/pdftoppm 版本。
+7. 字体仅写 OOXML 字体名（Microsoft YaHei 体系），不打包字体；查看端缺字体时由系统回退。
+8. 不改 `pyproject.toml` 依赖、C0/`examples/**`/`docs/overnight/**`/`.kilo/**`、旧测试、adapters/editability/critics 核心逻辑。
