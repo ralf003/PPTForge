@@ -61,18 +61,45 @@ pdftoppm -png -r 110 /tmp/out.pdf /tmp/slide
 pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 ```
 
-## 评审委员会（review）
+## 设计先行路线（当前主线）
 
-不渲染也能先跑评审委员会（结构/契约规则检查），逐条列出 findings：
+用户否决旧规则化 `optimize`（RF-027 #153 CLOSED）后，当前主线切换为**设计先行/开源组合**：
+
+- 设计侧：3 套自有风格模板包（editorial / swiss / technical，AESTH-004）+ 通用 HTML 风格模板引擎（STYLE-002：严格 `DeckOutline` → standalone 1920×1080 HTML / 离线 DOM snapshot）；
+- 原生侧：DOM snapshot / `NativeDeckBlueprint` → SlideForge 原生适配器（AESTH-003，受控 vendor MIT `pptx_kit.py`）→ 原生可编辑 PPTX（清除 `<p:style>`/阴影、字体/富文本/斜体/字距、notes、原生比例/可编辑语义门、静态/OOXML 校验与原子交付）；
+- 评审侧：离线确定性设计评审内核（5 套中文 profile、红线/AI-slop、heuristic/replay/composite，AESTH-001）+ `pptforge review <deck.pptx>`（真实渲染 contact sheet、可编辑语义门、可选 VLM adapter，AESTH-002）。
+- **当前 main 可用（离线）**：`pptforge review` 与 `pptforge design html-to-pptx <snapshot.json|blueprint.json> ...`；浏览器实时 HTML 提取在 AESTH-005b #166 评审中（未合并），端到端 redesign/generate CLI（AESTH-007a/b）未上线；旧 `plan/generate/refine` 命令保留但不作为新主线。
+- **验证边界**：真实私有稿（未入库）本地 spike 在 `wide 20×11.25in` 上 B/C/A 约 100% 原生（v3：B 672/672、C 869/870、A 615/615）、notes 14/14、`design_gate` 通过，校准 review B/C 100、A 93.6（P13 墨迹边界）；**标准 13.333×7.5in 密集页仍有字号/溢出问题，`wide` 是当前唯一合格主交付画布；PowerPoint 桌面端未核；真实 VLM 视觉评审/校准仅 mock 未完成；人工 Golden A/B 盲评 0 份（目标 ≥4/5“可直接交付或小改”），Golden A/B 均尚未通过。** 详见 [`docs/status.md`](docs/status.md)、[`docs/design/product/golden-acceptance.md`](docs/design/product/golden-acceptance.md)、[`docs/design/design-review-core.md`](docs/design/design-review-core.md)、[`docs/design/design-review-cli.md`](docs/design/design-review-cli.md)、[`docs/design/native-adapter.md`](docs/design/native-adapter.md)、[`docs/design/design-template-priority.md`](docs/design/design-template-priority.md)、[`docs/design/html-native-bridge.md`](docs/design/html-native-bridge.md)、[`docs/design/style-002-html-template-engine.md`](docs/design/style-002-html-template-engine.md)。
+
+### 设计先行路线可用命令
+
+```bash
+# PPTX 设计评审（默认离线 heuristic + 真实渲染；也支持 --critic replay / vlm、--no-render）
+pptforge review deck.pptx --profile consulting \
+  --report design-review.json --markdown critique.md
+
+# 可编辑语义门阻断（原生比例/逐页 notes；失败强制 verdict=fail、rc=2）
+pptforge review deck.pptx --no-render --native-mode
+
+# DOM snapshot / NativeDeckBlueprint → 原生可编辑 PPTX（离线；当前 main 不支持实时 .html 输入）
+pptforge design html-to-pptx deck.snapshot.json --out out/native --canvas wide
+```
+
+- `--critic vlm` 需 `PPTFORGE_VISION_BASE_URL/API_KEY/MODEL`，是唯一会发起网络请求的评审路径；当前仅本地 mock 测试，未做真实 VLM 校准。
+- `design html-to-pptx` 的 `.html` 输入在当前 main 显式报错 `html_extraction_not_available`（待 #166 合并）；`--canvas standard` 为 13.333×7.5in 默认，密集稿保真建议 `--canvas wide`（20×11.25in）。
+
+## 评审委员会（YAML spec）
+
+不渲染也能先跑评审委员会（结构/契约规则检查），逐条列出 findings（`review <deck.pptx>` 会进入上面的设计评审）：
 
 ```bash
 pptforge review examples/sample_spec.yaml          # 文本 findings
 pptforge review examples/sample_spec.yaml --json   # JSON 输出
 ```
 
-## 现有 PPT 优化（Refine v1）
+## 现有 PPT 优化（Refine v1，旧管线保留）
 
-除了从 YAML 生成，PPTForge 也能只读地分析并重建**已有的** `.pptx`：
+除了从 YAML 生成，PPTForge 也能只读地分析并重建**已有的** `.pptx`。旧规则化 `--strategy optimize`（RF-021/023/026）已被用户否决并暂停（RF-027 #153 CLOSED），由设计先行新路线取代；以下 optimize 命令仅保留历史兼容，不构成当前交付主线或 Golden 通过依据。
 
 ```bash
 pip install -e .
@@ -105,12 +132,14 @@ pptforge refine rewrite deck.pptx --replay replay.json --out rewrite.json
 - `transform` 的交付包 `out/` 包含 `optimized.pptx`、`report.json`（逐元素映射/覆盖/回退；`--verify-quality` 时含 `quality` 门禁结果）、`content-map.json`；加 `--preview` 会输出 `preview-before/` 与 `preview-after/` 渲染图。
 - 主题/母版/版式优先级：用户模板 > 源稿 > PPTForge 默认主题；不支持的对象、`needs_user` 项在报告里显式列出，不静默丢弃；源文件只读。
 - 内容模式：`verbatim`（保真重建，默认）；`normalize`（确定性规范化 + 数字/引号/受保护术语保护；报告未确认不落地，`transform` 需 `--normalize-report` 显式应用，逐项校验 before/sha/受保护项，多 run 异构格式无法无损时拒绝）；`rewrite`（LLM 结构化改写报告，支持 `ReplayBackend` 离线回放与 OpenAI 兼容后端 `PPTFORGE_LLM_BASE_URL/API_KEY/MODEL`；数字/引用/术语保留，未确认不落地；暂未接入 `transform` 自动应用）。
-- 优化策略：默认 `--strategy preserve`（保真重建）；`--strategy optimize` 目前仅对 `content` 且全部为纯文本框、标题字号相对正文有明显优势、正文 4–5 条（末条位于底部作结论带）的页面重排为 `track` 骨架，保留原文/数字/术语并统一微软雅黑与主题配色；content 页不满足条件时记录非阻塞 `OPT-001` 并回退 preserve，cover/section/summary 及含表格/图表/图片/不规则文本的页面保持原保真路径，不静默改写；仅支持 `verbatim` 内容模式。表格/图表/图片/不规则文本页重设计与默认策略迁移评估尚未合入 main（RF-023 开放 PR #134 在途）。
+- 优化策略：默认 `--strategy preserve`（保真重建）；旧规则化 `--strategy optimize`（RF-021/023/026，含 `p:style` 保真与稀疏 cover/summary 重排）代码已合并但路线被用户否决/暂停（RF-027 #153 CLOSED），仅保留历史兼容；旧 Golden A 冻结且尚未通过，当前主线改用设计先行新路线（见上文）。
 - 交付验证边界：`refine transform --verify-quality`（opt-in，默认不启用）在 staging 执行静态门/OOXML/真实渲染视觉门并写入 `report.json.quality`；硬门失败阻断（CLI rc=2）且不产出交付目录，渲染工具缺失显式 `quality.render=unavailable`。默认行为不跑交付级质量门，交付前需显式加 `--verify-quality`，或另行 `pptforge verify` / 渲染 + `check-visual` 验收。
 - 超容量页：多元素溢出做元素级拆页；单元素超容量默认 `needs_user`，opt-in `--split-overflow-text` 按段/句拆分（单句超容量、多 run 异构、无句级边界等不安全情况仍回退 `needs_user`）。
 - 设计文档：`docs/design/refine-v1-architecture.md`、`docs/design/refine-r3-plan.md`、`docs/design/refine-e2e-verification.md`。
 
-## 文档素材生成（plan / generate）
+## 文档素材生成（plan / generate，旧生成管线保留）
+
+GEN-001..005 已合并，`plan/generate` 命令可用；该链路保留为旧生成管线，非当前设计先行主线。GEN-005 live 评测已实际执行（`completed_with_failures`：生产提示词 generate 0/4 因不支持骨架阻断、诊断约束 2/4 全门禁通过、规则 fallback 4/4 通过；详见 [`docs/reviews/live-eval-2026-12-25.md`](docs/reviews/live-eval-2026-12-25.md)）；Golden B 尚未通过，待新路线复验。
 
 从 md / txt / docx / pdf 素材离线生成可审阅大纲与交付包（默认规则 fallback，不访问网络；`--replay` 走离线确定性 Replay 后端）：
 
@@ -142,7 +171,7 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 - 出片后在 staging 执行静态门、OOXML 预检与真实渲染视觉门（soffice→pdftoppm），结果写入 `report.json.quality`；任一硬门失败或渲染工具不可用均显式阻断（rc=2），原子提交失败回滚，不覆盖已有交付、不留残留产物；源文档只读。`--preview-dir` 须为独立目录。
 - 错误统一输出到 stderr（`错误：...`）并返回 rc=2；成功交付包不含时间戳/随机量，重复运行字节一致。设计/字段 schema 与验证证据见 `docs/design/gen-003-cli-delivery.md`。
 
-## 视觉语法：七个骨架
+## 视觉语法：11 个声明式骨架（旧 YAML 管线保留）
 
 | 骨架 | 承载的语义 | 图面形态 |
 | --- | --- | --- |
@@ -153,6 +182,10 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 | `split` | 图文对照 | 左侧深色文字栏，右侧照片满高裁剪 |
 | `table` | 原生表格对比 | 可编辑表格，表头加深、隔行浅色，总行数上限 8 行（含表头） |
 | `chart` | 原生图表趋势 | 原生可编辑图表（柱状/条形/折线/饼图），系列配色取自 theme |
+| `flow` | 3–5 步顺序流程 | 横向等宽步骤卡 + 编号徽标 + 箭头，可选底部结论带 |
+| `matrix` | 4–6 条 2 列并列矩阵 | 2 列卡片矩阵，可选底部结论带 |
+| `cover` | 稀疏封面重排 | 深底满版 + 强调竖条大标题/副标题/元信息行 |
+| `summary` | 稀疏结论页重排 | 深底满版 + 强调竖条 + 逐行结论要点 |
 
 页面只声明 `skeleton` 与语义字段，坐标由引擎推导：
 
@@ -183,6 +216,8 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 
 封面、分隔页单独放宽——那里的留白是设计意图；深底满版页不参与留白判定——背景本身就是元素。
 
+设计先行新路线另有 `pptforge review` 的设计评审（红线/AI-slop/7 维度评分/可审核结论）与可编辑语义门（原生比例、文本可编辑、notes、字体族/有效字号、SVG-only blip、外部关系）；详见 [`docs/design/design-review-cli.md`](docs/design/design-review-cli.md)。
+
 ## 设计哲学
 
 - 内容和视觉是两种认知任务，必须分成两条流水线。
@@ -192,17 +227,17 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 
 ## 状态与路线图
 
-当前是 **P0**，接口在 0.x 不承诺稳定。完整、可核验的能力清单与 Golden 验收定义见 [`docs/status.md`](docs/status.md)。
+当前是 **P0**，接口在 0.x 不承诺稳定。完整、可核验能力清单与 Golden 验收定义见 [`docs/status.md`](docs/status.md)、[`docs/design/product/delivery-plan.md`](docs/design/product/delivery-plan.md)、[`docs/design/product/golden-acceptance.md`](docs/design/product/golden-acceptance.md)。
 
-- 已实现且已验证：
-  - YAML→PPTX：实际 CLI 为 `doctor / validate / build / verify / review / check-visual / plan / generate / refine`；七骨架（`track / stat / topology / hero / split / table / chart`，含原生可编辑 table/chart 与图片骨架）；静态门 ST001–ST006、OOXML 包预检与轴 ID 修复、按页型分档的视觉门及真实渲染验证证据（见 `docs/design/render-verification.md`）；角色库（Director/Researcher/Designer/Reviewer/Pipeline）与离线 Replay 闭环（主 CLI 已通过 `plan/generate --replay` 暴露）。
-  - Refine v1：`diagnose / plan / transform / normalize / rewrite`；verbatim 保真重建、已确认 normalize 应用、opt-in 段/句级拆页、模板/母版/版式继承与交付包；RF-019 显式 AUTO_SHAPE 保真（PR #124）、RF-020 表格合并/几何与图片裁切/旋转保真（PR #125）、RF-021 opt-in optimize 文本页→`track` 骨架（PR #126）、RF-022 opt-in 交付级质量验证（PR #130）、RF-025 字体别名与诊断一致（PR #132）；Golden A/B 语料与验收入口 SV-001（PR #131）/ SV-002（PR #143，仅语料，验收未通过）。
-- 未实现 / 未验证 / 已知缺口：
-  - 主 CLI **没有** `inspect / mcp` 命令，也没有 stdio MCP 工具集；文档素材摄取（md/txt/docx/pdf，GEN-001）与大纲/证据溯源（GEN-002）已合入基线，`plan/generate --from` 交付包（GEN-003）见本分支 PR，Golden B 正式验收（GEN-004/005 与人工评分）尚未完成。
-  - `rewrite` 仅产出建议报告、暂未接入 `transform` 审批应用；离线 Replay 回归已覆盖，live 凭据已本地就绪（本地 wrapper，key 不落库）但 GEN-005 尚未运行，仍无 live 端点评测记录。
-  - Refine optimize 默认仍为 `preserve`，仅覆盖 4–5 条正文的纯文本 content 页，尚无表格/图表/图片/不规则文本页重设计（RF-023 开放 PR #134 在途）；交付级硬门为 opt-in `--verify-quality`（PR #130 已合并，默认不启用）。
-  - CI 工作流因上游 collector 401（issue #1297）临时恢复旧 inline workflows（PR #142；此前 PR #140 固定 ref 修复 415）；`render-preview` 为非阻断 job，未安装 fonts-noto-cjk；CI 未接线 Open XML SDK schema 校验（PR #121 的 `close-ticket` 修复已合并，C0 字体/schema 仍待 root 授权核实后写实）。
-  - 场景 A（3 份真实丑 PPT→optimize）与场景 B（3 份真实 md/docx/pdf→摄取→出片）语料已入库（SV-001/SV-002），但 Golden 验收尚未通过；下一步主线 RF-023（PR #134）→ GEN-003（本分支 PR）→ GEN-004/005 与 Golden B 验收，并行 RF-024（PR #138）（详见 `docs/status.md`）。
+- **当前主线（设计先行新路线，已合并到 `origin/main` `cd8b7c1`）**：AESTH-001 设计评审内核、AESTH-002 `review` CLI/渲染/可编辑语义门/VLM adapter（仅 mock 测试）、AESTH-003 SlideForge 原生适配器、AESTH-004 模板优先级与 3 stylepacks、AESTH-006a/b 原生保真与门禁校准、AESTH-005a 离线 HTML→原生桥接（`design html-to-pptx`）、STYLE-002 通用 HTML 模板引擎；C0 #156（`9919e88`）已完成 base-ref 修复、`fonts-noto-cjk` 与 Open XML SDK schema 门接入。
+- **保留的旧管线（非主线）**：YAML→PPTX（实际 CLI 为 `doctor / validate / build / verify / review / check-visual / plan / generate / refine / design`；11 骨架含 flow/matrix/cover/summary；静态门 ST001–ST006、OOXML 预检、按页型分档视觉门及真实渲染证据）；Refine v1（`diagnose / plan / transform / normalize / rewrite` 保真/规范化/拆页/质量验证）；文档生成旧管线 GEN-001..005（`plan/generate --from`，含模板/多画布；GEN-005 live 端点评测已执行并如实留档 `completed_with_failures`）；SV-001/SV-002 Golden 语料仅语料与验收入口。
+- **未实现 / 未验证 / 已知缺口**：
+  - AESTH-005b PR #166（浏览器实时 HTML 提取/安全隔离/CLI `.html` + v3 残余布局修复）**in review 未合并**；AESTH-007a in_progress、AESTH-007b pending：内容→outline/HTML 与端到端 redesign/generate CLI/交付包未上线；当前 main 无浏览器 HTML 输入或完整 redesign 命令。
+  - 标准 13.333×7.5in 密集页仍有字号/溢出问题，`wide` 20×11.25in 是当前唯一合格主交付画布；默认 profile 未定稿；PowerPoint 桌面端未核验。
+  - 真实 VLM 视觉评审/校准未完成（仅本地 mock，profile 阈值未统计校准）；Heuristic 不判断纯审美；人工 Golden A/B 盲评 0 份（目标 ≥4/5“可直接交付或小改”），旧路线 Golden A 冻结且新路线 Golden A/B 均**尚未通过**；旧规则化 optimize 已暂停/被取代（RF-027 #153 CLOSED）。
+  - 旧 Golden B 仅有老管线 GEN-001..005/GEN-005 证据（生产提示词 generate 0/4、诊断 2/4、规则 fallback 4/4），待新路线复验；`rewrite` 仅建议报告未自动应用；主 CLI **没有** `inspect / mcp` 命令，也没有 stdio MCP 工具集；外部用户验收/分发尚未完成。
+  - 旧 inline workflows 仍因上游 collector 401（issue #1297）临时保留（PR #142）；#149 draft（迁移最新 change-harness templates）待推进；C0 #156 已完成字体/schema 接入。
+  - 下一步主线：合并 #166 → AESTH-007a/b 端到端 redesign/generate CLI → 人评/标准画布/默认 profile → 真实 VLM 校准/PowerPoint 核验 → docs/分发（详见 `docs/status.md`）。
 
 未实现的能力不会写进“已实现”清单。
 
