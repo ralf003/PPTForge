@@ -1647,18 +1647,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PPTX",
         help=(
-            "用户 PPTX 模板（只读；最高优先级解析 provenance；当前 STYLE-002 仅支持"
-            "内置风格 tokens，未注入模板母版/主题的边界写入 report limitations，"
-            "不假装已套用）"
+            "用户 PPTX 模板（只读；最高优先级注入主题色/字体/画布 tokens；"
+            "母版/版式几何不继承，边界写入 report limitations，不假装套用母版）"
         ),
     )
     p_redesign.add_argument(
         "--canvas",
-        default="wide",
+        default=None,
         metavar="standard|wide",
         help=(
-            "PPTX 画布：standard=13.333×7.5in / wide=20×11.25in"
-            "（默认 wide，与已验 wide 口径一致）"
+            "PPTX 画布：standard=13.333×7.5in / wide=20×11.25in；"
+            "省略时若模板/源稿品牌画布为安全 16:9 则继承，否则默认 wide"
         ),
     )
     p_redesign.add_argument(

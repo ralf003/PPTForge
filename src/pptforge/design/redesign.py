@@ -57,10 +57,12 @@ from pptforge.design.html_template import (
     HTML_DECK_HEIGHT_PX,
     HTML_DECK_WIDTH_PX,
     HTML_TEMPLATE_ENGINE_VERSION,
+    BrandInjection,
     DeckOutline,
     SlideSpec,
     outline_to_snapshot,
     render_html_deck,
+    resolve_brand_injection,
 )
 from pptforge.design.models import DeckDesignReview, DesignProfile
 from pptforge.design.profiles import load_profile
@@ -196,17 +198,23 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _strip_control_chars(text: str) -> str:
+    return "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in text)
+
+
 def _safe_warning(value: object) -> str:
-    text = redact_report_text(str(value))
-    text = re.sub(r"\s+", " ", text).strip()
+    text = redact_report_text(_strip_control_chars(str(value)))
+    text = redact_report_text(text)
+    text = re.sub(r"\s+", " ", _strip_control_chars(text)).strip()
     if len(text) > _MAX_WARNING_TEXT:
         text = text[: _MAX_WARNING_TEXT - 1] + "…"
     return text
 
 
 def _safe_limitation(value: object) -> str:
-    text = redact_report_text(str(value))
-    text = re.sub(r"\s+", " ", text).strip()
+    text = redact_report_text(_strip_control_chars(str(value)))
+    text = redact_report_text(text)
+    text = re.sub(r"\s+", " ", _strip_control_chars(text)).strip()
     if len(text) > _MAX_LIMITATION_TEXT:
         text = text[: _MAX_LIMITATION_TEXT - 1] + "…"
     return text
@@ -401,6 +409,52 @@ def _validate_canvas(canvas: str | None) -> str:
     return value
 
 
+def _canvas_mode_for_dims(width_in: float, height_in: float) -> str:
+    for mode, (width, height) in CANVAS_SIZES_IN.items():
+        if abs(width - width_in) <= 1e-3 and abs(height - height_in) <= 1e-3:
+            return mode
+    return "custom"
+
+
+def _resolve_effective_canvas(
+    requested: str | None,
+    brand_plan: BrandInjection,
+) -> tuple[str, float, float, str, str | None]:
+    if requested is not None:
+        mode = _validate_canvas(requested)
+        width, height = CANVAS_SIZES_IN[mode]
+        override_note: str | None = None
+        if (
+            brand_plan.applied
+            and brand_plan.canvas_applied
+            and brand_plan.canvas_width_in is not None
+            and brand_plan.canvas_height_in is not None
+        ):
+            same = (
+                abs(brand_plan.canvas_width_in - width) <= 1e-3
+                and abs(brand_plan.canvas_height_in - height) <= 1e-3
+            )
+            if not same:
+                override_note = (
+                    "已按显式 --canvas 指定画布输出，未采用模板/源稿品牌画布尺寸"
+                    "（详见 design.brand_injection.canvas）。"
+                )
+        return mode, width, height, mode, override_note
+    if (
+        brand_plan.applied
+        and brand_plan.canvas_applied
+        and brand_plan.canvas_width_in is not None
+        and brand_plan.canvas_height_in is not None
+    ):
+        width = float(brand_plan.canvas_width_in)
+        height = float(brand_plan.canvas_height_in)
+        mode = _canvas_mode_for_dims(width, height)
+        converter = mode if mode in CANVAS_SIZES_IN else f"{width:g}x{height:g}"
+        return mode, width, height, converter, None
+    width, height = CANVAS_SIZES_IN[DEFAULT_CANVAS]
+    return DEFAULT_CANVAS, width, height, DEFAULT_CANVAS, None
+
+
 def _resolve_design(
     *,
     source_path: Path,
@@ -529,11 +583,12 @@ def _convert_offline(
     canvas: str,
     adapter_policy: Any,
     work_root: Path,
+    brand_tokens: Any = None,
 ) -> tuple[DeckOutline, dict[str, Any], HtmlNativeResult, dict[str, Any] | None]:
     def _attempt(
         candidate: DeckOutline, directory: Path
     ) -> tuple[dict[str, Any], HtmlNativeResult]:
-        snapshot = outline_to_snapshot(candidate, render_style_id)
+        snapshot = outline_to_snapshot(candidate, render_style_id, brand_tokens=brand_tokens)
         result = convert_html_to_native(
             snapshot,
             directory,
@@ -663,6 +718,22 @@ def _render_preview(
     return rendered, preview_info
 
 
+def _injected_brand_bits(brand_injection: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(brand_injection, Mapping) or brand_injection.get("applied") is not True:
+        return []
+    bits: list[str] = []
+    palette_source = str(brand_injection.get("palette_source", ""))
+    if palette_source in ("brand", "overrides", "brand_repaired", "overrides_repaired"):
+        bits.append("主题色")
+    font_source = str(brand_injection.get("font_source", ""))
+    if font_source in ("brand", "brand_partial"):
+        bits.append("字体")
+    canvas = brand_injection.get("canvas")
+    if isinstance(canvas, Mapping) and canvas.get("applied") is True:
+        bits.append("画布")
+    return bits
+
+
 def _design_limitations(
     *,
     design_source: DesignSource,
@@ -671,22 +742,41 @@ def _design_limitations(
     adaptation: Mapping[str, Any] | None,
     preview_info: Mapping[str, Any],
     review_verdict: str,
+    brand_injection: Mapping[str, Any] | None = None,
+    extra_limitations: Sequence[str] = (),
 ) -> list[str]:
     limitations: list[str] = []
+    bits = _injected_brand_bits(brand_injection)
+    injected_text = (
+        "/".join(bits)
+        if bits
+        else "默认安全 tokens（模板品牌 tokens 不可用或对比度不足）"
+    )
     if design_source.origin is DesignOrigin.user_template:
         limitations.append(
-            "模板已按最高优先级解析（母版/版式/主题/画布/Logo provenance 见 "
-            "design.design_source）；当前 STYLE-002 仅支持内置三风格 tokens，"
-            f"HTML/PPTX 渲染使用内置风格 {render_style_id}，"
-            "未将任意模板母版/版式/主题色/字体注入渲染，不声称已套用用户模板外观。"
+            "用户模板已按最高优先级解析并注入模板"
+            f"{injected_text}到 HTML/PPTX（沿用 {render_style_id} 版式语法）；"
+            "未将模板母版/版式几何/主题 XML 与图片资产克隆到输出，"
+            "不声称完整套用模板母版。"
         )
     elif design_source.origin is DesignOrigin.source_theme:
         limitations.append(
-            "源稿品牌主题已解析（主题色/字体/画布/Logo 元数据见 design.design_source）；"
-            "当前 STYLE-002 仅支持内置三风格 tokens，"
-            f"HTML/PPTX 渲染使用内置风格 {render_style_id}，"
-            "未将源稿主题色/字体/母版注入渲染，不声称保留源稿品牌外观。"
+            f"源稿品牌主题已解析并注入{injected_text}到 HTML/PPTX"
+            f"（沿用 {render_style_id} 版式语法）；"
+            "未将源稿母版/旧版式几何与图片资产克隆到输出，"
+            "不声称保留源稿整体外观。"
         )
+    if isinstance(brand_injection, Mapping):
+        raw_warnings = brand_injection.get("warnings")
+        if isinstance(raw_warnings, Sequence) and not isinstance(
+            raw_warnings, (str, bytes, bytearray)
+        ):
+            for item in raw_warnings:
+                if str(item).strip():
+                    limitations.append(str(item))
+    for item in extra_limitations:
+        if str(item).strip():
+            limitations.append(str(item))
     kinds = _outline_element_kinds(outline)
     if "image" in kinds:
         limitations.append(
@@ -725,7 +815,7 @@ def _design_limitations(
             "可能包含对 STYLE-002 表格/装饰形状的假阳性）；设计评审不阻断交付，"
             "需人工复核 design-review.json。"
         )
-    return [_safe_limitation(item) for item in limitations]
+    return [_safe_limitation(item) for item in _dedupe(limitations)]
 
 
 def _design_warnings(
@@ -735,6 +825,7 @@ def _design_warnings(
     conversion: Mapping[str, Any],
     adaptation: Mapping[str, Any] | None,
     preview_info: Mapping[str, Any],
+    brand_injection: Mapping[str, Any] | None = None,
 ) -> list[str]:
     warnings: list[str] = []
     for notice in design_source.notices:
@@ -742,14 +833,20 @@ def _design_warnings(
             warnings.append(notice.message)
     if design_source.origin is DesignOrigin.user_template:
         warnings.append(
-            f"用户模板已解析但当前 STYLE-002 仅支持内置风格：渲染使用 {render_style_id}，"
-            "未注入模板母版/主题色/字体（详见 limitations）"
+            f"用户模板已注入主题色/字体/画布 tokens（渲染风格 {render_style_id}）；"
+            "母版/版式未继承（详见 limitations）"
         )
     elif design_source.origin is DesignOrigin.source_theme:
         warnings.append(
-            f"源稿品牌主题已解析但当前 STYLE-002 仅支持内置风格：渲染使用 {render_style_id}，"
-            "未注入源稿主题色/字体（详见 limitations）"
+            f"源稿品牌主题色/字体/画布已注入渲染（渲染风格 {render_style_id}）；"
+            "母版/旧版式未继承（详见 limitations）"
         )
+    if isinstance(brand_injection, Mapping):
+        raw_warnings = brand_injection.get("warnings")
+        if isinstance(raw_warnings, Sequence) and not isinstance(
+            raw_warnings, (str, bytes, bytearray)
+        ):
+            warnings.extend(_safe_warning(item) for item in raw_warnings)
     warnings.extend(content.warnings)
     conv_warnings = conversion.get("warnings", [])
     if isinstance(conv_warnings, list):
@@ -818,6 +915,9 @@ def _build_report(
     render_stylepack: StylePack,
     review_profile: DesignProfile,
     canvas: str,
+    canvas_width_in: float | None,
+    canvas_height_in: float | None,
+    brand_injection: Mapping[str, Any],
     outline: DeckOutline,
     outline_sha: str,
     content: ContentOutlineResult,
@@ -887,9 +987,16 @@ def _build_report(
             "profile_version": review_profile.version,
             "canvas": {
                 "mode": canvas,
-                "width_in": CANVAS_SIZES_IN[canvas][0],
-                "height_in": CANVAS_SIZES_IN[canvas][1],
+                "width_in": (
+                    canvas_width_in if canvas_width_in is not None else CANVAS_SIZES_IN[canvas][0]
+                ),
+                "height_in": (
+                    canvas_height_in
+                    if canvas_height_in is not None
+                    else CANVAS_SIZES_IN[canvas][1]
+                ),
             },
+            "brand_injection": dict(brand_injection),
             "design_source": design_source.to_dict(),
             "notices": [notice.to_dict() for notice in design_source.notices],
         },
@@ -1401,7 +1508,9 @@ def redesign_source(
     默认离线主路径（``outline_to_snapshot`` 直接喂给 ``convert_html_to_native``），
     无浏览器/Playwright 依赖；可选 ``preview=True`` 用 render/preview 生成 PNG/contact sheet。
     """
-    resolved_canvas = _validate_canvas(canvas)
+    requested_canvas = canvas
+    if requested_canvas is not None:
+        _validate_canvas(requested_canvas)
     try:
         validated_dpi = validate_dpi(dpi)
     except DesignInputError as exc:
@@ -1431,13 +1540,43 @@ def redesign_source(
             template_path=template_path,
             profile_id=profile,
         )
+        brand_tokens = (
+            design_source
+            if design_source.origin
+            in (DesignOrigin.user_template, DesignOrigin.source_theme)
+            else None
+        )
+        try:
+            brand_plan = resolve_brand_injection(
+                render_style_id, brand_tokens=brand_tokens
+            )
+        except (DesignValidationError, ValueError) as exc:
+            raise RedesignError(
+                f"品牌 token 注入解析失败：{redact_report_text(str(exc))}",
+                code="redesign_brand_token_invalid",
+            ) from exc
+        canvas_mode, canvas_width, canvas_height, converter_canvas, canvas_override_note = (
+            _resolve_effective_canvas(requested_canvas, brand_plan)
+        )
+        brand_injection = brand_plan.to_dict()
+        brand_injection["effective_canvas"] = {
+            "mode": canvas_mode,
+            "width_in": canvas_width,
+            "height_in": canvas_height,
+        }
+        if canvas_override_note is not None:
+            brand_canvas_info = brand_injection.get("canvas")
+            if isinstance(brand_canvas_info, dict):
+                brand_canvas_info["applied"] = False
+                brand_canvas_info["reason"] = "explicit_canvas_override"
         adapter_policy, design_policy = _build_policies(design_source, review_profile)
         final_outline, _snapshot, native, adaptation = _convert_offline(
             content.outline,
             render_style_id=render_style_id,
-            canvas=resolved_canvas,
+            canvas=converter_canvas,
             adapter_policy=adapter_policy,
             work_root=work_root,
+            brand_tokens=brand_tokens,
         )
         raw_conversion_report = native.report
         if not isinstance(raw_conversion_report, Mapping):
@@ -1482,7 +1621,12 @@ def redesign_source(
                 issues=list(editability.issues),
             )
         try:
-            html_deck = render_html_deck(final_outline, render_style_id)
+            html_deck = render_html_deck(
+                final_outline,
+                render_style_id,
+                brand_tokens=brand_tokens,
+                canvas=(canvas_width, canvas_height),
+            )
         except (DesignValidationError, ValueError) as exc:
             raise RedesignError(
                 f"HTML 渲染失败：{redact_report_text(str(exc))}",
@@ -1534,6 +1678,10 @@ def redesign_source(
             adaptation=adaptation,
             preview_info=preview_info,
             review_verdict=review.verdict,
+            brand_injection=brand_injection,
+            extra_limitations=(
+                (canvas_override_note,) if canvas_override_note is not None else ()
+            ),
         )
         warnings = _design_warnings(
             design_source,
@@ -1542,6 +1690,7 @@ def redesign_source(
             conversion_report,
             adaptation,
             preview_info,
+            brand_injection=brand_injection,
         )
         if review.verdict == "fail":
             warnings.append(
@@ -1570,6 +1719,7 @@ def redesign_source(
             "command": "redesign",
             "schema_version": REDESIGN_SCHEMA_VERSION,
             "design_source": design_source.to_dict(),
+            "brand_injection": brand_injection,
             "provenance": {
                 "source_format": source_format,
                 "source_sha256": source_sha,
@@ -1577,7 +1727,11 @@ def redesign_source(
                 "render_style": render_style_id,
                 "render_style_version": stylepack.version,
                 "profile_id": review_profile.profile_id,
-                "canvas": resolved_canvas,
+                "canvas": canvas_mode,
+                "canvas_size": {
+                    "width_in": canvas_width,
+                    "height_in": canvas_height,
+                },
                 "engine_version": REDESIGN_ENGINE_VERSION,
                 "content_outline": content.provenance.get("source", {}),
             },
@@ -1615,7 +1769,10 @@ def redesign_source(
             render_style_id=render_style_id,
             render_stylepack=stylepack,
             review_profile=review_profile,
-            canvas=resolved_canvas,
+            canvas=canvas_mode,
+            canvas_width_in=canvas_width,
+            canvas_height_in=canvas_height,
+            brand_injection=brand_injection,
             outline=final_outline,
             outline_sha=outline_sha,
             content=content,

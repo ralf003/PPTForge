@@ -4,7 +4,8 @@
 - 分支：`agent/aesth007b-redesign-cli-20261226-1350`
 - 基线：`origin/main` `8218b48`（STYLE-002 #167、AESTH-005a/005b #164/#166、AESTH-006a/b #163/#165、AESTH-007a #169、AESTH-001..004 已合）
 - 更新（AESTH-008，基于 `origin/main` `c002e4e`）：修复真实导出暴露的超密分页过度、稀疏页留白/墨迹不足、`--preview` 视觉门非阻断误导；阈值与角色分档未放宽，标定与实测见 `docs/design/redesign-quality-calibration.md`。
-- 范围：`src/pptforge/design/redesign.py`、`src/pptforge/design/html_template.py`、`src/pptforge/cli.py`、`src/pptforge/design/__init__.py`（薄导出）、`tests/test_aesth007b_redesign_pipeline.py`、`tests/test_aesth008_redesign_quality.py`、本文件与校准文档。
+- 更新（AESTH-009，基于 `origin/main` `390cab3`）：用户模板/源稿品牌 tokens（色板/字体/画布）实际注入 STYLE-002 HTML、snapshot 与原生 PPTX，优先级 `用户模板 > 显式 style > 源稿品牌 > 内置预设`；详见 `docs/design/template-brand-injection.md`。
+- 范围：`src/pptforge/design/redesign.py`、`src/pptforge/design/html_template.py`、`src/pptforge/cli.py`、`src/pptforge/design/__init__.py`（薄导出）、`tests/test_aesth007b_redesign_pipeline.py`、`tests/test_aesth008_redesign_quality.py`、`tests/test_aesth009_template_injection.py`、本文件、校准文档与 `docs/design/template-brand-injection.md`。
 - 不变量：不新增依赖（仍仅 python-pptx / PyYAML / Pillow）、不改 adapters/editability/critics 核心逻辑、不改旧测试、源文件只读、无联网/LLM/浏览器依赖。
 
 ## 1. 目标与总体架构
@@ -21,11 +22,13 @@ ContentOutlineResult(outline=DeckOutline, provenance, warnings, unsupported)
   │    priority: user_template > user_style > source_theme > preset_style
   │    → DesignSource (provenance/notices/metadata/tokens) + render_style_id + review profile
   │    → design_source_allowed_font_families + design_source_to_gate_policy（fonts/reading/size）
+  │    → AESTH-009 resolve_brand_injection(render_style_id, brand_tokens=design_source)
+  │       色板/字体/画布安全校验、WCAG 修正/回退与 warnings；模板最高优先级
   ▼
 离线主路径（无浏览器/无 Playwright）
-  outline_to_snapshot(outline, render_style_id)  ──▶ STYLE-002 规范 snapshot
-  render_html_deck(outline, render_style_id)    ──▶ deck.html（1920×1080，data-notes，无脚本/无外链标签）
-  convert_html_to_native(snapshot, canvas, policy) ──▶ 原生可编辑 deck.pptx（snapshot 输入）
+  outline_to_snapshot(outline, render_style_id, brand_tokens=...)  ──▶ STYLE-002 规范 snapshot（含品牌色/字体）
+  render_html_deck(outline, render_style_id, brand_tokens=...)    ──▶ deck.html（1920×1080，CSS 变量+品牌元数据）
+  convert_html_to_native(snapshot, canvas, policy) ──▶ 原生可编辑 deck.pptx（品牌色/字体/画布实际写入）
   ▼
 验证与评审
   adapter gates（static / ooxml / semantic / policy）
@@ -67,8 +70,8 @@ pptforge redesign <source> --out <dir> [options]
 
 | `--out DIR` | 必填 | 交付目录；成功时原子替换受管交付文件并保留无关用户文件；失败不产生/不覆盖已有交付；不能包含源文件 |
 | `--style editorial\|swiss\|technical` | 自动 | 不传时按优先级自动解析（见 §3）；无显式风格且无模板/源品牌时预设回退 `swiss`；未知值由 `get_stylepack`/`resolve_design_source` 校验并 rc=2（不使用 argparse choices） |
-| `--template PPTX` | 无 | 用户模板（只读；拒绝位于 `--out` 内或与 `--report` 同路径）；最高优先级解析 provenance；**当前不会注入任意模板母版/主题**，限制写入 report/design-review，不假装已套用 |
-| `--canvas standard\|wide` | `wide` | `standard=13.333×7.5in` / `wide=20×11.25in`（默认与已验 wide 口径一致）；未知值由 `_validate_canvas` 校验并 rc=2（不使用 argparse choices） |
+| `--template PPTX` | 无 | 用户模板（只读；拒绝位于 `--out` 内或与 `--report` 同路径）；最高优先级注入主题色/字体/安全画布 tokens；不克隆母版/版式几何/主题 XML，边界写入 report/design-review limitations；缺失/损坏 rc=2 无残留 |
+| `--canvas standard\|wide` | 省略自动 | 显式指定 `standard=13.333×7.5in` / `wide=20×11.25in`；省略时若模板/源稿品牌画布为安全 16:9（≥13.333in）则继承，否则默认 `wide`；未知值由 `_validate_canvas` 校验并 rc=2（不使用 argparse choices） |
 | `--preview` | 关 | 用现有 render/preview（soffice→pdftoppm）生成逐页 PNG + contact sheet，并执行**阻断式视觉门**（`quality.visual.blocking=true`，未通过 rc=2、不产生/不覆盖交付）；工具缺失显式报错 rc=2 |
 | `--dpi N` | `110` | 预览 DPI（72..300；CLI 解析整数后由 `validate_dpi` 校验，非整数/越界 rc=2） |
 | `--profile NAME` | 自动映射 | 覆盖评审 profile（内置 editorial/consulting/swiss/technical/executive）；未知值 rc=2 |
@@ -90,10 +93,15 @@ pptforge redesign <source> --out <dir> [options]
 3. **源稿品牌**：输入为 `.pptx` 且检测到非 Office 默认品牌主题时解析 source_theme；
 4. **内置预设**：无上述来源时回退内置 `swiss`（文档输入无源 PPT 品牌时走此路径）。
 
-当前 STYLE-002 HTML 模板引擎**只接受内置三风格 tokens**，不能注入任意模板/源稿的母版、版式、主题色、字体：
+AESTH-009 起，`resolve_design_source` 解析出的模板/源稿品牌 tokens 会实际注入 STYLE-002 渲染，同时保留三风格排版语法：
 
-- 对 `user_template` / `source_theme`：`report.design.origin` 如实记录解析结果与完整 `design_source` provenance；`report.design.render_style` 记录实际渲染使用的内置风格（无显式风格时回退 `swiss`；模板+显式 `--style` 时显式风格仅作为渲染风格）；`limitations` 与 `warnings` 明确声明**未注入模板/源稿母版/主题色/字体、不声称已套用外观**；design-review appendix 同步记录。
-- 没有静默降级：模板/源文件缺失或损坏由 `resolve_design_source`/输入校验显式报错；模板解析 notices（如 DS006/DS007）保留在 `design.notices`。
+- **优先级**：`user_template > user_style（显式 --style）> source_theme > preset_style`。模板存在时，即使同时给 `--style` 也使用模板色板/字体/安全画布，`--style` 仅决定版式语法（`render_style`）；无模板时显式 `--style` 覆盖源稿品牌；只有无模板且无显式 style 的源 PPTX 才注入源稿品牌；无品牌来源回退内置风格 tokens。
+- **token 注入**：从 `DesignSource.tokens` 提取 9 个语义色板 token、display/body/mono 字体栈与画布；通过可选参数 `brand_tokens`/`overrides` 注入 `render_html_deck` 与 `outline_to_snapshot` 的 `_Context` / CSS 变量（`--color-*`、`--font-*`、品牌/画布 metadata 属性），并落到 snapshot 颜色/字体与原生 PPTX 实际形状填充、文本颜色与字体名（latin/ea/cs）。
+- **对比度安全**：按 stylepack 同一套 9 项 WCAG 检查校验注入色板；不足时优先按内置安全 token 局部修正，仍不满足则整体回退内置风格安全色板；warning 记录失败 pair 与处理结果，不产出不可读稿。缺字段回退默认并记录 warning/limitation。
+- **字体策略**：仅允许 PowerPoint 静态门/`allowed_font_families` 认可的 Microsoft YaHei 体系字体名；不允许的字体回退内置风格字体栈并记录 warning；`design_source_allowed_font_families` 机制不变。
+- **画布**：模板/源稿 slide size 仅在 16:9（±0.5%）且宽度 13.333–40in（含边界）时继承；显式 `--canvas` 优先于自动继承（report 记录未采用品牌画布，`render_html_deck` 接收 effective canvas 使 `deck.html` CSS/data 属性与报告/原生画布一致）；品牌 payload 不安全尺寸回退默认 `wide` 并记录 warning，显式 `overrides.canvas` 违反同一策略直接抛 `DesignValidationError`；HTML 固定 1920×1080 布局，画布尺寸经 snapshot 转换写入原生 PPTX 实际页面尺寸。
+- **明确边界**：只注入主题色/字体/画布 tokens，**未将模板/源稿母版、版式几何、主题 XML 与图片资产克隆到输出**，不声称完整套用模板母版外观；`report.design.brand_injection`、`limitations`、`warnings` 与 design-review appendix 如实记录（模板/源稿限制文案保留“未将”说明）。
+- 没有静默降级：模板/源文件缺失或损坏由 `resolve_design_source`/输入校验显式报错 rc=2；模板解析 notices（如 DS004/DS006/DS007）保留在 `design.notices`；模板路径/内部路径不进入 HTML/报告/CLI 输出。
 - 评审 profile：默认 `design_source_to_review_profile(design_source)`（user_style/preset 映射对应 stylepack profile；template/source_theme 映射 consulting；`--profile` 可覆盖）；adapter/design 门禁策略通过 `design_source_allowed_font_families` + `design_source_to_gate_policy` 带入 allowed_font_families、font_size_mode（projection/reading）、reading_min_font_pt 与字号下限，避免默认 YaHei heuristic 误杀真实字体。
 
 ## 4. 质量门、评审与失败语义
@@ -141,10 +149,10 @@ pptforge redesign <source> --out <dir> [options]
 
 | 文件 | schema / 内容 |
 | --- | --- |
-| `deck.pptx` | STYLE-002 snapshot 离线转换的原生可编辑 PPTX（画布默认 20×11.25in wide；全部文字/数字/表格文本/图表数据/notes 原生可编辑；字体由 design source policy 允许） |
-| `deck.html` | STYLE-002 静态 HTML：1920×1080、样式内联、`data-pptf-style`、`data-notes`（每页）、无 `<script>`/无外链资源标签 |
+| `deck.pptx` | STYLE-002 snapshot 离线转换的原生可编辑 PPTX（画布默认 wide；模板/源稿安全画布可按优先级继承，如 16×9；全部文字/数字/表格文本/图表数据/notes 原生可编辑；模板/源稿品牌色与允许字体名实际写入形状/文本；不克隆母版/版式 XML） |
+| `deck.html` | STYLE-002 静态 HTML：1920×1080、样式内联、`data-pptf-style`、`data-notes`（每页）、无 `<script>`/无外链资源标签；品牌注入时 `--color-*`/`--font-*` 与 `--pptf-brand-*`/`data-pptf-brand-*`/`data-pptf-canvas-*` 反映模板/源稿 tokens |
 | `outline.json` | 最终渲染所用 `DeckOutline.to_dict()`（纯 STYLE-002 大纲 schema；可直接 `DeckOutline.from_dict`；若触发超密续页则为拆分后大纲） |
-| `design-review.json` | `DeckDesignReview` schema + `appendix`：`design_source`、`provenance`、`limitations`、`editability`、`semantic_gate`、`render`、`adaptations`、`warnings_count` |
+| `design-review.json` | `DeckDesignReview` schema + `appendix`：`design_source`、`brand_injection`、`provenance`（含 canvas/canvas_size）、`limitations`、`editability`、`semantic_gate`、`render`、`adaptations`、`warnings_count` |
 | `editable-map.json` | AESTH-005a/b adapter editable map（`schema_version=1`、`adapter=slideforge_native`、逐页/逐元素原生映射；源转换为 `editable_map.json` 后规范命名为 `editable-map.json`） |
 | `conversion-report.json` | AESTH-005b 转换报告（`bridge=html_native`、`source.kind=snapshot`、gates、native_ratio/text_editable、warnings、skipped、font_policy 等） |
 | `report.json` | 交付总报告（见下） |
@@ -166,7 +174,18 @@ pptforge redesign <source> --out <dir> [options]
     "style_id": "swiss|null", "style_version": "...",
     "render_style": "swiss", "render_style_version": "1.0.0",
     "profile_id": "swiss", "profile_version": "...",
-    "canvas": {"mode": "wide", "width_in": 20.0, "height_in": 11.25},
+    "canvas": {"mode": "standard|wide|custom", "width_in": 20.0, "height_in": 11.25},
+    "brand_injection": {
+      "applied": true, "origin": "user_template|source_theme|brand_tokens|overrides|null",
+      "palette_source": "brand|brand_repaired|overrides_repaired|stylepack|stylepack_fallback|safe_fallback",
+      "palette": {"background": "#...", "accent": "#...", "...": "..."},
+      "palette_replaced": [], "font_source": "brand|brand_partial|stylepack|stylepack_fallback",
+      "font_families": {"display": "...", "body": "...", "mono": "..."},
+      "fonts": {"display": ["..."], "body": ["..."], "mono": ["..."]},
+      "font_strategy": "...", "canvas": {"applied": true, "width_in": 16.0, "height_in": 9.0, "reason": null},
+      "metadata": {"source_kind": "...", "brand_detected": true, "theme_name": "..."},
+      "warnings": [], "effective_canvas": {"mode": "custom", "width_in": 16.0, "height_in": 9.0}
+    },
     "design_source": {"...": "AESTH-004 DesignSource.to_dict()"},
     "notices": [{"code": "...", "level": "...", "message": "..."}]
   },
@@ -207,7 +226,7 @@ pptforge redesign <source> --out <dir> [options]
 }
 ```
 
-- 报告与 JSON 附录统一脱敏：不含内部临时/staging/绝对路径、不含源正文/标题/备注文本；`report.source` 仅格式/sha256/字节数/源页数；`report.design.design_source` 仅结构化 provenance/metadata/tokens；`content.content.warnings`/`unsupported` 仅结构化映射信息；`report.json` 中不包含交付目录路径。`Limitations` 记录模板/源品牌边界、图片占位、图表类型重绘、续页、评审/视觉门说明。
+- 报告与 JSON 附录统一脱敏：不含内部临时/staging/绝对路径、不含源正文/标题/备注文本；`report.source` 仅格式/sha256/字节数/源页数；`report.design.design_source` 仅结构化 provenance/metadata/tokens；`report.design.brand_injection` 仅结构化 token 结果/warnings，不含模板路径/文件名；`brand_injection.warnings` 在被拒字体名/自由文本进入 report warning、`brand_injection.warnings`、design-review appendix 前统一脱敏路径/凭据/控制字符（`redact_report_text` + 控制符清理 + 截断）；`content.content.warnings`/`unsupported` 仅结构化映射信息；`report.json` 中不包含交付目录路径。`Limitations` 记录模板/源品牌 token 注入边界（未克隆母版/版式/主题 XML/图片）、WCAG/字体/画布回退、图片占位、图表类型重绘、续页、评审/视觉门说明。
 - `warnings_summary` 是给用户/CLI 的分类汇总：`total` 与 `report.warnings` 等长；`unsupported.by_reason/by_source_kind` 仅含脱敏分类计数，不改变 `report.warnings`/`content.unsupported` 的全量结构化记录，也不据此声称文字保真（正文/数字/notes 以 adapter 门与 editability 门校验为准）。
 - 确定性：无时间戳、随机量、临时路径；`redesign` 输出端将 `deck.pptx` 规范化 ZIP（条目按文件名排序、`date_time` 固定 `1980-01-01 00:00:00`、固定属性/压缩类型、重写后校验可读性），并同步更新 `conversion-report.json`/`report.json` 的 `output_sha256` 与 design review 的 `input_sha256` 基于规范化后的 `deck.pptx`；同一输入/参数重复运行，固定 JSON 与 `deck.pptx`/`deck.html` 字节一致且跨时间/时区稳定（`--preview` PNG 字节依赖本机 LibreOffice/pdftoppm 版本，不承诺跨机一致）。
 
@@ -216,6 +235,8 @@ pptforge redesign <source> --out <dir> [options]
 ### 6.1 合成回归
 
 `tests/test_aesth007b_redesign_pipeline.py`（无 skip）覆盖：合成 PPTX（cover/content/table/chart/notes/summary）端到端交付包与全部 schema；三风格；确定性；md/txt 文档输入；模板来源优先级与限制；源稿品牌 source_theme 限制；`--preview`（注入 fake render 工具，不依赖本机 soffice 即可测）；错误输入与硬门失败 rc=2/无残留/已有交付不被覆盖；预览工具缺失阻断；CLI `--json`/`--report`/重跑替换受管文件并清理 stale preview；超密要点续页保真；outline 纯 schema；源位于输出树拒绝；报告脱敏。
+
+`tests/test_aesth009_template_injection.py`（无 skip）覆盖：合成模板（自定义主色/背景/字体/slide size 16×9）与合成品牌源稿；模板 > 显式 style > 源稿品牌 > 内置预设优先级；HTML CSS/变量/snapshot/原生 PPTX 实际含模板色/字体/画布；源稿品牌注入与无品牌回退默认；WCAG 对比度不足局部修正/回退 warning 与 report limitations；不允许字体/不安全画布/缺字段回退；invalid/damaged/空/错误扩展名模板 rc=2 无残留/不覆盖已有交付/模板只读；模板路径/主题名/内部路径脱敏；三风格语法/native gates/可编辑与确定性；不可信字体警告（控制字符/凭据/路径）在 report/design-review/appendix 的脱敏；显式 `--canvas` 覆盖品牌画布时 HTML effective canvas 与 report/native 一致；`overrides.canvas` 16:9/13.333–40in 策略 `DesignValidationError` 与 13.333/13.33 边界。
 
 ### 6.2 真实样例 v2 本地复验（仅本地 `/home/10053917/PPTForge_demo/redesign-v2`，不入库）
 
@@ -234,23 +255,35 @@ pptforge redesign <source> --out <dir> [options]
 - v1 私有稿对照：swiss 14→31 页且 visual issues=13、editorial visual issues=1、technical visual issues=0；v2 均 14 页、0 issue、review 仍为 `needs_human`（不伪装 pass）。
 - 私有稿 189 个非文本 "other" 装饰形状由 AESTH-007a 记为 `content.unsupported`，按 `by_reason` 汇总在 `warnings_summary`；正文/数字/notes 经 adapter editability 与 semantic 门核对（notes 14/14、native=1.0、editable_text_ratio=1.0）。
 - 文档输入 v2 的 review 仅剩风格层级提示 `HIER003`（advisory，非阻断，verdict 仍为 needs_human；最高分稿件为 98.2，非 100）；不把 advisory 伪报为 pass。
-- 本机未验证 PowerPoint 桌面端渲染；预览 PNG 依赖本机 LibreOffice/pdftoppm。模板/源品牌母版仍未注入（见 §3/§7）。
+- 本机未验证 PowerPoint 桌面端渲染；预览 PNG 依赖本机 LibreOffice/pdftoppm。模板/源品牌母版/版式几何仍未注入（色板/字体/安全画布 tokens 已注入，见 §3/§7）。
 
-### 6.3 验证命令
+### 6.3 真实模板注入本地复验（AESTH-009，仅本地 `PPTForge_demo/redesign-template-v1`，不入库）
+
+干净 venv `/home/10053917/civenv-aesth009` 安装 `.[dev]`，用真实私有 14 页 PPTX + 本地自建合成模板（`Microsoft YaHei UI`、主色 `0F5C99`、背景 `F5F1E8`、前景 `112233`、16×9in）执行：
 
 ```bash
-/home/10053917/civenv-aesth008/bin/ruff check src tests
-/home/10053917/civenv-aesth008/bin/mypy src
-/home/10053917/civenv-aesth008/bin/pytest
+pptforge redesign <私有稿.pptx> --template <synthetic_brand_template.pptx>   --style swiss --out <local>/redesign-template-v1/ --preview
+```
+
+结果：rc=0；`origin=user_template`、`render_style=swiss`、`canvas={mode:custom,width_in:16.0,height_in:9.0}`；`brand_injection.palette_source=brand`（无回退）、`font_families={display/body/mono: Microsoft YaHei UI}`、`canvas.applied=true`；静态/OOXML/语义/策略/可编辑语义/渲染视觉门全通过（14 页、0 visual issue；墨迹 18.6%–33.1%、最大空白 34.9%）；`native_ratio=1.0`、可编辑文本比例 1.0、notes 14/14、min_font_pt=13.0；`deck.pptx` 实际 16×9in，slide XML 含 `F5F1E8`/`0F5C99`/`112233`/`445566` 与 `Microsoft YaHei UI`（latin/ea/cs 均为模板字体）；`deck.html` 含对应 `--color-*`/`--font-*` 与 `data-pptf-brand-*`/`data-pptf-canvas-*`；模板字节只读未改动；report/design-review 无模板路径/私有路径。warnings 194 = 未映射源元素 189（decoration_not_preserved 109 + unsupported_shape 80）+ 转换 4 + 模板注入提示 1。`needs_human` 仍为离线 heuristic advisory。
+
+与既有 swiss 视觉对照显示，模板注入只替换配色/字体/画布与元数据，不改写 swiss 版式语法，密集旧稿的既有内容密度表现与注入前一致；视觉硬门（结构阈值）通过，最终视觉美学仍保留人工确认位。
+
+### 6.4 验证命令
+
+```bash
+TMPDIR=/home/10053917/tmp-aesth009 /home/10053917/civenv-aesth009/bin/ruff check src tests
+TMPDIR=/home/10053917/tmp-aesth009 /home/10053917/civenv-aesth009/bin/mypy src
+TMPDIR=/home/10053917/tmp-aesth009 /home/10053917/civenv-aesth009/bin/pytest
 ```
 
 ## 7. 已知边界与残余限制
 
-1. 用户模板/源稿品牌仅解析 provenance 与优先级，不注入母版/版式/主题色/字体（STYLE-002 仅内置三风格 tokens）；不静默假称已套用。
+1. 用户模板/源稿品牌已注入主题色/字体/安全画布 tokens（含 WCAG/字体/画布回退），但**不克隆母版、版式几何、主题 XML 与图片资产**；STYLE-002 排版语法仍由内置三风格决定，不静默假称完整套用模板母版外观。
 2. 图片元素仅保留 STYLE-002 占位框 + 相对路径文本，不导出/内嵌源图片二进制；图表按 STYLE-002 原生柱/条重绘，原图表类型不保留（数据保留）；源稿非文本装饰形状可能被记为 unsupported。
 3. 超密要点页优先由 swiss/editorial 自适应多栏布局在单页消化（方向：保持原页数）；仅在仍重叠时按 24/18/12/8 条上限均衡续页，页数可能与源稿不再一一对应；条目/顺序/notes 全量保留。
 4. 离线 HeuristicCritic 不替代人工/VLM 审美确认；其 `SLOP002` 对 STYLE-002 表格/装饰形状可能假阳性（editorial/technical 合成表格用例复现），当前为 advisory，不阻断硬门，需人工复核 design-review。
 5. 视觉门阈值未改动（内容页墨迹 ≥15%、最大空白 ≤28%；cover/section/summary 分档），`--preview` 下已作为阻断硬门；标定依据与逐项修复见 `docs/design/redesign-quality-calibration.md`。文档输入 residual `HIER003` 为 advisory 提示，不影响硬门。
 6. 默认无 live HTML/浏览器提取路径；`deck.html` 为静态独立审阅产物。预览 PNG 字节依赖本机 LibreOffice/pdftoppm 版本。
-7. 字体仅写 OOXML 字体名（Microsoft YaHei 体系），不打包字体；查看端缺字体时由系统回退。
+7. 字体仅写 OOXML 字体名（Microsoft YaHei 体系，含模板/源稿允许的 `Microsoft YaHei UI`/`微软雅黑` 等别名），不打包字体；模板字体不在允许清单时回退风格默认字体栈并记录 warning；查看端缺字体时由系统回退。
 8. 不改 `pyproject.toml` 依赖、C0/`examples/**`/`docs/overnight/**`/`.kilo/**`、旧测试、adapters/editability/critics 核心逻辑。
