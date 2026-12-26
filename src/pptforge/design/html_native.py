@@ -87,9 +87,16 @@ _NATIVE_TEXT_FIELDS = frozenset(
     getattr(NativeTextBlock, "__dataclass_fields__", {}).keys()
 )
 _NATIVE_TEXT_RUN_CLS: Any = getattr(_blueprint_module, "NativeTextRun", None)
+_NATIVE_RUN_FIELDS = (
+    frozenset(getattr(_NATIVE_TEXT_RUN_CLS, "__dataclass_fields__", {}).keys())
+    if _NATIVE_TEXT_RUN_CLS is not None
+    else frozenset()
+)
 _RICH_TEXT_SUPPORTED = bool(
     _NATIVE_TEXT_RUN_CLS is not None
     and {"font_family", "italic", "runs", "char_spacing_pt"} <= _NATIVE_TEXT_FIELDS
+    and {"italic", "font_family", "font_size_pt", "char_spacing_pt"}
+    <= _NATIVE_RUN_FIELDS
 )
 
 _PT_PER_IN = 72.0
@@ -100,11 +107,9 @@ _DISPLAY_CONFLICT_LIMIT_IN2 = 0.25
 _SAFE_IMAGE_FORMATS: dict[str, str] = {
     "PNG": "png",
     "JPEG": "jpg",
-    "JPG": "jpg",
     "GIF": "gif",
     "BMP": "bmp",
     "TIFF": "tiff",
-    "WEBP": "webp",
 }
 _CANVAS_STANDARD_ALIASES = {"standard", "default", "std"}
 _CANVAS_WIDE_ALIASES = {"wide", "large", "large20", "wide20"}
@@ -1280,7 +1285,7 @@ def _default_notes(
     images: int,
 ) -> str:
     if images:
-        method = "混合：正文/标题/形状/线条为原生；插画为高 DPI 透明 PNG 图片层（非整页截图）"
+        method = "混合：正文/标题/形状/线条为原生；插画/图片为图片层（非整页截图）"
     else:
         method = "全原生：文字/形状/线条；无位图"
     return (
@@ -2074,22 +2079,29 @@ _YAHEI_FAMILY_KEYS = frozenset(
 )
 
 
-def _policy_font_settings(policy: Any) -> tuple[tuple[str, ...], str]:
+def _policy_allowed_families(policy: Any) -> tuple[str, ...]:
     allowed_fn = getattr(policy, "allowed_families", None)
-    raw: Any
+    raw: Any = None
     if callable(allowed_fn):
         raw = allowed_fn()
-    else:
+    if raw is None:
+        raw = getattr(policy, "allowed_font_families", None)
+    if raw is None:
         raw = [getattr(policy, "require_font_family", FONT_FAMILY)]
-    families: list[str] = []
     if isinstance(raw, str):
         raw = [raw]
+    families: list[str] = []
     if isinstance(raw, (list, tuple, set, frozenset)):
         for item in raw:
             if isinstance(item, str) and item.strip():
                 families.append(item.strip())
     if not families:
         families = [FONT_FAMILY]
+    return tuple(families)
+
+
+def _policy_font_settings(policy: Any) -> tuple[tuple[str, ...], str]:
+    families = list(_policy_allowed_families(policy))
     lookup = {_font_family_key(item): item for item in families}
     fallback = families[0]
     required = getattr(policy, "require_font_family", FONT_FAMILY)
@@ -2209,12 +2221,14 @@ def _editability_policy_from_adapter(policy: Any) -> EditabilityGatePolicy:
         "font_size_mode",
         "reading_min_font_pt",
     ):
-        if name not in design_fields or not hasattr(policy, name):
+        if name not in design_fields:
             continue
-        value = getattr(policy, name)
         if name == "allowed_font_families":
-            value = tuple(str(item) for item in (value or ()))
-        kwargs[name] = value
+            kwargs[name] = tuple(_policy_allowed_families(policy))
+            continue
+        if not hasattr(policy, name):
+            continue
+        kwargs[name] = getattr(policy, name)
     try:
         return EditabilityGatePolicy(**kwargs)
     except Exception as exc:
@@ -2228,7 +2242,7 @@ def _editability_policy_can_represent(policy: Any) -> bool:
     design_fields = frozenset(
         getattr(EditabilityGatePolicy, "__dataclass_fields__", {}).keys()
     )
-    allowed = tuple(getattr(policy, "allowed_font_families", ()) or ())
+    allowed = _policy_allowed_families(policy)
     required = getattr(policy, "require_font_family", FONT_FAMILY)
     required_key = _font_family_key(str(required))
     nondefault = [item for item in allowed if _font_family_key(str(item)) != required_key]
@@ -2281,6 +2295,38 @@ def _optional_override(value: Any, name: str, *, allow_empty: bool = False) -> s
     if not allow_empty and not value.strip():
         raise _fail("invalid_argument", f"{name} 不能为空白字符串")
     return value
+
+
+def _make_native_text_run(
+    run_cls: Any,
+    run_fields: frozenset[str],
+    *,
+    text: str,
+    bold: bool | None,
+    italic: bool | None,
+    color: str | None,
+    font_family: str | None,
+    font_size_pt: float | None,
+    char_spacing_pt: float | None,
+) -> Any | None:
+    if run_cls is None:
+        return None
+    kwargs: dict[str, Any] = {"text": text}
+    optional = {
+        "bold": bold,
+        "italic": italic,
+        "color": color,
+        "font_family": font_family,
+        "font_size_pt": font_size_pt,
+        "char_spacing_pt": char_spacing_pt,
+    }
+    for key, value in optional.items():
+        if key in run_fields:
+            kwargs[key] = value
+    try:
+        return run_cls(**kwargs)
+    except TypeError:
+        return None
 
 
 def _map_snapshot_page(
@@ -2585,25 +2631,30 @@ def _map_snapshot_page(
             )
             if effective_spacing not in (None, 0.0):
                 diag.letter_spacing_runs += 1
-            if _NATIVE_TEXT_RUN_CLS is not None:
-                native_runs.append(
-                    _NATIVE_TEXT_RUN_CLS(
-                        text=run_spec.text,
-                        bold=run_bold,
-                        italic=run_italic,
-                        color=run_color,
-                        font_family=run_family,
-                        font_size_pt=run_size_pt,
-                        char_spacing_pt=run_spacing_pt,
-                    )
+            if _RICH_TEXT_SUPPORTED and _NATIVE_TEXT_RUN_CLS is not None:
+                constructed = _make_native_text_run(
+                    _NATIVE_TEXT_RUN_CLS,
+                    _NATIVE_RUN_FIELDS,
+                    text=run_spec.text,
+                    bold=run_bold,
+                    italic=run_italic,
+                    color=run_color,
+                    font_family=run_family,
+                    font_size_pt=run_size_pt,
+                    char_spacing_pt=run_spacing_pt,
                 )
+                if constructed is None:
+                    native_runs = []
+                    run_texts = []
+                    break
+                native_runs.append(constructed)
             run_texts.append(run_spec.text)
         if not remapped_runs:
             if item.spec.italic:
                 diag.italic_runs += 1
             if item.spec.letter_spacing_px not in (None, 0.0):
                 diag.letter_spacing_runs += 1
-        if "".join(run_texts) != item.layout.text:
+        if not _RICH_TEXT_SUPPORTED or "".join(run_texts) != item.layout.text:
             native_runs = []
         block_kwargs: dict[str, Any] = {
             "text": item.layout.text,
@@ -2616,13 +2667,13 @@ def _map_snapshot_page(
             "valign": item.spec.valign,
             "line_spacing": round(line_spacing, 3),
         }
-        if "font_family" in _NATIVE_TEXT_FIELDS:
+        if _RICH_TEXT_SUPPORTED and "font_family" in _NATIVE_TEXT_FIELDS:
             block_kwargs["font_family"] = block_family
-        if "italic" in _NATIVE_TEXT_FIELDS:
+        if _RICH_TEXT_SUPPORTED and "italic" in _NATIVE_TEXT_FIELDS:
             block_kwargs["italic"] = item.spec.italic
-        if "char_spacing_pt" in _NATIVE_TEXT_FIELDS:
+        if _RICH_TEXT_SUPPORTED and "char_spacing_pt" in _NATIVE_TEXT_FIELDS:
             block_kwargs["char_spacing_pt"] = block_spacing_pt
-        if "runs" in _NATIVE_TEXT_FIELDS and native_runs:
+        if _RICH_TEXT_SUPPORTED and "runs" in _NATIVE_TEXT_FIELDS and native_runs:
             block_kwargs["runs"] = native_runs
         native_texts.append(NativeTextBlock(**block_kwargs))
 
@@ -2790,13 +2841,18 @@ def _snapshot_to_outcome(
     skipped: list[dict[str, Any]] = []
     raster_scales: dict[tuple[int, int], float] = {}
     for page_index, page_spec in enumerate(deck_spec.pages, start=1):
+        mapping_families = (
+            tuple(allowed_families)
+            if _RICH_TEXT_SUPPORTED
+            else (fallback_family,)
+        )
         page_bp, diag, page_skipped, page_raster = _map_snapshot_page(
             page_spec,
             page_index,
             canvas_spec,
             min_value,
             max_value,
-            allowed_families,
+            mapping_families,
             fallback_family,
         )
         pages.append(page_bp)
@@ -3201,9 +3257,12 @@ def _resolve_image_asset(raw_path: str, base_dir: Path) -> tuple[Path, str]:
             image.verify()
     except (OSError, ValueError, UnidentifiedImageError) as exc:
         raise _fail("invalid_image", f"图片无法读取或格式不受支持：{value}") from exc
-    ext = _SAFE_IMAGE_FORMATS.get(image_format, candidate.suffix.lower().lstrip("."))
-    if not ext or not re.fullmatch(r"[a-z0-9]{2,5}", ext):
-        ext = "png"
+    ext = _SAFE_IMAGE_FORMATS.get(image_format)
+    if ext is None:
+        raise _fail(
+            "invalid_image",
+            f"图片格式不受支持（仅支持 PNG/JPEG/GIF/BMP/TIFF）：{value}",
+        )
     return candidate, ext
 
 
@@ -5403,21 +5462,62 @@ def convert_html_to_native(
                 f"SlideForge 适配器构建失败：{_sanitize_error_detail(str(exc))}",
             ) from exc
         if not adapter_output.success:
-            issues: list[str] = []
             report_obj = adapter_output.report
+            gate_results: Mapping[str, Any] = {}
+            error_text = ""
             if report_obj is not None:
-                gate_results = report_obj.gate_results
-                if isinstance(gate_results, Mapping):
-                    policy_result = gate_results.get("policy")
-                    if isinstance(policy_result, Mapping):
-                        raw_issues = policy_result.get("issues", [])
-                        if isinstance(raw_issues, Sequence) and not isinstance(
-                            raw_issues, (str, bytes, bytearray)
-                        ):
-                            issues = [redact_report_text(str(item)) for item in raw_issues]
-                if not issues and report_obj.error:
-                    issues = [redact_report_text(str(report_obj.error))]
-            raise _fail("policy_failed", "SlideForge 适配器策略门未通过", issues)
+                raw_gates = report_obj.gate_results
+                if isinstance(raw_gates, Mapping):
+                    gate_results = raw_gates
+                if report_obj.error:
+                    error_text = redact_report_text(str(report_obj.error))
+            issues: list[str] = []
+
+            def collect_gate_issues(gate: Any) -> None:
+                if not isinstance(gate, Mapping):
+                    return
+                raw_issues = gate.get("issues", [])
+                if isinstance(raw_issues, Sequence) and not isinstance(
+                    raw_issues, (str, bytes, bytearray)
+                ):
+                    for item in raw_issues:
+                        cleaned = redact_report_text(str(item))
+                        if cleaned not in issues:
+                            issues.append(cleaned)
+
+            failed_quality: list[str] = []
+            for gate_name in ("static", "ooxml", "semantic"):
+                gate = gate_results.get(gate_name)
+                if isinstance(gate, Mapping) and not bool(gate.get("ok", True)):
+                    failed_quality.append(gate_name)
+                    collect_gate_issues(gate)
+            policy_result = gate_results.get("policy")
+            policy_failed = isinstance(policy_result, Mapping) and not bool(
+                policy_result.get("ok", True)
+            )
+            if policy_failed:
+                collect_gate_issues(policy_result)
+            if failed_quality:
+                if not issues and error_text:
+                    issues = [error_text]
+                raise _fail(
+                    "quality_gate_failed",
+                    "SlideForge 适配器质量门未通过（"
+                    + "/".join(failed_quality)
+                    + "）",
+                    issues,
+                )
+            if policy_failed:
+                if not issues and error_text:
+                    issues = [error_text]
+                raise _fail(
+                    "policy_failed", "SlideForge 适配器策略门未通过", issues
+                )
+            if error_text:
+                issues = [error_text]
+            raise _fail(
+                "adapter_failed", "SlideForge 适配器未成功完成", issues
+            )
         staged_pptx = pkg_dir / "deck.pptx"
         if not staged_pptx.is_file():
             raise _fail("adapter_failed", "适配器未生成 deck.pptx")

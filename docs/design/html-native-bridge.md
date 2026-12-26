@@ -227,7 +227,7 @@ pptforge design html-to-pptx deck.snapshot.json --out out/deck.pptx --canvas 16x
 | 标题/正文/数据/表格化文本 | 原生文本框（每个文本块一个，不拆成逐行碎片；特殊字符与换行保留） |
 | 背景、色块、边线、圆角、圆形/胶囊 | 原生形状（`radius_px` 推导 rect/rounded_rect/pill/circle；非均匀边框转原生线条） |
 | 分隔线/连接线/虚线 | 原生连接线 |
-| 局部 SVG/复杂插画 | 经显式 `raster_selectors` 栅格化为高 DPI 透明 PNG 图片层（`native_editable=False`） |
+| 局部 SVG/复杂插画 | 经显式 `raster_selectors` 栅格化为高 DPI 透明 PNG 图片层（`native_editable=False`）；离线 snapshot 的 PNG/JPEG/GIF/BMP/TIFF 图片按原格式复制为图片层（默认页备注采用格式中性“图片层”表述，不声称透明 PNG/重采样） |
 | 页面备注 | PPTX notes |
 | 整页截图/整页位图 | 明确拒绝（`full_page_raster_forbidden`） |
 | 纯装饰阴影 | 清除 |
@@ -274,15 +274,20 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 | `invalid_blueprint` | 生成/输入/适配器拒绝的 NativeDeckBlueprint 校验失败（含重复 `source_ref`、非 inches 蓝图配显式 `canvas` 重缩放） |
 | `full_page_raster_forbidden` | 整页位图/整页截图拒绝 |
 | `raster_target_has_text` | 试图栅格化含 HTML 文本的容器（正文必须原生） |
-| `invalid_image` | 图片路径越界、不存在、损坏或格式不支持 |
+| `invalid_image` | 图片路径越界、不存在、损坏或格式不受支持（仅 PNG/JPEG/GIF/BMP/TIFF；WEBP/ICO 等在输入校验阶段早拒绝） |
 | `canvas_aspect_mismatch` / `invalid_canvas` | 画布比例/取值非法 |
 | `invalid_font_policy` | 字号上下限非法（min<13 / max>200 / min>max） |
 | `invalid_argument` / `invalid_policy` / `invalid_extractor` | 其他参数校验 |
 | `browser_tooling_missing` | 实时提取缺少 Playwright/Chrome/可用解释器（含指引） |
 | `extractor_not_found` / `extractor_failed` / `extractor_timeout` / `extractor_invalid_output` | 外部提取器执行/输出失败（stderr 脱敏截断） |
 | `page_selector_empty` / `page_size_mismatch` | 实时提取找不到页或各页尺寸不一致 |
-| `quality_gate_failed` / `policy_failed` / `editability_gate_failed` | 适配器静态/OOXML/策略门或语义可编辑门失败 |
+| `quality_gate_failed` | 适配器 static/ooxml/semantic 质量门失败（或 `AdapterQualityError`），附收集 issues |
+| `policy_failed` | 仅适配器 policy 策略门失败（如字体白名单/reading/图片面积策略），附 issues |
+| `editability_gate_failed` | 构建后语义可编辑门（`evaluate_editability`）失败 |
+| `adapter_failed` | 适配器未成功完成且无法归类到具体 gate，或未生成 deck.pptx；附脱敏错误 |
+| `adapter_report_error` / `invalid_report` | 适配器 report.json 读取/结构非法，或报告字段非法（非有限数/非字符串键/不支持值） |
 | `output_exists` / `output_error` / `invalid_output` | 输出目标已存在、父路径非法或发布失败 |
+| `html_to_native_error` | `HtmlToNativeError` 默认/兜底错误码 |
 
 ## 8. CI 测试策略
 
@@ -296,6 +301,7 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 - 外部提取器注入：callable、`.py` 脚本路径、`PPTFORGE_HTML_EXTRACTOR` 环境变量；错误脱敏；
 - **安全回归**：默认无 `--no-sandbox`（显式 `PPTFORGE_HTML_ALLOW_NO_SANDBOX` opt-in 才启用并在报告/警告记录）；恶意 `<script>`/事件处理器不执行；外部 HTTP 请求/资源被阻断（本地计数服务器为 0）；隔离栅格页清除 `<script>`/`on*`/`javascript:`；`_sanitize_active_markup` 单测覆盖 SVG 大小写保留与危险属性清理；
 - **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；可见 `.notes` 保留且仅 `data-notes`/`aside.notes`/`[data-role="notes"]` 进入 notes；`<small>` 页码与 italic/runs/多字体提取（AESTH-006a 环境下验证 PPTX run 字体/斜体/颜色/字距）；混排 run/letter-spacing 盒宽不折行、flex 年份+季度对与标题不被位移/缩小；工具缺失时断言 `browser_tooling_missing` 指引；
+- **输入/适配器契约回归**：WEBP/ICO 等不可嵌入图片在输入校验阶段报 `invalid_image`；JPEG/BMP 图片层默认备注格式中性；callable `allowed_families()` 策略三处 helper 一致映射；最小/旧适配器缺富文本字段时安全降级（无 TypeError、`rich_text_supported=false`、plain block）；适配器失败按 static/ooxml/semantic vs policy vs 未知分别映射 `quality_gate_failed`/`policy_failed`/`adapter_failed`；
 - **文档可移植性检查**：`docs/design/html-native-bridge.md` 不含本机绝对路径/用户名/仓外路径引用；
 - CLI：目录/文件模式、重复输出拒绝、非法画布/缺输入/非法参数 rc=2 与 `错误：` 前缀；
 - 渲染分支：存在 `soffice`/`pdftoppm` 时渲染 PNG 并交给 `review_deck`；缺失时断言显式 `PreviewUnavailableError`。

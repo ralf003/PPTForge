@@ -29,6 +29,10 @@ from pptforge.adapters import (
     NativeShape,
     NativeTextBlock,
 )
+from pptforge.adapters.contract import (
+    AdapterOutput,
+    AdapterReport,
+)
 from pptforge.adapters.contract import GatePolicy as AdapterGatePolicy
 from pptforge.adapters.errors import BlueprintValidationError
 from pptforge.adapters.slideforge_native import SlideForgeNativeAdapter
@@ -54,6 +58,7 @@ from pptforge.design.html_native import (
     _builtin_browser_args,
     _builtin_extractor_script,
     _contrast_ratio,
+    _editability_policy_can_represent,
     _editability_policy_from_adapter,
     _fix_contrast,
     _policy_font_settings,
@@ -3039,6 +3044,262 @@ def test_flex_year_pair_and_title_not_displaced(tmp_path: Path) -> None:
     assert result.report["gates"]["static_ok"] is True
     assert result.report["gates"]["editability_ok"] is True
 
+
+def test_unsupported_image_formats_rejected_early(tmp_path: Path) -> None:
+    for fmt, ext in (("WEBP", "webp"), ("ICO", "ico")):
+        asset = tmp_path / "assets" / f"unsupported.{ext}"
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (48, 48), (20, 40, 200)).save(asset, format=fmt)
+        snapshot = _base_snapshot(tmp_path)
+        snapshot["pages"][0]["images"][0]["path"] = f"assets/unsupported.{ext}"
+        out = tmp_path / f"unsupported-{ext}"
+        with pytest.raises(HtmlToNativeError) as exc_info:
+            convert_html_to_native(snapshot, out, base_dir=tmp_path)
+        assert exc_info.value.code == "invalid_image"
+        assert "格式" in exc_info.value.message
+        assert not out.exists()
+        assert not list(tmp_path.glob(".pptforge-html-*"))
+
+
+def test_minimal_native_run_filters_fields_and_degrades_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import dataclass
+
+    @dataclass
+    class MinimalRun:
+        text: str
+        bold: bool | None = None
+        color: str | None = None
+
+    minimal = html_native._make_native_text_run(
+        MinimalRun,
+        frozenset({"text", "bold", "color"}),
+        text="plain",
+        bold=True,
+        italic=True,
+        color="#112233",
+        font_family="Archivo",
+        font_size_pt=15.0,
+        char_spacing_pt=1.5,
+    )
+    assert minimal is not None
+    assert minimal.text == "plain"
+    assert minimal.bold is True
+    assert minimal.color == "#112233"
+
+    class ExplodingRun:
+        def __init__(self, **_kwargs: Any) -> None:
+            raise TypeError("rich run fields unsupported")
+
+    compat_fields = frozenset(
+        {
+            "text",
+            "rect",
+            "source_ref",
+            "font_size_pt",
+            "color",
+            "bold",
+            "align",
+            "valign",
+            "line_spacing",
+        }
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(html_native, "_RICH_TEXT_SUPPORTED", False)
+        patch.setattr(html_native, "_NATIVE_TEXT_RUN_CLS", ExplodingRun)
+        patch.setattr(html_native, "_NATIVE_RUN_FIELDS", frozenset({"text"}))
+        patch.setattr(html_native, "_NATIVE_TEXT_FIELDS", compat_fields)
+        result = convert_html_to_native(
+            _rich_snapshot(), tmp_path / "degraded-out"
+        )
+    assert result.report["font_policy"]["rich_text_supported"] is False
+    assert result.report["font_policy"]["input_run_blocks"] >= 2
+    assert result.report["font_policy"]["input_run_segments"] >= 5
+    assert result.report["font_policy"]["normalized_font_blocks"] >= 1
+    for block in result.blueprint.pages[0].text_blocks:
+        assert getattr(block, "runs", []) == []
+    assert result.report["gates"]["static_ok"] is True
+    _check_fonts_all_yahei(Presentation(str(result.pptx_path)))
+
+
+def test_callable_allowed_families_policy_maps_and_passes_design_gate(
+    tmp_path: Path,
+) -> None:
+    allowed = ["Archivo", "IBM Plex Mono", "Newsreader", "Microsoft YaHei"]
+
+    class CallableOnlyPolicy(AdapterGatePolicy):
+        def allowed_families(self) -> list[str]:
+            return list(allowed)
+
+    policy = CallableOnlyPolicy()
+    families, fallback = _policy_font_settings(policy)
+    assert families == tuple(allowed)
+    assert fallback == "Microsoft YaHei"
+    design_fields = set(getattr(GatePolicy, "__dataclass_fields__", {}))
+    can_represent = _editability_policy_can_represent(policy)
+    assert can_represent is ("allowed_font_families" in design_fields)
+    mapped = _editability_policy_from_adapter(policy)
+    assert mapped.min_native_object_ratio == policy.min_native_object_ratio
+    assert mapped.require_notes == policy.require_notes
+    if "allowed_font_families" in design_fields:
+        assert tuple(mapped.allowed_font_families) == tuple(allowed)
+    result = convert_html_to_native(
+        _rich_snapshot(),
+        tmp_path / "callable-policy-out",
+        canvas="wide",
+        policy=policy,
+    )
+    assert result.report["gates"]["static_ok"] is True
+    assert result.report["gates"]["editability_ok"] is True
+    assert result.report["font_policy"]["rich_text_supported"] is True
+    assert set(result.report["font_policy"]["font_families_output"]) >= {
+        "IBM Plex Mono",
+        "Newsreader",
+    }
+    _assert_pptx_rich_runs(result.pptx_path)
+
+
+def test_default_notes_format_neutral_for_jpeg_and_bmp_images(
+    tmp_path: Path,
+) -> None:
+    assets = tmp_path / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 48), (30, 43, 255)).save(assets / "photo.jpg", format="JPEG")
+    Image.new("RGB", (64, 48), (255, 176, 0)).save(assets / "photo.bmp", format="BMP")
+    snapshot = {
+        "schema_version": 1,
+        "title": "图片备注",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "shapes": [
+                    {
+                        "rect": {"x": 100 + i * 120, "y": 100, "w": 80, "h": 80},
+                        "fill": "#1E2BFF",
+                    }
+                    for i in range(4)
+                ],
+                "text_blocks": [
+                    {
+                        "text": "JPEG 页原生文本",
+                        "rect": {"x": 100, "y": 260, "w": 600, "h": 60},
+                        "font_size_px": 32,
+                        "color": "#111111",
+                    }
+                ],
+                "images": [
+                    {
+                        "path": "assets/photo.jpg",
+                        "rect": {"x": 1000, "y": 200, "w": 320, "h": 240},
+                        "fit": "contain",
+                    }
+                ],
+            },
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "shapes": [
+                    {
+                        "rect": {"x": 100 + i * 120, "y": 100, "w": 80, "h": 80},
+                        "fill": "#FFB000",
+                    }
+                    for i in range(4)
+                ],
+                "text_blocks": [
+                    {
+                        "text": "BMP 页原生文本",
+                        "rect": {"x": 100, "y": 260, "w": 600, "h": 60},
+                        "font_size_px": 32,
+                        "color": "#111111",
+                    }
+                ],
+                "images": [
+                    {
+                        "path": "assets/photo.bmp",
+                        "rect": {"x": 1000, "y": 200, "w": 320, "h": 240},
+                        "fit": "contain",
+                    }
+                ],
+            },
+        ],
+    }
+    result = convert_html_to_native(
+        snapshot, tmp_path / "image-notes-out", base_dir=tmp_path
+    )
+    layers = result.report["image_layers"]
+    assert len(layers) == 2
+    assert layers[0]["path"].endswith(".jpg")
+    assert layers[1]["path"].endswith(".bmp")
+    prs = Presentation(str(result.pptx_path))
+    assert len(_notes_texts(prs)) == 2
+    for notes in _notes_texts(prs):
+        assert "图片层" in notes
+        assert "混合" in notes
+        assert "高 DPI" not in notes
+        assert "透明" not in notes
+        assert "PNG" not in notes
+    assert "JPEG 页原生文本" in _all_shape_text(prs)
+    assert "BMP 页原生文本" in _all_shape_text(prs)
+    assert result.report["gates"]["static_ok"] is True
+    assert result.report["gates"]["editability_ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("failed_gates", "expected_code"),
+    [
+        (["static"], "quality_gate_failed"),
+        (["ooxml"], "quality_gate_failed"),
+        (["semantic"], "quality_gate_failed"),
+        (["policy"], "policy_failed"),
+        (["static", "policy"], "quality_gate_failed"),
+        ([], "adapter_failed"),
+    ],
+)
+def test_adapter_failure_code_uses_failing_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_gates: list[str],
+    expected_code: str,
+) -> None:
+    gates: dict[str, dict[str, Any]] = {
+        name: {"ok": name not in failed_gates, "issues": []}
+        for name in ("static", "ooxml", "semantic", "policy")
+    }
+    for name in failed_gates:
+        gates[name]["issues"] = [f"{name} failure detail"]
+    report = AdapterReport(
+        adapter="slideforge_native",
+        adapter_version="test",
+        engine_license="MIT",
+        gate_results=gates,
+        error="synthetic adapter failure" if not failed_gates else None,
+    )
+    fake_output = AdapterOutput(pptx_path=None, report=report, success=False)
+    target = tmp_path / f"gate-fail-{'-'.join(failed_gates) or 'unknown'}"
+    snapshot = _base_snapshot(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            SlideForgeNativeAdapter,
+            "build",
+            lambda *_args, **_kwargs: fake_output,
+        )
+        with pytest.raises(HtmlToNativeError) as exc_info:
+            convert_html_to_native(snapshot, target, base_dir=tmp_path)
+    assert exc_info.value.code == expected_code
+    if failed_gates:
+        assert any("failure detail" in issue for issue in exc_info.value.issues)
+    else:
+        assert any(
+            "synthetic adapter failure" in issue
+            for issue in exc_info.value.issues
+        )
+    assert not target.exists()
+
+
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]
     docs = (root / "docs" / "design" / "html-native-bridge.md").read_text(
@@ -3057,6 +3318,8 @@ def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
         assert token not in docs
     assert "PPTFORGE_HTML_ALLOW_NO_SANDBOX" in docs
     assert "invalid_blueprint" in docs
+    assert "adapter_failed" in docs and "html_to_native_error" in docs
+    assert "html_to_native_error" in docs
     assert "--canvas wide" in docs
     tests_text = Path(__file__).resolve().read_text(encoding="utf-8")
     for token in (home_prefix, "1005" + "3917", "civenv-" + "aesth005", "tmp-" + "aesth005"):
