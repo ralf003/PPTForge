@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -161,31 +162,108 @@ def _max_font(element: ElementStructure) -> float | None:
     return max(float(size) for size in element.font_sizes_pt)
 
 
-def _pick_title(page: PageStructure) -> ElementStructure | None:
+_DARK_LUMA_MAX = 90.0
+_DARK_STRUCTURE_MIN_INK = 0.05
+
+
+def _color_luma(hex_color: str) -> float | None:
+    raw = hex_color.strip().lstrip("#")
+    if len(raw) != 6:
+        return None
+    try:
+        red = int(raw[0:2], 16)
+        green = int(raw[2:4], 16)
+        blue = int(raw[4:6], 16)
+    except ValueError:
+        return None
+    return 0.299 * red + 0.587 * green + 0.114 * blue
+
+
+def _structure_dark_full_bleed(
+    structure: DeckStructure, page: PageStructure
+) -> bool:
+    slide_area = float(structure.slide_width_in) * float(structure.slide_height_in)
+    if slide_area <= 0:
+        return False
+    for element in page.elements:
+        if not element.fill_color:
+            continue
+        box = _bbox(element)
+        if box is None:
+            continue
+        area = (box[2] - box[0]) * (box[3] - box[1])
+        if area < 0.60 * slide_area:
+            continue
+        luma = _color_luma(element.fill_color)
+        if luma is not None and luma <= _DARK_LUMA_MAX:
+            return True
+    return False
+
+
+def _pick_title(
+    page: PageStructure,
+    *,
+    slide_width: float = 13.333,
+    slide_height: float = 7.5,
+) -> ElementStructure | None:
+    """Pick the page title while ignoring toprail/kicker header chrome.
+
+    DOM-leaf native conversions emit toprail, section number and kicker as
+    separate small text boxes above the real title. The band is scaled by the
+    actual canvas height (20in reading canvases are not 13.333in decks) and
+    header chrome is filtered by top position + relative font size.
+    """
+    _ = slide_width
     texts = [element for element in page.elements if element.text.strip()]
     if not texts:
         return None
     explicit = [element for element in texts if element.is_title]
     if explicit:
         return explicit[0]
-    top_candidates = [
-        element
-        for element in texts
-        if element.top_in is not None and 0.0 <= float(element.top_in) <= 1.75
-    ]
-    pool = top_candidates or texts
-    best = pool[0]
-    best_key = (_max_font(best) or 0.0, -(best.top_in if best.top_in is not None else 1e9), 0)
-    for idx, element in enumerate(pool):
-        key = (
-            _max_font(element) or 0.0,
-            -(element.top_in if element.top_in is not None else 1e9),
-            -idx,
+    sizes = [font for element in texts if (font := _max_font(element)) is not None]
+    median_size = float(statistics.median(sizes)) if sizes else 0.0
+    header_zone = 0.10 * float(slide_height)
+
+    def is_header_chrome(element: ElementStructure) -> bool:
+        if element.top_in is None:
+            return False
+        font = _max_font(element) or 0.0
+        return 0.0 <= float(element.top_in) <= header_zone and font <= 18.0
+
+    candidates = [element for element in texts if not is_header_chrome(element)] or texts
+
+    def best_in(pool: Sequence[ElementStructure]) -> ElementStructure:
+        best = pool[0]
+        best_key = (
+            _max_font(best) or 0.0,
+            -(best.top_in if best.top_in is not None else 1e9),
+            0,
         )
-        if key > best_key:
-            best = element
-            best_key = key
-    return best
+        for idx, element in enumerate(pool):
+            key = (
+                _max_font(element) or 0.0,
+                -(element.top_in if element.top_in is not None else 1e9),
+                -idx,
+            )
+            if key > best_key:
+                best = element
+                best_key = key
+        return best
+
+    title_like_size = max(1.5 * median_size, 20.0) if median_size >= 13.0 else 0.0
+    for band_ratio in (0.20, 0.32):
+        band = band_ratio * float(slide_height)
+        pool = [
+            element
+            for element in candidates
+            if element.top_in is not None and 0.0 <= float(element.top_in) <= band
+        ]
+        if not pool:
+            continue
+        best = best_in(pool)
+        if title_like_size <= 0.0 or (_max_font(best) or 0.0) >= title_like_size:
+            return best
+    return best_in(candidates)
 
 
 def _gate_findings(report: Any, slide_count: int) -> list[ReviewFinding]:
@@ -235,7 +313,11 @@ def _structure_gate_findings(
 ) -> tuple[list[ReviewFinding], float]:
     """注入结构模式下的确定性字体/字号/越界检查（复用门禁常量）。"""
     allowed = _allowed_fonts_normalized(profile)
-    min_font = max(MIN_RUN_SIZE, int(profile.typography_constraints.min_font_pt))
+    typography = profile.typography_constraints
+    if typography.font_size_mode == "reading":
+        min_font = float(max(MIN_RUN_SIZE, typography.effective_min_font_pt()))
+    else:
+        min_font = float(max(MIN_RUN_SIZE, int(typography.min_font_pt)))
     tol = _TOL_IN
     findings: list[ReviewFinding] = []
     for page in structure.pages:
@@ -264,7 +346,7 @@ def _structure_gate_findings(
                             "TYPO002",
                             page=page.page,
                             element=element.element_id,
-                            message=f"字号 {smallest:g}pt 低于下限 {min_font}pt",
+                            message=f"字号 {smallest:g}pt 低于下限 {min_font:g}pt",
                             evidence=f"element={element.element_id} min_size_pt={smallest:g}",
                         )
                     )
@@ -293,6 +375,89 @@ def _structure_gate_findings(
     return findings, 0.05 if findings else 0.0
 
 
+def _structure_page_observed_fonts(
+    structure: DeckStructure, page_no: int
+) -> frozenset[str] | None:
+    page = next((item for item in structure.pages if item.page == page_no), None)
+    if page is None:
+        return None
+    return frozenset(
+        normalize_font_name(family)
+        for element in page.elements
+        for family in element.font_families
+    )
+
+
+def _finding_offending_font_families(
+    finding: ReviewFinding,
+) -> frozenset[str] | None:
+    """Parse the offending run font names from a gate TYPO001 issue suffix."""
+    for text in (finding.evidence, finding.message):
+        if "->" not in text:
+            continue
+        suffix = text.rsplit("->", 1)[1].strip()
+        try:
+            parsed = ast.literal_eval(suffix)
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(parsed, (set, frozenset, list, tuple)):
+            families = {
+                normalize_font_name(item.strip())
+                for item in parsed
+                if isinstance(item, str) and item.strip()
+            }
+            if families:
+                return frozenset(families)
+        elif isinstance(parsed, str) and parsed.strip():
+            return frozenset({normalize_font_name(parsed.strip())})
+    return None
+
+
+_SIZE_ISSUE_RE = re.compile(r"字号\s+([0-9]+(?:\.[0-9]+)?)pt\s*低于下限")
+_MIN_SIZE_EVIDENCE_RE = re.compile(r"(?:^|\s)min_size_pt=([0-9]+(?:\.[0-9]+)?)")
+
+
+def _finding_font_size_pt(finding: ReviewFinding) -> float | None:
+    for text in (finding.message, finding.evidence):
+        match = _SIZE_ISSUE_RE.search(text)
+        if match is not None:
+            return float(match.group(1))
+    match = _MIN_SIZE_EVIDENCE_RE.search(finding.evidence)
+    if match is not None:
+        return float(match.group(1))
+    return None
+
+
+def _filter_gate_findings_for_profile(
+    findings: Sequence[ReviewFinding],
+    structure: DeckStructure,
+    profile: Any,
+) -> list[ReviewFinding]:
+    typography = profile.typography_constraints
+    reading = typography.font_size_mode == "reading"
+    reading_min = float(max(MIN_RUN_SIZE, typography.effective_min_font_pt()))
+    allowed = _allowed_fonts_normalized(profile)
+    kept: list[ReviewFinding] = []
+    for finding in findings:
+        if finding.rule_id == "TYPO001":
+            if finding.page is not None:
+                observed = _structure_page_observed_fonts(structure, finding.page)
+                offending = _finding_offending_font_families(finding)
+                if (
+                    offending
+                    and observed is not None
+                    and offending <= observed
+                    and offending <= allowed
+                ):
+                    continue
+        if finding.rule_id == "TYPO002" and reading:
+            size_pt = _finding_font_size_pt(finding)
+            if size_pt is not None and size_pt >= reading_min:
+                continue
+        kept.append(finding)
+    return kept
+
+
 def _is_default_font(family: str) -> bool:
     return normalize_font_name(family) in _DEFAULT_FONT_FAMILIES
 
@@ -304,7 +469,10 @@ def _canonical_family(family: str) -> str:
 
 
 def _title_underline_candidate(
-    elements: Sequence[ElementStructure], title: ElementStructure
+    elements: Sequence[ElementStructure],
+    title: ElementStructure,
+    *,
+    slide_width: float = 13.333,
 ) -> ElementStructure | None:
     title_box = _bbox(title)
     if title_box is None:
@@ -324,6 +492,10 @@ def _title_underline_candidate(
         height = bottom - top
         if width < 0.6 or height <= 0.0 or height > 0.15:
             continue
+        # Full-canvas rules (design grid guides/background hairlines) are not
+        # localized title underlines.
+        if width >= 0.75 * float(slide_width):
+            continue
         if top < t_bottom - 0.08 or top > t_bottom + 0.6:
             continue
         overlap = min(right, t_right) - max(left, t_left)
@@ -331,6 +503,79 @@ def _title_underline_candidate(
             continue
         return element
     return None
+
+
+def _bar_geometry(
+    element: ElementStructure,
+    *,
+    slide_width: float,
+    slide_height: float,
+) -> tuple[float, float, float, float, float, float] | None:
+    if element.text.strip() or element.kind not in ("shape", "line", "other"):
+        return None
+    box = _bbox(element)
+    if box is None:
+        return None
+    left, top, right, bottom = box
+    width = right - left
+    height = bottom - top
+    if width >= 0.8 * slide_width and height >= 0.8 * slide_height:
+        return None
+    is_horizontal = 0.08 <= height <= 0.30 and width >= 1.5
+    is_vertical = 0.08 <= width <= 0.30 and height >= 0.8
+    if not (is_horizontal or is_vertical):
+        return None
+    return left, top, right, bottom, width, height
+
+
+def _is_data_bar(
+    element_id: str,
+    bars: Sequence[tuple[str, bool, float, float, float, float, float, float]],
+) -> bool:
+    """Detect chart/ledger data bars from structure (repeated aligned tracks)."""
+    current = next((bar for bar in bars if bar[0] == element_id), None)
+    if current is None:
+        return False
+    _, horizontal, left, top, right, bottom, width, height = current
+    column_siblings = 0
+    stacked_siblings = 0
+    for bar in bars:
+        other_id, other_h, o_left, o_top, o_right, o_bottom, o_w, o_h = bar
+        if other_id == element_id or other_h != horizontal:
+            continue
+        if horizontal:
+            same_column = (
+                abs(o_left - left) <= 0.08
+                and abs(o_w - width) <= max(0.15, 0.05 * width)
+                and abs(o_top - top) > 0.05
+            )
+            if same_column:
+                column_siblings += 1
+            same_row = (
+                abs(o_top - top) <= 0.03
+                and abs(o_h - height) <= 0.03
+                and min(o_right, right) - max(o_left, left) > 0.0
+                and abs(o_w - width) > 0.03
+            )
+            if same_row:
+                stacked_siblings += 1
+        else:
+            same_row = (
+                abs(o_top - top) <= 0.08
+                and abs(o_h - height) <= max(0.15, 0.05 * height)
+                and abs(o_left - left) > 0.05
+            )
+            if same_row:
+                column_siblings += 1
+            same_column = (
+                abs(o_left - left) <= 0.03
+                and abs(o_w - width) <= 0.03
+                and min(o_bottom, bottom) - max(o_top, top) > 0.0
+                and abs(o_h - height) > 0.03
+            )
+            if same_column:
+                stacked_siblings += 1
+    return stacked_siblings >= 1 or column_siblings >= 2
 
 
 def _isolated_bar_candidate(
@@ -347,22 +592,45 @@ def _isolated_bar_candidate(
         box = _bbox(element)
         if box is not None:
             text_boxes.append((element, box))
+    bars: list[tuple[str, bool, float, float, float, float, float, float]] = []
+    for element in elements:
+        geometry = _bar_geometry(
+            element, slide_width=slide_width, slide_height=slide_height
+        )
+        if geometry is None:
+            continue
+        left, top, right, bottom, width, height = geometry
+        horizontal = 0.08 <= height <= 0.30 and width >= 1.5
+        bars.append(
+            (
+                element.element_id,
+                horizontal,
+                left,
+                top,
+                right,
+                bottom,
+                width,
+                height,
+            )
+        )
     for element in elements:
         if element.element_id in exclude_ids:
             continue
-        if element.text.strip() or element.kind not in ("shape", "line", "other"):
+        geometry = _bar_geometry(
+            element, slide_width=slide_width, slide_height=slide_height
+        )
+        if geometry is None:
             continue
-        box = _bbox(element)
-        if box is None:
-            continue
-        left, top, right, bottom = box
-        width = right - left
-        height = bottom - top
-        if width >= 0.8 * slide_width and height >= 0.8 * slide_height:
-            continue
+        left, top, right, bottom, width, height = geometry
         is_horizontal = 0.08 <= height <= 0.30 and width >= 1.5
-        is_vertical = 0.08 <= width <= 0.30 and height >= 0.8
-        if not (is_horizontal or is_vertical):
+        # Header-band kicker bar: chrome, not decoration.
+        if (
+            is_horizontal
+            and top <= 0.12 * slide_height
+            and width <= 0.35 * slide_width
+        ):
+            continue
+        if _is_data_bar(element.element_id, bars):
             continue
         associated = False
         for _text_el, text_box in text_boxes:
@@ -386,6 +654,27 @@ def _isolated_bar_candidate(
         if not associated:
             return element
     return None
+
+
+def _non_background_primitives(
+    elements: Sequence[ElementStructure],
+    *,
+    slide_width: float,
+    slide_height: float,
+) -> int:
+    slide_area = max(slide_width * slide_height, 1e-9)
+    count = 0
+    for element in elements:
+        if element.kind not in ("shape", "line", "other") or element.text.strip():
+            continue
+        box = _bbox(element)
+        if box is None:
+            continue
+        area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+        if area >= 0.75 * slide_area:
+            continue
+        count += 1
+    return count
 
 
 def _empty_rounded_cards(
@@ -483,7 +772,12 @@ class HeuristicCritic:
                 raise DesignInputError(
                     "无法解析 PPTX 文件（损坏或非 PPTX）", code="pptx_invalid"
                 ) from exc
-            findings.extend(_gate_findings(run_gates(presentation), len(structure.pages)))
+            gate_findings = _gate_findings(
+                run_gates(presentation), len(structure.pages)
+            )
+            findings.extend(
+                _filter_gate_findings_for_profile(gate_findings, structure, profile)
+            )
             ran_gates = True
         else:
             fallback_findings, _ = _structure_gate_findings(structure, profile)
@@ -591,7 +885,11 @@ class HeuristicCritic:
         layout = profile.layout_constraints
         typography = profile.typography_constraints
         elements = page.elements
-        title = _pick_title(page)
+        slide_width = float(structure.slide_width_in)
+        slide_height = float(structure.slide_height_in)
+        title = _pick_title(
+            page, slide_width=slide_width, slide_height=slide_height
+        )
 
         has_text = any(element.text.strip() for element in elements)
         has_visual = any(element.kind in ("picture", "table", "chart") for element in elements)
@@ -695,35 +993,56 @@ class HeuristicCritic:
                         )
                     )
 
+        primitive_count = _non_background_primitives(
+            elements, slide_width=slide_width, slide_height=slide_height
+        )
+        diagram_page = primitive_count >= int(layout.diagram_min_primitives)
+        density_multiplier = (
+            float(layout.diagram_density_multiplier) if diagram_page else 1.0
+        )
+        element_limit = int(
+            math.floor(layout.max_elements_per_page * density_multiplier)
+        )
+        char_limit = int(
+            math.floor(layout.max_text_chars_per_page * density_multiplier)
+        )
         content_elements = [
             element
             for element in elements
             if element.kind in ("picture", "table", "chart")
             or len(element.text.strip()) > 2
         ]
-        if len(content_elements) > layout.max_elements_per_page:
+        if len(content_elements) > element_limit:
             findings.append(
                 _make_finding(
                     "LAYOUT004",
                     page=page.page,
                     message=(
                         f"单页内容元素 {len(content_elements)} 个，超出风格上限 "
-                        f"{layout.max_elements_per_page} 个"
+                        f"{element_limit} 个"
                     ),
-                    evidence=f"content_elements={len(content_elements)}",
+                    evidence=(
+                        f"content_elements={len(content_elements)} "
+                        f"limit={element_limit} diagram_page={str(diagram_page).lower()} "
+                        f"primitives={primitive_count}"
+                    ),
                 )
             )
         chars = sum(len("".join(element.text.split())) for element in elements)
-        if chars > layout.max_text_chars_per_page:
+        if chars > char_limit:
             findings.append(
                 _make_finding(
                     "DENSITY001",
                     page=page.page,
                     message=(
                         f"单页可见文本 {chars} 字，超出风格上限 "
-                        f"{layout.max_text_chars_per_page} 字"
+                        f"{char_limit} 字"
                     ),
-                    evidence=f"visible_chars={chars}",
+                    evidence=(
+                        f"visible_chars={chars} limit={char_limit} "
+                        f"diagram_page={str(diagram_page).lower()} "
+                        f"primitives={primitive_count}"
+                    ),
                 )
             )
 
@@ -767,7 +1086,9 @@ class HeuristicCritic:
         # AI-slop：标题下装饰线 / 无意义色条
         underline_ids: set[str] = set()
         if title is not None:
-            underline = _title_underline_candidate(elements, title)
+            underline = _title_underline_candidate(
+                elements, title, slide_width=slide_width
+            )
             if underline is not None:
                 underline_ids.add(underline.element_id)
                 findings.append(
@@ -943,6 +1264,7 @@ class HeuristicCritic:
             return []
         findings: list[ReviewFinding] = []
         slide_count = len(structure.pages)
+        pages_by_no = {page.page: page for page in structure.pages}
         for page_rf in render_features.pages:
             if page_rf.page < 1 or page_rf.page > slide_count:
                 raise DesignInputError(
@@ -951,10 +1273,32 @@ class HeuristicCritic:
                 )
             role = page_rf.role or role_map.get(page_rf.page)
             min_ink, max_empty = limits_for(role)
+            structural_dark = (
+                page_rf.page in pages_by_no
+                and _structure_dark_full_bleed(
+                    structure, pages_by_no[page_rf.page]
+                )
+            )
+            structural_dark_relax = bool(
+                structural_dark and not page_rf.dark_full_bleed
+            )
             if page_rf.dark_full_bleed:
                 max_empty = 1.01
                 min_ink = min(min_ink, 0.01)
-            if page_rf.empty_page is True:
+            elif structural_dark:
+                # Dark full-bleed pages: background is an element, so judge them
+                # against a dark-page ink floor calibrated on NATIVE-001
+                # (11.5%-14.8% ink on real dark pages); truly empty dark pages
+                # still fail below 5%.
+                max_empty = 1.01
+                min_ink = min(min_ink, _DARK_STRUCTURE_MIN_INK)
+            empty_flag = page_rf.empty_page is True
+            below_dark_floor = (
+                structural_dark_relax
+                and page_rf.ink_ratio is not None
+                and page_rf.ink_ratio >= min_ink
+            )
+            if empty_flag and not below_dark_floor:
                 if page_rf.ink_ratio is not None:
                     message = f"疑似空页：非背景像素仅 {page_rf.ink_ratio:.1%}"
                     evidence = f"ink_ratio={page_rf.ink_ratio:.4f} gate_empty_page=true"
@@ -970,7 +1314,8 @@ class HeuristicCritic:
                     )
                 )
             elif (
-                page_rf.empty_page is None
+                not empty_flag
+                and page_rf.empty_page is None
                 and page_rf.ink_ratio is not None
                 and page_rf.ink_ratio < min_ink
             ):
@@ -987,7 +1332,7 @@ class HeuristicCritic:
                         ),
                     )
                 )
-            if page_rf.excess_whitespace is True:
+            if page_rf.excess_whitespace is True and not structural_dark_relax:
                 if page_rf.max_empty_ratio is not None:
                     message = (
                         f"存在大片留白：最大空白块占 {page_rf.max_empty_ratio:.1%}"
