@@ -676,7 +676,7 @@ def _apply_containment(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_A
         if not active_children:
             continue
         if outer.kind == "plain" and len(outer.items) == 1:
-            child_texts = [child.display_text() for child in active_children]
+            child_texts = [_atom_bullet_text(child) for child in active_children]
             outer.kind = "card"
             outer.label = outer.items[0]
             outer.value = _join_parts(child_texts, "；")
@@ -686,7 +686,9 @@ def _apply_containment(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_A
             merged_flag.append(len(active_children))
         elif outer.kind in ("card", "stat"):
             additions = [
-                child.display_text() for child in active_children if child.display_text()
+                _atom_bullet_text(child)
+                for child in active_children
+                if _atom_bullet_text(child)
             ]
             if additions:
                 outer.value = _join_parts([outer.value, *additions], "；")
@@ -1081,7 +1083,9 @@ def _apply_row_grouping(
                 merged = _merge_row(
                     merged_members, label=first.label, value_parts=parts
                 )
-                merged.note = first.note
+                merged.note = _join_parts(
+                    [atom.note for atom in merged_members if atom.note], "；"
+                )
                 merged_flag.append(len(merged_members) - 1)
                 output.append(merged)
                 output.append(standalone)
@@ -1090,7 +1094,9 @@ def _apply_row_grouping(
                 for atom in ordered[1:]:
                     parts.append(atom.display_text())
                 merged = _merge_row(ordered, label=first.label, value_parts=parts)
-                merged.note = first.note
+                merged.note = _join_parts(
+                    [atom.note for atom in ordered if atom.note], "；"
+                )
                 merged_flag.append(len(ordered) - 1)
                 output.append(merged)
             continue
@@ -1148,7 +1154,7 @@ def _compress_blocks_to_bullets(
     code_atoms = [atom for atom in cards if atom.kind == "code"]
     non_code_cards = [atom for atom in cards if atom.kind != "code"]
     for code in code_atoms:
-        items.append(code.display_text())
+        items.append(_atom_bullet_text(code))
     bands: list[list[_Atom]] = []
     for atom in sorted(
         [*non_code_cards, *plain_atoms], key=lambda a: (a.top, a.left, a.order)
@@ -1165,9 +1171,10 @@ def _compress_blocks_to_bullets(
     for band in bands:
         band.sort(key=lambda atom: (atom.left, atom.order))
         if len(band) == 1:
-            items.append(band[0].display_text())
+            items.append(_atom_bullet_text(band[0]))
             continue
-        parts = [member.display_text() for member in band if member.display_text()]
+        parts = [_atom_bullet_text(member) for member in band]
+        parts = [part for part in parts if part]
         items.append(_join_parts(parts, "；"))
         merged_count += len(band) - 1
     return items, merged_count
@@ -1656,6 +1663,14 @@ def _pair_bullet_text(pair: LabelValue) -> str:
     return text
 
 
+def _atom_bullet_text(atom: _Atom) -> str:
+    if atom.kind in ("card", "stat", "code"):
+        return _pair_bullet_text(
+            LabelValue(label=atom.label, value=atom.value, note=atom.note)
+        )
+    return atom.display_text()
+
+
 def _fallback_bullet_items(
     pairs: Sequence[LabelValue],
     *,
@@ -1671,35 +1686,40 @@ def _fallback_bullet_items(
         overflow = len(items) - MAX_BULLETS
         overflow_notes.extend(items[MAX_BULLETS:])
         items = items[:MAX_BULLETS]
-    items, trimmed = _trim_items_budget(items)
+    items, trimmed = _trim_items_budget(items, trimmed_notes=overflow_notes)
     return items, overflow, trimmed
 
 
 def _extract_archive_lines(
     raw_lines: Sequence[str], *, extra: Sequence[str] = ()
 ) -> tuple[str, ...]:
-    lines: list[str] = []
     seen: set[str] = set()
-    for line in [*raw_lines, *extra]:
-        cleaned = line.strip()
-        if not cleaned:
-            continue
-        key = _compact(cleaned)
-        if key in seen:
-            continue
-        seen.add(key)
-        lines.append(cleaned)
-        if len(lines) >= MAX_ARCHIVE_LINES:
-            break
-    out: list[str] = []
-    total = 0
-    for line in lines:
-        if total + len(line) + 1 > MAX_ARCHIVE_CHARS:
-            break
-        out.append(line)
-        total += len(line) + 1
-    return tuple(out)
+    selected_extra: list[str] = []
+    selected_raw: list[str] = []
+    total_lines = 0
+    total_chars = 0
 
+    def consume(source: Sequence[str], target: list[str]) -> None:
+        nonlocal total_lines, total_chars
+        for line in source:
+            if total_lines >= MAX_ARCHIVE_LINES:
+                return
+            cleaned = line.strip()
+            if not cleaned:
+                continue
+            key = _compact(cleaned)
+            if key in seen:
+                continue
+            if total_chars + len(cleaned) + 1 > MAX_ARCHIVE_CHARS:
+                continue
+            seen.add(key)
+            target.append(cleaned)
+            total_lines += 1
+            total_chars += len(cleaned) + 1
+
+    consume(extra, selected_extra)
+    consume(raw_lines, selected_raw)
+    return tuple([*selected_raw, *selected_extra])
 
 def archive_lines_from_raw(raw_lines: Sequence[str]) -> tuple[str, ...]:
     return _extract_archive_lines(raw_lines)
@@ -1850,6 +1870,7 @@ def reconstruct_slide_body(
         )
         if callout_tail:
             trimmed_count += 1
+            overflow_notes.append(callout_tail)
 
     elements: list[SlideElement] = []
     role_hint = "content"
@@ -1902,6 +1923,7 @@ def reconstruct_slide_body(
             element_text, context_tail = _trim_to_width(element_text, STAT_TEXT_UNITS)
             if context_tail:
                 trimmed_count += 1
+                overflow_notes.append(context_tail)
         try:
             elements.append(
                 SlideElement(kind="stat", text=element_text, pairs=tuple(pairs))
@@ -2008,7 +2030,9 @@ def reconstruct_slide_body(
                 overflow_count += len(pair_items) - MAX_BULLETS
                 overflow_notes.extend(pair_items[MAX_BULLETS:])
                 pair_items = pair_items[:MAX_BULLETS]
-            pair_items, trimmed = _trim_items_budget(pair_items)
+            pair_items, trimmed = _trim_items_budget(
+                pair_items, trimmed_notes=overflow_notes
+            )
             trimmed_count += trimmed
             try:
                 elements.append(SlideElement(kind="bullets", items=tuple(pair_items)))
@@ -2022,7 +2046,9 @@ def reconstruct_slide_body(
             overflow_count += len(plain_out) - MAX_BULLETS
             overflow_notes.extend(plain_out[MAX_BULLETS:])
             plain_out = plain_out[:MAX_BULLETS]
-        plain_out, trimmed = _trim_items_budget(plain_out)
+        plain_out, trimmed = _trim_items_budget(
+            plain_out, trimmed_notes=overflow_notes
+        )
         trimmed_count += trimmed
         if len(plain_out) == 1:
             try:
@@ -2050,8 +2076,10 @@ def reconstruct_slide_body(
             for atom in ordered:
                 if atom.kind == "plain":
                     mixed_items.extend(atom.items)
-                elif atom.display_text():
-                    mixed_items.append(atom.display_text())
+                else:
+                    text = _atom_bullet_text(atom)
+                    if text:
+                        mixed_items.append(text)
             mixed_items = _split_items(mixed_items)
         else:
             mixed_items, merged_rows = _compress_blocks_to_bullets(atoms)
@@ -2061,7 +2089,9 @@ def reconstruct_slide_body(
             overflow_count += len(mixed_items) - MAX_BULLETS
             overflow_notes.extend(mixed_items[MAX_BULLETS:])
             mixed_items = mixed_items[:MAX_BULLETS]
-        mixed_items, trimmed = _trim_items_budget(mixed_items)
+        mixed_items, trimmed = _trim_items_budget(
+            mixed_items, trimmed_notes=overflow_notes
+        )
         trimmed_count += trimmed
         if len(mixed_items) == 1:
             try:
@@ -2086,6 +2116,7 @@ def reconstruct_slide_body(
 
     archive_lines = _extract_archive_lines(raw_lines)
     merged_units = sum(merged_flag)
+    overflow_count = max(overflow_count, len(overflow_notes))
     needs_archive = bool(
         skipped
         or duplicate_count
