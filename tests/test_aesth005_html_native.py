@@ -2442,10 +2442,12 @@ def test_security_sanitizer_browser_args_and_opt_in_report(
     assert "def _sanitize_active_markup" in script
     assert "java_script_enabled" in script
     assert "apply_network_block" in script
-    assert "if args.allow_no_sandbox:" in script
-    assert 'launch_args = ["--force-color-profile=srgb"' in script
+    assert "launch_config = _builtin_launch_config(args.allow_no_sandbox)" in script
+    assert "def _builtin_launch_config" in script
+    assert "def _builtin_browser_args" in script
+    assert '"chromium_sandbox": launch_config["chromium_sandbox"]' in script
+    assert 'launch_args = ["--force-color-profile=srgb"' not in script
     assert '"--no-sandbox",\n        "--force-color-profile' not in script
-    assert '"chromium_sandbox": not args.allow_no_sandbox' in script
     assert "context.browser" not in script
     assert "无法获取浏览器实例" not in script
     assert "get_raster_browser" in script and "p.chromium.launch" in script
@@ -2770,12 +2772,45 @@ def test_font_kind_and_run_schema_strictness(tmp_path: Path) -> None:
     assert html_native._font_kind("serif") == "serif"
     assert html_native._font_kind("Newsreader") == "serif"
     assert html_native._font_kind("IBM Plex Mono") == "mono"
-    snapshot = _rich_snapshot()
-    snapshot["pages"][0]["text_blocks"][1]["runs"][0]["font_weight"] = 700
-    with pytest.raises(HtmlToNativeError) as exc_info:
-        snapshot_to_blueprint(snapshot)
-    assert exc_info.value.code == "invalid_snapshot"
-    assert "font_weight" in exc_info.value.message
+    script = _builtin_extractor_script()
+    assert "font_weight: +seg.st.weight" not in script
+    legacy_snapshot = {
+        "schema_version": 1,
+        "title": "legacy run weight",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "Legacy",
+                        "rect": {"x": 100, "y": 100, "w": 600, "h": 80},
+                        "font_size_px": 32,
+                        "color": "#111111",
+                        "runs": [
+                            {
+                                "text": "Legacy",
+                                "color": "#111111",
+                                "font_family": "IBM Plex Mono",
+                                "font_size_px": 32,
+                                "font_weight": 700,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    blueprint = snapshot_to_blueprint(legacy_snapshot)
+    data = blueprint.to_dict()
+    assert "font_weight" not in json.dumps(data)
+    if _RICH_TEXT_SUPPORTED:
+        blocks = blueprint.pages[0].text_blocks
+        run = blocks[0].runs[0]
+        assert run.bold is True
+        assert "font_weight" not in data["pages"][0]["text_blocks"][0]["runs"][0]
 
 
 def test_builtin_launch_config_matches_security_contract(
@@ -2795,7 +2830,9 @@ def test_builtin_launch_config_matches_security_contract(
     assert "--no-sandbox" in opt_in["args"]
     assert any(NO_SANDBOX_OPT_IN_ENV in warning for warning in opt_warnings)
     script = _builtin_extractor_script()
-    assert '"chromium_sandbox": not args.allow_no_sandbox' in script
+    assert "launch_config = _builtin_launch_config(args.allow_no_sandbox)" in script
+    assert '"chromium_sandbox": launch_config["chromium_sandbox"]' in script
+    assert "def _builtin_launch_config" in script
     assert "chromium_sandbox" in script
     assert "context.browser" not in script
     assert "file_url_allowed(url, roots)" in script
@@ -3490,6 +3527,139 @@ Direct slide text<span> inline span text</span>
     with Image.open(assets_dir.parent / probe_img["path"]) as image:
         rgba = image.convert("RGBA")
         assert _count_magenta_pixels(rgba) == 0
+
+
+def test_load_source_accepts_overlong_html_text_and_rejects_long_path() -> None:
+    long_html = "<div class='slide'>" + ("x" * 5000) + "</div>"
+    assert len(long_html) > 4096
+    kind, payload, path = html_native._load_source(long_html, None)
+    assert kind == "html_text"
+    assert payload == long_html
+    assert path is None
+    tagged = "prefix " + ("<section>" + "y" * 4500 + "</section>")
+    kind2, payload2, _path2 = html_native._load_source(tagged, None)
+    assert kind2 == "html_text"
+    assert payload2 == tagged
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        html_native._load_source("z" * 5000, None)
+    assert exc_info.value.code == "input_not_found"
+
+
+def test_wrap_text_hard_breaks_overlong_single_token() -> None:
+    token = "https://example.com/" + ("A" * 120)
+    lines = html_native._wrap_text_px(token, 14.0, False, 90.0)
+    assert len(lines) > 1
+    assert "".join(lines) == token
+    for line in lines:
+        assert html_native._measure_text_px(line, 14.0, False) <= 90.0 + 1e-6
+    snapshot = {
+        "schema_version": 1,
+        "title": "hard break",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": token,
+                        "rect": {"x": 100, "y": 100, "w": 220, "h": 30},
+                        "font_size_px": 24,
+                        "color": "#111111",
+                    }
+                ],
+            }
+        ],
+    }
+    blueprint = snapshot_to_blueprint(snapshot)
+    block = blueprint.pages[0].text_blocks[0]
+    assert "\n" in block.text
+    assert _strip_ws(block.text) == _strip_ws(token)
+    assert block.rect.x + block.rect.w <= blueprint.width_in + 1e-6
+
+
+def test_sanitizer_scheme_obfuscation_and_safe_data_images() -> None:
+    dirty = (
+        '<a href="java\tscript:alert(1)">a</a>'
+        '<a href="&#x09;javascript:alert(2)">b</a>'
+        '<a href="JaVaScRiPt:alert(3)">c</a>'
+        '<a href="vbscript:msgbox(1)">d</a>'
+        '<a href="data:text/html,<script>alert(1)</script>">e</a>'
+        '<a href="data:image/svg+xml,<svg onload=alert(1)>">f</a>'
+        '<a href="foo:bar">g</a>'
+        '<img src="data:image/png;base64,AAA">'
+        '<img src="data:image/jpeg;base64,BBB">'
+        '<img src="data:image/gif;base64,CCC">'
+        '<a href="https://example.com/x">ok</a>'
+        '<a href="#anchor">anchor</a>'
+    )
+    clean = _sanitize_active_markup(dirty)
+    lowered = clean.lower()
+    assert "javascript:" not in lowered
+    assert "vbscript:" not in lowered
+    assert "data:text/html" not in lowered
+    assert "data:image/svg+xml" not in lowered
+    assert "foo:bar" not in lowered
+    assert "java\tscript" not in lowered
+    assert 'href="https://example.com/x"' in clean
+    assert 'href="#anchor"' in clean
+    assert 'src="data:image/png;base64,AAA"' in clean
+    assert 'src="data:image/jpeg;base64,BBB"' in clean
+    assert 'src="data:image/gif;base64,CCC"' in clean
+
+
+def test_assets_dir_required_error_and_docs(tmp_path: Path) -> None:
+    html_path = tmp_path / "deck.html"
+    html_path.write_text(
+        "<html><body><div class='slide'>x</div></body></html>", encoding="utf-8"
+    )
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        extract_html_snapshot(html_path, raster_selectors=[".illus svg"])
+    assert exc_info.value.code == "assets_dir_required"
+    docs = (
+        Path(__file__).resolve().parents[1]
+        / "docs"
+        / "design"
+        / "html-native-bridge.md"
+    ).read_text(encoding="utf-8")
+    assert "assets_dir_required" in docs
+
+
+def test_live_negative_origin_shape_is_clipped(tmp_path: Path) -> None:
+    html_path = tmp_path / "negative_origin.html"
+    html_path.write_text(
+        """<!doctype html><html><head><meta charset="utf-8"><title>Neg</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.slide{position:relative;width:1920px;height:1080px;background:#FFFFFF;overflow:hidden}
+.neg{position:absolute;left:-100px;top:-50px;width:300px;height:200px;background:#1E2BFF}
+.off{position:absolute;left:-400px;top:100px;width:100px;height:100px;background:#00C853}
+.title{position:absolute;left:300px;top:100px;font:700 48px/1.2 sans-serif;color:#111111}
+</style></head><body>
+<div class="slide"><div class="title">Clipped shape</div>
+<div class="neg"></div><div class="off"></div></div>
+</body></html>
+""",
+        encoding="utf-8",
+    )
+    try:
+        snapshot = extract_html_snapshot(html_path)
+    except HtmlToNativeError as exc:
+        assert exc.code == "html_extraction_not_available"
+        return
+    shapes = snapshot["pages"][0]["shapes"]
+    blue = [item for item in shapes if item.get("fill") == "#1E2BFF"]
+    assert len(blue) == 1
+    rect = blue[0]["rect"]
+    assert rect["x"] == pytest.approx(0.0, abs=0.05)
+    assert rect["y"] == pytest.approx(0.0, abs=0.05)
+    assert rect["w"] == pytest.approx(200.0, abs=0.1)
+    assert rect["h"] == pytest.approx(150.0, abs=0.1)
+    assert not any(item.get("fill") == "#00C853" for item in shapes)
+    script = _builtin_extractor_script()
+    assert "const x0 = Math.max(0, px);" in script
+    assert "const x1 = Math.min(W, px + pw);" in script
 
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]

@@ -550,6 +550,7 @@ def _parse_text_run(value: Any, context: str) -> _TextRunSpec:
         "color",
         "font_family",
         "font_size_px",
+        "font_weight",
         "letter_spacing_px",
     }
     _reject_unknown(mapping, allowed, context)
@@ -560,6 +561,13 @@ def _parse_text_run(value: Any, context: str) -> _TextRunSpec:
     bold: bool | None = None
     if raw_bold is not None:
         bold = _as_bool(raw_bold, f"{context}.bold")
+    raw_weight = mapping.get("font_weight")
+    if raw_weight is not None:
+        weight = _as_float(
+            raw_weight, f"{context}.font_weight", minimum=1.0, maximum=1000.0
+        )
+        if bold is None:
+            bold = weight >= 600.0
     raw_italic = mapping.get("italic")
     italic: bool | None = None
     if raw_italic is not None:
@@ -1455,6 +1463,21 @@ def _wrap_text_px(
             return measure_fn(value)
         return _measure_text_px(value, font_size_px, bold)
 
+    def hard_break(value: str) -> list[str]:
+        chunks: list[str] = []
+        rest = value
+        while len(rest) > 1 and width(rest) > limit:
+            cut = len(rest) - 1
+            while cut > 1 and width(rest[:cut]) > limit:
+                cut -= 1
+            if cut <= 0:
+                cut = 1
+            chunks.append(rest[:cut])
+            rest = rest[cut:]
+        if rest:
+            chunks.append(rest)
+        return chunks
+
     for token in tokens:
         if token.isspace():
             if current and not current.endswith(" "):
@@ -1466,8 +1489,19 @@ def _wrap_text_px(
             continue
         lines.append(current.rstrip())
         current = token
+        while len(current) > 1 and width(current) > limit:
+            parts = hard_break(current)
+            if len(parts) <= 1:
+                break
+            lines.extend(parts[:-1])
+            current = parts[-1]
     if current.strip():
-        lines.append(current.rstrip())
+        if width(current) > limit and len(current) > 1:
+            parts = hard_break(current)
+            lines.extend(parts[:-1])
+            current = parts[-1]
+        if current.strip():
+            lines.append(current.rstrip())
     return lines or [""]
 
 def _wrap_text_lines(
@@ -3336,9 +3370,24 @@ def _load_source(
     if isinstance(source, Mapping):
         return _classify_mapping(source), source, None
     if isinstance(source, str):
-        existing = Path(source)
-        if not existing.exists() and "<" in source and ">" in source:
+        stripped = source.lstrip()
+        looks_html = stripped.startswith("<") or bool(
+            re.search(
+                r"(?is)<(?:!doctype\s+html|html|head|body|div|section|span|p|svg|table)\b",
+                source,
+            )
+        )
+        if looks_html:
             return "html_text", source, None
+        existing = Path(source)
+        try:
+            exists = existing.exists()
+        except (OSError, ValueError):
+            exists = False
+        if not exists and "<" in source and ">" in source:
+            return "html_text", source, None
+        if not exists:
+            raise _fail("input_not_found", "输入文件不存在或不是普通文件")
         path = existing
     elif isinstance(source, Path):
         path = source
@@ -3348,7 +3397,11 @@ def _load_source(
             f"不支持的输入类型：{type(source).__name__}（期望 HTML 文件路径、snapshot JSON、"
             "NativeDeckBlueprint 或 mapping）",
         )
-    if not path.is_file():
+    try:
+        is_file = path.is_file()
+    except (OSError, ValueError):
+        is_file = False
+    if not is_file:
         raise _fail("input_not_found", "输入文件不存在或不是普通文件")
     suffix = path.suffix.lower()
     if suffix in (".html", ".htm"):
@@ -3571,6 +3624,7 @@ def _rewrite_adapter_report(report_path: Path) -> dict[str, Any]:
 
 
 _BUILTIN_EXTRACTOR_SCRIPT = r'''#!/usr/bin/env python3
+from __future__ import annotations
 import argparse
 import html
 import json
@@ -3584,6 +3638,8 @@ import re
 
 
 # __SANITIZER__
+
+# __LAUNCH_HELPERS__
 
 
 class RasterError(Exception):
@@ -3654,15 +3710,15 @@ EXTRACT_JS = r"""
   const shapes = [];
   const lines = [];
   function addShape(px, py, pw, ph, fill, lineColor, lineWidth, dashed, radius, shadow) {
-    let x = Math.max(0, Math.min(px, W));
-    let y = Math.max(0, Math.min(py, H));
-    let w = Math.min(pw, W - x);
-    let h = Math.min(ph, H - y);
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
+    const x0 = Math.max(0, px);
+    const y0 = Math.max(0, py);
+    const x1 = Math.min(W, px + pw);
+    const y1 = Math.min(H, py + ph);
+    const w = x1 - x0;
+    const h = y1 - y0;
     if (w <= 0.01 || h <= 0.01) return;
     shapes.push({
-      rect: { x: +x.toFixed(2), y: +y.toFixed(2), w: +w.toFixed(2), h: +h.toFixed(2) },
+      rect: { x: +x0.toFixed(2), y: +y0.toFixed(2), w: +w.toFixed(2), h: +h.toFixed(2) },
       fill: fill || null,
       line_color: lineColor || null,
       line_width_px: lineColor ? +lineWidth.toFixed(2) : 1.0,
@@ -4370,9 +4426,8 @@ def main():
     except Exception:
         print("PLAYWRIGHT_MISSING: 无法导入 playwright", file=sys.stderr)
         return 3
-    launch_args = ["--force-color-profile=srgb", "--font-render-hinting=none"]
-    if args.allow_no_sandbox:
-        launch_args.insert(0, "--no-sandbox")
+    launch_config = _builtin_launch_config(args.allow_no_sandbox)
+    launch_args = list(launch_config["args"])
     context = None
     raster_browser = None
     profile_dir = None
@@ -4385,7 +4440,7 @@ def main():
                 "user_data_dir": str(profile_dir),
                 "headless": True,
                 "args": launch_args,
-                "chromium_sandbox": not args.allow_no_sandbox,
+                "chromium_sandbox": launch_config["chromium_sandbox"],
                 "java_script_enabled": False,
                 "service_workers": "block",
                 "viewport": {
@@ -4421,7 +4476,7 @@ def main():
                     raster_kwargs = {
                         "headless": True,
                         "args": launch_args,
-                        "chromium_sandbox": not args.allow_no_sandbox,
+                        "chromium_sandbox": launch_config["chromium_sandbox"],
                     }
                     if chrome:
                         raster_kwargs["executable_path"] = chrome
@@ -4633,9 +4688,25 @@ def _sanitize_active_markup(markup: str) -> str:
     }
     void_blocked = {"base", "meta", "link"}
     event_attr = _re.compile(r"(?i)^on[a-z0-9_:\-]+$")
-    dangerous_value = _re.compile(
-        r"(?is)^\s*(javascript|vbscript|data\s*:\s*text/html)"
-    )
+    scheme_re = _re.compile(r"^([a-z][a-z0-9+.-]*):")
+    safe_data_re = _re.compile(r"^data:image/(?:png|jpe?g|gif)(?:;[^,]*)?,")
+
+    def dangerous_url(raw_value: str) -> bool:
+        value = _html.unescape(raw_value or "").strip().strip("\"'")
+        normalized = _re.sub(r"[\x00-\x20\x7f]+", "", value).lower()
+        if not normalized:
+            return False
+        if normalized.startswith(
+            ("javascript:", "vbscript:", "data:text/html", "data:image/svg+xml")
+        ):
+            return True
+        if normalized.startswith("data:"):
+            return not bool(safe_data_re.match(normalized))
+        match = scheme_re.match(normalized)
+        if match is not None:
+            return match.group(1) not in {"http", "https", "file", "mailto", "tel"}
+        return False
+
     attr_re = _re.compile(
         r"(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)"
         r"(\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?"
@@ -4658,8 +4729,7 @@ def _sanitize_active_markup(markup: str) -> str:
             if low in ("srcdoc",):
                 continue
             if low in ("href", "xlink:href", "src", "action", "formaction"):
-                value = _html.unescape(value_raw).strip().strip("\"'")
-                if dangerous_value.match(value):
+                if dangerous_url(value_raw):
                     continue
             kept.append(attr_match.group(0).strip())
         suffix = "/>" if raw_tag.rstrip().endswith("/>") else ">"
@@ -4754,7 +4824,16 @@ def _sanitize_active_markup(markup: str) -> str:
 
 def _builtin_extractor_script() -> str:
     sanitizer_source = inspect.getsource(_sanitize_active_markup).rstrip() + "\n"
-    return _BUILTIN_EXTRACTOR_SCRIPT.replace("# __SANITIZER__\n", sanitizer_source)
+    launch_source = (
+        inspect.getsource(_builtin_browser_args).rstrip()
+        + "\n\n"
+        + inspect.getsource(_builtin_launch_config).rstrip()
+        + "\n"
+    )
+    return (
+        _BUILTIN_EXTRACTOR_SCRIPT.replace("# __SANITIZER__\n", sanitizer_source)
+        .replace("# __LAUNCH_HELPERS__\n", launch_source)
+    )
 
 
 def _sanitize_error_detail(text: str) -> str:

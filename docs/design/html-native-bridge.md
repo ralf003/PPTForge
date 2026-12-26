@@ -153,7 +153,7 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
 ### 2.3 HTML 实时 DOM 提取
 
 - 输入 `.html`/`.htm` 文件，或 API 传入 HTML 文本字符串。
-- 默认页面选择器 `.slide`；**备注契约只认**：页面 `data-notes` 属性、其后代 `[data-notes]` 属性值、以及 `aside.notes` / `[data-role="notes"]` 文本（这些显式备注元素不参与可见图形/文本提取）。普通 `.notes` 容器视为**可见内容**，走原生形状/文本提取，不会被吞成演讲者备注。直接写在 `.slide` 上或直接 inline 子级（如 `<span>`）的可见文本也会作为合法文本块提取。内联 `<small>`/`<em>`/`<code>` 等按字符级样式提取为块内 `runs`（字体、字号、粗体、斜体、颜色、letter-spacing；run schema 不含 `font_weight`，粗体以 `bold` 布尔表达，`font_weight` 仅块级），保留语义行宽不拆行。`sans-serif`/Arial/无衬线族按 sans 度量分类，不误判为 serif。
+- 默认页面选择器 `.slide`；**备注契约只认**：页面 `data-notes` 属性、其后代 `[data-notes]` 属性值、以及 `aside.notes` / `[data-role="notes"]` 文本（这些显式备注元素不参与可见图形/文本提取）。普通 `.notes` 容器视为**可见内容**，走原生形状/文本提取，不会被吞成演讲者备注。直接写在 `.slide` 上或直接 inline 子级（如 `<span>`）的可见文本也会作为合法文本块提取。内联 `<small>`/`<em>`/`<code>` 等按字符级样式提取为块内 `runs`（字体、字号、粗体、斜体、颜色、letter-spacing；run 输出 schema 不含 `font_weight`（粗体以 `bold` 布尔表达，`font_weight` 仅块级；旧 snapshot 中 run 级 `font_weight` 仍兼容接受，用于在缺省 `bold` 时推导粗体，输出不再回写）），保留语义行宽不拆行。`sans-serif`/Arial/无衬线族按 sans 度量分类，不误判为 serif。
 
 ## 3. 浏览器提取前置与注入
 
@@ -169,7 +169,7 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
    - 网络路由：允许 `data:`/`about:`；`file:` 仅允许输入 HTML 所在目录以及显式 `asset_roots`（API/CLI `--asset-root` 或环境变量 `PPTFORGE_HTML_ASSET_ROOTS`，`os.pathsep` 分隔）内的路径，并用 `Path.resolve()` 阻止 `..`/符号链接越界；其余 scheme 以及越界 `file:`（link/CSS/SVG image/meta refresh/base 导航等）全部 `abort()`。
    - 栅格隔离页同样禁用脚本与网络，并在写入前清理 `outerHTML`：移除 `<script>`/`<iframe>`/`<object>`/`<embed>`/`<base>`/`<meta>`/`<link>` 以及 `on*`、`srcdoc`、`javascript:`/`vbscript:`/`data:text/html`；样式中的 `</style` 被转义，外部 stylesheet 链接仅保留允许根内的 `file:`/`data:`。目标尺寸只作用于选中 root（`.pptforge-raster-root > svg:first-child`），不重设嵌套 SVG 尺寸；SVG 元素/结束标签大小写保持不变。
    - `report.security` 记录 `input_trust`、`extractor`、`chromium_sandbox`、`no_sandbox_opt_in`、`isolated_profile`、`network_policy`、`untrusted_javascript`、`raster_html_sanitized` 与 `trust_boundary`；外部提取器由调用方自行保证其沙箱/网络/清洗策略（报告标注 `injected_*`）。
-6. 栅格化保护：只允许显式 `raster_selectors` 选中的局部 SVG/插画；面积 ≥90% 页面报 `full_page_raster_forbidden`；目标含非 SVG HTML 文本报 `raster_target_has_text`；`--raster-pages` 可限定生效页。透明 PNG 在隔离页以 `device_scale_factor=raster_scale` 渲染（默认 2×）。
+6. 栅格化保护：只允许显式 `raster_selectors` 选中的局部 SVG/插画；面积 ≥90% 页面报 `full_page_raster_forbidden`；目标含非 SVG HTML 文本报 `raster_target_has_text`；`--raster-pages` 可限定生效页；独立调用 `extract_html_snapshot` 时 `raster_selectors` 需显式提供 `assets_dir`（否则 `assets_dir_required`），`convert_html_to_native` 自动提供隔离资产目录。透明 PNG 在隔离页以 `device_scale_factor=raster_scale` 渲染（默认 2×），尺寸仅作用于选中 root SVG（`.pptforge-raster-root > svg:first-child`）。
 
 ## 4. 画布、字号与溢出策略
 
@@ -279,6 +279,7 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 | `full_page_raster_forbidden` | 整页位图/整页截图拒绝 |
 | `raster_target_has_text` | 试图栅格化含 HTML 文本的容器（正文必须原生） |
 | `invalid_image` | 图片路径越界、不存在、损坏或格式不受支持（仅 PNG/JPEG/GIF/BMP/TIFF；WEBP/ICO 等在输入校验阶段早拒绝） |
+| `assets_dir_required` | `extract_html_snapshot` 使用 `raster_selectors` 但未提供 `assets_dir`，或提取结果含图片层而 `assets_dir` 缺失（避免栅格资产被丢弃） |
 | `canvas_aspect_mismatch` / `invalid_canvas` | 画布比例/取值非法 |
 | `invalid_font_policy` | 字号上下限非法（min<13 / max>200 / min>max） |
 | `invalid_argument` / `invalid_policy` / `invalid_extractor` | 其他参数校验 |
@@ -305,7 +306,7 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 - 外部提取器注入：callable、`.py` 脚本路径、`PPTFORGE_HTML_EXTRACTOR` 环境变量；错误脱敏；
 - **安全回归**：默认无 `--no-sandbox`（显式 `PPTFORGE_HTML_ALLOW_NO_SANDBOX` opt-in 才启用并在报告/警告记录）；恶意 `<script>`/事件处理器不执行；外部 HTTP 请求/资源被阻断（本地计数服务器为 0）；隔离栅格页清除 `<script>`/`on*`/`javascript:`；`_sanitize_active_markup` 单测覆盖 SVG 大小写保留与危险属性清理；
 - **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；可见 `.notes` 保留且仅 `data-notes`/`aside.notes`/`[data-role="notes"]` 进入 notes；`<small>` 页码与 italic/runs/多字体提取（AESTH-006a 环境下验证 PPTX run 字体/斜体/颜色/字距）；混排 run/letter-spacing 盒宽不折行、flex 年份+季度对与标题不被位移/缩小；工具缺失时断言 `html_extraction_not_available`（AESTH-005b/snapshot 指引）；
-- **输入/适配器契约回归**：WEBP/ICO 等不可嵌入图片在输入校验阶段报 `invalid_image`；JPEG/BMP 图片层默认备注格式中性；callable `allowed_families()` 策略三处 helper 一致映射；最小/旧适配器缺富文本字段时安全降级（无 TypeError、`rich_text_supported=false`、plain block）；适配器失败按 static/ooxml/semantic vs policy vs 未知分别映射 `quality_gate_failed`/`policy_failed`/`adapter_failed`；
+- **输入/适配器契约回归**：WEBP/ICO 等不可嵌入图片在输入校验阶段报 `invalid_image`；JPEG/BMP 图片层默认备注格式中性；callable `allowed_families()` 策略三处 helper 一致映射；最小/旧适配器缺富文本字段时安全降级（无 TypeError、`rich_text_supported=false`、plain block）；适配器失败按 static/ooxml/semantic vs policy vs 未知分别映射 `quality_gate_failed`/`policy_failed`/`adapter_failed`；超长 HTML 文本（不 stat 路径）走 html_text；负坐标/越界形状按页交集裁剪；长 token（URL/标识符）按 `measure_fn` 硬断防止溢出；混淆 scheme（`java	script:`/`&#x09;javascript:`/`data:text/html`）清理且保留安全 `data:image/png|jpeg|gif`；launch 配置单一来源注入嵌入式脚本；legacy snapshot run `font_weight` 兼容推导 bold；`assets_dir_required` 错误路径；
 - **文档可移植性检查**：`docs/design/html-native-bridge.md` 不含本机绝对路径/用户名/仓外路径引用；
 - CLI：目录/文件模式、重复输出拒绝、非法画布/缺输入/非法参数 rc=2 与 `错误：` 前缀；
 - 渲染分支：存在 `soffice`/`pdftoppm` 时渲染 PNG 并交给 `review_deck`；缺失时断言显式 `PreviewUnavailableError`。
