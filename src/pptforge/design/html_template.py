@@ -40,6 +40,8 @@ from pptforge.design.stylepacks import StylePack, get_stylepack
 from pptforge.design.tokens import (
     PALETTE_KEYS,
     TYPE_SCALE_KEYS,
+    contrast_ratio,
+    normalize_hex_color,
 )
 from pptforge.design.validation import (
     ensure_float,
@@ -48,7 +50,10 @@ from pptforge.design.validation import (
     ensure_mapping,
     ensure_sequence,
     ensure_str,
+    redact_report_text,
+    sanitize_json_value,
 )
+from pptforge.theme import is_font_family_allowed, normalize_font_name
 
 HTML_TEMPLATE_ENGINE_VERSION = "1.0.0"
 HTML_DECK_SCHEMA_VERSION = 1
@@ -111,6 +116,30 @@ _ROLE_LABELS: dict[str, str] = {
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _HEX6_RE = re.compile(r"^[0-9A-F]{6}$")
+
+BRAND_ORIGINS: tuple[str, ...] = ("user_template", "source_theme")
+_BRAND_FONT_ROLES: tuple[str, ...] = ("display", "body", "mono")
+_BRAND_CANVAS_ASPECT = 16.0 / 9.0
+_BRAND_CANVAS_ASPECT_TOLERANCE = 0.005
+_BRAND_CANVAS_MIN_WIDTH_IN = 13.323
+_BRAND_CANVAS_MAX_WIDTH_IN = 40.0
+_YAH_ALLOWED_FONTS: tuple[str, ...] = (
+    "Microsoft YaHei",
+    "Microsoft YaHei UI",
+    "微软雅黑",
+    "微软雅黑 UI",
+)
+_BRAND_CONTRAST_CHECKS: tuple[tuple[str, str, float], ...] = (
+    ("ink", "background", 4.5),
+    ("ink", "surface", 4.5),
+    ("muted", "background", 4.5),
+    ("muted", "surface", 4.5),
+    ("on_accent", "accent", 4.5),
+    ("on_accent", "accent_alt", 4.5),
+    ("accent", "background", 3.0),
+    ("accent_alt", "background", 4.5),
+    ("background", "panel", 4.5),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -946,6 +975,59 @@ class _SlideCanvas:
 
 
 @dataclass(frozen=True)
+class BrandInjection:
+    """品牌 token 注入结果（模板/源稿色板、字体、画布的安全解析与回退记录）。"""
+
+    applied: bool
+    origin: str | None
+    palette: dict[str, str]
+    palette_source: str
+    palette_replaced: tuple[str, ...]
+    fonts: dict[str, tuple[str, ...]]
+    font_families: dict[str, str]
+    font_source: str
+    font_strategy: str
+    canvas_width_in: float | None
+    canvas_height_in: float | None
+    canvas_applied: bool
+    canvas_reason: str | None
+    metadata: dict[str, Any]
+    warnings: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "applied": bool(self.applied),
+            "origin": self.origin,
+            "palette_source": self.palette_source,
+            "palette": {
+                key: (
+                    self.palette[key].upper()
+                    if self.palette[key].startswith("#")
+                    else "#" + self.palette[key].upper()
+                )
+                for key in PALETTE_KEYS
+            },
+            "palette_replaced": list(self.palette_replaced),
+            "font_source": self.font_source,
+            "font_families": dict(self.font_families),
+            "fonts": {role: list(self.fonts[role]) for role in _BRAND_FONT_ROLES},
+            "font_strategy": self.font_strategy,
+            "canvas": {
+                "applied": bool(self.canvas_applied),
+                "width_in": self.canvas_width_in,
+                "height_in": self.canvas_height_in,
+                "reason": self.canvas_reason,
+            },
+            "metadata": dict(self.metadata),
+            "warnings": list(self.warnings),
+        }
+        cleaned = sanitize_json_value(payload, "brand_injection")
+        if not isinstance(cleaned, dict):
+            raise DesignValidationError("brand_injection 必须序列化为对象", field="brand_injection")
+        return cleaned
+
+
+@dataclass(frozen=True)
 class _Context:
     style_id: str
     stylepack: StylePack
@@ -972,6 +1054,7 @@ class _Context:
     cover_density_factor: float
     px_per_in: float
     px_per_pt: float
+    brand: BrandInjection
 
     def color(self, token: str) -> str:
         return self.palette[token]
@@ -994,17 +1077,23 @@ def _build_context(
     *,
     density: str,
     cover_density: str,
+    brand_tokens: Any = None,
+    overrides: Any = None,
 ) -> _Context:
     stylepack = get_stylepack(style_id)
     tokens = stylepack.tokens
     px_per_in = HTML_DECK_WIDTH_PX / tokens.canvas_width_in
     px_per_pt = px_per_in / 72.0
+    brand = _resolve_brand_style(
+        style_id, template, stylepack, brand_tokens, overrides
+    )
     palette: dict[str, str] = {}
-    for key, raw_color in tokens.palette.items():
+    for key in PALETTE_KEYS:
+        raw_color = brand.palette[key]
         hex_value = "#" + (raw_color if raw_color.startswith("#") else raw_color)
         if not _HEX6_RE.match(hex_value.lstrip("#").upper()):
             raise DesignValidationError("stylepack palette 颜色非法", field=f"palette.{key}")
-        palette[key] = hex_value
+        palette[key] = hex_value.upper()
     type_px: dict[str, int] = {}
     for key in TYPE_SCALE_KEYS:
         scaled = tokens.type_scale[key] * px_per_pt * template.type_multipliers[key]
@@ -1021,7 +1110,7 @@ def _build_context(
     sp = {key: int(round(float(value) * px_per_in)) for key, value in tokens.spacing.items()}
     hairline_px = max(1, int(round(tokens.hairline_pt * 2.0)))
     radius_px = {key: int(round(float(value) * px_per_in)) for key, value in tokens.radius.items()}
-    fonts = {role: tuple(template.fonts[role]) for role in ("display", "body", "mono")}
+    fonts = {role: tuple(brand.fonts[role]) for role in _BRAND_FONT_ROLES}
     font_first = {role: stack[0] for role, stack in fonts.items()}
     return _Context(
         style_id=style_id,
@@ -1049,6 +1138,7 @@ def _build_context(
         cover_density_factor=template.density[cover_density],
         px_per_in=px_per_in,
         px_per_pt=px_per_pt,
+        brand=brand,
     )
 
 
@@ -5847,9 +5937,650 @@ def _validate_density(value: object, field: str) -> str:
     return text
 
 
+def _field_value(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _extract_brand_payload(brand_tokens: Any) -> dict[str, Any] | None:
+    if brand_tokens is None:
+        return None
+    origin_raw = _field_value(brand_tokens, "origin")
+    tokens_field = _field_value(brand_tokens, "tokens")
+    metadata_raw = _field_value(brand_tokens, "metadata")
+    if origin_raw is not None or tokens_field is not None:
+        if origin_raw is None and _field_value(brand_tokens, "style_id") is not None:
+            return None
+        if origin_raw is not None and str(origin_raw) not in BRAND_ORIGINS:
+            return None
+        source = tokens_field if tokens_field is not None else brand_tokens
+        origin = str(origin_raw) if origin_raw is not None else None
+    else:
+        source = brand_tokens
+        origin = None
+    palette_raw = _field_value(source, "palette")
+    fonts_raw = _field_value(source, "fonts")
+    canvas_width = _field_value(source, "canvas_width_in")
+    canvas_height = _field_value(source, "canvas_height_in")
+    if canvas_width is None or canvas_height is None:
+        canvas_raw = _field_value(source, "canvas")
+        if isinstance(canvas_raw, Mapping):
+            if canvas_width is None:
+                canvas_width = canvas_raw.get("width_in", canvas_raw.get("width"))
+            if canvas_height is None:
+                canvas_height = canvas_raw.get("height_in", canvas_raw.get("height"))
+    if not isinstance(palette_raw, Mapping) and not isinstance(fonts_raw, Mapping):
+        raise DesignValidationError(
+            "brand_tokens 必须包含 palette 或 fonts 映射", field="brand_tokens"
+        )
+    metadata: dict[str, Any] = {}
+    raw_meta: Any = metadata_raw
+    if raw_meta is not None and hasattr(raw_meta, "to_dict"):
+        raw_meta = raw_meta.to_dict()
+    if isinstance(raw_meta, Mapping):
+        for key in (
+            "source_kind",
+            "brand_detected",
+            "theme_name",
+            "slide_count",
+            "master_count",
+            "layout_count",
+        ):
+            value = raw_meta.get(key)
+            if value is None:
+                continue
+            metadata[key] = (
+                redact_report_text(value) if isinstance(value, str) else value
+            )
+    return {
+        "origin": origin,
+        "palette": palette_raw if isinstance(palette_raw, Mapping) else None,
+        "fonts": fonts_raw if isinstance(fonts_raw, Mapping) else None,
+        "canvas_width_in": canvas_width,
+        "canvas_height_in": canvas_height,
+        "metadata": metadata,
+    }
+
+
+def _normalize_brand_palette(
+    raw: Any, field_name: str, *, strict_keys: bool = True
+) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        raise DesignValidationError("色板必须是映射", field=field_name)
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or (strict_keys and key not in PALETTE_KEYS):
+            raise DesignValidationError(
+                f"未知 palette token {key!r}", field=f"{field_name}.{key}"
+            )
+        if not isinstance(value, str):
+            raise DesignValidationError("颜色必须是十六进制字符串", field=f"{field_name}.{key}")
+        result[key] = normalize_hex_color(value, f"{field_name}.{key}")
+    return result
+
+
+def _validate_brand_fonts(raw: Any, field_name: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise DesignValidationError("字体覆盖必须是映射", field=field_name)
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in _BRAND_FONT_ROLES:
+            raise DesignValidationError(
+                f"未知字体角色 {key!r}，可选 {_BRAND_FONT_ROLES}", field=f"{field_name}.{key}"
+            )
+        if isinstance(value, str):
+            text = ensure_str(value, f"{field_name}.{key}").strip()
+            if not text:
+                raise DesignValidationError("字体名不能为空", field=f"{field_name}.{key}")
+            result[key] = [text]
+        elif isinstance(value, (list, tuple)):
+            names = [
+                ensure_str(item, f"{field_name}.{key}[{idx}]").strip()
+                for idx, item in enumerate(value)
+            ]
+            if not names or any(not item for item in names):
+                raise DesignValidationError("字体列表不得为空", field=f"{field_name}.{key}")
+            result[key] = names
+        else:
+            raise DesignValidationError(
+                "字体值必须是字符串或字符串数组", field=f"{field_name}.{key}"
+            )
+    return result
+
+
+def _extract_brand_overrides(
+    overrides: Any,
+) -> tuple[dict[str, str] | None, dict[str, Any] | None, tuple[float, float] | None]:
+    if overrides is None:
+        return None, None, None
+    if not isinstance(overrides, Mapping):
+        raise DesignValidationError("overrides 必须是映射", field="overrides")
+    if not overrides:
+        return None, None, None
+    keys = set(overrides)
+    if keys <= set(PALETTE_KEYS):
+        return _normalize_brand_palette(overrides, "overrides"), None, None
+    allowed = {"palette", "fonts", "canvas", "canvas_width_in", "canvas_height_in"}
+    unknown = sorted(str(key) for key in keys - allowed)
+    if unknown:
+        raise DesignValidationError(
+            f"overrides 存在未知字段：{', '.join(unknown)}", field="overrides"
+        )
+    palette = (
+        _normalize_brand_palette(overrides["palette"], "overrides.palette")
+        if "palette" in overrides
+        else None
+    )
+    fonts = (
+        _validate_brand_fonts(overrides["fonts"], "overrides.fonts")
+        if "fonts" in overrides
+        else None
+    )
+    width = overrides.get("canvas_width_in")
+    height = overrides.get("canvas_height_in")
+    if "canvas" in overrides:
+        canvas_raw = overrides["canvas"]
+        if not isinstance(canvas_raw, Mapping) or set(canvas_raw) != {"width_in", "height_in"}:
+            raise DesignValidationError(
+                "overrides.canvas 必须且只能包含 width_in/height_in", field="overrides.canvas"
+            )
+        width = canvas_raw["width_in"]
+        height = canvas_raw["height_in"]
+    canvas: tuple[float, float] | None = None
+    if width is not None or height is not None:
+        if width is None or height is None:
+            raise DesignValidationError(
+                "overrides 画布需同时提供 width_in 与 height_in", field="overrides.canvas"
+            )
+        if isinstance(width, bool) or isinstance(height, bool):
+            raise DesignValidationError("画布尺寸必须是数值", field="overrides.canvas")
+        try:
+            w_val = float(width)
+            h_val = float(height)
+        except (TypeError, ValueError):
+            raise DesignValidationError(
+                "画布尺寸必须是数值", field="overrides.canvas"
+            ) from None
+        if not (math.isfinite(w_val) and math.isfinite(h_val)) or not (
+            1.0 <= w_val <= 100.0 and 1.0 <= h_val <= 100.0
+        ):
+            raise DesignValidationError(
+                "画布尺寸必须在 1..100 英寸安全范围", field="overrides.canvas"
+            )
+        canvas = (w_val, h_val)
+    return palette, fonts, canvas
+
+
+def _contrast_failures(palette: Mapping[str, str]) -> list[tuple[str, str, float, float]]:
+    failures: list[tuple[str, str, float, float]] = []
+    for foreground, background, minimum in _BRAND_CONTRAST_CHECKS:
+        ratio = contrast_ratio(palette[foreground], palette[background])
+        if ratio + 1e-9 < minimum:
+            failures.append((foreground, background, minimum, ratio))
+    return failures
+
+
+def _describe_contrast_failures(
+    failures: Sequence[tuple[str, str, float, float]], limit: int = 3
+) -> str:
+    parts = [
+        f"{fg}/{bg} {ratio:.2f}<{minimum:.1f}"
+        for fg, bg, minimum, ratio in failures[:limit]
+    ]
+    if len(failures) > limit:
+        parts.append(f"等 {len(failures)} 项")
+    return "；".join(parts)
+
+
+def _repair_palette(
+    candidate: Mapping[str, str], base: Mapping[str, str]
+) -> tuple[dict[str, str] | None, tuple[str, ...]]:
+    repaired = dict(candidate)
+    replaced: list[str] = []
+    seen = {tuple(sorted(repaired.items()))}
+    secondary_bg = {"surface", "panel", "rule", "accent_alt"}
+    for _ in range(len(_BRAND_CONTRAST_CHECKS) * 2 + 2):
+        failures = _contrast_failures(repaired)
+        if not failures:
+            return repaired, tuple(replaced)
+        foreground, background, minimum, _ratio = failures[0]
+        options: list[tuple[str, str]] = []
+        if foreground == "background" and background in secondary_bg:
+            if repaired[background] != base[background]:
+                options.append((background, base[background]))
+        if (
+            foreground == "on_accent"
+            and background in secondary_bg
+            and repaired[background] != base[background]
+        ):
+            options.append((background, base[background]))
+        if repaired[foreground] != base[foreground]:
+            options.append((foreground, base[foreground]))
+        if foreground == "on_accent":
+            for color in ("FFFFFF", "000000"):
+                if (
+                    color != repaired[foreground]
+                    and contrast_ratio(color, repaired[background]) + 1e-9 >= minimum
+                ):
+                    options.append((foreground, color))
+        if background in secondary_bg and repaired[background] != base[background]:
+            if (background, base[background]) not in options:
+                options.append((background, base[background]))
+        if not options:
+            return None, ()
+        chosen: tuple[str, str] | None = None
+        for token, value in options:
+            trial = dict(repaired)
+            trial[token] = value
+            if contrast_ratio(trial[foreground], trial[background]) + 1e-9 >= minimum:
+                chosen = (token, value)
+                break
+        if chosen is None:
+            best_ratio = -1.0
+            best_option: tuple[str, str] | None = None
+            for token, value in options:
+                trial = dict(repaired)
+                trial[token] = value
+                ratio = contrast_ratio(trial[foreground], trial[background])
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_option = (token, value)
+            chosen = best_option
+        if chosen is None:
+            return None, ()
+        repaired[chosen[0]] = chosen[1]
+        if chosen[0] not in replaced:
+            replaced.append(chosen[0])
+        state = tuple(sorted(repaired.items()))
+        if state in seen:
+            return None, ()
+        seen.add(state)
+    return None, ()
+
+
+def _canonical_allowed_font(name: str, allowed: Sequence[str]) -> str | None:
+    if not _is_font_name_allowed(name):
+        return None
+    target = normalize_font_name(name)
+    for alias in allowed:
+        if _is_font_name_allowed(alias) and normalize_font_name(alias) == target:
+            return alias
+    for alias in _YAH_ALLOWED_FONTS:
+        if normalize_font_name(alias) == target:
+            return alias
+    return None
+
+
+def _is_font_name_allowed(name: str) -> bool:
+    if not isinstance(name, str):
+        return False
+    text = name.strip()
+    if not text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return False
+    return is_font_family_allowed(text)
+
+
+def _is_generic_family(name: str) -> bool:
+    return name in {"serif", "sans-serif", "monospace", "system-ui"}
+
+
+def _brand_font_stack(
+    role: str,
+    requested: Sequence[str],
+    fallbacks: Sequence[str],
+    allowed: Sequence[str],
+    base_stack: Sequence[str],
+    warnings: list[str],
+) -> tuple[tuple[str, ...] | None, str]:
+    primary = requested[0].strip() if requested else ""
+    if not primary:
+        return None, ""
+    canonical = _canonical_allowed_font(primary, allowed)
+    if canonical is None:
+        warnings.append(
+            f"品牌字体 {primary} 不在允许字体清单（Microsoft YaHei 体系），"
+            f"角色 {role} 回退内置风格字体栈"
+        )
+        return None, primary
+    stack: list[str] = [canonical]
+    for name in requested[1:]:
+        extra = _canonical_allowed_font(name, allowed)
+        if extra is not None and extra not in stack:
+            stack.append(extra)
+    for name in fallbacks:
+        extra = _canonical_allowed_font(name, allowed)
+        if extra is not None and extra not in stack:
+            stack.append(extra)
+    for name in base_stack:
+        if _is_generic_family(name):
+            continue
+        if name not in stack:
+            stack.append(name)
+    generic = base_stack[-1] if base_stack and _is_generic_family(base_stack[-1]) else None
+    if generic is None:
+        generic = "monospace" if role == "mono" else "sans-serif"
+    stack.append(generic)
+    return tuple(stack), primary
+
+
+def _resolve_brand_canvas(
+    width_raw: Any,
+    height_raw: Any,
+    *,
+    warnings: list[str],
+    explicit: bool,
+) -> tuple[float | None, float | None, bool, str | None]:
+    if width_raw is None and height_raw is None:
+        return None, None, False, "missing"
+    if isinstance(width_raw, bool) or isinstance(height_raw, bool):
+        if explicit:
+            raise DesignValidationError("画布尺寸必须是数值", field="overrides.canvas")
+        warnings.append("品牌 tokens 画布尺寸非法，未采用，回退默认画布")
+        return None, None, False, "invalid"
+    try:
+        width = float(width_raw)
+        height = float(height_raw)
+    except (TypeError, ValueError):
+        if explicit:
+            raise DesignValidationError("画布尺寸必须是数值", field="overrides.canvas") from None
+        warnings.append("品牌 tokens 画布尺寸非法，未采用，回退默认画布")
+        return None, None, False, "invalid"
+    if not (math.isfinite(width) and math.isfinite(height)) or not (
+        1.0 <= width <= 100.0 and 1.0 <= height <= 100.0
+    ):
+        if explicit:
+            raise DesignValidationError(
+                "画布尺寸必须在 1..100 英寸安全范围", field="overrides.canvas"
+            )
+        warnings.append("品牌 tokens 画布尺寸超出安全范围，未采用，回退默认画布")
+        return None, None, False, "invalid"
+    ratio = width / height
+    if abs(ratio - _BRAND_CANVAS_ASPECT) / _BRAND_CANVAS_ASPECT > _BRAND_CANVAS_ASPECT_TOLERANCE:
+        warnings.append(
+            f"品牌画布 {width:g}×{height:g}in 宽高比非 16:9，"
+            "STYLE-002 固定 1920×1080 布局未采用，回退默认画布"
+        )
+        return width, height, False, "aspect_mismatch"
+    if width < _BRAND_CANVAS_MIN_WIDTH_IN:
+        warnings.append(
+            f"品牌画布 {width:g}×{height:g}in 小于安全下限 13.333in"
+            "（投影级字号下限），未采用，回退默认画布"
+        )
+        return width, height, False, "too_small"
+    if width > _BRAND_CANVAS_MAX_WIDTH_IN:
+        warnings.append(
+            f"品牌画布 {width:g}×{height:g}in 超出安全上限 40in，未采用，回退默认画布"
+        )
+        return width, height, False, "too_large"
+    return width, height, True, None
+
+
+def _resolve_brand_style(
+    style_id: str,
+    template: HtmlTemplate,
+    stylepack: StylePack,
+    brand_tokens: Any,
+    overrides: Any,
+) -> BrandInjection:
+    base_palette = {
+        key: normalize_hex_color(stylepack.tokens.palette[key], f"palette.{key}")
+        for key in PALETTE_KEYS
+    }
+    base_fonts = {role: tuple(template.fonts[role]) for role in _BRAND_FONT_ROLES}
+    payload = _extract_brand_payload(brand_tokens)
+    override_palette, override_fonts, override_canvas = _extract_brand_overrides(overrides)
+    warnings: list[str] = []
+
+    payload_palette = None
+    payload_fonts: Mapping[str, Any] | None = None
+    payload_canvas: tuple[Any, Any] = (None, None)
+    metadata: dict[str, Any] = {}
+    origin: str | None = None
+    if payload is not None:
+        origin = payload["origin"]
+        metadata = dict(payload["metadata"])
+        if payload["palette"] is not None:
+            payload_palette = _normalize_brand_palette(payload["palette"], "brand_tokens.palette")
+        if payload["fonts"] is not None:
+            payload_fonts = payload["fonts"]
+        payload_canvas = (payload["canvas_width_in"], payload["canvas_height_in"])
+
+    has_override = bool(override_palette or override_fonts or override_canvas)
+    applied = payload is not None or has_override
+    if origin is None and applied:
+        origin = "overrides" if payload is None else "brand_tokens"
+
+    palette = dict(base_palette)
+    palette_source = "stylepack"
+    palette_replaced: tuple[str, ...] = ()
+    candidate_palette: dict[str, str] | None = None
+    if payload is not None and payload_palette is None:
+        warnings.append("品牌 tokens 未提供色板，保留内置风格默认色板")
+    if payload_palette is not None:
+        missing = [key for key in PALETTE_KEYS if key not in payload_palette]
+        if missing:
+            warnings.append(
+                "品牌色板缺少 token：" + ", ".join(missing) + "，已回退内置风格默认值"
+            )
+        candidate_palette = dict(base_palette)
+        candidate_palette.update(payload_palette)
+        palette_source = "brand"
+    if override_palette is not None:
+        if candidate_palette is None:
+            candidate_palette = dict(base_palette)
+        candidate_palette.update(override_palette)
+        palette_source = "overrides"
+    if candidate_palette is not None:
+        failures = _contrast_failures(candidate_palette)
+        if not failures:
+            palette = candidate_palette
+        else:
+            repaired, replaced = _repair_palette(candidate_palette, base_palette)
+            if repaired is not None:
+                palette = repaired
+                palette_replaced = replaced
+                palette_source = f"{palette_source}_repaired"
+                warnings.append(
+                    "注入色板 WCAG 对比度不足（"
+                    + _describe_contrast_failures(failures)
+                    + "），已按安全规则回退修正 token："
+                    + (", ".join(replaced) if replaced else "无")
+                    + f"（内置风格 {style_id} 安全值），最终色板满足 WCAG 对比度"
+                )
+            else:
+                palette = dict(base_palette)
+                palette_source = "safe_fallback"
+                warnings.append(
+                    "注入色板 WCAG 对比度不足（"
+                    + _describe_contrast_failures(failures)
+                    + f"），已整体回退内置风格 {style_id} 安全色板"
+                )
+
+    requested_fonts: dict[str, list[str]] = {}
+    if payload_fonts is not None:
+        missing_roles = [
+            role
+            for role in _BRAND_FONT_ROLES
+            if not isinstance(payload_fonts.get(role), (str, list, tuple))
+            or not str(payload_fonts.get(role, "")).strip()
+        ]
+        if missing_roles:
+            warnings.append(
+                "品牌字体缺少角色：" + ", ".join(missing_roles) + "，对应角色回退内置风格字体栈"
+            )
+        for role in _BRAND_FONT_ROLES:
+            raw_role = payload_fonts.get(role)
+            if isinstance(raw_role, str) and raw_role.strip():
+                requested_fonts[role] = [raw_role.strip()]
+            elif isinstance(raw_role, (list, tuple)):
+                names = [
+                    item.strip()
+                    for item in raw_role
+                    if isinstance(item, str) and item.strip()
+                ]
+                if names:
+                    requested_fonts[role] = names
+        allowed_raw = payload_fonts.get("allowed")
+    elif override_fonts is None and payload is not None:
+        warnings.append("品牌 tokens 未提供字体家族，保留内置风格字体栈")
+        allowed_raw = None
+    else:
+        allowed_raw = None
+    if payload_fonts is not None:
+        allowed_values = (
+            allowed_raw if isinstance(allowed_raw, (list, tuple)) else _YAH_ALLOWED_FONTS
+        )
+        allowed_list = [
+            item.strip()
+            for item in allowed_values
+            if isinstance(item, str) and item.strip()
+        ]
+        fallbacks_raw = payload_fonts.get("fallbacks")
+        fallbacks_values = (
+            fallbacks_raw if isinstance(fallbacks_raw, (list, tuple)) else []
+        )
+        fallbacks_list = [
+            item.strip()
+            for item in fallbacks_values
+            if isinstance(item, str) and item.strip()
+        ]
+        strategy_raw = payload_fonts.get("strategy")
+        font_strategy = (
+            redact_report_text(str(strategy_raw)) if isinstance(strategy_raw, str) else ""
+        )
+    else:
+        allowed_list = list(_YAH_ALLOWED_FONTS)
+        fallbacks_list = []
+        font_strategy = ""
+    if override_fonts is not None:
+        requested_fonts.update(override_fonts)
+
+    fonts = dict(base_fonts)
+    font_families = {role: base_fonts[role][0] for role in _BRAND_FONT_ROLES}
+    applied_roles = 0
+    fallback_roles = 0
+    if requested_fonts:
+        for role in _BRAND_FONT_ROLES:
+            requested = requested_fonts.get(role)
+            if not requested:
+                continue
+            stack, _primary = _brand_font_stack(
+                role,
+                requested,
+                fallbacks_list,
+                allowed_list,
+                base_fonts[role],
+                warnings,
+            )
+            if stack is not None:
+                fonts[role] = stack
+                font_families[role] = stack[0]
+                applied_roles += 1
+            else:
+                fallback_roles += 1
+    if not requested_fonts:
+        font_source = "stylepack"
+    elif applied_roles == 0:
+        font_source = "stylepack_fallback"
+    elif fallback_roles:
+        font_source = "brand_partial"
+    else:
+        font_source = "brand"
+
+    canvas_width: float | None
+    canvas_height: float | None
+    canvas_applied: bool
+    canvas_reason: str | None
+    if override_canvas is not None:
+        canvas_width = float(override_canvas[0])
+        canvas_height = float(override_canvas[1])
+        canvas_applied = True
+        canvas_reason = None
+        # Explicit overrides still obey the safe 16:9/width bounds used by STYLE-002.
+        ratio = canvas_width / canvas_height
+        if (
+            abs(ratio - _BRAND_CANVAS_ASPECT) / _BRAND_CANVAS_ASPECT
+            > _BRAND_CANVAS_ASPECT_TOLERANCE
+        ):
+            canvas_applied = False
+            canvas_reason = "aspect_mismatch"
+            warnings.append(
+                f"覆盖画布 {canvas_width:g}×{canvas_height:g}in 宽高比非 16:9，"
+                "未采用，回退默认画布"
+            )
+        elif canvas_width < _BRAND_CANVAS_MIN_WIDTH_IN:
+            canvas_applied = False
+            canvas_reason = "too_small"
+            warnings.append(
+                f"覆盖画布 {canvas_width:g}×{canvas_height:g}in 小于安全下限 13.333in，"
+                "未采用，回退默认画布"
+            )
+        elif canvas_width > _BRAND_CANVAS_MAX_WIDTH_IN:
+            canvas_applied = False
+            canvas_reason = "too_large"
+            warnings.append(
+                f"覆盖画布 {canvas_width:g}×{canvas_height:g}in 超出安全上限 40in，"
+                "未采用，回退默认画布"
+            )
+    elif payload_canvas != (None, None):
+        canvas_width, canvas_height, canvas_applied, canvas_reason = _resolve_brand_canvas(
+            payload_canvas[0], payload_canvas[1], warnings=warnings, explicit=False
+        )
+    else:
+        canvas_width, canvas_height = None, None
+        canvas_applied = False
+        canvas_reason = "missing" if payload is not None else None
+        if payload is not None and override_canvas is None:
+            warnings.append("品牌 tokens 未提供画布尺寸，使用默认画布")
+
+    deduped_warnings = tuple(dict.fromkeys(item for item in warnings if item.strip()))
+    return BrandInjection(
+        applied=applied,
+        origin=origin,
+        palette=palette,
+        palette_source=palette_source,
+        palette_replaced=palette_replaced,
+        fonts=fonts,
+        font_families=font_families,
+        font_source=font_source,
+        font_strategy=font_strategy,
+        canvas_width_in=canvas_width,
+        canvas_height_in=canvas_height,
+        canvas_applied=canvas_applied,
+        canvas_reason=canvas_reason,
+        metadata=metadata,
+        warnings=deduped_warnings,
+    )
+
+
+def resolve_brand_injection(
+    style_id: str,
+    *,
+    brand_tokens: Any = None,
+    overrides: Any = None,
+) -> BrandInjection:
+    """解析模板/源稿品牌 tokens 并返回安全的注入计划（含回退与 warning）。"""
+    if not isinstance(style_id, str) or not style_id.strip():
+        raise DesignValidationError("style_id 必须是非空字符串", field="style_id")
+    sid = style_id.strip()
+    stylepack = get_stylepack(sid)
+    template = load_html_template(sid)
+    return _resolve_brand_style(sid, template, stylepack, brand_tokens, overrides)
+
+
 def _fmt_px(value: float) -> str:
     text = f"{float(value):.2f}".rstrip("0").rstrip(".")
     return f"{text or '0'}px"
+
+
+def _fmt_inches(value: float) -> str:
+    text = f"{float(value):.3f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _css_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _css_font_stack(families: Sequence[str]) -> str:
@@ -5873,6 +6604,19 @@ def _render_css(ctx: _Context) -> str:
     lines: list[str] = [":root {"]
     lines.append(f'  --pptf-style: "{ctx.style_id}";')
     lines.append(f'  --pptf-engine-version: "{HTML_TEMPLATE_ENGINE_VERSION}";')
+    if ctx.brand.applied:
+        brand_origin = _css_string(ctx.brand.origin or "")
+        brand_palette = _css_string(ctx.brand.palette_source)
+        lines.append(f'  --pptf-brand-origin: "{brand_origin}";')
+        lines.append(f'  --pptf-brand-palette: "{brand_palette}";')
+        if ctx.brand.canvas_applied and ctx.brand.canvas_width_in is not None:
+            lines.append(
+                f"  --pptf-brand-canvas-width: {_fmt_inches(ctx.brand.canvas_width_in)}in;"
+            )
+        if ctx.brand.canvas_applied and ctx.brand.canvas_height_in is not None:
+            lines.append(
+                f"  --pptf-brand-canvas-height: {_fmt_inches(ctx.brand.canvas_height_in)}in;"
+            )
     for key in PALETTE_KEYS:
         lines.append(f"  --color-{key.replace('_', '-')}: {ctx.palette[key].upper()};")
     for role in ("display", "body", "mono"):
@@ -6055,6 +6799,28 @@ def _render_slide_html(canvas: _SlideCanvas, ctx: _Context, index: int) -> str:
     return "\n".join(parts)
 
 
+def _brand_data_attrs(ctx: _Context) -> str:
+    if not ctx.brand.applied:
+        return ""
+    attrs: list[str] = []
+    if ctx.brand.origin:
+        attrs.append(
+            f'data-pptf-brand-origin="{_html.escape(ctx.brand.origin, quote=True)}"'
+        )
+    attrs.append(
+        f'data-pptf-brand-palette="{_html.escape(ctx.brand.palette_source, quote=True)}"'
+    )
+    if ctx.brand.canvas_applied and ctx.brand.canvas_width_in is not None:
+        attrs.append(
+            f'data-pptf-canvas-width-in="{_fmt_inches(ctx.brand.canvas_width_in)}"'
+        )
+    if ctx.brand.canvas_applied and ctx.brand.canvas_height_in is not None:
+        attrs.append(
+            f'data-pptf-canvas-height-in="{_fmt_inches(ctx.brand.canvas_height_in)}"'
+        )
+    return " " + " ".join(attrs) if attrs else ""
+
+
 def _render_html_document(
     layouts: Sequence[_SlideCanvas],
     ctx: _Context,
@@ -6066,13 +6832,14 @@ def _render_html_document(
     style_version = ctx.stylepack.version
     template_version = ctx.template.version
     title = _html.escape(outline.title, quote=False)
+    brand_attrs = _brand_data_attrs(ctx)
     head = (
         "<!doctype html>\n"
         f'<html lang="zh-CN" data-pptf-style="{ctx.style_id}"'
         f' data-pptf-style-version="{_html.escape(style_version, quote=True)}"'
         f' data-pptf-template-version="{_html.escape(template_version, quote=True)}"'
         f' data-pptf-engine-version="{HTML_TEMPLATE_ENGINE_VERSION}"'
-        f' data-pptf-schema="{HTML_DECK_SCHEMA_VERSION}">\n'
+        f' data-pptf-schema="{HTML_DECK_SCHEMA_VERSION}"{brand_attrs}>\n'
         "<head>\n"
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=1920, initial-scale=1">\n'
@@ -6086,7 +6853,8 @@ def _render_html_document(
         "<body>\n"
         f'<main class="pptf-deck" data-pptf-style="{ctx.style_id}"'
         f' data-pptf-style-version="{_html.escape(style_version, quote=True)}"'
-        f' data-pptf-template-version="{_html.escape(template_version, quote=True)}">\n'
+        f' data-pptf-template-version="{_html.escape(template_version, quote=True)}"'
+        f"{brand_attrs}>\n"
     )
     return head + slides_html + "\n</main>\n</body>\n</html>\n"
 
@@ -6097,6 +6865,8 @@ def _build_layouts(
     *,
     density: str,
     cover_density: str,
+    brand_tokens: Any = None,
+    overrides: Any = None,
 ) -> tuple[_Context, list[_SlideCanvas]]:
     if not isinstance(outline, DeckOutline):
         raise DesignValidationError("outline 必须是 DeckOutline 实例", field="outline")
@@ -6110,7 +6880,14 @@ def _build_layouts(
     renderer_cls = _STYLE_RENDERERS.get(sid)
     if renderer_cls is None:
         raise DesignValidationError(f"风格 {sid!r} 尚未实现 HTML 版式生成函数", field="style_id")
-    ctx = _build_context(sid, template, density=density_value, cover_density=cover_value)
+    ctx = _build_context(
+        sid,
+        template,
+        density=density_value,
+        cover_density=cover_value,
+        brand_tokens=brand_tokens,
+        overrides=overrides,
+    )
     renderer = renderer_cls(ctx, outline)
     total = len(outline.slides)
     layouts = [
@@ -6135,10 +6912,11 @@ class HtmlDeck:
     height_px: int = HTML_DECK_HEIGHT_PX
     schema_version: int = HTML_DECK_SCHEMA_VERSION
     engine_version: str = HTML_TEMPLATE_ENGINE_VERSION
+    brand: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """脱敏元数据摘要（不包含 HTML 正文与任何本地绝对路径）。"""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "engine_version": self.engine_version,
             "style_id": self.style_id,
@@ -6152,6 +6930,9 @@ class HtmlDeck:
             "html_sha256": hashlib.sha256(self.html.encode("utf-8")).hexdigest(),
             "written": self.path is not None,
         }
+        if self.brand is not None:
+            payload["brand"] = self.brand
+        return payload
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -6184,12 +6965,17 @@ def render_html_deck(
     density: str = DEFAULT_DENSITY,
     cover_density: str | None = None,
     out_path: str | Path | None = None,
+    brand_tokens: Any = None,
+    overrides: Any = None,
 ) -> HtmlDeck:
     """渲染 1920×1080 确定性 standalone HTML deck。
 
     - ``style_id`` 未知抛 ``StylePackNotFoundError``；
     - ``outline`` 非法抛 ``DesignValidationError``；
-    - 可选 ``out_path`` 原子写入 UTF-8 HTML（不写时间戳，不联网）。
+    - 可选 ``out_path`` 原子写入 UTF-8 HTML（不写时间戳，不联网）；
+    - 可选 ``brand_tokens``（DesignSource/TemplateTokens/映射）与 ``overrides``
+      将模板/源稿品牌色板/字体/画布注入 CSS 变量与 layout，保留所选风格版式语法，
+      WCAG 对比度不足时安全修正或回退并在 ``HtmlDeck.brand`` 记录 warning。
     """
     cover_value = density if cover_density is None else cover_density
     ctx, layouts = _build_layouts(
@@ -6197,6 +6983,8 @@ def render_html_deck(
         style_id,
         density=density,
         cover_density=cover_value,
+        brand_tokens=brand_tokens,
+        overrides=overrides,
     )
     html_text = _render_html_document(layouts, ctx, outline)
     written: Path | None = None
@@ -6217,6 +7005,7 @@ def render_html_deck(
         density=density,
         cover_density=cover_value,
         path=written,
+        brand=ctx.brand.to_dict() if ctx.brand.applied else None,
     )
 
 
@@ -6297,6 +7086,8 @@ def outline_to_snapshot(
     *,
     density: str = DEFAULT_DENSITY,
     cover_density: str | None = None,
+    brand_tokens: Any = None,
+    overrides: Any = None,
 ) -> dict[str, Any]:
     """从 outline 直接用同一套布局产出 html_native ``dom_snapshot`` JSON。
 
@@ -6310,6 +7101,8 @@ def outline_to_snapshot(
         style_id,
         density=density,
         cover_density=cover_value,
+        brand_tokens=brand_tokens,
+        overrides=overrides,
     )
     pages = [_canvas_to_snapshot_page(canvas, ctx) for canvas in layouts]
     return {
@@ -6345,10 +7138,13 @@ __all__ = [
     "LabelValue",
     "SLIDE_ROLES",
     "SNAPSHOT_PAGE_ROLES",
+    "BRAND_ORIGINS",
+    "BrandInjection",
     "ChartSeries",
     "SlideElement",
     "SlideSpec",
     "outline_to_snapshot",
     "render_html_deck",
+    "resolve_brand_injection",
     "validate_outline_data",
 ]
