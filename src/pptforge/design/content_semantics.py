@@ -31,7 +31,7 @@ SEMANTIC_SCHEMA_VERSION = 1
 SEMANTIC_ENGINE_VERSION = "1.0.0"
 MAX_PAGE_BLOCKS = 6
 MAX_CARDS = 6
-MAX_BULLETS = 6
+MAX_BULLETS = 4
 MAX_ITEM_CHARS = 300
 MAX_CALLOUT_CHARS = 360
 MAX_TITLE_CHARS = 120
@@ -145,12 +145,19 @@ def _compact(text: str) -> str:
 
 
 def _is_edge_band(unit: SemanticUnit, slide_height: float) -> bool:
-    if slide_height <= 0:
+    if slide_height <= 0 or unit.top >= 1e8:
         return False
     ratio = unit.top / slide_height
     if ratio >= 0.82 or ratio <= 0.13:
         return True
-    return unit.height > 0 and unit.height <= 0.45 and unit.size > 0 and unit.size <= 11.5
+    near_edge = ratio <= 0.20 or ratio >= 0.80
+    return (
+        near_edge
+        and unit.height > 0
+        and unit.height <= 0.45
+        and unit.size > 0
+        and unit.size <= 11.5
+    )
 
 
 def build_noise_profile(
@@ -217,7 +224,7 @@ def clean_slide_units(
     skipped: Counter[str] = Counter()
     kept: list[SemanticUnit] = []
     raw_lines: list[str] = []
-    seen: set[str] = set()
+    seen_shape_text: set[tuple[str, str]] = set()
     duplicate_count = 0
     for unit in units:
         text = unit.text.strip()
@@ -247,14 +254,15 @@ def clean_slide_units(
         if not cleaned:
             skipped["decorative_symbol"] += 1
             continue
-        dedupe_key = _compact(cleaned)
-        if not dedupe_key:
+        dedupe_key = (unit.element_id, _compact(cleaned))
+        if not dedupe_key[1]:
             skipped["decorative_symbol"] += 1
             continue
-        if dedupe_key in seen:
+        if dedupe_key in seen_shape_text:
             duplicate_count += 1
+            raw_lines.append(text)
             continue
-        seen.add(dedupe_key)
+        seen_shape_text.add(dedupe_key)
         raw_lines.append(text)
         kept.append(
             SemanticUnit(
@@ -484,6 +492,7 @@ class _Atom:
     element_id: str = ""
     size: float = 0.0
     consumed: bool = False
+    group_id: str = ""
 
     @property
     def right(self) -> float:
@@ -746,9 +755,11 @@ def _attach_headings(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Ato
         row_candidates = [atom for atom in candidates if atom.top - min_top <= 0.35]
         if len(row_candidates) > 1:
             left_aligned = abs(heading.left - min(atom.left for atom in row_candidates)) <= 0.5
+            group_key = f"h:{heading.order}:{heading.element_id}"
             if left_aligned:
                 for atom in row_candidates:
                     _apply_heading(atom, text)
+                    atom.group_id = group_key
                 heading.consumed = True
                 merged_flag.append(len(row_candidates))
                 continue
@@ -760,11 +771,13 @@ def _attach_headings(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Ato
             ]
             for atom in aligned or row_candidates[:1]:
                 _apply_heading(atom, text)
+                atom.group_id = group_key
             heading.consumed = True
             merged_flag.append(len(aligned or row_candidates[:1]))
             continue
         target = row_candidates[0]
         _apply_heading(target, text)
+        target.group_id = f"h:{heading.order}:{heading.element_id}"
         heading.consumed = True
         merged_flag.append(1)
     return [atom for atom in atoms if not atom.consumed]
@@ -935,12 +948,8 @@ def _merge_fragment_atoms(atoms: list[_Atom], *, merged_flag: list[int]) -> list
 def _detect_callouts(
     atoms: list[_Atom], *, slide_width: float, slide_height: float
 ) -> tuple[list[str], list[_Atom]]:
-    structural = [
-        atom
-        for atom in atoms
-        if atom.kind in ("card", "stat", "code")
-    ]
     callout_texts: list[str] = []
+    callout_atoms: list[_Atom] = []
     remaining: list[_Atom] = []
     for atom in atoms:
         is_full_width = slide_width > 0 and atom.width >= slide_width * 0.72
@@ -956,15 +965,13 @@ def _detect_callouts(
             and not _is_heading_atom(atom)
         ):
             callout_texts.append(atom.items[0])
-            atom.consumed = True
+            callout_atoms.append(atom)
             continue
         remaining.append(atom)
-    if structural and not remaining:
-        callout_texts = []
-        return callout_texts, atoms
-    if not structural and not remaining:
-        callout_texts = []
-        return callout_texts, atoms
+    if not remaining:
+        return [], list(atoms)
+    for atom in callout_atoms:
+        atom.consumed = True
     return callout_texts, remaining
 
 
@@ -1089,13 +1096,13 @@ def _apply_row_grouping(
                 merged_flag.append(len(ordered) - 1)
                 output.append(merged)
             continue
-        # rows where headings renamed multiple cards: same label => merge group
-        label_groups: dict[str, list[_Atom]] = {}
+        # rows where one heading explicitly renamed multiple cards: merge by heading group
+        label_groups: dict[tuple[str, str], list[_Atom]] = {}
         for atom in ordered:
-            if atom.kind == "card" and atom.label:
-                label_groups.setdefault(atom.label, []).append(atom)
+            if atom.kind == "card" and atom.label and atom.group_id:
+                label_groups.setdefault((atom.group_id, atom.label), []).append(atom)
         merged_ids: set[int] = set()
-        for label, group in label_groups.items():
+        for (_group_key, label), group in label_groups.items():
             if len(group) < 2:
                 continue
             values = [atom.value for atom in group if atom.value]
@@ -1227,9 +1234,9 @@ def _split_items(items: Sequence[str]) -> list[str]:
 
 
 
-CARD_LABEL_UNITS = 34
-CALLOUT_UNITS = 78
-CALLOUT_MAX_CHARS = 36
+CARD_LABEL_UNITS = 18
+CALLOUT_UNITS = 60
+CALLOUT_MAX_CHARS = 360
 TIMELINE_VALUE_UNITS = 60
 STAT_LABEL_UNITS = 70
 STAT_NOTE_UNITS = 24
@@ -1248,42 +1255,77 @@ def _display_width(text: str) -> int:
     return total
 
 
-def _trim_to_width(text: str, limit: int) -> tuple[str, str]:
-    """按显示宽度保留完整分句前缀；返回 (可见文本, 移入 notes 的余下文本)。"""
-    cleaned = text.strip()
-    if not cleaned or limit <= 0 or _display_width(cleaned) <= limit:
-        return cleaned, ""
-    units = [part for part in re.split(r"(?<=[\n。！？!?；;])", cleaned) if part.strip()]
+def _split_top_level(text: str, delimiters: str) -> list[str]:
+    """按顶层分隔符切分（忽略括号/引号内分隔符），保留分隔符。"""
     pieces: list[str] = []
+    buffer: list[str] = []
+    depth = 0
+    quote_close = ""
+    closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    for ch in text:
+        buffer.append(ch)
+        if quote_close:
+            if ch == quote_close:
+                quote_close = ""
+            continue
+        if ch in ("（", "(", "【", "[", "《"):
+            depth += 1
+        elif ch in ("）", ")", "】", "]", "》"):
+            depth = max(0, depth - 1)
+        elif ch in closer_map:
+            quote_close = closer_map[ch]
+        if depth == 0 and not quote_close and ch in delimiters:
+            pieces.append("".join(buffer))
+            buffer = []
+    if buffer:
+        pieces.append("".join(buffer))
+    return [piece for piece in pieces if piece.strip()]
+
+
+def _complete_prefix(
+    text: str, limit: int, *, char_mode: bool = False, split_colon: bool = True
+) -> tuple[str, str]:
+    """保留完整分句/短语前缀（不生成机械省略号）；返回 (可见文本, 余下文本)。"""
+    cleaned = text.strip()
+
+    def size(value: str) -> int:
+        return len(value) if char_mode else _display_width(value)
+
+    if not cleaned or limit <= 0 or size(cleaned) <= limit:
+        return cleaned, ""
+    units = _split_top_level(cleaned, "\n。！？!?；;|｜")
+    pieces: list[str] = []
+    sub_delimiters = "，,、：:" if split_colon else "，,、"
     for unit in units:
-        if _display_width(unit) <= limit:
+        if size(unit) <= limit:
             pieces.append(unit)
             continue
-        sub_parts = [part for part in re.split(r"(?<=[，,、：:])", unit) if part.strip()]
+        sub_parts = _split_top_level(unit, sub_delimiters)
         if len(sub_parts) == 1:
-            sub_parts = [part for part in re.split(r"(?<=\s)", unit) if part.strip()]
-        pieces.extend(sub_parts)
+            pieces.append(unit)
+        else:
+            pieces.extend(sub_parts)
     visible = ""
     rest: list[str] = []
     for piece in pieces:
-        if not rest and _display_width(visible + piece) <= limit:
+        if not rest and size(visible + piece) <= limit:
             visible += piece
         else:
             rest.append(piece)
     visible = visible.strip()
     remainder = "".join(rest).strip()
-    if not visible:
-        cut = ""
-        for ch in cleaned:
-            if _display_width(cut + ch) > max(1, limit - 1):
-                break
-            cut += ch
-        visible = cut.rstrip() + "…"
-        remainder = cleaned[len(cut) :].strip()
-    elif remainder and not _SENTENCE_END_RE.search(visible):
-        if _display_width(visible) <= limit - 1:
-            visible = visible.rstrip().rstrip("，,；;：:、") + "…"
-    return visible, remainder
+    if not visible and pieces:
+        visible = pieces[0].strip()
+        remainder = "".join(pieces[1:]).strip()
+    if remainder:
+        visible = visible.rstrip().rstrip("，,、；;：:|｜")
+    return visible or cleaned, remainder
+
+
+def _trim_to_width(
+    text: str, limit: int, *, split_colon: bool = True
+) -> tuple[str, str]:
+    return _complete_prefix(text, limit, char_mode=False, split_colon=split_colon)
 
 
 def _compact_code_value(value: str, limit: int) -> str:
@@ -1321,30 +1363,225 @@ def _compact_code_value(value: str, limit: int) -> str:
             break
     compact = "；".join(picked) if picked else candidates[0]
     visible, _ = _trim_to_width(compact, limit)
-    return visible or compact[:limit]
+    return visible or compact
 
 
 def _card_value_limit(count: int) -> int:
-    if count <= 2:
-        return 60
-    return 42
+    del count
+    return 26
 
 
 def _bullet_limit(count: int) -> int:
+    if count >= 5:
+        return 52
+    if count == 4:
+        return 82
     return 86 if count >= 2 else 150
 
 
-def _trim_pair_budget(
+def _split_brackets(text: str) -> list[str]:
+    """在顶层括号边界切分（括号内容保持完整）。"""
+    pieces: list[str] = []
+    buffer: list[str] = []
+    depth = 0
+    opens = "（(【[《"
+    closes = "）)】]》"
+    for ch in text:
+        if depth == 0 and ch in opens and buffer:
+            pieces.append("".join(buffer))
+            buffer = [ch]
+            depth = 1
+            continue
+        buffer.append(ch)
+        if ch in opens:
+            depth += 1
+        elif ch in closes:
+            depth = max(0, depth - 1)
+            if depth == 0:
+                pieces.append("".join(buffer))
+                buffer = []
+    if buffer:
+        pieces.append("".join(buffer))
+    return [piece for piece in pieces if piece.strip()]
+
+
+def _split_ws_chunks(text: str, limit: int) -> list[str]:
+    tokens = re.findall(r"\S+\s*", text)
+    if not tokens:
+        return [text] if text.strip() else []
+    merged_tokens: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if index + 1 < len(tokens) and (
+            (
+                re.search(r"[\d%％]$", token.rstrip())
+                and re.match(r"^[\u4e00-\u9fff]", tokens[index + 1].lstrip())
+            )
+            or (
+                re.search(r"[\u4e00-\u9fff]$", token.rstrip())
+                and re.match(r"^\d", tokens[index + 1].lstrip())
+            )
+        ):
+            merged_tokens.append(token + tokens[index + 1])
+            index += 2
+            continue
+        merged_tokens.append(token)
+        index += 1
+    tokens = merged_tokens
+    out: list[str] = []
+    current = ""
+    for token in tokens:
+        if not current:
+            current = token
+        elif _display_width(current + token) <= limit:
+            current += token
+        else:
+            out.append(current)
+            current = token
+    if current.strip():
+        out.append(current)
+    return out
+
+
+def _expand_complete_units(text: str, limit: int) -> list[str]:
+    units: list[str] = []
+    openers = "（(【[《"
+    closers = "）)】]》"
+    normalized = text.replace("\n", "；")
+    urls = re.findall(r"https?://[A-Za-z0-9._~:/?#@!$&*+;=%-]+", normalized)
+    placeholders: dict[str, str] = {}
+    for idx, url in enumerate(urls):
+        placeholder = f"U{idx:02d}" + ("x" * max(0, len(url) - 3))
+        placeholders[placeholder] = url
+        normalized = normalized.replace(url, placeholder, 1)
+
+    def restore(value: str) -> str:
+        for placeholder, url in placeholders.items():
+            if placeholder in value:
+                value = value.replace(placeholder, url)
+        return value
+
+    for unit in _split_top_level(normalized, "。！？!?；;|｜"):
+        if _display_width(unit) <= limit:
+            units.append(unit)
+            continue
+        expanded: list[str] = []
+        for part in _split_top_level(unit, "，,：:、"):
+            if _display_width(part) <= limit:
+                expanded.append(part)
+            elif part[:1] in openers and part[-1:] in closers:
+                expanded.append(part)
+            else:
+                for piece in _split_brackets(part):
+                    if _display_width(piece) <= limit:
+                        expanded.append(piece)
+                    elif piece[:1] in openers and piece[-1:] in closers:
+                        expanded.append(piece)
+                    else:
+                        expanded.extend(_split_ws_chunks(piece, limit))
+        for piece in expanded:
+            if (
+                _display_width(piece) <= limit
+                or (piece[:1] in openers and piece[-1:] in closers)
+            ):
+                units.append(piece)
+            else:
+                units.extend(_split_ws_chunks(piece, limit))
+    return [restore(unit) for unit in units if unit.strip()]
+
+
+def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
+    """把卡片值排成 ≤max_lines 个完整分句行（每行≤limit 显示宽度），不生成省略号。"""
+    cleaned = text.strip()
+    if not cleaned:
+        return "", ""
+    units = _expand_complete_units(cleaned, limit)
+    lines: list[str] = []
+    remainder_parts: list[str] = []
+    stopped = False
+    for unit in units:
+        if stopped:
+            remainder_parts.append(unit)
+            continue
+        width = _display_width(unit)
+        if width > limit:
+            if not lines:
+                lines.append(unit)
+                if max_lines <= 1:
+                    stopped = True
+                continue
+            if len(lines) < max_lines:
+                lines.append(unit)
+                if len(lines) >= max_lines:
+                    stopped = True
+                continue
+            stopped = True
+            remainder_parts.append(unit)
+            continue
+        if not lines:
+            lines = [unit]
+        elif _display_width(lines[-1] + unit) <= limit:
+            lines[-1] += unit
+        elif len(lines) < max_lines:
+            lines.append(unit)
+        else:
+            stopped = True
+            remainder_parts.append(unit)
+    if not lines and units:
+        lines = [units[0]]
+        remainder_parts = units[1:]
+    remainder = "".join(remainder_parts).strip()
+    if max_lines == 1 and lines:
+        visible_width = _display_width(lines[0])
+        if visible_width < min(12, limit // 3):
+            fitting = [
+                unit
+                for unit in units[1:]
+                if visible_width < _display_width(unit) <= limit
+            ]
+            if fitting:
+                best = max(fitting, key=_display_width)
+                remainder = "".join(
+                    unit for unit in units if unit != best
+                ).strip()
+                lines = [best]
+    normalized_lines = [line.strip() for line in lines if line.strip()]
+    if len(normalized_lines) > 1 or remainder:
+        normalized_lines = [
+            line.rstrip("，,、；;：:|｜+＋&·") for line in normalized_lines
+        ]
+    if remainder and normalized_lines:
+        last_line = normalized_lines[-1]
+        sentence_matches = list(re.finditer(r"[。！？!?]", last_line))
+        if sentence_matches and sentence_matches[-1].end() < len(last_line):
+            sentence_end = sentence_matches[-1].end()
+            remainder = (last_line[sentence_end:] + " " + remainder).strip()
+            normalized_lines[-1] = last_line[:sentence_end]
+    for index in range(len(normalized_lines) - 1):
+        line = normalized_lines[index]
+        if line.endswith("/"):
+            normalized_lines[index] = line[:-1].rstrip()
+            nxt = normalized_lines[index + 1].lstrip()
+            normalized_lines[index + 1] = "/" + nxt if nxt else "/"
+    normalized_lines = [line.strip() for line in normalized_lines if line.strip()]
+    if remainder and normalized_lines:
+        normalized_lines[-1] = normalized_lines[-1].rstrip("，,、；;：:|｜+＋&·")
+    return "\n".join(normalized_lines), remainder
+
+
+def _fit_card_pairs(
     pairs: Sequence[LabelValue],
     *,
-    label_limit: int = CARD_LABEL_UNITS,
+    label_limit: int,
     value_limit: int,
+    max_value_lines: int,
 ) -> tuple[list[LabelValue], int]:
     out: list[LabelValue] = []
     trimmed = 0
     for pair in pairs:
-        label, label_tail = _trim_to_width(pair.label, label_limit)
-        value, value_tail = _trim_to_width(pair.value, value_limit)
+        label, label_tail = _fit_card_value(pair.label, label_limit, 1)
+        value, value_tail = _fit_card_value(pair.value, value_limit, max_value_lines)
         note = pair.note
         note_tail = ""
         if note and _display_width(note) > STAT_NOTE_UNITS:
@@ -1362,35 +1599,38 @@ def _trim_pair_budget(
     return out, trimmed
 
 
-def _trim_chars(text: str, limit: int) -> tuple[str, str]:
-    cleaned = text.strip()
-    if len(cleaned) <= limit:
-        return cleaned, ""
-    units = [part for part in re.split(r"(?<=[。！？!?；;])", cleaned) if part.strip()]
-    pieces: list[str] = []
-    for unit in units:
-        if len(unit) <= limit:
-            pieces.append(unit)
-            continue
-        sub_parts = [part for part in re.split(r"(?<=[，,、：:])", unit) if part.strip()]
-        if len(sub_parts) == 1:
-            sub_parts = [part for part in re.split(r"(?<=\s)", unit) if part.strip()]
-        pieces.extend(sub_parts)
-    visible = ""
-    rest: list[str] = []
-    for piece in pieces:
-        if not rest and len(visible + piece) <= limit:
-            visible += piece
-        else:
-            rest.append(piece)
-    visible = visible.strip()
-    remainder = "".join(rest).strip()
-    if not visible:
-        visible = cleaned[:limit].rstrip() + "…"
-        remainder = cleaned[limit:].strip()
-    elif remainder and not _SENTENCE_END_RE.search(visible):
-        visible = visible.rstrip().rstrip("，,；;：:、") + "…"
-    return visible, remainder
+def _trim_pair_budget(
+    pairs: Sequence[LabelValue],
+    *,
+    label_limit: int = CARD_LABEL_UNITS,
+    value_limit: int,
+) -> tuple[list[LabelValue], int]:
+    out: list[LabelValue] = []
+    trimmed = 0
+    for pair in pairs:
+        label, label_tail = _trim_to_width(pair.label, label_limit, split_colon=True)
+        value, value_tail = _trim_to_width(pair.value, value_limit, split_colon=False)
+        note = pair.note
+        note_tail = ""
+        if note and _display_width(note) > STAT_NOTE_UNITS:
+            note_tail = note
+            note = ""
+        if label_tail or value_tail or note_tail:
+            trimmed += 1
+        out.append(
+            LabelValue(
+                label=label or pair.label,
+                value=value or pair.value,
+                note=note,
+            )
+        )
+    return out, trimmed
+
+
+def _trim_chars(
+    text: str, limit: int, *, split_colon: bool = True
+) -> tuple[str, str]:
+    return _complete_prefix(text, limit, char_mode=True, split_colon=split_colon)
 
 
 def _trim_items_budget(
@@ -1401,11 +1641,25 @@ def _trim_items_budget(
     out: list[str] = []
     trimmed = 0
     for item in items:
-        visible, tail = _trim_to_width(item, limit)
+        visible, tail = _fit_card_value(item, limit, 1)
         if tail:
             trimmed += 1
         out.append(visible or item)
     return out, trimmed
+
+
+def _fallback_bullet_items(
+    pairs: Sequence[LabelValue], *, overflow_notes: list[str]
+) -> tuple[list[str], int, int]:
+    items = [f"{pair.label}：{pair.value}" if pair.value else pair.label for pair in pairs]
+    items = _split_items(items)
+    overflow = 0
+    if len(items) > MAX_BULLETS:
+        overflow = len(items) - MAX_BULLETS
+        overflow_notes.extend(items[MAX_BULLETS:])
+        items = items[:MAX_BULLETS]
+    items, trimmed = _trim_items_budget(items)
+    return items, overflow, trimmed
 
 
 def _extract_archive_lines(
@@ -1572,12 +1826,13 @@ def reconstruct_slide_body(
         visible_callout_texts = callout_texts[:1]
     callout_text = ""
     if visible_callout_texts:
-        chunks = _split_long_text(
-            " ".join(visible_callout_texts), MAX_CALLOUT_CHARS
-        )
-        callout_text = chunks[0]
+        joined_callout = " ".join(visible_callout_texts)
+        chunks = _split_long_text(joined_callout, MAX_CALLOUT_CHARS)
+        joined_callout = chunks[0]
         overflow_notes.extend(chunks[1:])
-        callout_text, callout_tail = _trim_chars(callout_text, CALLOUT_MAX_CHARS)
+        callout_text, callout_tail = _complete_prefix(
+            joined_callout, CALLOUT_UNITS, split_colon=False
+        )
         if callout_tail:
             trimmed_count += 1
 
@@ -1637,6 +1892,20 @@ def reconstruct_slide_body(
             role_hint = "content"
         except DesignValidationError:
             elements = []
+            fallback_items, added_overflow, added_trimmed = _fallback_bullet_items(
+                pairs, overflow_notes=overflow_notes
+            )
+            overflow_count += added_overflow
+            trimmed_count += added_trimmed
+            if fallback_items:
+                try:
+                    elements.append(
+                        SlideElement(kind="bullets", items=tuple(fallback_items))
+                    )
+                    block_counts["bullets"] = len(fallback_items)
+                    role_hint = "key-points" if len(fallback_items) >= 2 else "content"
+                except DesignValidationError:
+                    elements = []
     elif _is_timeline(cards_sorted) and not plain_items:
         pairs = [
             LabelValue(
@@ -1656,6 +1925,20 @@ def reconstruct_slide_body(
             used_timeline = True
         except DesignValidationError:
             elements = []
+            fallback_items, added_overflow, added_trimmed = _fallback_bullet_items(
+                pairs, overflow_notes=overflow_notes
+            )
+            overflow_count += added_overflow
+            trimmed_count += added_trimmed
+            if fallback_items:
+                try:
+                    elements.append(
+                        SlideElement(kind="bullets", items=tuple(fallback_items))
+                    )
+                    block_counts["bullets"] = len(fallback_items)
+                    role_hint = "key-points" if len(fallback_items) >= 2 else "content"
+                except DesignValidationError:
+                    elements = []
     elif not plain_items and 1 <= len(cards_sorted) <= MAX_CARDS:
         pairs = []
         for atom in cards_sorted:
@@ -1671,8 +1954,12 @@ def reconstruct_slide_body(
                 )
             )
         pairs = _split_pairs(pairs)
-        pairs, trimmed = _trim_pair_budget(
-            pairs, value_limit=_card_value_limit(len(cards_sorted))
+        card_count = len(cards_sorted)
+        pairs, trimmed = _fit_card_pairs(
+            pairs,
+            label_limit=CARD_LABEL_UNITS,
+            value_limit=_card_value_limit(card_count),
+            max_value_lines=2 if card_count >= 5 else 3,
         )
         trimmed_count += trimmed
         if len(pairs) <= MAX_CARDS:
@@ -1906,11 +2193,16 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
             if len(pairs) > MAX_CARDS:
                 return None, "capacity_exceeded"
             card_title = item.get("title", "")
+            if not isinstance(card_title, str):
+                return None, "schema_invalid"
+            card_title_norm = _norm_text(card_title)
+            if len(card_title_norm) > MAX_TITLE_CHARS:
+                return None, "title_invalid"
             elements.append(
                 {
                     "kind": "cards",
                     "pairs": pairs,
-                    "title": _norm_text(str(card_title)) if isinstance(card_title, str) else "",
+                    "title": card_title_norm,
                 }
             )
         elif kind == "bullets":
@@ -1932,13 +2224,16 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
             if len(items_out) > MAX_BULLETS:
                 return None, "capacity_exceeded"
             bullet_title = item.get("title", "")
+            if not isinstance(bullet_title, str):
+                return None, "schema_invalid"
+            bullet_title_norm = _norm_text(bullet_title)
+            if len(bullet_title_norm) > MAX_TITLE_CHARS:
+                return None, "title_invalid"
             elements.append(
                 {
                     "kind": "bullets",
                     "items": items_out,
-                    "title": (
-                        _norm_text(str(bullet_title)) if isinstance(bullet_title, str) else ""
-                    ),
+                    "title": bullet_title_norm,
                 }
             )
         else:
@@ -2051,7 +2346,11 @@ def _apply_llm_refinement(
     slide_index: int,
     llm_backend: Any,
 ) -> SemanticSlide:
-    source_text = "\n".join(unit.text for unit in units)
+    source_text = "\n".join(
+        part
+        for part in [deterministic.title, deterministic.kicker, *(u.text for u in units)]
+        if part
+    )
     prompt = _build_llm_prompt(
         title=deterministic.title,
         kicker=deterministic.kicker,
@@ -2089,9 +2388,11 @@ def _apply_llm_refinement(
     visible_parts: list[str] = [validated["title"], validated["kicker"]]
     for element in validated["elements"]:
         if element["kind"] == "cards":
+            visible_parts.append(element.get("title", ""))
             for pair in element["pairs"]:
                 visible_parts.extend([pair["label"], pair["value"], pair.get("note", "")])
         elif element["kind"] == "bullets":
+            visible_parts.append(element.get("title", ""))
             visible_parts.extend(element["items"])
         else:
             visible_parts.append(element["text"])

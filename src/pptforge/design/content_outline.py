@@ -53,7 +53,7 @@ from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import SourceElement, SourceSlide
 
 CONTENT_OUTLINE_SCHEMA_VERSION = 1
-CONTENT_OUTLINE_ENGINE_VERSION = "1.1.0"
+CONTENT_OUTLINE_ENGINE_VERSION = "1.2.0"
 DEFAULT_ASSET_PREFIX = "assets"
 DEFAULT_DOCUMENT_ITEMS_PER_PAGE = 5
 MAX_CHART_VALUE = 1e12
@@ -121,19 +121,16 @@ class ContentOutlineResult:
     semantic_stats: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "outline": self.outline.to_dict(),
             "provenance": _sanitize_report_value(self.provenance),
             "warnings": [_report_text(item, _MAX_REPORT_TEXT) for item in self.warnings],
             "unsupported": [item.to_dict() for item in self.unsupported],
-        }
-        if self.semantic_warnings:
-            payload["semantic_warnings"] = [
+            "semantic_warnings": [
                 _report_text(item, _MAX_REPORT_TEXT) for item in self.semantic_warnings
-            ]
-        if self.semantic_stats:
-            payload["semantic_stats"] = _sanitize_report_value(self.semantic_stats)
-        return payload
+            ],
+            "semantic_stats": _sanitize_report_value(self.semantic_stats),
+        }
 
     def to_json(self, *, indent: int | None = 2) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, indent=indent)
@@ -400,8 +397,10 @@ def _prescan_units(source_slide: SourceSlide) -> list[SemanticUnit]:
             continue
         top = element.top_in if element.top_in is not None else 1e9
         left = element.left_in if element.left_in is not None else 1e9
-        width = element.width_in if element.width_in is not None else 0.0
-        height = element.height_in if element.height_in is not None else 0.0
+        width_raw = getattr(element, "width_in", None)
+        height_raw = getattr(element, "height_in", None)
+        width = width_raw if width_raw is not None else 0.0
+        height = height_raw if height_raw is not None else 0.0
         for paragraph_index, paragraph in enumerate(element.paragraphs):
             text = _clean(paragraph.text)
             if not text:
@@ -962,8 +961,10 @@ def _map_pptx_slide(
                     continue
                 top = element.top_in if element.top_in is not None else 1e9
                 left = element.left_in if element.left_in is not None else 1e9
-                width = element.width_in if element.width_in is not None else 0.0
-                height = element.height_in if element.height_in is not None else 0.0
+                width_raw = getattr(element, "width_in", None)
+                height_raw = getattr(element, "height_in", None)
+                width = width_raw if width_raw is not None else 0.0
+                height = height_raw if height_raw is not None else 0.0
                 bullet_marked = bool(getattr(paragraph, "bullet_char", None)) or bool(
                     re.match(r"^\s*(?:[·•●▪◦‣]|[-–—*]\s+)", text)
                 )
@@ -1472,7 +1473,17 @@ def _semantic_record_stats(
     semantic_result: SemanticSlide | None, base_stats: Mapping[str, Any]
 ) -> dict[str, Any]:
     if semantic_result is not None:
-        stats = dict(semantic_result.stats)
+        stats = dict(base_stats)
+        for key, value in semantic_result.stats.items():
+            if key in ("source_units", "kept_units"):
+                continue
+            stats[key] = value
+        stats["source_units"] = int(
+            base_stats.get("source_units", semantic_result.stats.get("source_units", 0))
+        )
+        stats["kept_units"] = int(
+            base_stats.get("kept_units", semantic_result.stats.get("kept_units", 0))
+        )
         stats["blocks"] = dict(semantic_result.block_counts)
         return stats
     return dict(base_stats)
@@ -1573,8 +1584,8 @@ def outline_from_pptx(
     if not ir.slides:
         raise ValueError("源 PPTX 不含任何幻灯片，无法生成大纲")
 
-    slide_width = float(ir.slide_width_in or 13.333)
-    slide_height = float(ir.slide_height_in or 7.5)
+    slide_width = float(getattr(ir, "slide_width_in", None) or 13.333)
+    slide_height = float(getattr(ir, "slide_height_in", None) or 7.5)
     prescanned = [_prescan_units(source_slide) for source_slide in ir.slides]
     noise_profile = build_noise_profile(
         prescanned, slide_width=slide_width, slide_height=slide_height
