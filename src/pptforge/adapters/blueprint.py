@@ -37,6 +37,8 @@ _FITS = ("contain", "stretch", "cover")
 _CHART_KINDS = ("column", "bar", "line", "pie")
 _MIN_FONT_PT = float(DEFAULT_THEME.layout.min_font_pt)
 _MAX_FONT_PT = 200.0
+_MIN_CHAR_SPACING_PT = -20.0
+_MAX_CHAR_SPACING_PT = 200.0
 
 _PALETTE = DEFAULT_THEME.palette
 _SCALE = DEFAULT_THEME.scale
@@ -226,6 +228,59 @@ def _check_source_ref(problems: list[str], value: Any, context: str) -> None:
         return
     if not isinstance(value, str) or not value.strip():
         problems.append(f"{context}.source_ref 必须是非空字符串或 null")
+
+
+def _check_font_family(problems: list[str], value: Any, context: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or not value.strip():
+        problems.append(f"{context} 必须是非空字符串或 null")
+        return
+    if len(value) > 200 or any(ch in value for ch in "\r\n\t"):
+        problems.append(f"{context} 字体名不合法（控制字符或过长）")
+
+
+def _check_optional_bool(problems: list[str], value: Any, context: str) -> None:
+    if value is not None and not isinstance(value, bool):
+        problems.append(f"{context} 必须是布尔值或 null")
+
+
+def _check_char_spacing(problems: list[str], value: Any, context: str) -> None:
+    if value is None:
+        return
+    _check_number(
+        problems,
+        value,
+        context,
+        minimum=_MIN_CHAR_SPACING_PT,
+        maximum=_MAX_CHAR_SPACING_PT,
+    )
+
+
+def _validate_text_runs(
+    problems: list[str],
+    *,
+    text: Any,
+    runs: Any,
+    context: str,
+) -> None:
+    if not isinstance(runs, list):
+        problems.append(f"{context}.runs 必须是数组")
+        return
+    if not runs:
+        return
+    if not isinstance(text, str) or not text:
+        problems.append(f"{context}.runs 需要非空 text 作为拼接文本")
+    pieces: list[str] = []
+    for index, run in enumerate(runs):
+        run_context = f"{context}.runs[{index}]"
+        if not isinstance(run, NativeTextRun):
+            problems.append(f"{run_context} 必须是 NativeTextRun")
+            continue
+        problems.extend(run.validate(run_context))
+        pieces.append(run.text if isinstance(run.text, str) else "")
+    if isinstance(text, str) and text and "".join(pieces) != text:
+        problems.append(f"{context}.runs 拼接文本与 text 不一致")
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +476,85 @@ class NativeGradientStop:
 
 
 @dataclass
+class NativeTextRun:
+    """One inline text run with optional style overrides.
+
+    ``None`` style values inherit from the owning text block/shape style; the
+    defaults keep older blueprints without ``runs`` byte-for-byte equivalent.
+    """
+
+    text: str
+    bold: bool | None = None
+    italic: bool | None = None
+    color: str | None = None
+    font_family: str | None = None
+    font_size_pt: float | None = None
+    char_spacing_pt: float | None = None
+
+    def validate(self, context: str = "run") -> list[str]:
+        problems: list[str] = []
+        if not isinstance(self.text, str) or not self.text:
+            problems.append(f"{context}.text 必须是非空字符串")
+        _check_optional_bool(problems, self.bold, f"{context}.bold")
+        _check_optional_bool(problems, self.italic, f"{context}.italic")
+        _check_color(problems, self.color, f"{context}.color", allow_none=True)
+        _check_font_family(problems, self.font_family, f"{context}.font_family")
+        if self.font_size_pt is not None:
+            _check_font_size(problems, self.font_size_pt, f"{context}.font_size_pt")
+        _check_char_spacing(
+            problems, self.char_spacing_pt, f"{context}.char_spacing_pt"
+        )
+        return problems
+
+    def to_dict(self) -> dict[str, Any]:
+        return jsonable(self)
+
+    @classmethod
+    def from_dict(cls, data: Any, context: str = "run") -> NativeTextRun:
+        mapping = _require_mapping(data, context)
+        _reject_unknown(
+            mapping,
+            {
+                "text",
+                "bold",
+                "italic",
+                "color",
+                "font_family",
+                "font_size_pt",
+                "char_spacing_pt",
+            },
+            context,
+        )
+        bold_raw = mapping.get("bold")
+        italic_raw = mapping.get("italic")
+        return cls(
+            text=_as_str(_required(mapping, "text", context), f"{context}.text"),
+            bold=None if bold_raw is None else _as_bool(bold_raw, f"{context}.bold"),
+            italic=(
+                None
+                if italic_raw is None
+                else _as_bool(italic_raw, f"{context}.italic")
+            ),
+            color=_as_color(
+                mapping.get("color"), f"{context}.color", allow_none=True
+            ),
+            font_family=_as_opt_str(
+                mapping.get("font_family"), f"{context}.font_family"
+            ),
+            font_size_pt=_opt_number(mapping, "font_size_pt", context, None),
+            char_spacing_pt=_opt_number(mapping, "char_spacing_pt", context, None),
+        )
+
+
+def _parse_runs(mapping: dict[str, Any], context: str) -> list[NativeTextRun]:
+    raw_runs = mapping.get("runs", [])
+    return [
+        NativeTextRun.from_dict(item, f"{context}.runs[{index}]")
+        for index, item in enumerate(_as_list(raw_runs, f"{context}.runs"))
+    ]
+
+
+@dataclass
 class NativeTextBlock:
     text: str
     rect: NativeRect
@@ -431,6 +565,10 @@ class NativeTextBlock:
     align: Literal["left", "center", "right"] = "left"
     valign: Literal["top", "middle", "bottom"] = "top"
     line_spacing: float = 1.2
+    font_family: str | None = None
+    italic: bool = False
+    runs: list[NativeTextRun] = field(default_factory=list)
+    char_spacing_pt: float | None = None
 
     def validate(
         self,
@@ -454,6 +592,14 @@ class NativeTextBlock:
             context=context,
         )
         _check_bool(problems, self.bold, f"{context}.bold")
+        _check_font_family(problems, self.font_family, f"{context}.font_family")
+        _check_bool(problems, self.italic, f"{context}.italic")
+        _check_char_spacing(
+            problems, self.char_spacing_pt, f"{context}.char_spacing_pt"
+        )
+        _validate_text_runs(
+            problems, text=self.text, runs=self.runs, context=context
+        )
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -474,6 +620,10 @@ class NativeTextBlock:
                 "align",
                 "valign",
                 "line_spacing",
+                "font_family",
+                "italic",
+                "runs",
+                "char_spacing_pt",
             },
             context,
         )
@@ -498,6 +648,12 @@ class NativeTextBlock:
             line_spacing=_as_number(
                 mapping.get("line_spacing", 1.2), f"{context}.line_spacing"
             ),
+            font_family=_as_opt_str(
+                mapping.get("font_family"), f"{context}.font_family"
+            ),
+            italic=_as_bool(mapping.get("italic", False), f"{context}.italic"),
+            runs=_parse_runs(mapping, context),
+            char_spacing_pt=_opt_number(mapping, "char_spacing_pt", context, None),
         )
 
 
@@ -521,6 +677,10 @@ class NativeShape:
     bold: bool = False
     align: Literal["left", "center", "right"] = "center"
     valign: Literal["top", "middle", "bottom"] = "middle"
+    font_family: str | None = None
+    italic: bool = False
+    runs: list[NativeTextRun] = field(default_factory=list)
+    char_spacing_pt: float | None = None
 
     def validate(
         self,
@@ -586,6 +746,14 @@ class NativeShape:
                     problems.append(
                         f"{context}.valign 必须是 {_VALIGNS} 之一，收到 {self.valign!r}"
                     )
+        _check_font_family(problems, self.font_family, f"{context}.font_family")
+        _check_bool(problems, self.italic, f"{context}.italic")
+        _check_char_spacing(
+            problems, self.char_spacing_pt, f"{context}.char_spacing_pt"
+        )
+        _validate_text_runs(
+            problems, text=self.text, runs=self.runs, context=context
+        )
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -615,6 +783,10 @@ class NativeShape:
                 "bold",
                 "align",
                 "valign",
+                "font_family",
+                "italic",
+                "runs",
+                "char_spacing_pt",
             },
             context,
         )
@@ -667,6 +839,12 @@ class NativeShape:
             bold=_as_bool(mapping.get("bold", False), f"{context}.bold"),
             align=align,  # type: ignore[arg-type]
             valign=valign,  # type: ignore[arg-type]
+            font_family=_as_opt_str(
+                mapping.get("font_family"), f"{context}.font_family"
+            ),
+            italic=_as_bool(mapping.get("italic", False), f"{context}.italic"),
+            runs=_parse_runs(mapping, context),
+            char_spacing_pt=_opt_number(mapping, "char_spacing_pt", context, None),
         )
 
 
@@ -804,6 +982,7 @@ class NativeTable:
     stripe_fill: str = _DEFAULT_BG
     font_size_pt: float = _DEFAULT_CAPTION_PT
     header_size_pt: float = _DEFAULT_HEADER_PT
+    font_family: str | None = None
 
     def validate(
         self,
@@ -860,6 +1039,7 @@ class NativeTable:
         _check_color(problems, self.stripe_fill, f"{context}.stripe_fill")
         _check_font_size(problems, self.font_size_pt, f"{context}.font_size_pt")
         _check_font_size(problems, self.header_size_pt, f"{context}.header_size_pt")
+        _check_font_family(problems, self.font_family, f"{context}.font_family")
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -880,6 +1060,7 @@ class NativeTable:
                 "stripe_fill",
                 "font_size_pt",
                 "header_size_pt",
+                "font_family",
             },
             context,
         )
@@ -923,6 +1104,9 @@ class NativeTable:
             header_size_pt=_as_number(
                 mapping.get("header_size_pt", _DEFAULT_HEADER_PT),
                 f"{context}.header_size_pt",
+            ),
+            font_family=_as_opt_str(
+                mapping.get("font_family"), f"{context}.font_family"
             ),
         )
 
@@ -1087,6 +1271,10 @@ class NativePageBlueprint:
     images: list[NativeImage] = field(default_factory=list)
     charts: list[NativeChart] = field(default_factory=list)
     notes: str = ""
+    title_font_family: str | None = None
+    subtitle_font_family: str | None = None
+    title_italic: bool = False
+    subtitle_italic: bool = False
 
     def effective_title_box(
         self,
@@ -1179,6 +1367,14 @@ class NativePageBlueprint:
             )
         if not isinstance(self.notes, str):
             problems.append(f"{prefix}notes 必须是字符串")
+        _check_font_family(
+            problems, self.title_font_family, f"{prefix}title_font_family"
+        )
+        _check_font_family(
+            problems, self.subtitle_font_family, f"{prefix}subtitle_font_family"
+        )
+        _check_bool(problems, self.title_italic, f"{prefix}title_italic")
+        _check_bool(problems, self.subtitle_italic, f"{prefix}subtitle_italic")
 
         for index, block in enumerate(self.text_blocks):
             if not isinstance(block, NativeTextBlock):
@@ -1286,6 +1482,10 @@ class NativePageBlueprint:
                 "images",
                 "charts",
                 "notes",
+                "title_font_family",
+                "subtitle_font_family",
+                "title_italic",
+                "subtitle_italic",
             },
             context,
         )
@@ -1366,6 +1566,18 @@ class NativePageBlueprint:
             notes=_as_str(
                 mapping.get("notes", ""), f"{context}.notes", allow_empty=True
             ),
+            title_font_family=_as_opt_str(
+                mapping.get("title_font_family"), f"{context}.title_font_family"
+            ),
+            subtitle_font_family=_as_opt_str(
+                mapping.get("subtitle_font_family"), f"{context}.subtitle_font_family"
+            ),
+            title_italic=_as_bool(
+                mapping.get("title_italic", False), f"{context}.title_italic"
+            ),
+            subtitle_italic=_as_bool(
+                mapping.get("subtitle_italic", False), f"{context}.subtitle_italic"
+            ),
         )
 
 
@@ -1377,6 +1589,7 @@ class NativeDeckBlueprint:
     width_in: float = SLIDE_WIDTH_IN
     height_in: float = SLIDE_HEIGHT_IN
     units: Literal["normalized", "inches"] = "normalized"
+    font_family: str | None = None
 
     def validate(self) -> list[str]:
         problems: list[str] = []
@@ -1384,6 +1597,7 @@ class NativeDeckBlueprint:
             problems.append("Deck 标题不能为空")
         if self.author is not None and not isinstance(self.author, str):
             problems.append("author 必须是字符串或 null")
+        _check_font_family(problems, self.font_family, "font_family")
         safe_width = float(SLIDE_WIDTH_IN)
         safe_height = float(SLIDE_HEIGHT_IN)
         for name, value, minimum, maximum in (
@@ -1449,7 +1663,7 @@ class NativeDeckBlueprint:
         mapping = _require_mapping(data, "deck")
         _reject_unknown(
             mapping,
-            {"title", "pages", "author", "width_in", "height_in", "units"},
+            {"title", "pages", "author", "width_in", "height_in", "units", "font_family"},
             "deck",
         )
         pages = [
@@ -1472,6 +1686,9 @@ class NativeDeckBlueprint:
                 mapping.get("height_in", SLIDE_HEIGHT_IN), "deck.height_in"
             ),
             units=units,  # type: ignore[arg-type]
+            font_family=_as_opt_str(
+                mapping.get("font_family"), "deck.font_family"
+            ),
         )
         if validate:
             problems = blueprint.validate()

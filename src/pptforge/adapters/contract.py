@@ -181,6 +181,41 @@ class GatePolicy:
     run_pptforge_static_gate: bool = True
     run_pptforge_ooxml_gate: bool = True
     run_pptforge_visual_gate: bool = True
+    allowed_font_families: list[str] = field(default_factory=list)
+    font_size_mode: str = "projection"
+    reading_min_font_pt: float = 9.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.allowed_font_families, tuple):
+            object.__setattr__(
+                self, "allowed_font_families", list(self.allowed_font_families)
+            )
+        if not isinstance(self.allowed_font_families, list) or any(
+            not isinstance(item, str) or not item.strip()
+            for item in self.allowed_font_families
+        ):
+            raise ValueError("GatePolicy.allowed_font_families 必须是非空字符串数组")
+        if self.font_size_mode not in ("projection", "reading"):
+            raise ValueError("GatePolicy.font_size_mode 必须是 projection 或 reading")
+        if (
+            isinstance(self.reading_min_font_pt, bool)
+            or not isinstance(self.reading_min_font_pt, (int, float))
+            or not math.isfinite(float(self.reading_min_font_pt))
+            or float(self.reading_min_font_pt) <= 0
+        ):
+            raise ValueError("GatePolicy.reading_min_font_pt 必须是正的有限数")
+
+    def effective_min_font_pt(self) -> float:
+        """Effective minimum size threshold: projection uses min_font_pt."""
+        if self.font_size_mode == "reading":
+            return float(self.reading_min_font_pt)
+        return float(self.min_font_pt)
+
+    def allowed_families(self) -> list[str]:
+        """Whitelist; empty list falls back to legacy require_font_family."""
+        if self.allowed_font_families:
+            return list(self.allowed_font_families)
+        return [self.require_font_family]
 
     def to_dict(self) -> dict[str, Any]:
         return jsonable(self)
@@ -202,11 +237,14 @@ class GatePolicy:
             "run_pptforge_static_gate",
             "run_pptforge_ooxml_gate",
             "run_pptforge_visual_gate",
+            "allowed_font_families",
+            "font_size_mode",
+            "reading_min_font_pt",
         }
         unknown = sorted(set(data) - allowed)
         if unknown:
             raise ValueError(f"GatePolicy 存在未知字段：{', '.join(unknown)}")
-        float_fields = ("min_native_object_ratio", "min_font_pt")
+        float_fields = ("min_native_object_ratio", "min_font_pt", "reading_min_font_pt")
         bool_fields = (
             "require_all_text_editable",
             "require_notes",
@@ -241,6 +279,32 @@ class GatePolicy:
             if not isinstance(family, str) or not family.strip():
                 raise ValueError("GatePolicy.require_font_family 必须是非空字符串")
             kwargs["require_font_family"] = family
+        if "allowed_font_families" in data:
+            raw_families = data["allowed_font_families"]
+            if not isinstance(raw_families, list) or any(
+                not isinstance(item, str) or not item.strip() for item in raw_families
+            ):
+                raise ValueError(
+                    "GatePolicy.allowed_font_families 必须是非空字符串数组"
+                )
+            kwargs["allowed_font_families"] = list(raw_families)
+        if "font_size_mode" in data:
+            mode = data["font_size_mode"]
+            if mode not in ("projection", "reading"):
+                raise ValueError(
+                    "GatePolicy.font_size_mode 必须是 projection 或 reading"
+                )
+            kwargs["font_size_mode"] = mode
+        if "reading_min_font_pt" in data:
+            raw_reading = data["reading_min_font_pt"]
+            if (
+                isinstance(raw_reading, bool)
+                or not isinstance(raw_reading, (int, float))
+                or not math.isfinite(float(raw_reading))
+                or float(raw_reading) <= 0
+            ):
+                raise ValueError("GatePolicy.reading_min_font_pt 必须大于 0")
+            kwargs["reading_min_font_pt"] = float(raw_reading)
         if "max_picture_area_ratio" in data:
             raw = data["max_picture_area_ratio"]
             if raw is None:
@@ -284,6 +348,7 @@ class AdapterReport:
     theme_style_refs: int = 0
     external_relationships: int = 0
     font_family: str = ""
+    font_families: list[str] = field(default_factory=list)
     font_runs: int = 0
     fonts_missing_ea_cs: int = 0
     fonts_compliant: bool = True
