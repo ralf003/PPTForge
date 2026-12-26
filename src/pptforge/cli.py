@@ -1036,10 +1036,18 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    report = result.report
+    quality = report.get("quality")
+    if (
+        not isinstance(quality, dict)
+        or quality.get("ok") is not True
+        or report.get("status") != "passed"
+    ):
+        print("错误：质量门未通过（quality.ok/status 非通过状态）", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(result.summary(), ensure_ascii=False, sort_keys=True, indent=2))
         return 0
-    report = result.report
     design = report.get("design", {})
     outline_info = report.get("outline", {})
     review_info = report.get("review", {})

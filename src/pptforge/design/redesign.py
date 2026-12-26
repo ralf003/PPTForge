@@ -22,8 +22,9 @@ import os
 import re
 import shutil
 import tempfile
+import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,6 @@ from pptforge.design.html_template import (
     HTML_DECK_WIDTH_PX,
     HTML_TEMPLATE_ENGINE_VERSION,
     DeckOutline,
-    SlideElement,
     SlideSpec,
     outline_to_snapshot,
     render_html_deck,
@@ -113,6 +113,7 @@ _PREVIEW_FILE_RE = re.compile(r"^slide-\d+\.png$")
 _MAX_WARNING_TEXT = 300
 _MAX_LIMITATION_TEXT = 360
 _OVERLAP_RETRY_LIMITS: tuple[int, ...] = (12, 8)
+_ZIP_FIXED_DATETIME = (1980, 1, 1, 0, 0, 0)
 
 
 class RedesignError(ValueError):
@@ -458,23 +459,9 @@ def _paginate_dense_bullets(
                     if part_index == 0
                     else f"{slide.title}（续{part_index + 1}）"
                 )
-                chunk_element = SlideElement(
-                    kind="bullets",
-                    title=element.title,
-                    text=element.text,
-                    caption=element.caption,
-                    items=tuple(chunk),
-                )
+                chunk_element = replace(element, items=tuple(chunk))
                 slides.append(
-                    SlideSpec(
-                        role=slide.role,
-                        title=title,
-                        subtitle=slide.subtitle,
-                        action_title=slide.action_title,
-                        kicker=slide.kicker,
-                        elements=(chunk_element,),
-                        notes=slide.notes,
-                    )
+                    replace(slide, title=title, elements=(chunk_element,))
                 )
             changes.append(
                 {"page": source_index, "items": len(items), "pages": len(parts)}
@@ -483,12 +470,7 @@ def _paginate_dense_bullets(
             slides.append(slide)
     if not changes:
         return outline, []
-    adapted = DeckOutline(
-        title=outline.title,
-        subtitle=outline.subtitle,
-        author=outline.author,
-        slides=tuple(slides),
-    )
+    adapted = replace(outline, slides=tuple(slides))
     return adapted, changes
 
 
@@ -837,6 +819,7 @@ def _build_report(
         },
         "conversion": {
             "schema_version": REDESIGN_CONVERSION_REPORT_SCHEMA_VERSION,
+            "output_sha256": conversion.get("output_sha256"),
             "native_ratio": conversion.get("native_ratio"),
             "text_editable": conversion.get("text_editable"),
             "editable_text_ratio": conversion.get("editable_text_ratio"),
@@ -1007,6 +990,83 @@ def _cleanup_created_dirs(dirs: Sequence[Path]) -> None:
             pass
 
 
+def _canonicalize_pptx_zip(pptx_path: Path) -> str:
+    """Canonicalize PPTX zip entries (fixed timestamp/order/attrs) and return sha256."""
+    try:
+        with zipfile.ZipFile(pptx_path, "r") as source:
+            infos = source.infolist()
+            names = [info.filename for info in infos]
+            if len(set(names)) != len(names):
+                raise RedesignError(
+                    "原生 PPTX ZIP 含重复条目，无法规范化",
+                    code="redesign_output_error",
+                )
+            entries = {
+                info.filename: (info.compress_type, source.read(info.filename))
+                for info in infos
+            }
+    except RedesignError:
+        raise
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise RedesignError(
+            f"原生 PPTX 无法读取以规范化：{redact_report_text(str(exc))}",
+            code="redesign_output_error",
+        ) from exc
+    if "[Content_Types].xml" not in entries:
+        raise RedesignError(
+            "原生 PPTX 缺少 [Content_Types].xml，无法规范化",
+            code="redesign_output_error",
+        )
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{pptx_path.name}.", suffix=".canon", dir=str(pptx_path.parent)
+        )
+        os.close(fd)
+    except OSError as exc:
+        raise RedesignError(
+            f"创建 PPTX 规范化临时文件失败：{redact_report_text(str(exc))}",
+            code="redesign_output_error",
+        ) from exc
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w") as target:
+            for name in sorted(entries):
+                compress_type, data = entries[name]
+                info = zipfile.ZipInfo(filename=name, date_time=_ZIP_FIXED_DATETIME)
+                info.compress_type = compress_type
+                info.create_system = 0
+                info.external_attr = 0o644 << 16
+                info.internal_attr = 0
+                info.comment = b""
+                target.writestr(info, data)
+        with zipfile.ZipFile(tmp_path, "r") as verify:
+            bad = verify.testzip()
+            if bad is not None:
+                raise RedesignError(
+                    f"PPTX 规范化校验失败：条目 {bad} 损坏",
+                    code="redesign_output_error",
+                )
+        os.replace(tmp_path, pptx_path)
+    except RedesignError:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    except BaseException as exc:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            raise RedesignError(
+                f"PPTX 规范化写入失败：{redact_report_text(str(exc))}",
+                code="redesign_output_error",
+            ) from exc
+        raise
+    return _sha256_file(pptx_path)
+
+
 def _write_report_temp(source_report: Path, report_target: Path) -> Path:
     """在 report 目标同目录以 O_EXCL 唯一临时文件写入副本（不跟随预置 symlink）。"""
     try:
@@ -1068,6 +1128,7 @@ def _commit_package(
     report_backup: Path | None = None
     report_backup_dir: Path | None = None
     report_tmp: Path | None = None
+    committed = False
     placed: list[Path] = []
     backups: list[tuple[Path, Path]] = []
     out_existed = out_path.exists()
@@ -1116,6 +1177,7 @@ def _commit_package(
             os.replace(report_tmp, report_target)
             report_tmp = None
             placed.append(report_target)
+        committed = True
     except BaseException as exc:
         for target in reversed(placed):
             try:
@@ -1160,7 +1222,8 @@ def _commit_package(
             except OSError:
                 pass
         if report_backup_dir is not None and (
-            report_backup is None
+            committed
+            or report_backup is None
             or not (report_backup.exists() or report_backup.is_symlink())
         ):
             shutil.rmtree(report_backup_dir, ignore_errors=True)
@@ -1168,6 +1231,19 @@ def _commit_package(
             shutil.rmtree(backup_out, ignore_errors=True)
         if commit_stage is not None:
             shutil.rmtree(commit_stage, ignore_errors=True)
+
+
+def _require_report_quality_ok(report: Mapping[str, Any]) -> None:
+    quality = report.get("quality")
+    if (
+        not isinstance(quality, Mapping)
+        or quality.get("ok") is not True
+        or report.get("status") != "passed"
+    ):
+        raise RedesignError(
+            "质量门未通过：report quality.ok/status 不为通过状态",
+            code="quality_gate_failed",
+        )
 
 
 def redesign_source(
@@ -1221,22 +1297,41 @@ def redesign_source(
             adapter_policy=adapter_policy,
             work_root=work_root,
         )
-        conversion_report = native.report
-        gates = conversion_report.get("gates", {})
-        if isinstance(gates, Mapping):
-            required_gate_names = (
-                "static_ok",
-                "ooxml_ok",
-                "semantic_ok",
-                "adapter_policy_ok",
+        raw_conversion_report = native.report
+        if not isinstance(raw_conversion_report, Mapping):
+            raise RedesignError(
+                "原生转换报告结构非法（缺少 gates 映射）",
+                code="quality_gate_failed",
             )
-            failed = [name for name in required_gate_names if not bool(gates.get(name))]
-            if failed:
-                raise RedesignError(
-                    "原生转换质量门未通过：" + ", ".join(failed),
-                    code="quality_gate_failed",
-                    issues=[str(item) for item in conversion_report.get("warnings", [])[:5]],
-                )
+        gates = raw_conversion_report.get("gates")
+        if not isinstance(gates, Mapping):
+            raise RedesignError(
+                "原生转换报告缺少 gates 映射，拒绝跳过硬门",
+                code="quality_gate_failed",
+            )
+        required_gate_names = (
+            "static_ok",
+            "ooxml_ok",
+            "semantic_ok",
+            "adapter_policy_ok",
+            "editability_ok",
+        )
+        failed = [name for name in required_gate_names if gates.get(name) is not True]
+        if failed:
+            warning_items = raw_conversion_report.get("warnings", [])
+            warnings_source = (
+                [str(item) for item in warning_items[:5]]
+                if isinstance(warning_items, Sequence)
+                and not isinstance(warning_items, (str, bytes))
+                else []
+            )
+            raise RedesignError(
+                "原生转换质量门未通过：" + ", ".join(failed),
+                code="quality_gate_failed",
+                issues=warnings_source,
+            )
+        conversion_report = dict(raw_conversion_report)
+        conversion_report["output_sha256"] = _canonicalize_pptx_zip(native.pptx_path)
         editability = evaluate_editability(native.pptx_path, policy=design_policy)
         if not editability.ok:
             raise RedesignError(
@@ -1384,6 +1479,7 @@ def redesign_source(
             warnings=warnings,
             artifacts={},
         )
+        _require_report_quality_ok(report)
         _pkg, report = _write_package_files(
             work_root=work_root,
             final_outline=final_outline,
@@ -1395,6 +1491,7 @@ def redesign_source(
             report=report,
             rendered=rendered,
         )
+        _require_report_quality_ok(report)
         _commit_package(_pkg, out_path, report_target)
         preview_dir = (
             out_path / PREVIEW_DIR_NAME if preview_info.get("rendered") else None

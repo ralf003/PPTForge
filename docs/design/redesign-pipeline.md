@@ -46,7 +46,7 @@ ContentOutlineResult(outline=DeckOutline, provenance, warnings, unsupported)
 
 真实旧 PPT 常把一页塞入大量要点；STYLE-002 固定网格在极端条数下可能让原生文本框重叠，触发 adapter 质量门 `quality_gate_failed`（"文本框重叠"）。
 
-- 仅当首次原生转换因文本框重叠失败时触发回退；依次尝试每页上限 12、8 条；
+- 仅当首次原生转换因文本框重叠失败时触发回退；依次尝试每页上限 12、8 条；续页使用 `dataclasses.replace` 保留 `SlideElement`/`SlideSpec`/`DeckOutline` 全部现有与扩展字段（含 notes/subtitle/action_title/kicker 及未来/子类字段）；
 - 只拆分"单 elements 且 kind=bullets、条数超上限"的 slide：保留原 role/notes/action_title/subtitle/kicker 与全部条目顺序；首个续页保留原标题，后续页标题追加 `（续N）`；
 - 拆分后重新 `outline_to_snapshot` + `convert_html_to_native`，HTML/outline.json 均以最终大纲为准；
 - `report.outline.adapted=true`、`report.outline.adaptations` 记录 `{page, items, pages}`（只含结构计数，不含正文），limitations/warnings 明确标注；
@@ -96,10 +96,10 @@ pptforge redesign <source> --out <dir> [options]
 
 - 输入/输出路径/参数校验；
 - 源文件抽取与大纲校验（AESTH-007a）；
-- 原生转换 adapter gates：`static_ok`、`ooxml_ok`、`semantic_ok`、`adapter_policy_ok`（`convert_html_to_native` 自身失败会直接抛 `HtmlToNativeError`）；
-- 可编辑语义门：`evaluate_editability(deck.pptx, policy=design_source_to_gate_policy(...))`（文本可编辑比例、原生对象比例、notes 覆盖、字体白名单/字号分档等）；
+- 原生转换 adapter gates：`static_ok`、`ooxml_ok`、`semantic_ok`、`adapter_policy_ok`、`editability_ok`（`convert_html_to_native` 自身失败会直接抛 `HtmlToNativeError`；报告缺失 `gates` 或 `gates` 非 Mapping 时抛 `RedesignError(code="quality_gate_failed")`，不静默跳过；必需 gate 值必须为布尔 `true`）；
+- 可编辑语义门：`evaluate_editability(deck.pptx, policy=design_source_to_gate_policy(...))`（文本可编辑比例、原生对象比例、notes 覆盖、字体白名单/字号分档等）；写包与提交前再次断言 `report.quality.ok=true` 且 `status=passed`，否则阻断；CLI 仅在 `quality.ok=true` 时打印成功并返回 0；
 - `--preview` 渲染可用性：缺 soffice/pdftoppm 或渲染失败 → rc=2；页数与大纲不一致 → rc=2；
-- 交付包提交事务失败 → 回滚并 rc=2。
+- 交付包提交事务失败 → 回滚并 rc=2；`_cmd_redesign` 对任何非 `quality.ok=true` 结果输出 `错误：` 并返回 rc=2。
 
 ### 4.2 设计评审（离线 heuristic，advisory 记录）
 
@@ -122,7 +122,7 @@ pptforge redesign <source> --out <dir> [options]
 
 - 所有抽取/转换/评审/渲染在系统临时目录完成；全部硬门通过后才进入提交。任何失败都不触碰 `--out` / `--report`。
 - 提交前预检：`--out` 不是符号链接/文件；受管文件名（固定 7 文件 + `contact-sheet.png`）不得被目录/符号链接占用；已有 `preview/` 只允许包含 `slide-N.png` 或 `contact-sheet.png`，否则拒绝覆盖；`--report` 必须在交付目录外、不是符号链接/目录、不能等于源文件。
-- 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；失败清理 staging/备份/新建空父目录。
+- 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；成功覆盖已有 `--report` 后删除唯一备份目录（无 `.<name>.redesign-bak-*` 隐藏目录残留）；失败清理 staging/临时文件/备份目录并恢复旧 report/out，仅当回滚恢复备份本身失败时保留备份目录以便人工恢复；失败清理新建空父目录。
 - `--report` 临时文件使用 `tempfile.mkstemp(prefix=f'.<name>.redesign-', suffix='.tmp', dir=<report 父目录>)` 以 O_EXCL 创建唯一随机文件，经 fd 写入 + `fchmod(0o644)` + `fsync` 后 `os.replace` 原子提交；备份使用 `mkdtemp` 唯一目录；不调用会跟随 symlink 的 `shutil.copyfile`/`os.chmod` 于可预测路径，预置 PID 可预测 symlink 不会写穿受害者文件。
 - 源文件全程只读（测试核对 sha256 不变）；`--out` 不得包含源文件。
 
@@ -163,7 +163,7 @@ pptforge redesign <source> --out <dir> [options]
   },
   "outline": {"slides": 31, "roles": ["cover", "..."], "sha256": "...", "adapted": true, "adaptations": [{"page": 2, "items": 34, "pages": 3}], "html_canvas_px": {"width": 1920, "height": 1080}},
   "content": {"source": {}, "warnings": [], "unsupported": []},
-  "conversion": {"native_ratio": 1.0, "text_editable": true, "editable_text_ratio": 1.0, "editable_text_chars": 8683, "gates": {}, "skipped": [], "warnings": [], "metrics": {}, "font_policy": {}},
+  "conversion": {"output_sha256": "...", "native_ratio": 1.0, "text_editable": true, "editable_text_ratio": 1.0, "editable_text_chars": 8683, "gates": {}, "skipped": [], "warnings": [], "metrics": {}, "font_policy": {}},
   "quality": {
     "ok": true, "blocking": true,
     "blocking_gates": ["adapter.static", "adapter.ooxml", "adapter.semantic", "adapter.policy", "editability"],
@@ -191,7 +191,7 @@ pptforge redesign <source> --out <dir> [options]
 ```
 
 - 报告与 JSON 附录统一脱敏：不含内部临时/staging/绝对路径、不含源正文/标题/备注文本；`report.source` 仅格式/sha256/字节数/源页数；`report.design.design_source` 仅结构化 provenance/metadata/tokens；`content.content.warnings`/`unsupported` 仅结构化映射信息；`report.json` 中不包含交付目录路径。`Limitations` 记录模板/源品牌边界、图片占位、图表类型重绘、续页、评审/视觉门说明。
-- 确定性：无时间戳、随机量、临时路径；同一输入/参数重复运行，固定 JSON 与 `deck.pptx`/`deck.html` 字节一致（`--preview` PNG 字节依赖本机 LibreOffice/pdftoppm 版本，不承诺跨机一致）。
+- 确定性：无时间戳、随机量、临时路径；`redesign` 输出端将 `deck.pptx` 规范化 ZIP（条目按文件名排序、`date_time` 固定 `1980-01-01 00:00:00`、固定属性/压缩类型、重写后校验可读性），并同步更新 `conversion-report.json`/`report.json` 的 `output_sha256` 与 design review 的 `input_sha256` 基于规范化后的 `deck.pptx`；同一输入/参数重复运行，固定 JSON 与 `deck.pptx`/`deck.html` 字节一致且跨时间/时区稳定（`--preview` PNG 字节依赖本机 LibreOffice/pdftoppm 版本，不承诺跨机一致）。
 
 ## 6. 本地验证记录（不提交私有内容/产物）
 

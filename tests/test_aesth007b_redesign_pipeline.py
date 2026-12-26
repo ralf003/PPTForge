@@ -7,6 +7,7 @@ import json
 import os
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from pptforge import cli
 from pptforge.design import html_native
 from pptforge.design import redesign as redesign_module
 from pptforge.design.content_outline import outline_from_pptx
-from pptforge.design.html_template import DeckOutline
+from pptforge.design.html_template import DeckOutline, SlideElement, SlideSpec
 from pptforge.design.redesign import (
     FIXED_PACKAGE_FILES,
     RedesignError,
@@ -897,3 +898,301 @@ def test_redesign_report_temp_creation_is_unique_under_concurrency(tmp_path: Pat
     finally:
         for path in paths:
             path.unlink(missing_ok=True)
+
+@dataclass
+class _MetaSlideElement(SlideElement):
+    metadata: str = "element-meta"
+
+
+@dataclass
+class _MetaSlideSpec(SlideSpec):
+    slide_meta: str = "slide-meta"
+
+
+@dataclass
+class _MetaDeckOutline(DeckOutline):
+    deck_meta: str = "deck-meta"
+
+
+def test_redesign_report_overwrite_cleans_backup_dir_no_hidden_leftovers(
+    synthetic_source: Path, tmp_path: Path
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    report_target = shared / "report.json"
+    report_target.write_bytes(b"old-report-content")
+    report_target.chmod(0o600)
+    out_dir = tmp_path / "out-overwrite"
+    redesign_source(
+        synthetic_source,
+        out_dir,
+        style_id="swiss",
+        canvas="wide",
+        report_path=report_target,
+    )
+    assert report_target.read_bytes() == (out_dir / "report.json").read_bytes()
+    assert (report_target.stat().st_mode & 0o777) == 0o644
+    hidden = [
+        path.name
+        for path in shared.iterdir()
+        if path.name.startswith(f".{report_target.name}.redesign-")
+    ]
+    assert hidden == []
+    assert sorted(path.name for path in shared.iterdir()) == ["report.json"]
+
+
+def test_redesign_report_restore_failure_preserves_backup_dir(
+    synthetic_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    report_target = shared / "report.json"
+    report_target.write_bytes(b"old-report-preserve")
+    out_dir = tmp_path / "out-restore-fail"
+    real_replace = os.replace
+    state = {"final_failed": False, "restore_failed": False}
+
+    def flaky_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        if not state["final_failed"] and Path(dst) == report_target:
+            state["final_failed"] = True
+            raise OSError("simulated final report replace failure")
+        src_path = Path(src)
+        if (
+            state["final_failed"]
+            and not state["restore_failed"]
+            and Path(dst) == report_target
+            and src_path.name == report_target.name
+            and ".redesign-bak-" in src_path.parent.name
+        ):
+            state["restore_failed"] = True
+            raise OSError("simulated backup restore failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(redesign_module.os, "replace", flaky_replace)
+    with pytest.raises(RedesignError) as excinfo:
+        redesign_source(
+            synthetic_source,
+            out_dir,
+            style_id="swiss",
+            canvas="wide",
+            report_path=report_target,
+        )
+    assert excinfo.value.code == "redesign_output_error"
+    assert state == {"final_failed": True, "restore_failed": True}
+    assert not out_dir.exists()
+    backup_dirs = [
+        path
+        for path in shared.iterdir()
+        if path.name.startswith(f".{report_target.name}.redesign-bak-")
+    ]
+    assert len(backup_dirs) == 1
+    assert (backup_dirs[0] / report_target.name).read_bytes() == b"old-report-preserve"
+
+
+class _FakeNative:
+    def __init__(self, report: Any) -> None:
+        self.report = report
+
+
+def test_redesign_hard_gate_missing_or_invalid_gates_blocks(
+    synthetic_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_gates = {
+        "static_ok": True,
+        "ooxml_ok": True,
+        "semantic_ok": True,
+        "adapter_policy_ok": True,
+        "editability_ok": True,
+    }
+    cases: list[tuple[str, Any]] = [
+        ("missing-gates", {}),
+        ("non-mapping-gates", {"gates": ["static_ok"]}),
+        (
+            "missing-editability-gate",
+            {"gates": {k: v for k, v in base_gates.items() if k != "editability_ok"}},
+        ),
+        ("false-editability-gate", {"gates": {**base_gates, "editability_ok": False}}),
+        ("false-static-gate", {"gates": {**base_gates, "static_ok": False}}),
+        ("non-mapping-report", ["bad"]),
+    ]
+    for label, report in cases:
+        monkeypatch.setattr(
+            redesign_module,
+            "convert_html_to_native",
+            lambda *args, _report=report, **kwargs: _FakeNative(_report),
+        )
+        out_dir = tmp_path / f"out-{label}"
+        with pytest.raises(RedesignError) as excinfo:
+            redesign_source(synthetic_source, out_dir, style_id="swiss", canvas="wide")
+        assert excinfo.value.code == "quality_gate_failed", label
+        assert not out_dir.exists(), label
+
+
+def test_redesign_cli_hard_gate_failure_rc2_no_delivery(
+    synthetic_source: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_report = {
+        "gates": {
+            "static_ok": True,
+            "ooxml_ok": True,
+            "semantic_ok": True,
+            "adapter_policy_ok": True,
+            "editability_ok": False,
+        }
+    }
+    monkeypatch.setattr(
+        redesign_module,
+        "convert_html_to_native",
+        lambda *args, **kwargs: _FakeNative(fake_report),
+    )
+    out_dir = tmp_path / "cli-gate-fail"
+    rc, out, err = _run_cli(
+        capsys,
+        ["redesign", str(synthetic_source), "--out", str(out_dir), "--style", "swiss"],
+    )
+    assert rc == 2
+    assert out == ""
+    assert err.startswith("错误：")
+    assert "editability_ok" in err or "质量门" in err
+    assert not out_dir.exists()
+
+
+def test_redesign_quality_ok_false_report_blocks_before_write(
+    synthetic_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_build = redesign_module._build_report
+
+    def bad_build(**kwargs: Any) -> dict[str, Any]:
+        report = real_build(**kwargs)
+        report["quality"]["ok"] = False
+        report["status"] = "failed"
+        return report
+
+    monkeypatch.setattr(redesign_module, "_build_report", bad_build)
+    out_dir = tmp_path / "out-quality-false"
+    with pytest.raises(RedesignError) as excinfo:
+        redesign_source(synthetic_source, out_dir, style_id="swiss", canvas="wide")
+    assert excinfo.value.code == "quality_gate_failed"
+    assert not out_dir.exists()
+
+
+def test_redesign_pagination_preserves_subclass_extra_fields() -> None:
+    items = tuple(f"要点 {index}" for index in range(1, 16))
+    dense = _MetaDeckOutline(
+        title="字段保留测试",
+        subtitle="副标题",
+        author="作者",
+        deck_meta="deck-extra",
+        slides=(
+            _MetaSlideSpec(
+                role="cover",
+                title="封面",
+                subtitle="封面副标题",
+                action_title="封面 action",
+                kicker="封面 kicker",
+                notes="封面备注",
+                slide_meta="cover-extra",
+                elements=(),
+            ),
+            _MetaSlideSpec(
+                role="key-points",
+                title="超密页面",
+                subtitle="页副标题",
+                action_title="页 action",
+                kicker="页 kicker",
+                notes="原始备注",
+                slide_meta="dense-slide-extra",
+                elements=(
+                    _MetaSlideElement(
+                        kind="bullets",
+                        title="元素标题",
+                        text="元素导语",
+                        caption="元素说明",
+                        items=items,
+                        metadata="dense-element-extra",
+                    ),
+                ),
+            ),
+        ),
+    )
+    adapted, changes = redesign_module._paginate_dense_bullets(dense, 8)
+    assert isinstance(adapted, _MetaDeckOutline)
+    assert adapted.deck_meta == "deck-extra"
+    assert adapted.subtitle == "副标题"
+    assert adapted.author == "作者"
+    assert changes == [{"page": 2, "items": 15, "pages": 2}]
+    assert len(adapted.slides) == 3
+    assert isinstance(adapted.slides[0], _MetaSlideSpec)
+    assert adapted.slides[0].slide_meta == "cover-extra"
+    collected: list[str] = []
+    for density_idx, slide in enumerate(adapted.slides[1:], start=1):
+        assert isinstance(slide, _MetaSlideSpec)
+        assert slide.role == "key-points"
+        assert slide.slide_meta == "dense-slide-extra"
+        assert slide.subtitle == "页副标题"
+        assert slide.action_title == "页 action"
+        assert slide.kicker == "页 kicker"
+        assert slide.notes == "原始备注"
+        assert len(slide.elements) == 1
+        element = slide.elements[0]
+        assert isinstance(element, _MetaSlideElement)
+        assert element.metadata == "dense-element-extra"
+        assert element.title == "元素标题"
+        assert element.text == "元素导语"
+        assert element.caption == "元素说明"
+        assert slide.title == ("超密页面" if density_idx == 1 else "超密页面（续2）")
+        collected.extend(element.items)
+    assert tuple(collected) == items
+
+
+def test_redesign_deck_zip_is_canonical_and_time_stable(
+    synthetic_source: Path, tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "out-canonical"
+    redesign_source(synthetic_source, out_dir, style_id="swiss", canvas="wide")
+    with zipfile.ZipFile(out_dir / "deck.pptx") as archive:
+        infos = archive.infolist()
+        names = [info.filename for info in infos]
+        assert names == sorted(names)
+        assert "[Content_Types].xml" in names
+        assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in infos)
+        assert archive.testzip() is None
+    deck_sha = _sha(out_dir / "deck.pptx")
+    assert _parse_json(out_dir / "conversion-report.json")["output_sha256"] == deck_sha
+    assert _parse_json(out_dir / "report.json")["artifacts"]["deck"]["sha256"] == deck_sha
+    assert _parse_json(out_dir / "report.json")["conversion"]["output_sha256"] == deck_sha
+
+    payloads = {
+        "[Content_Types].xml": b"<Types/>",
+        "a.txt": b"alpha",
+        "b.txt": b"beta",
+    }
+
+    def build_raw(path: Path, order: list[str], timestamp: tuple[int, ...]) -> None:
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name in order:
+                info = zipfile.ZipInfo(name, date_time=timestamp)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, payloads[name])
+
+    first = tmp_path / "first.pptx"
+    second = tmp_path / "second.pptx"
+    build_raw(first, ["b.txt", "[Content_Types].xml", "a.txt"], (2019, 5, 6, 7, 8, 9))
+    build_raw(second, ["a.txt", "b.txt", "[Content_Types].xml"], (2026, 12, 26, 22, 10, 0))
+    first_sha = redesign_module._canonicalize_pptx_zip(first)
+    second_sha = redesign_module._canonicalize_pptx_zip(second)
+    assert first.read_bytes() == second.read_bytes()
+    assert first_sha == second_sha == _sha(first)
+    with zipfile.ZipFile(first) as archive:
+        assert archive.namelist() == ["[Content_Types].xml", "a.txt", "b.txt"]
+        assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
+        assert archive.read("a.txt") == b"alpha"
