@@ -44,6 +44,7 @@ from pptforge.design.html_native import (
     HtmlNativeResult,
     HtmlToNativeError,
     convert_html_to_native,
+    extract_html_snapshot,
     snapshot_to_blueprint,
 )
 from pptforge.design.models import (
@@ -276,5 +277,6 @@ __all__ = [
     "HtmlNativeResult",
     "HtmlToNativeError",
     "convert_html_to_native",
+    "extract_html_snapshot",
     "snapshot_to_blueprint",
 ]
