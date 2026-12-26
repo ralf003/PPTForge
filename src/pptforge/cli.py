@@ -1011,6 +1011,104 @@ def _cmd_design_html_to_pptx(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_redesign(args: argparse.Namespace) -> int:
+    from pptforge.design.redesign import RedesignError, redesign_source
+    from pptforge.design.validation import redact_report_text
+
+    if args.out is None:
+        print("错误：参数错误：缺少必填参数 --out DIR", file=sys.stderr)
+        return 2
+    if not str(args.out).strip():
+        print("错误：参数错误：--out DIR 不能为空", file=sys.stderr)
+        return 2
+    try:
+        dpi_value = int(str(args.dpi).strip())
+    except (TypeError, ValueError):
+        print(
+            "错误：参数错误：--dpi 必须为 72..300 的整数"
+            f"（收到 {redact_report_text(str(args.dpi))}）",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        result = redesign_source(
+            args.source,
+            args.out,
+            style_id=args.style,
+            template_path=args.template,
+            canvas=args.canvas,
+            preview=args.preview,
+            profile=args.profile,
+            dpi=dpi_value,
+            report_path=args.report,
+        )
+    except (RedesignError, ValueError, OSError, PreviewUnavailableError) as exc:
+        print(f"错误：{redact_report_text(str(exc))}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(
+            f"错误：重设计失败：{redact_report_text(str(exc))}",
+            file=sys.stderr,
+        )
+        return 2
+    report = result.report
+    quality = report.get("quality")
+    if (
+        not isinstance(quality, dict)
+        or quality.get("ok") is not True
+        or report.get("status") != "passed"
+    ):
+        print("错误：质量门未通过（quality.ok/status 非通过状态）", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result.summary(), ensure_ascii=False, sort_keys=True, indent=2))
+        return 0
+    design = report.get("design", {})
+    outline_info = report.get("outline", {})
+    review_info = report.get("review", {})
+    print(
+        f"重设计完成：{outline_info.get('slides', 0)} 页，"
+        f"风格={design.get('render_style')}（origin={design.get('origin')}，"
+        f"profile={design.get('profile_id')}），交付包 -> {result.out_dir}"
+    )
+    print("质量门通过：静态门/OOXML/语义/策略/可编辑语义门")
+    verdict = review_info.get("verdict")
+    if verdict == "needs_human":
+        print(
+            f"设计评审：verdict={verdict}（离线 heuristic 不覆盖纯视觉审美，需人工签收），"
+            f"总分={review_info.get('total_score')}"
+        )
+    else:
+        print(
+            f"设计评审：verdict={verdict}，总分={review_info.get('total_score')}，"
+            f"findings={review_info.get('findings', 0)}"
+        )
+    visual = report.get("preview", {}).get("visual", {})
+    if args.preview:
+        if visual.get("ok") is False:
+            print(
+                f"提示：渲染视觉门存在 {len(visual.get('issues', []))} 项非阻断告警"
+                "（详见 report.json/design-review.json；未声称视觉门通过）"
+            )
+        elif visual.get("ok") is True:
+            print("渲染视觉门通过")
+        print(f"预览 PNG -> {result.preview_dir}")
+        if result.contact_sheet is not None:
+            print(f"Contact sheet -> {result.contact_sheet}")
+    else:
+        print("提示：未使用 --preview，未生成预览 PNG/contact sheet，视觉门未执行")
+    if result.warnings:
+        print(f"提示：{len(result.warnings)} 条 warning（详见 report.json）")
+    limitations = report.get("limitations", [])
+    if isinstance(limitations, list) and limitations:
+        print("限制：")
+        for item in limitations:
+            print(f" - {item}")
+    if args.report is not None:
+        print(f"报告副本 -> {args.report}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(prog="pptforge", description="声明式工程化 PPT 工具链")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1492,6 +1590,87 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="额外允许读取的本地资源根目录（可重复；默认仅允许输入 HTML 所在目录）",
     )
+    p_redesign = sub.add_parser(
+        "redesign",
+        help=(
+            "端到端重设计：旧 PPT/文档 → DeckOutline → 3 风格 HTML/原生 PPTX "
+            "→ 评审/门禁交付包"
+        ),
+        description=(
+            "输入 .pptx/.md/.txt/.docx/.pdf（只读），自动抽取为 STYLE-002 DeckOutline，"
+            "按 用户模板 > 显式风格 > 源稿品牌 > 内置预设 解析设计来源，"
+            "离线 snapshot 转原生可编辑 PPTX，并产出 HTML/outline/design-review/"
+            "editable-map/report 交付包；默认画布 wide（20×11.25in）。"
+            "未知 style/profile/参数、输入非法或硬门失败 rc=2（stderr 以「错误：」开头，"
+            "不产生/不覆盖交付）。"
+        ),
+    )
+    p_redesign.add_argument(
+        "source",
+        type=Path,
+        help="源文件：.pptx 或 .md/.txt/.docx/.pdf（只读）",
+    )
+    p_redesign.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="交付目录（必填；原子提交；替换受管交付文件并保留无关文件；失败不覆盖已有交付）",
+    )
+    p_redesign.add_argument(
+        "--style",
+        default=None,
+        metavar="editorial|swiss|technical",
+        help="内置风格（默认自动解析：源稿品牌/模板优先；无显式风格时渲染回退 swiss）",
+    )
+    p_redesign.add_argument(
+        "--template",
+        type=Path,
+        default=None,
+        metavar="PPTX",
+        help=(
+            "用户 PPTX 模板（只读；最高优先级解析 provenance；当前 STYLE-002 仅支持"
+            "内置风格 tokens，未注入模板母版/主题的边界写入 report limitations，"
+            "不假装已套用）"
+        ),
+    )
+    p_redesign.add_argument(
+        "--canvas",
+        default="wide",
+        metavar="standard|wide",
+        help=(
+            "PPTX 画布：standard=13.333×7.5in / wide=20×11.25in"
+            "（默认 wide，与已验 wide 口径一致）"
+        ),
+    )
+    p_redesign.add_argument(
+        "--preview",
+        action="store_true",
+        help="真实渲染逐页 PNG + contact sheet（需要 soffice/pdftoppm；缺失显式报错 rc=2）",
+    )
+    p_redesign.add_argument(
+        "--dpi",
+        default="110",
+        metavar="N",
+        help="--preview 渲染 DPI（72..300，默认 110；非法值由命令校验并返回 rc=2）",
+    )
+    p_redesign.add_argument(
+        "--profile",
+        default=None,
+        metavar="editorial|consulting|swiss|technical|executive",
+        help="覆盖评审 profile（默认按 design source/stylepack 映射；未知 profile 报错 rc=2）",
+    )
+    p_redesign.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="额外写出 report.json 副本（须在交付目录外；与交付同事务提交/回滚）",
+    )
+    p_redesign.add_argument(
+        "--json",
+        action="store_true",
+        help="stdout 输出纯 JSON 摘要（不含源正文/内部路径；失败时 stdout 为空）",
+    )
     return parser
 
 
@@ -1537,6 +1716,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.design_command == "html-to-pptx":
             return _cmd_design_html_to_pptx(args)
         return 2
+    if args.command == "redesign":
+        return _cmd_redesign(args)
     return 1
 
 
