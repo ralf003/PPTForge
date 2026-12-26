@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "style_id": "editorial",
+  "version": "1.0.0",
+  "provenance": "PPTForge STYLE-002 original HTML template tokens (MIT); references OFL/system font names only, bundles no fonts/images and makes no network requests.",
+  "fonts": {
+    "display": ["Newsreader", "Noto Serif CJK SC", "Source Han Serif CN", "Microsoft YaHei", "serif"],
+    "body": ["Source Han Sans CN", "Noto Sans CJK SC", "Microsoft YaHei", "sans-serif"],
+    "mono": ["IBM Plex Mono", "Source Han Sans CN", "Microsoft YaHei", "monospace"]
+  },
+  "font_weights": {
+    "display": 700,
+    "heading": 700,
+    "body": 400,
+    "mono": 500,
+    "strong": 600,
+    "label": 600
+  },
+  "type_multipliers": {
+    "cover_title": 1.6,
+    "cover_sub": 1.2,
+    "section": 1.25,
+    "page_title": 1.15,
+    "item_name": 1.0,
+    "body": 1.0,
+    "caption": 1.0,
+    "footnote": 1.0,
+    "stat": 2.2
+  },
+  "layout": {
+    "header_top_px": 64,
+    "page_number_top_right": false,
+    "page_number_width_px": 0,
+    "footer_y_px": 1004,
+    "content_bottom_px": 964,
+    "band_top_px": 844,
+    "band_height_px": 124,
+    "band_full_bleed": false,
+    "frame_enabled": false,
+    "frame_inset_px": 0,
+    "grid_step_px": 0,
+    "grid_color_token": "rule",
+    "grid_alpha": 0.0,
+    "top_rule_y_px": 0,
+    "top_rule_height_px": 0,
+    "masthead_rule_y_px": 72,
+    "masthead_rule_gap_px": 12,
+    "cover_title_top_px": 156,
+    "cover_panel_top_px": 156,
+    "cover_panel_height_px": 700,
+    "cover_panel_cols": 4,
+    "section_top_px": 300,
+    "sidebar_cols": 4,
+    "agenda_panel_cols": 4,
+    "bullets_columns": 1,
+    "cards_columns": 2,
+    "stat_columns": 2,
+    "column_gap_px": 40,
+    "row_gap_px": 32
+  },
+  "density": {
+    "compact": 0.88,
+    "standard": 1.0,
+    "airy": 1.14
+  }
+}
