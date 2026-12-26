@@ -1405,7 +1405,7 @@ def _map_pptx_slide(
     elif (
         not has_media_elements
         and semantic_result is not None
-        and semantic_result.role_hint
+        and semantic_result.role_hint in ("cards", "key-points", "timeline")
         and len(semantic_primary) == 1
         and semantic_primary[0].kind not in ("table", "chart", "image")
     ):

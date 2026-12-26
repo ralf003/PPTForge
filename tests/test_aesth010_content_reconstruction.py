@@ -679,7 +679,7 @@ def test_long_card_value_is_trimmed_into_notes_without_data_loss(tmp_path: Path)
     prs.save(str(src))
     result = outline_from_pptx(src)
     slide = result.outline.slides[1]
-    assert slide.role in ("cards", "content")
+    assert slide.role == "cards"
     visible = "\n".join(_collect_strings([e.to_dict() for e in slide.elements]))
     all_strings = "\n".join(_collect_strings(slide.to_dict()))
     assert "35%" in all_strings
@@ -1325,3 +1325,224 @@ def test_code_comment_label_never_contains_visible_ellipsis(tmp_path: Path) -> N
     all_blob = json.dumps(slide.to_dict(), ensure_ascii=False)
     assert "ContextProvider" in all_blob
     assert "代码注释标签" in all_blob
+
+
+def test_mixed_fallback_preserves_notes_and_forces_archive() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    def u(
+        eid: str,
+        order: int,
+        idx: int,
+        text: str,
+        size: float,
+        top: float,
+        left: float,
+    ) -> SemanticUnit:
+        return SemanticUnit(eid, "autoshape", order, idx, text, size, left, top, 4.0, 0.5)
+
+    units = [
+        u("stat", 0, 0, "现在", 11, 1.4, 0.5),
+        u("stat", 1, 1, "424 MB", 32, 2.0, 0.5),
+        u("stat", 2, 2, "关掉 18 个插件", 10, 2.7, 0.5),
+        u("card", 3, 0, "方案", 14, 1.4, 5.0),
+        u("card", 4, 1, "只改配置", 10, 1.9, 5.0),
+    ]
+    result = cs.reconstruct_slide_body(
+        units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="混合页",
+        kicker="",
+        raw_lines=("现在", "424 MB", "关掉 18 个插件", "方案", "只改配置"),
+    )
+    assert result.elements and result.elements[0].kind == "bullets"
+    visible = "\n".join(_collect_strings(result.elements[0].to_dict()))
+    assert "关掉 18 个插件" in visible
+    assert result.needs_archive is True
+    assert "关掉 18 个插件" in result.archive_lines
+
+    from pptforge.design.html_template import LabelValue
+
+    items, overflow, trimmed = cs._fallback_bullet_items(
+        [LabelValue(label="指标", value="12%", note="备注保留")],
+        overflow_notes=[],
+    )
+    assert overflow == 0 and trimmed == 0
+    assert any("备注保留" in item for item in items)
+
+
+def test_llm_rejects_callout_first_and_wrong_per_kind_fields() -> None:
+    from pptforge.design.content_semantics import _allowed_llm_payload
+
+    base_primary = {"kind": "bullets", "items": ["覆盖 12 个业务域"]}
+    callout = {"kind": "callout", "text": "结论"}
+    valid, reason = _allowed_llm_payload(
+        {"title": "标题", "elements": [base_primary, callout]}
+    )
+    assert valid is not None and reason == ""
+
+    callout_first, reason = _allowed_llm_payload(
+        {"title": "标题", "elements": [callout, base_primary]}
+    )
+    assert callout_first is None
+    assert reason == "element_order_invalid"
+
+    cards_with_items, reason = _allowed_llm_payload(
+        {
+            "title": "标题",
+            "elements": [
+                {
+                    "kind": "cards",
+                    "pairs": [{"label": "甲", "value": "乙"}],
+                    "items": ["多余字段"],
+                }
+            ],
+        }
+    )
+    assert cards_with_items is None and reason == "schema_invalid"
+
+    bullets_with_pairs, reason = _allowed_llm_payload(
+        {
+            "title": "标题",
+            "elements": [{"kind": "bullets", "items": ["甲"], "pairs": []}],
+        }
+    )
+    assert bullets_with_pairs is None and reason == "schema_invalid"
+
+    callout_with_title, reason = _allowed_llm_payload(
+        {
+            "title": "标题",
+            "elements": [base_primary, {"kind": "callout", "text": "结论", "title": "x"}],
+        }
+    )
+    assert callout_with_title is None and reason == "schema_invalid"
+
+    cards_ok, reason = _allowed_llm_payload(
+        {
+            "title": "标题",
+            "elements": [
+                {
+                    "kind": "cards",
+                    "title": "卡片组",
+                    "pairs": [{"label": "甲", "value": "乙"}],
+                }
+            ],
+        }
+    )
+    assert cards_ok is not None and reason == ""
+
+
+def test_llm_callout_first_falls_back_in_outline(tmp_path: Path) -> None:
+    src = _build_two_content_slides(tmp_path, title="2026 年度核心发现", kicker="2026 评审")
+    callout_first = json.dumps(
+        {
+            "title": "2026 故障响应下降 35%",
+            "kicker": "2026 核心发现",
+            "elements": [
+                {"kind": "callout", "text": "API 可用性达到 99.95%"},
+                {
+                    "kind": "bullets",
+                    "items": [
+                        "故障响应时间下降 35%",
+                        "覆盖 12 个业务域",
+                        "API 可用性达到 99.95%",
+                    ],
+                },
+            ],
+            "notes": "改写",
+        },
+        ensure_ascii=False,
+    )
+    rejected = outline_from_pptx(
+        src,
+        semantic_llm=True,
+        llm_backend=ReplayBackend(
+            responses={"2026 年度核心发现": callout_first}, default=""
+        ),
+    )
+    assert rejected.outline.slides[1].title == "2026 年度核心发现"
+    assert rejected.semantic_stats["llm"]["rejected"] >= 1
+    assert any(
+        "llm_rejected(element_order_invalid)" in item
+        for item in rejected.semantic_warnings
+    )
+
+
+def test_single_card_slide_keeps_cards_role(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    prs.core_properties.title = "单卡页"
+    prs.core_properties.author = "测试"
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["单卡页"], left=0.8, top=1.4, width=9.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["唯一卡片"], left=0.8, top=0.6, width=9.0, height=0.8, size=30)
+    _add_mixed_size_lines(
+        content,
+        [("核心结论", 14), ("只保留这一个卡片", 10)],
+        left=0.8,
+        top=1.8,
+        width=8.0,
+        height=1.4,
+    )
+    summary = prs.slides.add_slide(blank)
+    _add_text_lines(summary, ["下一步行动"], left=0.8, top=0.6, width=8.5, height=0.8, size=30)
+    _add_text_lines(
+        summary, ["继续推进 20 个业务域"], left=0.8, top=1.8, width=8.5, height=0.8, size=20
+    )
+    src = tmp_path / "single_card.pptx"
+    prs.save(str(src))
+    result = outline_from_pptx(src)
+    assert result.outline.slides[1].role == "cards"
+    assert result.outline.slides[1].elements[0].kind == "cards"
+
+
+def test_complete_prefix_and_card_value_are_width_bounded() -> None:
+    from pptforge.design.content_semantics import (
+        _complete_prefix,
+        _display_width,
+        _fit_card_value,
+    )
+
+    long_text = "超" * 80
+    visible, remainder = _complete_prefix(long_text, 26)
+    assert visible and remainder
+    assert _display_width(visible) <= 26
+    assert "…" not in visible
+    assert len(visible) + len(remainder) == len(long_text)
+
+    visible_card, remainder_card = _fit_card_value("超" * 80, 26, 1)
+    assert visible_card and remainder_card
+    assert _display_width(visible_card) <= 26
+    assert "…" not in visible_card
+
+    visible_label, remainder_label = _complete_prefix("A" * 80, 18, char_mode=True)
+    assert len(visible_label) <= 18
+    assert visible_label and remainder_label
+    assert "…" not in visible_label
+
+
+def test_fact_check_uses_exact_numeric_token_sets() -> None:
+    from pptforge.design.content_semantics import _fact_check
+
+    source = "2026 年度 99.95% 可用"
+    assert _fact_check(source, "2026 年度 99.95% 可用") == ""
+    assert _fact_check(source, "20 年度 95% 可用") == "facts_missing"
+    assert _fact_check(source, "2026 年度 99.95% 可用，新增 20") == "facts_invented"
+    assert _fact_check(source, "2026 年度 99.95% 可用，新增 95%") == "facts_invented"
+    assert _fact_check(source, "2026 年度 99.95% 可用，新增 202") == "facts_invented"
+
+
+def test_fit_card_value_preserves_prefix_order_without_replacement() -> None:
+    from pptforge.design.content_semantics import _fit_card_value
+
+    visible, remainder = _fit_card_value("不要。不发布。", 10, 1)
+    assert visible.startswith("不要")
+    assert "不发布" not in visible
+    assert "不发布" in remainder
+    assert "…" not in visible

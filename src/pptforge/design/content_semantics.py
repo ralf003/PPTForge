@@ -571,10 +571,6 @@ def _shape_atoms(shape_id: str, paragraphs: list[_Paragraph]) -> list[_Atom]:
         code_label = ""
         if texts[0].startswith(("//", "#")):
             code_label = texts[0].lstrip("/# ").strip()
-            if len(code_label) > CARD_LABEL_UNITS:
-                code_label, _ = _complete_prefix(
-                    code_label, CARD_LABEL_UNITS, split_colon=True
-                )
         return [
             _Atom(
                 kind="code",
@@ -1285,6 +1281,27 @@ def _split_top_level(text: str, delimiters: str) -> list[str]:
     return [piece for piece in pieces if piece.strip()]
 
 
+def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) -> tuple[str, str]:
+    if not text or limit <= 0:
+        return "", text
+    clusters: list[str] = []
+    for ch in text:
+        if clusters and (unicodedata.combining(ch) or ch in ("\ufe0e", "\ufe0f")):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+    result = ""
+    for cluster in clusters:
+        candidate = result + cluster
+        size = len(candidate) if char_mode else _display_width(candidate)
+        if result and size > limit:
+            break
+        result = candidate
+        if size > limit and result:
+            break
+    return result, text[len(result) :]
+
+
 def _complete_prefix(
     text: str, limit: int, *, char_mode: bool = False, split_colon: bool = True
 ) -> tuple[str, str]:
@@ -1318,8 +1335,16 @@ def _complete_prefix(
     visible = visible.strip()
     remainder = "".join(rest).strip()
     if not visible and pieces:
-        visible = pieces[0].strip()
-        remainder = "".join(pieces[1:]).strip()
+        first = pieces[0].strip()
+        if size(first) > limit:
+            bounded, tail = _bounded_grapheme_prefix(
+                first, limit, char_mode=char_mode
+            )
+            visible = bounded
+            remainder = (tail + "".join(pieces[1:])).strip()
+        else:
+            visible = first
+            remainder = "".join(pieces[1:]).strip()
     if remainder:
         visible = visible.rstrip().rstrip("，,、；;：:|｜")
     return visible or cleaned, remainder
@@ -1509,13 +1534,18 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             continue
         width = _display_width(unit)
         if width > limit:
+            bounded, tail = _bounded_grapheme_prefix(unit.strip(), limit)
             if not lines:
-                lines.append(unit)
+                lines.append(bounded)
+                if tail:
+                    remainder_parts.append(tail)
                 if max_lines <= 1:
                     stopped = True
                 continue
             if len(lines) < max_lines:
-                lines.append(unit)
+                lines.append(bounded)
+                if tail:
+                    remainder_parts.append(tail)
                 if len(lines) >= max_lines:
                     stopped = True
                 continue
@@ -1535,20 +1565,6 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         lines = [units[0]]
         remainder_parts = units[1:]
     remainder = "".join(remainder_parts).strip()
-    if max_lines == 1 and lines:
-        visible_width = _display_width(lines[0])
-        if visible_width < min(12, limit // 3):
-            fitting = [
-                unit
-                for unit in units[1:]
-                if visible_width < _display_width(unit) <= limit
-            ]
-            if fitting:
-                best = max(fitting, key=_display_width)
-                remainder = "".join(
-                    unit for unit in units if unit != best
-                ).strip()
-                lines = [best]
     normalized_lines = [line.strip() for line in lines if line.strip()]
     if len(normalized_lines) > 1 or remainder:
         normalized_lines = [
@@ -1651,10 +1667,19 @@ def _trim_items_budget(
     return out, trimmed
 
 
+def _pair_bullet_text(pair: LabelValue) -> str:
+    text = f"{pair.label}：{pair.value}" if pair.label and pair.value else (
+        pair.label or pair.value
+    )
+    if pair.note:
+        text = _join_parts([text, pair.note], "；")
+    return text
+
+
 def _fallback_bullet_items(
     pairs: Sequence[LabelValue], *, overflow_notes: list[str]
 ) -> tuple[list[str], int, int]:
-    items = [f"{pair.label}：{pair.value}" if pair.value else pair.label for pair in pairs]
+    items = [_pair_bullet_text(pair) for pair in pairs]
     items = _split_items(items)
     overflow = 0
     if len(items) > MAX_BULLETS:
@@ -1895,6 +1920,7 @@ def reconstruct_slide_body(
             role_hint = "content"
         except DesignValidationError:
             elements = []
+            compressed = True
             fallback_items, added_overflow, added_trimmed = _fallback_bullet_items(
                 pairs, overflow_notes=overflow_notes
             )
@@ -1928,6 +1954,7 @@ def reconstruct_slide_body(
             used_timeline = True
         except DesignValidationError:
             elements = []
+            compressed = True
             fallback_items, added_overflow, added_trimmed = _fallback_bullet_items(
                 pairs, overflow_notes=overflow_notes
             )
@@ -1975,7 +2002,8 @@ def reconstruct_slide_body(
                 except DesignValidationError:
                     elements = []
         if not elements:
-            pair_items = [f"{pair.label}：{pair.value}" for pair in pairs]
+            compressed = True
+            pair_items = [_pair_bullet_text(pair) for pair in pairs]
             pair_items = _split_items(pair_items)
             if len(pair_items) > MAX_BULLETS:
                 overflow_count += len(pair_items) - MAX_BULLETS
@@ -2157,14 +2185,11 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
         if not isinstance(item, Mapping):
             return None, "schema_invalid"
         kind = item.get("kind")
-        if kind in ("cards", "bullets", "callout"):
-            if set(item) - {"kind", "pairs", "items", "text", "title"}:
-                return None, "schema_invalid"
-        else:
-            return None, "unsupported_element"
         if kind == "cards":
             if primary_count:
                 return None, "too_many_elements"
+            if not {"kind", "pairs"} <= set(item) <= {"kind", "pairs", "title"}:
+                return None, "schema_invalid"
             primary_count += 1
             raw_pairs = item.get("pairs")
             if not isinstance(raw_pairs, list) or not raw_pairs:
@@ -2211,6 +2236,8 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
         elif kind == "bullets":
             if primary_count:
                 return None, "too_many_elements"
+            if not {"kind", "items"} <= set(item) <= {"kind", "items", "title"}:
+                return None, "schema_invalid"
             primary_count += 1
             raw_items = item.get("items")
             if not isinstance(raw_items, list) or not raw_items:
@@ -2239,9 +2266,13 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
                     "title": bullet_title_norm,
                 }
             )
-        else:
+        elif kind == "callout":
+            if primary_count == 0:
+                return None, "element_order_invalid"
             if callout_count:
                 return None, "too_many_elements"
+            if set(item) != {"kind", "text"}:
+                return None, "schema_invalid"
             callout_count += 1
             callout_raw = item.get("text")
             if not isinstance(callout_raw, str):
@@ -2250,6 +2281,8 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
             if not callout_text or len(callout_text) > MAX_CALLOUT_CHARS:
                 return None, "item_invalid"
             elements.append({"kind": "callout", "text": callout_text})
+        else:
+            return None, "unsupported_element"
     if primary_count != 1:
         return None, "schema_invalid"
     if block_total < 1 or block_total > MAX_PAGE_BLOCKS:
@@ -2283,21 +2316,22 @@ def _fact_tokens(text: str) -> set[str]:
 
 
 def _fact_check(source_text: str, output_text: str) -> str:
-    source_norm = _compact(source_text)
     output_norm = _compact(output_text)
     source_tokens = _fact_tokens(source_text)
     output_tokens = _fact_tokens(output_text)
-    missing = sorted(token for token in source_tokens if token not in output_norm)
-    if missing:
-        return "facts_missing"
-    source_numbers = {
-        token for token in source_tokens if re.search(r"\d", token)
-    }
-    invented = sorted(
-        token
-        for token in output_tokens
-        if re.search(r"\d", token) and token not in source_norm and token not in source_numbers
+    source_numbers = {token for token in source_tokens if re.search(r"\d", token)}
+    output_numbers = {token for token in output_tokens if re.search(r"\d", token)}
+    missing_numbers = sorted(
+        token for token in source_numbers if token not in output_numbers
     )
+    missing_terms = sorted(
+        token
+        for token in source_tokens
+        if token not in source_numbers and token not in output_norm
+    )
+    if missing_numbers or missing_terms:
+        return "facts_missing"
+    invented = sorted(token for token in output_numbers if token not in source_numbers)
     if invented:
         return "facts_invented"
     return ""
