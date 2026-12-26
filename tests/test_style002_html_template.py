@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -960,3 +961,153 @@ def test_optional_chrome_dom_smoke(outline: DeckOutline, tmp_path: Path) -> None
     assert proc.returncode == 0, proc.stderr[:500]
     assert proc.stdout.count('class="slide pptf-slide') == len(outline.slides)
     assert 'data-pptf-style="swiss"' in proc.stdout
+
+
+def test_malformed_template_raises_stylepack_error_with_field_paths() -> None:
+    raw = json.loads((HTML_TEMPLATES_DIR / "swiss.json").read_text(encoding="utf-8"))
+    assert HtmlTemplate.from_dict(raw).style_id == "swiss"
+    raw_validated = validate_html_template_data(raw)
+    assert raw_validated.to_dict() == HtmlTemplate.from_dict(raw).to_dict()
+
+    for non_mapping in ([], "template", 3, None, True):
+        with pytest.raises(StylePackValidationError):
+            HtmlTemplate.from_dict(non_mapping)  # type: ignore[arg-type]
+        with pytest.raises(StylePackValidationError):
+            validate_html_template_data(non_mapping)  # type: ignore[arg-type]
+
+    for key in (
+        "schema_version",
+        "style_id",
+        "version",
+        "provenance",
+        "fonts",
+        "font_weights",
+        "type_multipliers",
+        "layout",
+        "density",
+    ):
+        bad = copy.deepcopy(raw)
+        del bad[key]
+        for validator in (HtmlTemplate.from_dict, validate_html_template_data):
+            with pytest.raises(StylePackValidationError) as excinfo:
+                validator(bad)
+            assert key in (excinfo.value.field or "")
+
+    bad = copy.deepcopy(raw)
+    bad["extra_top"] = 1
+    for validator in (HtmlTemplate.from_dict, validate_html_template_data):
+        with pytest.raises(StylePackValidationError) as excinfo:
+            validator(bad)
+        assert "extra_top" in (excinfo.value.field or "")
+
+    for section in ("fonts", "font_weights", "type_multipliers", "layout", "density"):
+        original = raw[section]
+        assert isinstance(original, dict)
+        for key in list(original):
+            bad = copy.deepcopy(raw)
+            del bad[section][key]
+            for validator in (HtmlTemplate.from_dict, validate_html_template_data):
+                with pytest.raises(StylePackValidationError) as excinfo:
+                    validator(bad)
+                assert section in (excinfo.value.field or "")
+                assert str(key) in (excinfo.value.field or "")
+        bad = copy.deepcopy(raw)
+        bad[section]["unknown_extra"] = 1
+        for validator in (HtmlTemplate.from_dict, validate_html_template_data):
+            with pytest.raises(StylePackValidationError) as excinfo:
+                validator(bad)
+            assert section in (excinfo.value.field or "")
+            assert "unknown_extra" in (excinfo.value.field or "")
+        for wrong in (None, [], "not-a-mapping", 3):
+            bad = copy.deepcopy(raw)
+            bad[section] = wrong
+            for validator in (HtmlTemplate.from_dict, validate_html_template_data):
+                with pytest.raises(StylePackValidationError) as excinfo:
+                    validator(bad)
+                assert section in (excinfo.value.field or "")
+
+    wrong_values: list[tuple[str, Any, str]] = [
+        (
+            "fonts",
+            {
+                "display": "Archivo",
+                "body": ["Source Han Sans CN", "sans-serif"],
+                "mono": ["IBM Plex Mono", "Microsoft YaHei", "monospace"],
+            },
+            "fonts.display",
+        ),
+        (
+            "fonts",
+            {
+                "display": [1, "sans-serif"],
+                "body": ["Source Han Sans CN", "sans-serif"],
+                "mono": ["IBM Plex Mono", "Microsoft YaHei", "monospace"],
+            },
+            "fonts.display",
+        ),
+        ("font_weights", {**raw["font_weights"], "body": "bold"}, "font_weights.body"),
+        ("font_weights", {**raw["font_weights"], "body": 450}, "font_weights.body"),
+        ("type_multipliers", {**raw["type_multipliers"], "body": "1.0"}, "type_multipliers.body"),
+        ("layout", {**raw["layout"], "band_full_bleed": "yes"}, "layout.band_full_bleed"),
+        ("layout", {**raw["layout"], "header_top_px": 1.5}, "layout.header_top_px"),
+        ("layout", {**raw["layout"], "grid_color_token": "not-a-color"}, "layout.grid_color_token"),
+        ("density", {**raw["density"], "compact": "0.8"}, "density.compact"),
+        ("density", {**raw["density"], "standard": 0.9}, "density.standard"),
+    ]
+    for section, replacement, expected_field in wrong_values:
+        bad = copy.deepcopy(raw)
+        bad[section] = replacement
+        for validator in (HtmlTemplate.from_dict, validate_html_template_data):
+            with pytest.raises(StylePackValidationError) as excinfo:
+                validator(bad)
+            assert expected_field in (excinfo.value.field or "")
+
+
+def test_whitespace_only_required_text_rejected() -> None:
+    blanks = ("", "   ", "\t", "\n\n", " \t\n ")
+    for kind in ("text", "quote", "callout"):
+        for blank in blanks:
+            with pytest.raises(DesignValidationError, match="不能为空|缺少|纯空白"):
+                SlideElement(kind=kind, text=blank)
+            with pytest.raises(DesignValidationError):
+                SlideElement.from_dict({"kind": kind, "text": blank})
+    for blank in blanks:
+        with pytest.raises(DesignValidationError):
+            SlideElement(kind="chart", text=blank)
+        with pytest.raises(DesignValidationError):
+            SlideElement(kind="chart", title="占位", text=blank)
+        with pytest.raises(DesignValidationError):
+            SlideElement.from_dict({"kind": "chart", "text": blank})
+    for kind in ("text", "quote", "callout", "chart"):
+        slide = {"role": "content", "title": "标题", "elements": [{"kind": kind, "text": " \t "}]}
+        with pytest.raises(DesignValidationError):
+            DeckOutline.from_dict({"title": "Deck", "slides": [slide]})
+    # 正常非空白文本通过校验，且渲染出非空内容
+    assert SlideElement(kind="text", text=" 有效文本 ").text == " 有效文本 "
+    assert SlideElement(kind="text", text="有效", title=" ", caption="\t").text == "有效"
+    outline = DeckOutline(
+        title="Whitespace guard",
+        slides=(
+            SlideSpec(
+                role="summary",
+                title="结论",
+                elements=(
+                    SlideElement(kind="text", text=" 有效正文 "),
+                    SlideElement(kind="quote", text="有效引语"),
+                    SlideElement(kind="callout", text="有效结论"),
+                    SlideElement(kind="chart", title="占位", text="有效占位说明"),
+                ),
+            ),
+        ),
+    )
+    for style_id in STYLES:
+        html = render_html_deck(outline, style_id).html
+        assert "有效正文" in html
+        assert "有效引语" in html
+        assert "有效结论" in html
+        assert "有效占位说明" in html
+        snap = outline_to_snapshot(outline, style_id)
+        all_text = "\n".join(
+            block["text"] for page in snap["pages"] for block in page["text_blocks"]
+        )
+        assert "有效正文" in all_text and "有效占位说明" in all_text

@@ -35,6 +35,9 @@ snapshot = outline_to_snapshot(outline, style_id="swiss")
 `render_html_deck` 返回 `HtmlDeck`（`html` 字符串 + 脱敏元数据 `to_dict()`，不含本地路径）；
 `out_path` 可选，原子写入 UTF-8 文件。`style_id` 仅支持 `editorial` / `swiss` / `technical`，
 未知风格抛 `StylePackNotFoundError`；非法 outline/密度/字段抛 `DesignValidationError`。
+模板 token 加载（`HtmlTemplate.from_dict` / `validate_html_template_data` /
+`load_html_template`）对缺 key、嵌套 mapping 未知 key、类型错误与非 mapping 输入统一抛
+`StylePackValidationError` 并携带明确字段路径，不泄露原始 `KeyError`/`TypeError`。
 
 ## 2. Outline Schema（严格 dataclass）
 
@@ -84,8 +87,8 @@ snapshot = outline_to_snapshot(outline, style_id="swiss")
 | `callout` | `text` | `title`, `caption` | 底部结论带（style 各自实心/全幅形式） |
 
 显式错误：未知 slide role、未知元素 kind、缺必填字段、使用该 kind 不允许的字段、
-空标题、空内容、表格列数不一致、chart 类目/系列长度不一致、负值、非法图片路径、
-未知字段、错误 schema_version。
+空标题、空内容（含必填文本字段为纯空白/换行/tab）、表格列数不一致、chart 类目/系列
+长度不一致、负值、非法图片路径、未知字段、错误 schema_version。
 
 ## 3. 三套视觉风格（tokens + 版式清单）
 

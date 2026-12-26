@@ -367,6 +367,12 @@ class SlideElement(DesignModel):
         self._reject_extra(allowed_extra)
 
     def _require(self, field_name: str, value: object) -> None:
+        if isinstance(value, str):
+            if not value.strip():
+                raise DesignValidationError(
+                    f"{self.kind} 元素 {field_name} 不能为空或纯空白", field=field_name
+                )
+            return
         if not value:
             raise DesignValidationError(f"{self.kind} 元素缺少 {field_name}", field=field_name)
 

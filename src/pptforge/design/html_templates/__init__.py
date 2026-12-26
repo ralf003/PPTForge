@@ -295,47 +295,84 @@ class HtmlTemplate(DesignModel):
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
-        ensure_keys(data, "html_template", required=_TOP_KEYS, allowed=_TOP_KEYS)
-        return cls(
-            schema_version=ensure_int(data["schema_version"], "html_template.schema_version"),
-            style_id=ensure_str(data["style_id"], "html_template.style_id"),
-            version=ensure_str(data["version"], "html_template.version"),
-            provenance=ensure_str(data["provenance"], "html_template.provenance"),
-            fonts={
-                role: tuple(
-                    ensure_str(item, f"html_template.fonts.{role}[{idx}]")
-                    for idx, item in enumerate(
-                        ensure_sequence(
-                            ensure_mapping(data["fonts"], "html_template.fonts")[role],
-                            f"html_template.fonts.{role}",
+        try:
+            mapping = ensure_mapping(data, "html_template")
+            ensure_keys(mapping, "html_template", required=_TOP_KEYS, allowed=_TOP_KEYS)
+            fonts_raw = ensure_mapping(mapping["fonts"], "html_template.fonts")
+            ensure_keys(
+                fonts_raw,
+                "html_template.fonts",
+                required=HTML_FONT_ROLES,
+                allowed=HTML_FONT_ROLES,
+            )
+            weights_raw = ensure_mapping(mapping["font_weights"], "html_template.font_weights")
+            ensure_keys(
+                weights_raw,
+                "html_template.font_weights",
+                required=HTML_FONT_WEIGHT_KEYS,
+                allowed=HTML_FONT_WEIGHT_KEYS,
+            )
+            multipliers_raw = ensure_mapping(
+                mapping["type_multipliers"], "html_template.type_multipliers"
+            )
+            ensure_keys(
+                multipliers_raw,
+                "html_template.type_multipliers",
+                required=TYPE_SCALE_KEYS,
+                allowed=TYPE_SCALE_KEYS,
+            )
+            layout_raw = ensure_mapping(mapping["layout"], "html_template.layout")
+            ensure_keys(
+                layout_raw,
+                "html_template.layout",
+                required=HTML_LAYOUT_KEYS,
+                allowed=HTML_LAYOUT_KEYS,
+            )
+            density_raw = ensure_mapping(mapping["density"], "html_template.density")
+            ensure_keys(
+                density_raw,
+                "html_template.density",
+                required=HTML_DENSITY_KEYS,
+                allowed=HTML_DENSITY_KEYS,
+            )
+            template = cls(
+                schema_version=ensure_int(
+                    mapping["schema_version"], "html_template.schema_version"
+                ),
+                style_id=ensure_str(mapping["style_id"], "html_template.style_id"),
+                version=ensure_str(mapping["version"], "html_template.version"),
+                provenance=ensure_str(mapping["provenance"], "html_template.provenance"),
+                fonts={
+                    role: tuple(
+                        ensure_str(item, f"html_template.fonts.{role}[{idx}]")
+                        for idx, item in enumerate(
+                            ensure_sequence(fonts_raw[role], f"html_template.fonts.{role}")
                         )
                     )
-                )
-                for role in HTML_FONT_ROLES
-            },
-            font_weights={
-                key: ensure_int(
-                    ensure_mapping(data["font_weights"], "html_template.font_weights")[key],
-                    f"html_template.font_weights.{key}",
-                )
-                for key in HTML_FONT_WEIGHT_KEYS
-            },
-            type_multipliers={
-                key: ensure_float(
-                    ensure_mapping(data["type_multipliers"], "html_template.type_multipliers")[key],
-                    f"html_template.type_multipliers.{key}",
-                )
-                for key in TYPE_SCALE_KEYS
-            },
-            layout=dict(ensure_mapping(data["layout"], "html_template.layout")),
-            density={
-                key: ensure_float(
-                    ensure_mapping(data["density"], "html_template.density")[key],
-                    f"html_template.density.{key}",
-                )
-                for key in HTML_DENSITY_KEYS
-            },
-        )
+                    for role in HTML_FONT_ROLES
+                },
+                font_weights={
+                    key: ensure_int(weights_raw[key], f"html_template.font_weights.{key}")
+                    for key in HTML_FONT_WEIGHT_KEYS
+                },
+                type_multipliers={
+                    key: ensure_float(
+                        multipliers_raw[key],
+                        f"html_template.type_multipliers.{key}",
+                    )
+                    for key in TYPE_SCALE_KEYS
+                },
+                layout=dict(layout_raw),
+                density={
+                    key: ensure_float(density_raw[key], f"html_template.density.{key}")
+                    for key in HTML_DENSITY_KEYS
+                },
+            )
+        except StylePackValidationError:
+            raise
+        except DesignValidationError as exc:
+            raise StylePackValidationError(exc.message, field=exc.field) from exc
+        return template
 
 
 def list_html_templates() -> tuple[str, ...]:
@@ -349,11 +386,11 @@ def validate_html_template_data(data: Mapping[str, Any]) -> HtmlTemplate:
     if not isinstance(data, Mapping):
         raise StylePackValidationError("HTML 模板顶层必须是 JSON 对象", field="html_template")
     try:
-        template = HtmlTemplate.from_dict(data)
-        template.validate()
+        return HtmlTemplate.from_dict(data)
+    except StylePackValidationError:
+        raise
     except DesignValidationError as exc:
         raise StylePackValidationError(exc.message, field=exc.field) from exc
-    return template
 
 
 def load_html_template(style_id: str) -> HtmlTemplate:
