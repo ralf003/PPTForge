@@ -39,9 +39,9 @@ pptforge design html-to-pptx deck.blueprint.json --out out/deck.pptx
 
 ## 6. 错误码、测试与限制
 
-`HtmlToNativeError(ValueError)` 带 `code`/`issues`、中文消息、无绝对路径。错误码：`input_not_found,input_unreadable,unrecognized_input,invalid_json,invalid_input,invalid_snapshot,invalid_blueprint,html_extraction_not_available,full_page_raster_forbidden,invalid_image,canvas_aspect_mismatch,invalid_canvas,invalid_font_policy,invalid_argument,invalid_policy,quality_gate_failed,policy_failed,editability_gate_failed,output_exists,output_error,invalid_output`。
+`HtmlToNativeError(ValueError)` 带 `code`/`issues`、中文消息、无绝对路径；默认/兜底 `code` 为 `html_to_native_error`。错误码：`input_not_found,input_unreadable,unrecognized_input,invalid_json,invalid_input,invalid_snapshot,invalid_blueprint,html_extraction_not_available,full_page_raster_forbidden,invalid_image,canvas_aspect_mismatch,invalid_canvas,invalid_font_policy,invalid_argument,invalid_policy,quality_gate_failed,policy_failed,editability_gate_failed,adapter_failed,adapter_report_error,invalid_report,output_exists,output_error,invalid_output,html_to_native_error`。其中适配器 `static`/`ooxml`/`semantic` 门失败（或 `AdapterQualityError`）映射 `quality_gate_failed`，仅 `policy` 门失败映射 `policy_failed`，未识别失败映射 `adapter_failed`，均附收集到的 issues（脱敏）。图片格式仅支持可被 python-pptx 嵌入的 PNG/JPEG/GIF/BMP/TIFF；WEBP/ICO 等不支持格式在输入校验阶段报 `invalid_image`。默认页面备注对图片层采用格式中性表述（不声称高 DPI 透明 PNG）。
 
-测试（无 skip、不依赖浏览器/私有稿）：snapshot 映射/跳过项/样式清理、标准与 wide 画布及字号、溢出换行不丢文本、空行/pre、对比度修复、重叠修复、blueprint 直通/重缩放/非 inches 拒绝、原子写/失败清理/错误码、editable map/adapter report、无 style/阴影、静态/OOXML/语义/编辑门与 review 兼容、确定性、报告脱敏、CLI snapshot/blueprint 与 `.html` 明确错误、文档无本机路径。验证命令：
+测试（无 skip、不依赖浏览器/私有稿）：snapshot 映射/跳过项/样式清理、标准与 wide 画布及字号、溢出换行不丢文本、空行/pre、对比度修复、重叠修复、run 宽度/letter-spacing/small 页码与 flex 年份对、blueprint 直通/重缩放/非 inches 拒绝、原子写/失败清理/错误码、WEBP/ICO 等不支持图片早拒绝、JPEG/BMP 图片层备注格式中性、callable allowed_families 策略映射、旧适配器缺富文本字段安全降级、适配器 gate 失败码区分（quality/policy/adapter）、editable map/adapter report、无 style/阴影、静态/OOXML/语义/编辑门与 review 兼容、确定性、报告脱敏、CLI snapshot/blueprint 与 `.html` 明确错误、文档无本机路径。验证命令：
 
 ```bash
 uv venv .venv && VIRTUAL_ENV=.venv uv pip install -e '.[dev]'
