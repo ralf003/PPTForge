@@ -1,6 +1,6 @@
 # AESTH-010 内容层语义重构（PPTX 去噪 / 聚合 / 容量 / 可选 LLM）
 
-状态：v1.5（2026-12-26，基线 `origin/main` `b27e110`，修复对抗评审 heading 重复 + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
+状态：v1.6（2026-12-26，基线 `origin/main` `b27e110`，修复对抗评审 heading 重复 + 覆盖 section 早返归档回归 + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
 
 ## 1. 目标与边界
 
@@ -103,4 +103,5 @@
 - 回归套件 `tests/test_aesth010_content_reconstruction.py` 覆盖：噪声跳过 code+计数、真实边缘带不误删高正文框、数值 KPI 保留与跳过数字归档、同 shape 去重/跨 shape KPI 网格保留、plain/stat 标题归属不丢文本、碎裂句合并、列表标记归一、容量 ≤6/要点 ≤4、超量/裁剪入 notes、fallback 保留 note/context、LLM primary-first/严格字段/宽度预算/事实精确数字集合/回退、三风格 `render_html_deck` 兼容与 `to_dict()` 稳定 schema。
 - 端到端语义保真不变量（合成 PPTX 回归）：可见 deck JSON 不含 `…`；源实质数字 token 全部出现在可见元素或 `SlideSpec.notes` 原文归档中；所有非封面页均有 notes + `原文：`；封面标题与 role 保持不变。
 - 本地私有稿 v3 smoke（只本地、不入库，2026-12-26）：14 页；每页主块最大 6（v2 最大 34、总 292→62）；三风格 `static/ooxml/semantic/policy/editability/visual` 全 true、0 issues；可见 `…` 计数 0；297/297 源实质行、38/38 数字、193/193 术语在可见+notes；notes 13/14 页（约 7.3KB），`trimmed_units=57`、`overflow_units=1`、`merged_units=53`、`page_number=13`、`repeated_header_footer=13`。
+- 归档路径回归：cover/section early-return 与无 body 内容页在 cleaning 移除/跳过 units 时同样把 `cleaned_slide.raw_lines` 写入 `SlideSpec.notes`（`原文：`），section 早返页跳过页码也保留归档。
 - 限制：确定性启发式不重建图形连线；最窄 STYLE-002 布局下可见文本按完整分句/短语预算显示，详细内容归档 notes；封面标题和色块叠放属 STYLE-002 排版层；LLM 仅在显式 `semantic_llm=True` 时启用，本地无端点时未对私有稿实际调用。

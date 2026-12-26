@@ -1893,3 +1893,31 @@ def test_stacked_headings_are_not_consumed_as_targets() -> None:
     assert rendered.count("副标题") == 1
     assert rendered.count("正文第一段") == 1
     assert rendered.count("正文第二段") == 1
+
+
+def test_section_early_return_archives_skipped_chrome_notes(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    prs.core_properties.title = "章节归档"
+    prs.core_properties.author = "测试"
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["章节归档"], left=0.8, top=1.4, width=9.0, height=0.9, size=36)
+    section = prs.slides.add_slide(prs.slide_layouts[2])
+    _add_text_lines(
+        section, ["第二部分 实施路径"], left=0.8, top=2.0, width=10.0, height=1.0, size=34
+    )
+    _add_text_lines(section, ["7"], left=11.8, top=7.1, width=0.6, height=0.26, size=9)
+    summary = prs.slides.add_slide(blank)
+    _add_text_lines(summary, ["下一步行动"], left=0.8, top=0.6, width=8.5, height=0.8, size=30)
+    _add_text_lines(
+        summary, ["继续推进 20 个业务域"], left=0.8, top=1.8, width=8.5, height=0.8, size=20
+    )
+    src = tmp_path / "section_archive.pptx"
+    prs.save(str(src))
+    result = outline_from_pptx(src)
+    section_slide = next(slide for slide in result.outline.slides if slide.role == "section")
+    assert "原文：" in section_slide.notes
+    assert "7" in section_slide.notes
+    assert any("noise_skipped[page_number=1]" in item for item in result.semantic_warnings)
