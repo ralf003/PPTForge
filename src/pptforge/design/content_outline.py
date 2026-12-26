@@ -362,10 +362,9 @@ def _pick_title_unit(units: list[_TextUnit]) -> _TextUnit | None:
     ]
     pool_all = non_metric or list(units)
     max_size = max(unit.size for unit in pool_all)
-    if max_size > 0:
-        candidates = [unit for unit in pool_all if abs(unit.size - max_size) < 0.01]
-    else:
-        candidates = list(pool_all)
+    if max_size <= 0:
+        return pool_all[0]
+    candidates = [unit for unit in pool_all if abs(unit.size - max_size) < 0.01]
     candidates.sort(key=lambda unit: (unit.top, unit.left, unit.order))
     return candidates[0]
 
@@ -399,12 +398,14 @@ def _map_table_rows(
         )
         return None
     padded = [_clean_row(row, width) for row in rows]
-    nonempty = [row for row in padded if any(cell.strip() for cell in row)]
-    skipped_empty_rows = len(padded) - len(nonempty)
+    header_row = padded[0]
+    data_candidates = padded[1:]
+    data_rows_filtered = [row for row in data_candidates if any(cell.strip() for cell in row)]
+    skipped_empty_rows = len(data_candidates) - len(data_rows_filtered)
     if skipped_empty_rows:
         prefix = f"P{slide_index}" if slide_index is not None else "doc"
-        report.warn(f"{prefix} {element_id}: 跳过 {skipped_empty_rows} 个全空表格行")
-    if not nonempty:
+        report.warn(f"{prefix} {element_id}: 跳过 {skipped_empty_rows} 个全空表格数据行")
+    if not any(cell.strip() for cell in header_row) and not data_rows_filtered:
         report.add_unsupported(
             slide=slide_index,
             element_id=element_id,
@@ -421,8 +422,8 @@ def _map_table_rows(
             reason="table_merged_cells",
             detail="合并单元格按网格展开，合并关系未保留",
         )
-    if len(nonempty) == 1:
-        cells = [cell for cell in nonempty[0] if cell.strip()]
+    if not data_rows_filtered:
+        cells = [cell for cell in header_row if cell.strip()]
         if not cells:
             return None
         prefix = f"P{slide_index}" if slide_index is not None else "doc"
@@ -440,7 +441,7 @@ def _map_table_rows(
             return None
     headers: list[str] = []
     normalized_header = False
-    for col_index, cell in enumerate(nonempty[0]):
+    for col_index, cell in enumerate(header_row):
         if cell.strip():
             headers.append(cell)
         else:
@@ -449,7 +450,7 @@ def _map_table_rows(
     if normalized_header:
         prefix = f"P{slide_index}" if slide_index is not None else "doc"
         report.warn(f"{prefix} {element_id}: 空表头单元格以结构列标签补齐（未改数据）")
-    data_rows = [tuple(row) for row in nonempty[1:]]
+    data_rows = [tuple(row) for row in data_rows_filtered]
     try:
         return SlideElement(
             kind="table",
@@ -465,8 +466,9 @@ def _map_table_rows(
             reason="table_mapping_failed",
             detail=f"STYLE-002 表格校验失败（{type(exc).__name__}）",
         )
+        all_rows = [headers, *[list(row) for row in data_rows]]
         fallback_items = tuple(
-            " | ".join(cell for cell in row if cell.strip()) for row in nonempty
+            " | ".join(cell for cell in row if cell.strip()) for row in all_rows
         )
         fallback_items = tuple(item for item in fallback_items if item.strip())
         if not fallback_items:
@@ -1483,26 +1485,23 @@ def _build_doc_blocks(
             lines = [line.strip() for line in text.split("\n") if line.strip()]
             if not lines:
                 continue
-            first = lines[0]
-            if _looks_like_doc_heading(first):
-                if current is not None and (
-                    current.source_title or current.items or current.locators
-                ):
-                    section_blocks.append(current)
-                    current = None
-                if current is None:
-                    current = _DocBlock(source_title=first, display_title=first)
+            for line in lines:
+                if _looks_like_doc_heading(line):
+                    if current is not None and (
+                        current.source_title or current.items or current.locators
+                    ):
+                        section_blocks.append(current)
+                        current = None
+                    if current is None:
+                        current = _DocBlock(source_title=line, display_title=line)
+                    else:
+                        current.source_title = line
+                        current.display_title = line
+                    _append_unique(current.locators, [section.locator, paragraph.locator])
                 else:
-                    current.source_title = first
-                    current.display_title = first
-                _append_unique(current.locators, [section.locator, paragraph.locator])
-                for line in lines[1:]:
-                    current.items.append(_DocItem(text=line, locator=paragraph.locator))
-            else:
-                if current is None:
-                    current = _DocBlock(source_title="", display_title="")
-                _append_unique(current.locators, [section.locator, paragraph.locator])
-                for line in lines:
+                    if current is None:
+                        current = _DocBlock(source_title="", display_title="")
+                    _append_unique(current.locators, [section.locator, paragraph.locator])
                     current.items.append(_DocItem(text=line, locator=paragraph.locator))
         if current is not None and (
             current.source_title or current.items or current.locators
@@ -1777,6 +1776,14 @@ def outline_from_document(
                         )
                         table_locators.append(locator)
             if not elements:
+                for image_index, image in enumerate(block.images, start=1):
+                    report.add_unsupported(
+                        slide=None,
+                        element_id=f"image:{image.locator}:{image_index}",
+                        source_kind="image",
+                        reason="document_image_not_extracted",
+                        detail="文档图片仅有元数据引用，未导出资产",
+                    )
                 report.warn(f"章节#{block_index}: 无可映射元素，已跳过该页")
                 continue
             locators: list[str] = []

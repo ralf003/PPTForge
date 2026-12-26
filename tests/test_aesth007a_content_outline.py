@@ -40,6 +40,7 @@ from pptforge.design.html_template import (
     SlideSpec,
     render_html_deck,
 )
+from pptforge.io.ingest import DocumentContent, ImageRef, Section, Table
 from pptforge.refine.ir import ChartSeriesData, SourceElement
 
 STYLES: tuple[str, ...] = ("editorial", "swiss", "technical")
@@ -1062,6 +1063,173 @@ def test_document_image_only_blocks_are_reported_not_dropped(tmp_path: Path) -> 
     ]
     assert len(titled_items) == 1
     assert titled_items[0].slide is None
+
+
+def test_table_empty_header_row_is_not_promoted(tmp_path: Path) -> None:
+    report = _Report()
+    rows = [["", ""], ["甲区域", "99.95%"], ["", ""], ["乙区域", "98.5%"]]
+    mapped = _map_table_rows(rows, slide_index=1, element_id="p1:s1", report=report)
+    assert isinstance(mapped, SlideElement)
+    assert mapped.kind == "table"
+    assert mapped.headers == ("列A", "列B")
+    assert mapped.rows == (("甲区域", "99.95%"), ("乙区域", "98.5%"))
+    assert any("空表头" in warning for warning in report.warnings)
+    assert any("全空表格数据行" in warning for warning in report.warnings)
+
+    all_empty_report = _Report()
+    assert (
+        _map_table_rows(
+            [["", ""], ["", ""]], slide_index=1, element_id="p1:s2", report=all_empty_report
+        )
+        is None
+    )
+    assert any(item.reason == "empty_table" for item in all_empty_report.unsupported)
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["表格封面"], left=0.8, top=1.2, width=8.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["空表头表"], left=0.8, top=0.6, width=8.0, height=0.8, size=32)
+    table = content.shapes.add_table(
+        3, 2, Inches(0.8), Inches(1.8), Inches(5.0), Inches(1.8)
+    ).table
+    values = [["", ""], ["甲区域", "99.95%"], ["乙区域", "98.5%"]]
+    for row_index, row in enumerate(values):
+        for col_index, value in enumerate(row):
+            table.cell(row_index, col_index).text = value
+    out = tmp_path / "empty_header.pptx"
+    prs.save(str(out))
+
+    result = outline_from_pptx(out)
+    assert deck_roundtrip(result.outline)
+    data_slide = next(slide for slide in result.outline.slides if slide.title == "空表头表")
+    assert data_slide.role == "table"
+    table_elements = [element for element in data_slide.elements if element.kind == "table"]
+    assert len(table_elements) == 1
+    assert table_elements[0].headers == ("列A", "列B")
+    assert table_elements[0].rows == (("甲区域", "99.95%"), ("乙区域", "98.5%"))
+
+
+def test_title_without_font_size_uses_source_order(tmp_path: Path) -> None:
+    units = [
+        _TextUnit("p2:s1", "text", 0, "源序第一段", 0.0, 5.0, 5.0),
+        _TextUnit("p2:s2", "text", 1, "左上第二段", 0.0, 0.1, 0.1),
+    ]
+    picked = _pick_title_unit(units)
+    assert picked is not None and picked.text == "源序第一段"
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    cover_box = cover.shapes.add_textbox(Inches(1.0), Inches(1.0), Inches(6.0), Inches(1.0))
+    cover_box.text_frame.text = "无字号封面"
+    content = prs.slides.add_slide(blank)
+    first = content.shapes.add_textbox(Inches(4.0), Inches(3.0), Inches(5.0), Inches(0.8))
+    first.text_frame.text = "源序标题"
+    second = content.shapes.add_textbox(Inches(0.2), Inches(0.2), Inches(5.0), Inches(0.8))
+    second.text_frame.text = "左上正文"
+    summary = prs.slides.add_slide(blank)
+    summary_box = summary.shapes.add_textbox(Inches(0.8), Inches(0.6), Inches(5.0), Inches(0.8))
+    summary_box.text_frame.text = "总结"
+    summary_body = summary.shapes.add_textbox(Inches(0.8), Inches(1.8), Inches(5.0), Inches(0.8))
+    summary_body.text_frame.text = "保留内容"
+    out = tmp_path / "no_font_order.pptx"
+    prs.save(str(out))
+
+    result = outline_from_pptx(out)
+    assert deck_roundtrip(result.outline)
+    content_slide = next(slide for slide in result.outline.slides if slide.title == "源序标题")
+    assert content_slide.role != "cover"
+    slide_text = "\n".join(_collect_strings(content_slide.to_dict()))
+    assert "左上正文" in slide_text
+
+
+def test_document_multiline_paragraph_splits_multiple_headings(tmp_path: Path) -> None:
+    path = tmp_path / "multi_heading.txt"
+    path.write_text(
+        "一、现状\n"
+        "可用性达到 99.95%\n"
+        "二、计划\n"
+        "扩展至 20 个业务域\n"
+        "三、总结\n"
+        "引用来源 [1]\n",
+        encoding="utf-8",
+    )
+    result = outline_from_document(path)
+    assert deck_roundtrip(result.outline)
+
+    content_one = next(
+        slide
+        for slide in result.outline.slides
+        if slide.title == "一、现状" and slide.role in ("content", "key-points")
+    )
+    text_one = "\n".join(_collect_strings(content_one.to_dict()))
+    assert "可用性达到 99.95%" in text_one
+    assert "二、计划" not in text_one and "三、总结" not in text_one
+
+    content_two = next(
+        slide
+        for slide in result.outline.slides
+        if slide.title == "二、计划" and slide.role in ("content", "key-points")
+    )
+    text_two = "\n".join(_collect_strings(content_two.to_dict()))
+    assert "扩展至 20 个业务域" in text_two
+    assert "三、总结" not in text_two
+
+    content_three = next(
+        slide
+        for slide in result.outline.slides
+        if slide.title == "三、总结" and slide.role in ("content", "key-points")
+    )
+    text_three = "\n".join(_collect_strings(content_three.to_dict()))
+    assert "引用来源 [1]" in text_three
+
+
+def test_document_image_reported_before_skipping_unmappable_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = tmp_path / "fake.txt"
+    fake.write_text("placeholder", encoding="utf-8")
+    document = DocumentContent(
+        format="txt",
+        source_path=str(fake),
+        sha256="a" * 64,
+        sections=[
+            Section(
+                title="",
+                level=0,
+                locator="table:1",
+                tables=[Table(rows=[["", ""]], locator="table:1")],
+                images=[
+                    ImageRef(
+                        media_path="word/media/image1.png",
+                        content_type="image/png",
+                        size_bytes=10,
+                        locator="p:1",
+                        relationship_id="rId1",
+                    )
+                ],
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "pptforge.design.content_outline.ingest_document",
+        lambda _path: document,
+    )
+    result = outline_from_document(fake)
+    assert deck_roundtrip(result.outline)
+    assert any(item.reason == "empty_table" for item in result.unsupported)
+    image_items = [
+        item for item in result.unsupported if item.reason == "document_image_not_extracted"
+    ]
+    assert len(image_items) == 1
+    assert image_items[0].source_kind == "image"
+    assert image_items[0].slide is None
 
 
 def deck_roundtrip(outline: DeckOutline) -> bool:
