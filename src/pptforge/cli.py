@@ -1018,6 +1018,9 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
     if args.out is None:
         print("错误：参数错误：缺少必填参数 --out DIR", file=sys.stderr)
         return 2
+    if not str(args.out).strip():
+        print("错误：参数错误：--out DIR 不能为空", file=sys.stderr)
+        return 2
     try:
         dpi_value = int(str(args.dpi).strip())
     except (TypeError, ValueError):
@@ -1609,7 +1612,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_redesign.add_argument(
         "--out",
-        type=Path,
         default=None,
         metavar="DIR",
         help="交付目录（必填；原子提交；替换受管交付文件并保留无关文件；失败不覆盖已有交付）",

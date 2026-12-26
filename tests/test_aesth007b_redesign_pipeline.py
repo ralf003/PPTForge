@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import zipfile
@@ -1402,3 +1403,122 @@ def test_redesign_design_review_json_is_redacted_from_paths_and_secrets(
     loaded = load_review_json(out_dir / "design-review.json")
     assert loaded.verdict in ("needs_human", "fail")
     assert loaded.appendix is not None
+
+def test_redesign_out_backup_preserved_on_restore_failure(
+    synthetic_source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "existing-out"
+    out_dir.mkdir()
+    old_deck = b"old-deck-bytes"
+    old_html = b"old-html-bytes"
+    (out_dir / "deck.pptx").write_bytes(old_deck)
+    (out_dir / "deck.html").write_bytes(old_html)
+    report_target = tmp_path / "external-report.json"
+    real_replace = os.replace
+    state = {"final_failed": False, "restore_failed": False}
+
+    def flaky_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if not state["final_failed"] and dst_path == report_target:
+            state["final_failed"] = True
+            raise OSError("simulated final report replace failure")
+        if (
+            state["final_failed"]
+            and not state["restore_failed"]
+            and dst_path == out_dir / "deck.pptx"
+            and ".redesign-backup-" in src_path.parent.name
+        ):
+            state["restore_failed"] = True
+            raise OSError("simulated out backup restore failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(redesign_module.os, "replace", flaky_replace)
+    with pytest.raises(RedesignError) as excinfo:
+        redesign_source(
+            synthetic_source,
+            out_dir,
+            style_id="swiss",
+            canvas="wide",
+            report_path=report_target,
+        )
+    assert state == {"final_failed": True, "restore_failed": True}
+    backup_dirs = [
+        path for path in tmp_path.iterdir() if path.name.startswith(".redesign-backup-")
+    ]
+    assert len(backup_dirs) == 1
+    preserved = backup_dirs[0] / "deck.pptx"
+    assert preserved.read_bytes() == old_deck
+    assert str(backup_dirs[0]) in str(excinfo.value)
+    assert not report_target.exists()
+
+
+def test_redesign_success_cleans_out_and_report_backup_dirs(
+    synthetic_source: Path, tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "existing-out"
+    out_dir.mkdir()
+    (out_dir / "deck.pptx").write_bytes(b"old-deck")
+    (out_dir / "deck.html").write_bytes(b"old-html")
+    (out_dir / "report.json").write_bytes(b"old-report-package")
+    (out_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    report_target = tmp_path / "existing-report.json"
+    report_target.write_bytes(b"old-external-report")
+    result = redesign_source(
+        synthetic_source,
+        out_dir,
+        style_id="swiss",
+        canvas="wide",
+        report_path=report_target,
+    )
+    assert result.deck_pptx.read_bytes().startswith(b"PK")
+    assert (out_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert report_target.read_bytes() == (out_dir / "report.json").read_bytes()
+    hidden = [
+        path.name
+        for path in tmp_path.iterdir()
+        if path.name.startswith(".redesign-")
+        or path.name.startswith(f".{report_target.name}.redesign-")
+    ]
+    assert hidden == []
+
+
+def test_redesign_empty_out_path_rejected_without_cwd_writes(
+    synthetic_source: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    for bad in ("", "   "):
+        with pytest.raises(RedesignError) as excinfo:
+            redesign_source(synthetic_source, bad, style_id="swiss")
+        assert excinfo.value.code == "redesign_output_invalid"
+        assert list(cwd.iterdir()) == []
+        rc, out, err = _run_cli(
+            capsys,
+            ["redesign", str(synthetic_source), "--out", bad, "--style", "swiss"],
+        )
+        assert rc == 2
+        assert out == ""
+        assert err.startswith("错误：")
+        assert list(cwd.iterdir()) == []
+    resolved_out, resolved_report = redesign_module._resolve_out_paths(
+        synthetic_source, ".", None
+    )
+    assert resolved_out == Path(".")
+    assert resolved_report is None
+    explicit = redesign_source(synthetic_source, ".", style_id="swiss", canvas="wide")
+    assert explicit.deck_pptx.is_file()
+    assert (cwd / "deck.pptx").is_file()
+    assert (cwd / "report.json").is_file()
+    assert json.loads((cwd / "report.json").read_text(encoding="utf-8"))["status"] == "passed"
+
+
+def test_redesign_write_package_files_signature_has_no_render_style_id() -> None:
+    parameters = inspect.signature(redesign_module._write_package_files).parameters
+    assert "render_style_id" not in parameters

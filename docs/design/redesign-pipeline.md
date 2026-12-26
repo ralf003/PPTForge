@@ -75,6 +75,7 @@ pptforge redesign <source> --out <dir> [options]
 - 成功：rc=0；普通模式输出完成摘要、质量门结论、评审 verdict、限制、预览路径（如启用）。
 - 所有失败（参数错误、缺失/空/损坏/不支持输入、未知 style/profile、非法 canvas/dpi、模板错误、模板/源只读冲突、adapter 硬门失败、可编辑语义门失败、渲染工具缺失/渲染失败、提交失败）：rc=2，stderr 以 `错误：` 开头，stdout 为空。
 - `redesign` 的 `--style`/`--canvas` 不使用 argparse `choices`，`--dpi` 以字符串接收后在 `_cmd_redesign` 解析，`--out` 缺失也在 `_cmd_redesign` 显式报错；非法参数均经命令错误处理返回 2，不输出 argparse usage/不抛出 `SystemExit`（`main` 仍保留对解析器 `SystemExit` 的统一兜底）。
+- `--out` 在 `Path` 转换前检查原始字符串：`""`/全空白直接参数错误 rc=2，stdout 空且不向 CWD 写任何产物；显式 `--out .` 按原始值区分并仅在源/模板不在该目录树内时允许。
 - 旧命令（`build/doctor/plan/generate/refine/design html-to-pptx` 等）行为与旧测试不变。
 
 ## 3. 设计来源优先级与限制
@@ -124,7 +125,7 @@ pptforge redesign <source> --out <dir> [options]
 
 - 所有抽取/转换/评审/渲染在系统临时目录完成；全部硬门通过后才进入提交。任何失败都不触碰 `--out` / `--report`。
 - 提交前预检：`--out` 不是符号链接/文件；受管文件名（固定 7 文件 + `contact-sheet.png`）不得被目录/符号链接占用；已有 `preview/` 只允许包含 `slide-N.png` 或 `contact-sheet.png`，否则拒绝覆盖；`--report` 必须在交付目录外、不是符号链接/目录、不能等于源文件。
-- 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；成功覆盖已有 `--report` 后删除唯一备份目录（无 `.<name>.redesign-bak-*` 隐藏目录残留）；失败清理 staging/临时文件/备份目录并恢复旧 report/out，仅当回滚恢复备份本身失败时保留备份目录以便人工恢复；失败清理新建空父目录。
+- 成功提交：在目标同文件系统 staging + 备份/回滚事务；替换受管交付文件，保留交付目录内无关用户文件；新交付未包含 `preview/` / `contact-sheet.png` 时清理旧的多余受管预览产物；`--report` 副本与交付包同事务提交/回滚；成功覆盖已有文件后删除 out 备份目录与唯一 report 备份目录（无 `.redesign-backup-*` / `.<name>.redesign-bak-*` 隐藏目录残留）；失败时尽力恢复旧 report/out，并清理 staging/临时文件/已恢复的备份目录；若旧受管交付文件或旧 report 的回滚恢复本身失败，则保留对应备份目录（错误消息含真实备份路径）以便人工恢复，并跳过新建父目录清理；失败清理新建空父目录。
 - `--report` 临时文件使用 `tempfile.mkstemp(prefix=f'.<name>.redesign-', suffix='.tmp', dir=<report 父目录>)` 以 O_EXCL 创建唯一随机文件，经 fd 写入 + `fchmod(0o644)` + `fsync` 后 `os.replace` 原子提交；备份使用 `mkdtemp` 唯一目录；不调用会跟随 symlink 的 `shutil.copyfile`/`os.chmod` 于可预测路径，预置 PID 可预测 symlink 不会写穿受害者文件。
 - 模板只读保护：`--template` 路径纳入 `_resolve_out_paths` 校验，拒绝模板位于 `--out` 树内（含受管名如 `out/deck.pptx`）或 `--report` 与模板同路径，与源文件只读规则一致；校验失败不触碰模板/输出。
 - 失败清理顺序：`_commit_package` 在 `finally` 中先清理 report 临时文件、备份目录、staging/备份目录，再清理本次新建的空父目录；仅在回滚恢复报告备份本身失败而保留备份时跳过父目录清理，避免残留新建父目录或误删待恢复备份。

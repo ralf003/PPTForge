@@ -272,6 +272,16 @@ def _resolve_out_paths(
     *,
     template_path: str | Path | None = None,
 ) -> tuple[Path, Path | None]:
+    if out_dir is None:
+        raise RedesignError("输出目录不能为空", code="redesign_output_invalid")
+    if isinstance(out_dir, (str, bytes, bytearray)):
+        raw_out = (
+            out_dir.decode("utf-8", "replace")
+            if isinstance(out_dir, (bytes, bytearray))
+            else out_dir
+        )
+        if not raw_out.strip():
+            raise RedesignError("输出目录不能为空", code="redesign_output_invalid")
     try:
         out_path = Path(out_dir)
     except (TypeError, ValueError) as exc:
@@ -903,7 +913,6 @@ def _write_package_files(
     *,
     work_root: Path,
     final_outline: DeckOutline,
-    render_style_id: str,
     html_deck: Any,
     native: HtmlNativeResult,
     review_json_path: Path,
@@ -1171,6 +1180,7 @@ def _commit_package(
     report_backup_dir: Path | None = None
     report_tmp: Path | None = None
     committed = False
+    preserve_out_backup = False
     placed: list[Path] = []
     backups: list[tuple[Path, Path]] = []
     out_existed = out_path.exists()
@@ -1234,7 +1244,8 @@ def _commit_package(
                 if bak.exists() or bak.is_symlink():
                     os.replace(bak, target)
             except OSError:
-                pass
+                if bak.exists() or bak.is_symlink():
+                    preserve_out_backup = True
         if report_backup is not None and (
             report_backup.exists() or report_backup.is_symlink()
         ):
@@ -1248,11 +1259,29 @@ def _commit_package(
                     out_path.rmdir()
             except OSError:
                 pass
+        backup_note = ""
+        if preserve_out_backup and backup_out is not None:
+            backup_note = f"；旧交付文件恢复失败，已保留备份目录：{backup_out}"
+        if report_backup_dir is not None and report_backup is not None and (
+            report_backup.exists() or report_backup.is_symlink()
+        ):
+            backup_note += f"；旧 report 备份保留于：{report_backup}"
         if isinstance(exc, RedesignError):
+            if backup_note:
+                raise RedesignError(
+                    f"{exc.message}{backup_note}",
+                    code=exc.code,
+                    issues=exc.issues,
+                ) from exc
             raise
         if isinstance(exc, OSError):
             raise RedesignError(
-                f"写入交付包失败：{redact_report_text(str(exc))}",
+                f"写入交付包失败：{redact_report_text(str(exc))}{backup_note}",
+                code="redesign_output_error",
+            ) from exc
+        if backup_note:
+            raise RedesignError(
+                f"写入交付包失败：{type(exc).__name__}{backup_note}",
                 code="redesign_output_error",
             ) from exc
         raise
@@ -1268,7 +1297,7 @@ def _commit_package(
             or not (report_backup.exists() or report_backup.is_symlink())
         ):
             shutil.rmtree(report_backup_dir, ignore_errors=True)
-        if backup_out is not None:
+        if backup_out is not None and not preserve_out_backup:
             shutil.rmtree(backup_out, ignore_errors=True)
         if commit_stage is not None:
             shutil.rmtree(commit_stage, ignore_errors=True)
@@ -1278,7 +1307,7 @@ def _commit_package(
             and report_backup is not None
             and (report_backup.exists() or report_backup.is_symlink())
         )
-        if not committed and not preserve_report_backup:
+        if not committed and not preserve_report_backup and not preserve_out_backup:
             _cleanup_created_dirs(created_dirs)
 
 
@@ -1536,7 +1565,6 @@ def redesign_source(
         _pkg, report = _write_package_files(
             work_root=work_root,
             final_outline=final_outline,
-            render_style_id=render_style_id,
             html_deck=html_deck,
             native=native,
             review_json_path=review_json_path,
