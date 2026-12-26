@@ -2231,3 +2231,37 @@ def test_archive_budget_prioritizes_extra_over_raw_lines() -> None:
     assert "字符预算尾部标记" in archived_chars
     assert sum(len(line) + 1 for line in archived_chars) <= 6000
 
+def test_reconstruct_archive_extra_wins_when_raw_lines_near_budget() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    texts = [
+        "要点一。",
+        "要点二。",
+        "要点三。",
+        "要点四。",
+        "溢出要点标记五。",
+        "要点六。",
+        "要点七。",
+        "要点八。",
+    ]
+    units = [
+        SemanticUnit("p1", "text", i, i, text, 16, 1.0, 1.0, 6.0, 4.0)
+        for i, text in enumerate(texts)
+    ]
+    raw_lines = tuple(f"原始行{i:03d}" for i in range(125))
+    result = cs.reconstruct_slide_body(
+        units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="归档预算页",
+        kicker="",
+        raw_lines=raw_lines,
+    )
+    assert result.elements
+    assert result.needs_archive is True
+    assert len(result.archive_lines) <= cs.MAX_ARCHIVE_LINES
+    assert any("溢出要点标记" in line for line in result.archive_lines)
+    assert result.stats["overflow_units"] >= 1
+
