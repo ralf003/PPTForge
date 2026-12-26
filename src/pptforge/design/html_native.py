@@ -1642,25 +1642,18 @@ def _compute_layout(
     max_box_w = max(1.0, page_w - 2.0 * _EDGE_PX)
     gate_pad = 0.10 * ppi
     unit = ppi / 96.0
-    if custom_metrics:
-        reflow = (
-            (not spec.pre)
-            and len(src_lines) >= 2
-            and m_max > orig_w * 1.6
-        )
-        single_wrap = False
-    else:
-        reflow = (
-            (not spec.pre)
-            and len(src_lines) >= 2
-            and m_max > orig_w * 1.05
-        )
-        single_wrap = (
-            (not spec.pre)
-            and len(src_lines) == 1
-            and orig_w >= 60.0
-            and m_max > orig_w * 1.5
-        )
+    reflow_threshold = 1.6 if custom_metrics else 1.05
+    reflow = (
+        (not spec.pre)
+        and len(src_lines) >= 2
+        and m_max > orig_w * reflow_threshold
+    )
+    single_wrap = (
+        (not spec.pre)
+        and len(src_lines) == 1
+        and orig_w >= 60.0
+        and m_max > orig_w * 1.5
+    )
     if reflow or single_wrap:
         box_w = min(orig_w + 14.0 * unit, max_box_w)
         wrap_w = max(8.0, box_w - 16.0 * unit)
