@@ -1,53 +1,136 @@
-# Golden 验收：双场景交付级 A/B（SV-001）
+# Golden 验收：设计先行新路线（旧规则化 optimize 已否决/冻结）
 
-状态：**语料与验收入口已建立；Golden A / Golden B 验收均尚未通过**（2026-12-25，基线 `origin/main=fed75d5`：含 SV-001/RF-022/RF-025/WIP-001；SV-002 仅在 Golden A 语料中补充 1 份脱敏真实案例等价合成丑稿，不改变验收结论；RF-023 的 p:style 保真/optimize 尚未合并，Golden A 待其合并后真实运行与人工评分；旧 inline workflows 为绕过上游 collector 401（issue #1297）临时恢复）。
-关联：`docs/design/product/README.md`、`requirements.md`、`solution-design.md`、`delivery-plan.md`；
-实现卡：SV-001（Golden A/B 语料，已合并）/ SV-002（脱敏真实案例等价 fixture，仅补语料）/ RF-022（已合并）/ RF-023（场景 A 待合并）/ RF-025（字体别名+诊断，已合并）、GEN-001 / GEN-002 / GEN-003 / GEN-004（场景 B）。
+状态（2026-12-26，DOC-004，基线 `origin/main` `cd8b7c1`）：**旧规则化 optimize 验收路线已被用户否决并冻结（RF-027 PR #153 CLOSED；DOC-003 PR #155 CLOSED）；旧 Golden A/B 均尚未通过；设计先行新路线仅完成本地 spike 技术验证，正式 Golden A/B 尚未通过——人工盲评 0 份（目标 ≥4/5“可直接交付或小改”）。**
+基线事实：GEN-001..005、RF-018/023/024/026、AESTH-001/002/003/004/005a/006a/006b、STYLE-002、C0 #156（`9919e88`）已合并；AESTH-005b PR #166 in review 未合并；AESTH-007a/b 未完成；#149 draft 未合并（上游 collector 401 issue #1297）。
+关联：`docs/design/product/README.md`、`requirements.md`、`solution-design.md`、`delivery-plan.md`、`docs/status.md`。
 
-> 诚实声明：本文件只把**当前 main 已具备**的能力写成可用命令；依赖 RF-023/GEN-001/GEN-002/GEN-003
-> 的步骤明确标注"待实现"，不把目标命令写成当前可运行能力，也不把语料本身当作验收通过证据。
+> 诚实声明：本文件只把 **当前 main 已具备** 的能力写成可用命令；本地私有 spike 只记录脱敏指标（不含私有稿原文、截图或本机绝对路径），不把语料、本地 spike、旧规则化 optimize 结果或旧管线证据当作正式验收通过。视觉审美最终保留人工盲评/签收位。
 
-## 1. 语料清单与复现
+## 1. 验收结论与路线取代关系
+
+| 验收对象 | 当前结论 | 说明 |
+| --- | --- | --- |
+| 旧 Golden A（Refine 规则化 optimize） | **已否决/冻结，尚未通过** | 用户否决旧规则化 optimize（RF-027 #153 CLOSED；DOC-003 #155 CLOSED）；旧语料/基线仅作历史留档（§5/§6/§9），不再作为交付主线或通过依据 |
+| 旧 Golden B（文档素材生成老管线） | **老管线技术证据保留，非正式验收，待新路线复验** | GEN-001..005 已合并并可用；GEN-005 live 评测已执行（生产 generate 0/4、诊断 2/4、规则 fallback 4/4），不构成 Golden B 通过（§7） |
+| 设计先行新路线（技术证据） | **本地 spike（wide 20×11.25in）约 100% 原生；非正式验收** | 真实私有稿（未入库）v3：B 672/672、C 869/870、A 615/615 原生；真实字体/italic/字距/notes 14/14/design_gate 通过；B/C 校准 review 100、A 93.6（P13 墨迹边界）（§2） |
+| 设计先行新路线（正式 Golden A/B） | **尚未通过** | 人工盲评 0 份（目标 ≥4/5“可直接交付或小改”）；标准 13.333×7.5in 密集页仍有字号/溢出问题，wide 为当前唯一合格主交付画布；默认 profile 未定稿；PowerPoint 桌面端未核验；真实 VLM 视觉评审/校准未完成；AESTH-005b #166 未合并、AESTH-007a/b 未完成（§3） |
+
+## 2. 设计先行新路线技术证据（本地 spike，私有稿未入库）
+
+本地 spike 只记录通用指标；私有稿、渲染 PNG、报告与路径均未入库，仓库不含任何私有原文/截图/本机绝对路径。以下证据**不等于**正式 Golden 通过或人工签收。
+
+- **OSS-001 PPT Master**：最终只作参考/受控借鉴，未引入代码或依赖。
+- **OSS-002 HTML 设计方向**：本地生成 3 风格 × 14 页 HTML 参考稿（产物未入库），用于验证 editorial / swiss / technical 三方向与后续通用 HTML 模板引擎（STYLE-002）。
+- **OSS-003 SlideForge 原生适配器**：P0 方案落为 AESTH-003（受控 vendor MIT SlideForge `pptx_kit.py` 单文件，保留 LICENSE/NOTICE，未引入 AGPL 组件）。
+- **NATIVE-001 / INTEG-001 / INTEG-002（native v1→v2→v3）**：在同一批本地真实私有稿（未入库）上迭代，只记指标：
+
+| 阶段 | 本地证据（脱敏指标，未入库） | 结论 / 边界 |
+| --- | --- | --- |
+| **v1 / NATIVE-001** | 已入库设计文档记录的蓝图重建：B 669/669 原生、C 1317/1318 原生（99.92%，1 张 raster 图片）；heuristic 基线 review B 64.0 / C 45.2（fail，含 LAYOUT004/DENSITY001/SLOP/VISUAL/HIER 误报）；A 方向尚未纳入 | 暴露显式字体/富文本/斜体/字距、`roundRect` 圆角误报、门禁假阳性等问题 |
+| **v2 / INTEG-001** | 接入 AESTH-006a/b 真实字体族/per-run 富文本/italic/字距/阅读档/门禁校准与 AESTH-004 风格 token，扩展到 A/B/C 三方向本地集成（私有稿未入库；细项指标并入 v3） | 字体/门禁与渲染保真显著改善；仍仅在本地 LibreOffice 渲染核验 |
+| **v3 / INTEG-002** | `wide 20×11.25in`：**B 672/672、C 869/870、A 615/615** 约 100% 原生；真实字体、italic、字距、notes 14/14、`design_gate` 通过；校准 review **B/C 100、A 93.6（P13 墨迹边界）** | 当前合格主交付画布为 `wide`；标准 13.333×7.5in 密集页仍有字号/溢出问题；PowerPoint 桌面端未核；无人工盲评签收；视觉 VLM 仅 mock 未真实校准；v3 残余混排折行/路线页布局已在 AESTH-005b #166 分支修复待合并 |
+
+新路线当前能力边界（必须如实记录）：
+
+- **标准画布**：13.333×7.5in 标准画布对密集 1920×1080 稿受 13pt 下限相对放大影响，仍有字号提升导致的折行/拥挤/溢出问题；**只有 `wide`（20×11.25in）是当前合格主交付画布**，标准画布待适配与复验。
+- **桌面端**：仅本地 LibreOffice 渲染 + 逐页回看；Microsoft PowerPoint 桌面端字体度量/圆角/透明度/字距未核验。
+- **视觉评审**：Heuristic 是确定性结构与渲染指标代理，不判断纯审美且默认不产生 `pass`；真实 VLM 视觉评审与校准未完成（`--critic vlm` adapter 仅本地 mock 测试）；5 套 profile 阈值/权重仍为工程先验（`offline_heuristic_v1_uncalibrated`）。
+- **人工签收**：尚无人工盲评签收；本文件不宣称“可直接交付”。
+
+## 3. 设计先行新路线正式验收协议（尚未通过）
+
+### 3.1 输入语料
+
+1. **真实私有稿**（未入库）：至少 1 份真实业务/项目稿（当前本地 14 页版本不入库，不贴原文/截图/路径，只提交脱敏指标）；按 `wide` 与标准 13.333×7.5in 两种画布分别记录。
+2. **3 份 SV 丑稿**：`examples/product/ugly_decks/` 的 `quarterly_review_ugly.pptx`、`market_insight_ugly.pptx`、`product_launch_ugly.pptx`；`theme_card_audit_ugly.pptx`（SV-002，含 `p:style` 主题形状的脱敏等价合成稿）作为 `p:style`/卡片回归补充语料。
+3. **4 份源文档**：`examples/product/source_docs/` 的 md / txt / docx / pdf（见 §5.2），保留为旧 Golden B 语料与新路线复验输入。
+
+### 3.2 一键验收入口（目标；当前 main 尚未具备）
+
+目标（AESTH-007b 落地后启用）：**一条命令**从内容/HTML/文档输入产出原生可编辑 PPTX + 完整交付包。当前 main 尚无该端到端 redesign/generate 单命令（AESTH-007a/b 未完成；`.html` 实时提取在 #166 in review），不得把目标命令写成已可用。当前可用于分步验证的 main 能力：
+
+```bash
+# 当前 main 可用的离线桥接积木（仅 snapshot/blueprint 输入；不支持实时 .html）
+pptforge design html-to-pptx deck.snapshot.json --out <delivery-dir> --canvas wide
+
+# 当前 main 可用的设计评审/可编辑语义门/渲染回看
+pptforge review deck.pptx --native-mode --report design-review.json --markdown critique.md
+
+# 现有静态/OOXML/渲染视觉门（按实际路径/角色执行）
+pptforge check-visual <render-dir>/slide-*.png --roles cover,content,...,summary
+```
+
+正式验收时以 AESTH-007b 定义的单命令 + 交付包 schema 为准；命令、基线 commit、环境（`pptforge doctor`）与逐页回看全部入档。
+
+### 3.3 通过标准（全部满足才算通过）
+
+1. **一条命令与交付包**：固定输入、命令、环境与基线可复现；产出原生可编辑 `deck.pptx` + 交付包（至少含转换/适配器报告、editable map、设计评审 JSON/`critique.md`、预览；最终包清单由 AESTH-007b 固定）；失败路径返回非零且不产生假产物/半成品。
+2. **原生与可编辑**：原生对象比例 ≥ 0.9；文本可编辑（无整页位图/整页截图，禁止 `full_page_raster_forbidden`）；notes 逐页非空（当前 14 页私稿要求 notes 14/14）；显式字体族/italic/字距/富文本按 `allowed_font_families` 策略保真；`design_gate` 与可编辑语义门通过。
+3. **门禁与回看**：静态门 critical=0、OOXML 包预检 `validate_pptx_package` 通过、可编辑/语义门通过、真实渲染后逐页视觉门（`check-visual`，按页型分档）通过；逐页多模态/人工回看无溢出、无重叠、无异常留白；字体回退/渲染差异如实记录。
+4. **画布与 profile**：标准 13.333×7.5in 画布需通过定义的标准语料并记录边界；默认 profile 需定稿并写入文档；`wide` 20×11.25in 可保留为阅读型/密集稿档位。当前标准画布密集页仍有字号/溢出问题、默认 profile 待定，故未通过。
+5. **人工盲评**：由人工盲评给出“可直接交付 / 需小改 / 不可用”判断，达到 **≥4/5“可直接交付或小改”**（出现“不可用”或低于门槛即不通过）；当前 **0 份**，目标 ≥4/5。记录评分人/日期/理由，不替代独立评审与硬门。
+6. **PowerPoint 桌面端核验**：在 Microsoft PowerPoint 桌面端打开、渲染/放映核验字体度量、圆角/透明度/字距/备注；当前未核，作为正式交付前必须完成项。
+7. **真实 VLM 评审与校准**：用真实 VLM（非 mock）对渲染页评审并与人工盲评做统计校准，校准结果写入 profile 版本记录；当前仅 mock adapter、profile 未校准，故视觉评审门未正式启用。
+8. **失败用例登记**：任何硬门失败、人工“不可用”、标准画布溢出、布局/折行缺陷都必须记录输入/页码/现象/根因/修复卡或显式接受；不得静默跳过或放宽阈值。当前已知边界：A 方向 P13 墨迹边界（review 93.6）、标准画布密集页字号/溢出、v3 残余混排折行/路线页布局（#166 分支修复待合并）。
+
+### 3.4 新路线当前验收矩阵
+
+| 语料 | 目标 | 当前状态 |
+| --- | --- | --- |
+| 真实私有稿（未入库） | 一条命令 → 原生 PPTX + 交付包；全门禁 + 盲评 ≥4/5 | 仅本地 spike（§2）；wide 约 100% 原生；标准画布密集页问题；无正式交付包/盲评 |
+| 3 份 SV 丑稿（+SV-002 补充） | 新路线原生重建/重设计通过全门禁 + 人工评分 | 尚未在新路线运行正式验收；旧规则化 optimize 基线已冻结（§6/§9） |
+| 4 份源文档 | 新路线重新生成通过全门禁 + 人工评分 | 旧管线 GEN-001..005/GEN-005 有证据（§7）；新路线待复验 |
+| 人工盲评 | ≥4/5“可直接交付或小改” | **0 份** |
+| 标准 13.333×7.5in / 默认 profile / PowerPoint 桌面端 / 真实 VLM 校准 | 完成验证与文档化 | 均待完成 |
+
+## 4. 通用检查门（新旧验收共用）
+
+| 层级 | 检查 | 当前可用入口 | 通过标准 |
+| --- | --- | --- | --- |
+| 静态/结构 | 字体、投影级字号、越界、对比度、溢出、重叠 | `pptforge refine diagnose <pptx>`（ST001/ST002/ST003/ST005/ST006；ST004 当前 diagnose 标 `not_evaluated`）；库函数 `run_gates(Presentation)`；`pptforge design html-to-pptx` / 适配器内嵌门 | 交付产物 critical=0；`run_gates` issues=0（ST004 由 render/人工补充） |
+| OOXML | 包结构/关系/内容类型校验；权威 schema | 库函数 `validate_pptx_package`；CI `ooxml-validate@0.0.6`（C0 #156） | `ok=True`、issues=0；schema 通过或显式标注不可用 |
+| 渲染 | PPTX→PDF→PNG | `soffice --headless --convert-to pdf ...` + `pdftoppm -png -r 110 ...`；`pptforge review <pptx>` 默认真实渲染 + contact sheet；`pptforge verify` | 生成逐页 PNG，页数与角色一致 |
+| 视觉门 | 空页与最大空白块，按页型分档 | `pptforge check-visual <pngs> --roles cover,content,...`；库函数 `run_visual_gates` | 每页通过对应 role 阈值：content 墨迹≥15%/空白≤28%，cover 2%/72%，summary 2%/60% 等 |
+| 可编辑语义门 | 原生比例、文本可编辑、notes、字体族/有效字号、SVG-only blip、外部关系 | `pptforge review <pptx> --require-editable/--require-notes/--native-mode`；库函数 `evaluate_editability` | `ok=True`（原生比例默认 ≥0.80，`--native-mode` 为 0.85 + notes；新路线 Golden 目标 ≥0.9） |
+| 设计评审 | 红线/AI-slop/维度评分/可编辑门 | `pptforge review <pptx> --profile ... --critic heuristic|replay|vlm`；库函数 `review_deck` | 红线 0；非 `pass` 时可作 `fail`/`needs_human` 证据；不伪造通过 |
+| 渲染回看 | 逐页多模态/人工回看 | 人工查看渲染 PNG + `notes`/报告/contact sheet | 无溢出、无重叠、无异常留白；数字/引用/表格/图表/图片内容一致；字体回退如实记录 |
+| 人评签收 | 视觉美学最终确认位 | 人工盲评/签收表（§8） | 每份产物记录“可直接交付 / 需小改 / 不可用”及理由；新路线目标盲评 ≥4/5 |
+
+渲染环境注意：本机 LibreOffice 排版不等同 Microsoft PowerPoint；若 `fc-match "Microsoft YaHei"` 未命中（例如缺字体），渲染字形回退需在证据中注明，不能宣称与 PowerPoint 逐像素一致。CI 已由 C0 #156 安装 `fonts-noto-cjk` 并校验中文字体；PowerPoint 桌面端核验仍待完成。`docs/design/render-verification.md` 记录的历史本机环境曾命中 `msyh.ttc`，以每次实测 `pptforge doctor` 输出为准。
+
+## 5. 历史语料清单与复现（SV-001/SV-002，保留并可用于新路线回归）
 
 唯一生成入口（仅标准库 + 已声明依赖 python-pptx/Pillow，不新增依赖；固定内容、坐标、像素与 zip 时间戳，重复运行字节一致）：
 
 ```bash
 python3 examples/product/generate_fixtures.py
 # 可选输出目录（验收时建议写到临时目录，避免污染仓库）：
-python3 examples/product/generate_fixtures.py --out-dir /tmp/golden-corpus
+python3 examples/product/generate_fixtures.py --out-dir <tmp-dir>/golden-corpus
 ```
 
-### 1.1 Golden A 语料：`examples/product/ugly_decks/`（3 份通用丑稿 + 1 份脱敏真实案例等价合成丑稿）
+### 5.1 `examples/product/ugly_decks/`（3 份通用丑稿 + 1 份脱敏真实案例等价合成丑稿）
 
 | 文件 | 页序 | 刻意保留的"丑"与覆盖面 |
 | --- | --- | --- |
 | `quarterly_review_ugly.pptx` | 6 页 | 封面+混乱文本+原生表格+原生柱状图+裁切/旋转图片与溢出重叠文本+稀疏结论；Comic Sans MS/Arial 混用，8–16pt 乱字号 |
 | `market_insight_ugly.pptx` | 6 页 | 封面+混乱文本+合并单元格表格+原生折线图+裁切/旋转图片与溢出重叠文本+稀疏结论；Times New Roman/Verdana/SimSun 混用 |
 | `product_launch_ugly.pptx` | 6 页 | 封面+混乱文本+合并单元格表格+原生饼图+裁切/旋转图片与溢出重叠文本+稀疏结论；Calibri/Georgia/Comic Sans MS 混用 |
-| `theme_card_audit_ugly.pptx` | 4 页 | **SV-002 脱敏真实案例等价合成丑稿（纯合成占位，不含私有业务词/数据/方案名）**：封面+多栏卡片内容页+原生表格/柱状图内容页+结论；`shapes.add_shape` 生成保留 `<p:style>` 主题样式引用的 AUTO_SHAPE 卡片/色块/背景带（带文本与纯装饰均有）；run 使用中文名“微软雅黑”并混少量 Consolas 标签；9–13pt 密集注释标签（触发 ST002）；用于复现 RF-023 前 p:style AUTO_SHAPE 降级/丢形状与 optimize 缺位 |
+| `theme_card_audit_ugly.pptx` | 4 页 | **SV-002 脱敏真实案例等价合成丑稿（纯合成占位，不含私有业务词/数据/方案名）**：封面+多栏卡片内容页+原生表格/柱状图内容页+结论；`shapes.add_shape` 生成保留 `<p:style>` 主题样式引用的 AUTO_SHAPE 卡片/色块/背景带（带文本与纯装饰均有）；run 使用中文名“微软雅黑”并混少量 Consolas 标签；9–13pt 密集注释标签（触发 ST002）；用于复现旧规则化 optimize 前的 `p:style` AUTO_SHAPE 降级/丢形状与 optimize 缺位（新路线保留作 `p:style` 回归语料） |
 
 前 3 份通用丑稿每份 6 页的统一结构（坐标/文本可在生成脚本 `DECKS` 中审阅）：
 
 1. `cover`：14pt 左右小标题 + 10pt/8pt 副标题，大片空白。
-2. `content`（混乱文本，**RF-021 optimize 当前唯一可重排类型**）：16–17pt 标题 + 4 个 10pt 散落文本框，
-   含 `增长 12.5%`/`成本下降 8%`/`交付周期缩短 30%`/`客户满意度 96%` 等量化字段；末条位于底部可作结论带。
-3. `content`（原生表格）：4×4，列宽/行高不等、合并单元格、自定义 `tableStyleId` 与
-   `firstRow/bandRow/firstCol/lastCol/bandCol/lastRow` 标志、单元格底纹、非雅黑 9–10pt 文字。
+2. `content`（混乱文本）：16–17pt 标题 + 4 个 10pt 散落文本框，含 `增长 12.5%`/`成本下降 8%`/`交付周期缩短 30%`/`客户满意度 96%` 等量化字段；末条位于底部可作结论带。
+3. `content`（原生表格）：4×4，列宽/行高不等、合并单元格、自定义 `tableStyleId` 与 `firstRow/bandRow/firstCol/lastCol/bandCol/lastRow` 标志、单元格底纹、非雅黑 9–10pt 文字。
 4. `content`（原生图表）：柱状/折线/饼图，2 系列或单系列多分类，8pt 字体与散落备注。
-5. `content`（图片+溢出文本）：原生图片带裁切（4 边 crop）与旋转（12°/-8°/18°）、alt 文本；
-   长文本放在 `3.0in × 0.85in` 小框内故意溢出；另有重叠文本框与 8pt 图注。
+5. `content`（图片+溢出文本）：原生图片带裁切（4 边 crop）与旋转（12°/-8°/18°）、alt 文本；长文本放在 `3.0in × 0.85in` 小框内故意溢出；另有重叠文本框与 8pt 图注。
 6. `summary`：仅 10–12pt 两行文本，大片空白。
 
-每页均挂 notes，用于验证备注迁移。三份丑稿的预设病理都可由现有 `diagnose` 检出（见 §6）。
+每页均挂 notes，用于验证备注迁移/保真。三份丑稿的预设病理都可由现有 `diagnose` 检出。
 
-SV-002 新增的 `theme_card_audit_ugly.pptx` 为 4 页（封面 / 多栏卡片内容 / 原生表格+柱状图内容 / 结论），内容由
-`generate_fixtures.py` 的 `THEME_DECK` 与 `_build_theme_card_audit_deck` 确定性生成，全部为通用虚构占位
-（如“指标 A / 阶段 1 / 说明文本”），不含任何私有稿内容、名称、路径或截图。当前基线（`fed75d5`，RF-023 合并前）
-实测：22 个 AUTO_SHAPE 均保留 `<p:style>` 主题样式引用（6 个带文本 + 16 个纯装饰背景带/色块/强调条），
-run 字体含中文名“微软雅黑”与少量 Consolas，字号覆盖 9/10/11/12/13/14/16/18pt 且 9–13pt 密集标签触发 ST002，
-另含 1 个原生表格与 1 个原生柱状图；无内嵌媒体/外部关系。该 fixture 只是补足 RF-023 回归语料，**不表示 Golden A 已通过**。
+SV-002 新增的 `theme_card_audit_ugly.pptx` 为 4 页（封面 / 多栏卡片内容 / 原生表格+柱状图内容 / 结论），内容由 `generate_fixtures.py` 的 `THEME_DECK` 与 `_build_theme_card_audit_deck` 确定性生成，全部为通用虚构占位（如“指标 A / 阶段 1 / 说明文本”），不含任何私有稿内容、名称、路径或截图。当前基线实测：22 个 AUTO_SHAPE 均保留 `<p:style>` 主题样式引用（6 个带文本 + 16 个纯装饰背景带/色块/强调条），run 字体含中文名“微软雅黑”与少量 Consolas，字号覆盖 9/10/11/12/13/14/16/18pt，另含 1 个原生表格与 1 个原生柱状图；无内嵌媒体/外部关系。
 
-### 1.2 Golden B 语料：`examples/product/source_docs/`（4 份真实素材）
+### 5.2 `examples/product/source_docs/`（4 份素材）
 
 | 文件 | 格式 | 内容与生成方式 |
 | --- | --- | --- |
@@ -56,200 +139,133 @@ run 字体含中文名“微软雅黑”与少量 Consolas，字号覆盖 9/10/1
 | `quarterly_review_2026Q3.docx` | DOCX | 标准库 `zipfile` + XML 生成（`word/document.xml` + `styles.xml` + Heading1/Heading2 + 4×4 表格 + core/app props）；不依赖 python-docx |
 | `data_governance_policy_note.pdf` | PDF | 标准库手工构造的最小合法 PDF 1.4（ASCII 文本，1 页，`pdftotext` 可抽取）；来源为生成脚本，可重建；不引入 PDF 依赖 |
 
-PDF 说明：为保持"零新依赖 + 确定性"，该 PDF 仅含 ASCII 英文内容（标题 `Data Governance Policy Note`、目标指标、治理模式与缺口）。
-需要中文 PDF 时可另行用本机 `soffice --headless --convert-to pdf` 从上述 docx 生成（不纳入仓库固定语料，避免渲染器差异）。
+PDF 说明：为保持"零新依赖 + 确定性"，该 PDF 仅含 ASCII 英文内容（标题 `Data Governance Policy Note`、目标指标、治理模式与缺口）。需要中文 PDF 时可另行用本机 `soffice --headless --convert-to pdf` 从上述 docx 生成（不纳入仓库固定语料，避免渲染器差异）。
 
-## 2. 通用检查门（Golden A 与 B 共用）
+## 6. 历史 Golden A：旧规则化 optimize 验收入口（已否决/冻结）
 
-| 层级 | 检查 | 当前可用入口 | 通过标准 |
-| --- | --- | --- | --- |
-| 静态/结构 | 字体、投影级字号、越界、对比度、溢出、重叠 | `pptforge refine diagnose <pptx>`（ST001/ST002/ST003/ST005/ST006；ST004 当前 diagnose 标 `not_evaluated`）；库函数 `run_gates(Presentation)` | 交付产物 critical=0；`run_gates` issues=0（ST004 由 render/人工补充） |
-| OOXML | 包结构/关系/内容类型校验 | `from pptforge.gates.ooxml import validate_pptx_package` | `ok=True`、issues=0 |
-| 渲染 | PPTX→PDF→PNG | `soffice --headless --convert-to pdf ...` + `pdftoppm -png -r 110 ...`；`pptforge refine transform ... --preview` 或 `pptforge verify ...` | 生成逐页 PNG，页数与角色一致 |
-| 视觉门 | 空页与最大空白块，按页型分档 | `pptforge check-visual <pngs> --roles cover,content,...`；库函数 `run_visual_gates` | 每页通过对应 role 阈值：content 墨迹≥15%/空白≤28%，cover 2%/72%，summary 2%/60% 等 |
-| 渲染回看 | 逐页多模态/人工回看 | 人工查看渲染 PNG + `notes`/报告 | 无溢出、无重叠、无异常留白；数字/引用/表格/图表/图片内容一致；字体回退如实记录 |
-| 人评签收 | 视觉美学最终确认位 | 人工填写签收表（§5） | 每份产物记录"可直接交付 / 需小改 / 不可用"及理由 |
+> **冻结声明**：本节为 2026-12-25 旧规则化 optimize 路线的历史记录，已被用户否决（RF-027 #153 CLOSED；DOC-003 #155 CLOSED），旧 Golden A **尚未通过且冻结**；`refine --strategy optimize` 代码保留仅作历史兼容，不再作为当前交付主线或新路线验收入口。新路线验收见 §3。
 
-渲染环境注意：本机 LibreOffice 排版不等同 Microsoft PowerPoint；若 `fc-match "Microsoft YaHei"` 未命中
-（例如 CI 缺字体），渲染字形回退需在证据中注明，不能宣称与 PowerPoint 逐像素一致。
-`docs/design/render-verification.md` 记录的本机环境曾命中 `msyh.ttc`，以每次实测 `pptforge doctor` 输出为准。
-
-## 3. Golden A：已有 PPT 优化验收入口
-
-### 3.1 当前可执行命令（基线 `9851dcc`，含 `7a9589e` RF-022、`418e962` RF-025；旧 inline workflows 临时生效）
+### 6.1 历史命令（基线 `9851dcc`，含 `7a9589e` RF-022、`418e962` RF-025）
 
 ```bash
 python3 examples/product/generate_fixtures.py
 pptforge doctor
 
-# 逐份丑稿执行（以 quarterly 为例；其余换文件名；/tmp 满时改用 /home 自有目录）
-mkdir -p /tmp/golden-a/quarterly
+# 逐份丑稿执行（以 quarterly 为例；其余换文件名）
+mkdir -p <work-dir>/golden-a/quarterly
 pptforge refine diagnose examples/product/ugly_decks/quarterly_review_ugly.pptx \
-  --report /tmp/golden-a/quarterly/diagnose.json \
-  --markdown /tmp/golden-a/quarterly/diagnose.md
+  --report <work-dir>/golden-a/quarterly/diagnose.json \
+  --markdown <work-dir>/golden-a/quarterly/diagnose.md
 pptforge refine plan examples/product/ugly_decks/quarterly_review_ugly.pptx \
-  --strategy optimize --out /tmp/golden-a/quarterly/plan.json
+  --strategy optimize --out <work-dir>/golden-a/quarterly/plan.json
 pptforge refine transform examples/product/ugly_decks/quarterly_review_ugly.pptx \
-  --strategy optimize --out-dir /tmp/golden-a/quarterly/deliver --preview
+  --strategy optimize --out-dir <work-dir>/golden-a/quarterly/deliver --preview
 
-# 交付级质量门（RF-022 opt-in，已合并可用）：
-# 当前丑稿基线预期 rc=2 阻断且不产出交付目录（静态/视觉门失败，符合"不产出假成功"）
+# 交付级质量门（RF-022 opt-in）：
+# 旧丑稿基线预期 rc=2 阻断且不产出交付目录（静态/视觉门失败，符合"不产出假成功"）
 pptforge refine transform examples/product/ugly_decks/quarterly_review_ugly.pptx \
-  --strategy optimize --out-dir /tmp/golden-a/quarterly/verify --verify-quality
+  --strategy optimize --out-dir <work-dir>/golden-a/quarterly/verify --verify-quality
 
-# 独立渲染 + 视觉门（角色按实际页序给；当前 optimize 在溢出页 split 后为 7 页）
-mkdir -p /tmp/golden-a/quarterly/render
-soffice --headless --convert-to pdf --outdir /tmp/golden-a/quarterly/render \
-  /tmp/golden-a/quarterly/deliver/optimized.pptx
-pdftoppm -png -r 110 /tmp/golden-a/quarterly/render/optimized.pdf /tmp/golden-a/quarterly/render/slide
-pptforge check-visual /tmp/golden-a/quarterly/render/slide-*.png \
+# 独立渲染 + 视觉门（角色按实际页序给；旧 optimize 在溢出页 split 后为 7 页）
+mkdir -p <work-dir>/golden-a/quarterly/render
+soffice --headless --convert-to pdf --outdir <work-dir>/golden-a/quarterly/render \
+  <work-dir>/golden-a/quarterly/deliver/optimized.pptx
+pdftoppm -png -r 110 <work-dir>/golden-a/quarterly/render/optimized.pdf <work-dir>/golden-a/quarterly/render/slide
+pptforge check-visual <work-dir>/golden-a/quarterly/render/slide-*.png \
   --roles cover,content,content,content,content,content,summary
 
 # OOXML 校验（Python API；无独立 CLI）
 python3 - <<'PY'
 from pptforge.gates.ooxml import validate_pptx_package
-r = validate_pptx_package("/tmp/golden-a/quarterly/deliver/optimized.pptx")
+r = validate_pptx_package("<work-dir>/golden-a/quarterly/deliver/optimized.pptx")
 print("ok=", r.ok, "issues=", r.issues)
 PY
 
-# 静态门（Python API；默认 transform 不启用 RF-022 质量门，--verify-quality 时自动写入 report.json.quality 并阻断）
+# 静态门（Python API；RF-022 质量门为 opt-in，--verify-quality 时写入 report.json.quality 并阻断）
 python3 - <<'PY'
 from pptx import Presentation
 from pptforge.gates.checks import run_gates
-r = run_gates(Presentation("/tmp/golden-a/quarterly/deliver/optimized.pptx"))
+r = run_gates(Presentation("<work-dir>/golden-a/quarterly/deliver/optimized.pptx"))
 print("ok=", r.ok, "issues=", len(r.issues), r.issues[:5])
 PY
 ```
 
-角色说明：目标产物若仍为 6 页，roles=`cover,content,content,content,content,summary`；
-当前基线因第 5 页溢出触发 split 变为 7 页，roles=`cover,content,content,content,content,content,summary`。
-验收时必须按实际页数与内容确认角色，不得用错误 roles 伪造通过。
+### 6.2 历史通过标准（RF-022 已合并，旧路线冻结；仅留档）
 
-### 3.2 验收通过标准（RF-022 已合并；RF-023 完成后要求全项通过）
+对 Golden A 语料 4 份丑稿（3 份通用 + 1 份 SV-002 脱敏真实案例等价合成），原要求每份同时满足：内容/对象保真（含 `p:style` AUTO_SHAPE 等，unsupported=0/needs_user 显式）；表格/图表/图片/不规则文本页 optimize 覆盖；静态门 `run_gates` issues=0、OOXML `validate_pptx_package` ok=True；视觉门按页型通过；逐页回看；RF-022 `--verify-quality` 交付包完整且硬门失败不产假成功；人工签收“可直接交付/需小改”。该标准未达成，且旧规则化 optimize 路线已被 RF-027 否决，不再继续；仅保留 RF-022 作为旧管线质量验证能力。
 
-对 Golden A 语料 4 份丑稿（3 份通用 + 1 份 SV-002 脱敏真实案例等价合成），每份必须同时满足：
+## 7. 历史 Golden B：旧文档生成管线技术证据（老管线，待新路线复验）
 
-1. **内容与对象保真**：文本、数字（如 `12.5%`/`96%`/`7,430`）、表格（列宽/合并/样式）、图表（类型/系列/分类）、
-   图片（裁切/旋转/alt）、备注不静默丢失；`report.json` coverage 中 `unsupported=0`，`needs_user` 若有必须显式接受。
-2. **优化覆盖**：RF-023 完成后，表格/图表/图片/不规则文本页以及带 `p:style` 主题样式引用的
-   AUTO_SHAPE/多栏卡片页也应按确定性策略保真重建并重排或明确 needs_user；
-   不能只重排第 2 页而把其余丑页原样保留（当前正是如此，故尚未通过）。
-3. **静态门**：产物 `run_gates` issues=0，OOXML `validate_pptx_package` ok=True。
-4. **视觉门**：按页型分档逐页通过 `check-visual`；当前基线仅第 2 页（redesign 后）与部分表格页通过，未达标。
-5. **逐页回看**：无溢出、无重叠、无大片留白、层级清晰；已知字体回退如实记录。
-6. **交付包完整性（RF-022 `--verify-quality`）**：`optimized.pptx`、`report.json`（含 `quality` 门禁结果/失败原因）、
-   `content-map.json`、`preview-before/`、`preview-after/` 齐全；硬门失败时不产出假成功交付物（CLI rc=2）；
-   渲染不可用时显式 `quality.render=unavailable` 并有 CLI 提示。
-7. **人评签收**：每份 deck 经人工确认"可直接交付"或"需小改"并记录（"不可用"即未通过）。
+### 7.1 旧管线已合并能力与命令（GEN-001、GEN-002、GEN-003、GEN-004、GEN-005）
 
-RF-022 已合并（`7a9589e`）：`refine transform --verify-quality` 会在 staging 跑静态门/OOXML/真实渲染视觉门，
-写入 `report.json.quality`，硬门失败抛错并阻断交付（CLI rc=2、不产出交付目录）；渲染工具缺失显式
-`quality.render=unavailable`。**默认不启用**该开关，旧兼容行为无 `quality` 段；Golden A 验收必须显式使用
-`--verify-quality`。当前丑稿基线实测正是被该门阻断（§6），这是正确行为，不代表验收通过。
-
-> SV-002 状态（2026-12-25，基线 `fed75d5`）：`theme_card_audit_ugly.pptx` 仅补齐脱敏等价语料与回归测试；
-> RF-023（p:style AUTO_SHAPE 保真与多栏卡片/表格/图表/图片 optimize）尚未合并。**Golden A 仍尚未通过**，
-> 待 RF-023 合并后按本节清单对 4 份丑稿真实运行、渲染回看与人工评分，当前不宣称任何通过结论。
-
-## 4. Golden B：文档素材生成验收入口
-
-### 4.1 当前可用（仅语料与基础工具）
+当前 main 已具备旧文档生成管线（GEN-001、GEN-002、GEN-003、GEN-004、GEN-005 已合并，非当前设计先行主线）：
 
 ```bash
-python3 examples/product/generate_fixtures.py
-unzip -l examples/product/source_docs/quarterly_review_2026Q3.docx
-pdftotext examples/product/source_docs/data_governance_policy_note.pdf - | head
-```
-
-当前 `origin/main` **没有** `plan --from`、`generate --from`、`ingest_document` 等实现（GEN-001/GEN-002/GEN-003 待完成；
-README 相关超前声明由 DOC-001 收口）。因此 Golden B **尚未通过**，以下为待实现后的目标验收入口：
-
-```bash
-# 目标命令（GEN-001/002/003 合并后启用；当前运行会因命令/模块不存在而失败）
-pptforge plan --from examples/product/source_docs/ai_ops_market_report.md --out /tmp/golden-b/brief.json
+# 旧管线 plan（已可用）
+pptforge plan --from examples/product/source_docs/ai_ops_market_report.md --out <work-dir>/golden-b/brief.json
+# 旧管线 generate（已可用；--template/--preview 可选）
 pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
-  --out /tmp/golden-b/deck.pptx --report /tmp/golden-b/report.json \
-  --preview-dir /tmp/golden-b/preview
+  --out <work-dir>/golden-b/delivery --preview
 # 其他 3 份素材同样逐一执行：manufacturing_upgrade_brief.txt、
 # quarterly_review_2026Q3.docx、data_governance_policy_note.pdf
 ```
 
-### 4.2 验收通过标准（GEN-001..004 完成后生效）
+### 7.2 旧 Golden B 验收定义（历史，未通过；新路线另按 §3 复验）
 
-1. **摄取**：4 份素材全部可摄取为结构化文档内容（章节/段落/表格/定位；docx 用 zip+XML，pdf 走 `pdftotext`
-   或已授权能力）；损坏/空/加密输入显式报错；外部文本 sanitize。
-2. **规划与证据**：`DeckBrief` 覆盖素材关键主张与数字（如 `32.5%`、`72%→81%`、`7,430 万元`），
-   每条 claim 可回溯来源定位；未支持内容标 gap，不编造；离线 Replay/规则 fallback 可复现。
-3. **出片**：原生 PPTX（表格/图表/图片原生可编辑）、骨架确定性、主题/字体统一为微软雅黑体系、
-   每页挂 notes 证据；无手写坐标；未知骨架显式报错。
-4. **质量门与回看**：同 §2 全部门禁 + 逐页渲染回看；产出 `deck.pptx`、`brief.json`、`evidence.json`、
-   `report.json`、预览；错误路径 rc=2 且不产出假产物。
-5. **人评签收**：每份生成 deck 经人工签收"可直接交付/需小改/不可用"。
+原定义：4 份素材（md/txt/docx/pdf）可摄取为结构化文档内容（章节/段落/表格/定位；docx zip+XML、pdf `pdftotext`；错误显式、输入 sanitize）；`DeckBrief` 覆盖关键主张与数字（如 `32.5%`、`72%→81%`、`7,430 万元`），claim 可回溯来源定位，未支持内容标 gap、不编造，离线 Replay/规则 fallback 可复现；原生 PPTX 可编辑、骨架确定性、微软雅黑体系、每页 notes、未知骨架报错；静态/OOXML/视觉门 + 逐页回看 + 交付包 `deck.pptx`/`brief.json`/`evidence.json`/`report.json`/预览、错误 rc=2 无假产物；人工签收“可直接交付/需小改/不可用”。
 
-## 5. 证据记录方式与人评签收模板
+### 7.3 已保留的技术证据（老管线，非正式 Golden 通过）
 
-原始渲染/报告留在 `/tmp/golden-a|b/<date>/...` 或 CI artifact，不把原始日志/私有素材贴进 PR；
-仓库内只提交去敏后的证据摘要（如需入库，后续卡再约定 `docs/design/product/evidence/` 目录，不修改本文件职责）。
-每次验收记录必须包含：
+- **旧管线基础能力**：GEN-001、GEN-002、GEN-003、GEN-004 已合并（摄取、规划/证据/provenance、`plan/generate --from` 交付包、模板/多画布）；规则 fallback 4/4 通过静态/OOXML/真实渲染/视觉门（GEN-005 报告 §5），证明旧交付链路与语料可复现。
+- **GEN-005 live LLM 端点评测（已实际执行，`completed_with_failures`；[`docs/reviews/live-eval-2026-12-25.md`](../../reviews/live-eval-2026-12-25.md)）**：
+  - 生产提示词：`plan` 4/4 schema 合法；`generate` **0/4 rc=2**，全部在页面构建阶段因冻结骨架（`split/hero` 等文档通路不支持骨架或 table 无表格数据）显式拒绝，不产假交付；未到达门禁/渲染。
+  - 诊断实验（仅 Director prompt 临时约束骨架，非生产）：`generate` **2/4 rc=0** 全门禁通过（`ai_ops` 8 页、`manufacturing` 7 页，共 15 页真实渲染 PNG 逐页回看；无溢出/重叠/异常空白，但有展示截断/折行拥挤/元指令 subtitle 等观感问题，人工签收建议“需小改”）；`quarterly` 视觉门边界失败（P7 最大空白 28.3% > 28%）、`data_governance` 静态门 P1 长标题溢出（rc=2，无假产物）。
+  - 规则 fallback 控制组：4/4 rc=0 全门禁通过（离线对照，非 live）。
+  - **结论**：旧 Golden B 仍**尚未通过**（无人工盲评签收、live 生产提示词 0/4、旧管线存在骨架契约/长标题/稀疏页等边界），且该证据属于**旧生成管线**，不构成设计先行新路线通过；待新路线管线复验（§3）。
 
-- 代码基线：`origin/main` commit、执行命令、执行时间、`pptforge doctor`（含 soffice/字体实际状态）。
-- 语料指纹：每份输入 PPTX/文档的 `sha256`。
-- 产物清单：`optimized.pptx` / `deck.pptx`、`report.json`、`content-map.json`/`evidence.json`、preview PNG 数量。
-- 门禁结果：`run_gates` issues 数、`validate_pptx_package` ok/issue 数、`check-visual` 逐页墨迹/最大空白块/OK/FAIL。
-- 保真：`coverage.preserved/total`、`unsupported`、`needs_user`、数字/引用抽查结果。
-- 回看：逐页人工/多模态观察（溢出/重叠/留白/图片/图表/表格/字体回退）；发现问题挂到对应卡。
+## 8. 证据记录方式与人评签收模板
 
-人评签收表（每份产物一行，由人填写）：
+原始渲染/报告留在仓库外临时目录（如 `<work-dir>`）或 CI artifact，不把原始日志/私有素材/私有截图/本机绝对路径贴进 PR；仓库内只提交去敏后的证据摘要（如需入库，后续卡再约定 `docs/design/product/evidence/` 目录，不修改本文件职责）。每次验收记录必须包含：
 
-| 产物 | 基线/PR | 硬门结果 | 逐页回看 | 签收（可直接交付/需小改/不可用） | 签收人/日期 | 备注 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 例：`quarterly_review_ugly.pptx` optimize | RF-023 完成后 | 待填 | 待填 | 待填 | 待填 | 待填 |
+- 代码基线：`origin/main` commit、执行命令、执行时间、`pptforge doctor`（含 soffice/字体/PowerPoint 实际状态）。
+- 语料指纹：每份输入 PPTX/文档的 `sha256`（私有稿只记本地指纹占位，不泄漏原文/路径）。
+- 产物清单：`deck.pptx` / `optimized.pptx`、转换/适配器报告、`design-review.json`/`critique.md`、`editable_map.json`/`content-map.json`/`evidence.json`、preview PNG 数量。
+- 门禁结果：`run_gates` issues 数、`validate_pptx_package` ok/issue 数、`check-visual` 逐页墨迹/最大空白块/OK/FAIL、可编辑语义门指标、设计评审 redlines/verdict。
+- 保真：原生对象比例、`coverage.preserved/total`、`unsupported`、`needs_user`、文本可编辑比例、notes 页数、字体/italic/字距抽查、数字/引用抽查。
+- 回看：逐页人工/多模态观察（溢出/重叠/留白/图片/图表/表格/字体回退/PowerPoint 差异）；发现问题挂到对应卡。
+- 失败用例：输入/页码/现象/根因/修复卡或显式接受记录。
 
-## 6. 当前基线实测（SV-001，2026-12-25 11:32 CST，基线 `9851dcc`；数值在 `902297b`/`7e20ea5` 采集，代码路径未受 workflow/policy 变更影响）
+人评签收表（每份产物一行，由人填写；新路线按盲评 ≥4/5“可直接交付或小改”）：
 
-环境：干净 venv `/tmp/civenv-steward`（Python 3.11.15、python-pptx 1.0.2、Pillow 13.0.0）；
-`soffice`/`pdftoppm` 可用（LibreOffice 7.3.3.2）；`pptforge doctor` 报告本地 Microsoft YaHei 可用。
-验证工作树 `/tmp/pptforge-sv001`（分支 `agent/sv001-golden-fixtures-20261224-1800`），原始输出在 `/tmp` 或 `/home` 自有临时目录（未入库）。
+| 产物 | 输入/基线 | 画布/profile | 硬门结果 | 原生比例/文本可编辑 | 逐页回看 | 盲评（可直接交付/需小改/不可用） | 签收人/日期 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 例：真实私有稿 redesign（新路线） | 待填 | 标准 13.333in / wide 20×11.25in / 默认 profile 待定 | 待填 | 待填 | 待填 | 待填（目标 ≥4/5） | 待填 | 待填 |
+| 例：`quarterly_review_ugly.pptx`（新路线） | 待填 | 待填 | 待填 | 待填 | 待填 | 待填（目标 ≥4/5） | 待填 | 待填 |
 
-| 检查 | 结果（3 份丑稿一致） |
-| --- | --- |
-| 语料复现 | 两次生成 7 个文件字节一致（内嵌图表 xlsx 时间戳已归一）；提交语料校验：md/txt 哈希、PDF 字节、docx 解压成员、PPTX 结构签名一致 |
-| `refine diagnose` | 每份 6 页 **35 条**发现（合计 35）：ST001×19（非雅黑）、ST002×14（<13pt）、ST005×1（文本估算溢出）、ST006×1（文本框重叠）；符合"丑稿"设计 |
-| `refine plan --strategy optimize` | 第 2 页 `action=redesign`/`skeleton=track`；第 3/4/5 页记录 3 条 `OPT-001` fallback（非文本对象）；第 5 页 `action=split`；`needs_user=0`、`unsupported=0` |
-| `refine transform --strategy optimize --preview` | 6 页→7 页；`preserved 22/22`、`unsupported 0`、`needs_user 0`；默认未启用质量门，`report.json` 无 `quality` 段；单次 `soffice` 偶发 BadWindow 重试后成功 |
-| `refine transform --strategy optimize --verify-quality`（RF-022） | `quarterly` 实测 **rc=2 阻断且交付目录为空**：静态门失败（25 issues，非雅黑/低字号/溢出）+ 视觉门失败（5 页）；证明失败路径不产出假成功 |
-| OOXML | 3 份默认 transform `optimized.pptx` 均 `validate_pptx_package` ok=True、issues=0 |
-| 静态门 | 3 份产物 `run_gates` 各 **25 条 issues**（未重排页保留非雅黑/低字号；`--verify-quality` 下阻断，默认未阻断） |
-| 视觉门 before | 3 份均**未通过**：`quarterly` 失败页 1,2,4,5,6；`market` 失败页 1–6；`product` 失败页 1,2,4,5,6 |
-| 视觉门 after | 3 份均**未通过**：仅第 2 页 redesign 后通过（如 `quarterly` P2 墨迹 0.9%→26.4%、空白 51.9%→22.4%），其余仍有 5–6 页失败（留白/空页/未重设计） |
-| Golden A 结论 | **尚未通过**：RF-022 `--verify-quality` 已可阻断（实测 rc=2/无产物）；仅文本页 optimize 有效，表格/图表/图片/溢出页待 RF-023 |
-| Golden B 结论 | **尚未通过**：语料已就绪（md/txt/docx/pdf 可验证），摄取/规划/`--from` CLI 待 GEN-001（PR #129 评审中）/GEN-002/GEN-003 |
+## 9. 历史基线实测（旧管线冻结记录；保留可追溯）
 
-### 6.1 真实业务稿本地验收基线（私有素材，不入库）
+以下为旧规则化 optimize/SV 语料历史基线（数值采集时点与基线见文内；仅留档，不构成当前 Golden 通过依据）：
 
-真实业务稿仅本地只读复现（严禁提交仓库，不贴私有内容/截图路径）；以下只记通用指标，供 RF-023 验收对照：
+- 环境：干净 venv（Python 3.11.15、python-pptx 1.0.2、Pillow 13.0.0）；`soffice`/`pdftoppm` 可用（LibreOffice 7.3.3.2）；`pptforge doctor` 报告本地 Microsoft YaHei 可用。
+- 语料复现：两次生成文件字节一致；提交语料校验通过。
+- 旧 3 份丑稿 `refine diagnose`：每份 6 页 35 条发现（ST001×19、ST002×14、ST005×1、ST006×1），符合丑稿设计。
+- 旧 `refine plan --strategy optimize`：P2 `redesign`/`track`；P3/4/5 三条 `OPT-001` fallback；P5 split；`needs_user=0`、`unsupported=0`。
+- 旧 `refine transform --strategy optimize --preview`：6→7 页；`preserved 22/22`、unsupported 0；默认无 `quality` 段；单次 `soffice` 偶发 BadWindow 重试后成功。
+- 旧 `refine transform --strategy optimize --verify-quality`（RF-022）：`quarterly` 实测 rc=2 阻断且交付目录为空（静态门 25 issues + 视觉门 5 页失败），证明失败路径不产出假成功。
+- 旧产物 OOXML：3 份默认 transform `optimized.pptx` 均 `validate_pptx_package` ok=True、issues=0；静态门各 25 issues（旧 optimize 未重排页保留非雅黑/低字号；`--verify-quality` 下阻断）。
+- 旧视觉门 before/after：3 份均未通过；after 仅 P2 redesign 页通过（如 `quarterly` P2 墨迹 0.9%→26.4%、空白 51.9%→22.4%），其余仍有 5–6 页失败；旧 Golden A 结论**尚未通过**（历史）。
+- 旧 Golden B 结论（采集时）：语料已就绪但旧 Golden B **尚未通过**（后由 GEN-001..005 合并与 GEN-005 live 评测补充证据，见 §7）。
 
-- 14 页 13.333×7.5；诊断 **812** findings（ST001 330 / ST002 274 / RD002 189 / ST006 14 / RD004 4 / ST003 1）；
-  抽取元素 text=188 / other=80；字体 微软雅黑 286 runs + Consolas 44；大量 9–13pt 标签。
-- 80 个 `other` 全为 `AUTO_SHAPE 依赖主题样式引用（p:style），暂不支持无损重建`；
-  preserve transform：total 268 = preserved 79 / degraded 109 / unsupported 80；
-  源稿真实渲染视觉门 14/14 通过，preserve 输出 **13/14 失败**（墨迹 5–10%，卡片/底色/边框丢失）。
-- optimize：13 个 content 页全部 `OPT-001` fallback（含不支持对象），0 页重设计。
-- 缺口归属：p:style AUTO_SHAPE/卡片/色块/多栏/图示页 → RF-023（Worker A）；字体别名
-  `微软雅黑 ≡ Microsoft YaHei` 与 ST002 分级策略 → RF-025（Worker D，并行）；
-  脱敏合成等价 fixture → SV-002（SV-001 合并后由 Worker C 按 docs 路径推进）。
+### 9.1 历史真实业务稿本地验收基线（私有素材，不入库）
 
-### 6.2 SV-002 脱敏等价合成 fixture 本地校验（2026-12-25，基线 `fed75d5`，仅语料不改变验收结论）
+真实业务稿仅本地只读复现（私有素材，严禁提交仓库；不贴私有原文/截图/本机路径）；以下只记通用指标，供历史 RF-023 对照留档：
 
-- 新 fixture `theme_card_audit_ugly.pptx`（4 页）由纯合成占位内容生成；两次生成字节一致（固定 zip 时间戳与
-  核心属性），旧 3 份丑稿与 4 份素材生成结果保持不变。生成规则见 `examples/product/generate_fixtures.py`
-  的 `THEME_DECK` / `_build_theme_card_audit_deck`。
-- 结构实测：22 个 `AUTO_SHAPE` 均含 `<p:style>`（6 个带文本 + 16 个纯装饰背景带/色块/强调条）；
-  run 字体为中文名“微软雅黑”并混少量 Consolas；9–13pt 密集标注覆盖 9/10/11/12/13pt（9–12pt 触发 ST002）；
-  含 1 个原生表格与 1 个原生柱状图；无内嵌媒体与外部关系。
-- 当前基线行为（**RF-023 合并前**）：`refine diagnose` 报 ST002×33、ST001×10、RD002×22、RD004×3；
-  `extract` 将 6 个带文本 p:style shape 降级为 text（degradation_note）、16 个纯装饰归为 other（unsupported）。
-  上述降级/缺位归因 RF-023，本卡不改 `src/**`。
-- 结论：SV-002 仅补语料与测试；**Golden A 仍尚未通过**，待 RF-023 合并后真实运行与人工评分。
+- 14 页 13.333×7.5；诊断 **812** findings（ST001 330 / ST002 274 / RD002 189 / ST006 14 / RD004 4 / ST003 1）；抽取元素 text=188 / other=80；字体 微软雅黑 286 runs + Consolas 44；大量 9–13pt 标签。
+- 80 个 `other` 全为 `AUTO_SHAPE 依赖主题样式引用（p:style），暂不支持无损重建`；旧 preserve transform：total 268 = preserved 79 / degraded 109 / unsupported 80；源稿真实渲染视觉门 14/14 通过，旧 preserve 输出 13/14 失败（墨迹 5–10%，卡片/底色/边框丢失）。
+- 旧 optimize：13 个 content 页全部 `OPT-001` fallback（含不支持对象），0 页重设计（历史根因归属 RF-023/RF-025/SV-002，旧规则化路线后由设计先行新路线取代）。
 
-本轮不宣称任何"可直接交付"结论；人评签收位与逐页回看留待实现卡合并后按上述模板补充证据。
+### 9.2 SV-002 脱敏等价合成 fixture 本地校验（历史，不改变验收结论）
+
+- `theme_card_audit_ugly.pptx`（4 页）纯合成占位内容；两次生成字节一致，旧 3 份丑稿与 4 份素材生成结果保持不变。生成规则见 `examples/product/generate_fixtures.py` 的 `THEME_DECK` / `_build_theme_card_audit_deck`。
+- 结构实测：22 个 `AUTO_SHAPE` 均含 `<p:style>`（6 带文本 + 16 纯装饰）；run 字体“微软雅黑”+少量 Consolas；9–13pt 密集标注；含 1 个原生表格与 1 个原生柱状图；无内嵌媒体与外部关系。
+- 旧基线行为：`refine diagnose` 报 ST002×33、ST001×10、RD002×22、RD004×3；extract 将 6 个带文本 `p:style` shape 降级为 text、16 个纯装饰归为 other（unsupported）。SV-002 仅补语料与测试；旧 Golden A 仍尚未通过（历史）；新路线继续保留该 fixture 作 `p:style` 回归语料。
