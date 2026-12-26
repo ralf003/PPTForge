@@ -153,7 +153,7 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
 ### 2.3 HTML 实时 DOM 提取
 
 - 输入 `.html`/`.htm` 文件，或 API 传入 HTML 文本字符串。
-- 默认页面选择器 `.slide`；**备注契约只认**：页面 `data-notes` 属性、其后代 `[data-notes]` 属性值、以及 `aside.notes` / `[data-role="notes"]` 文本（这些显式备注元素不参与可见图形/文本提取）。普通 `.notes` 容器视为**可见内容**，走原生形状/文本提取，不会被吞成演讲者备注。内联 `<small>`/`<em>`/`<code>` 等按字符级样式提取为块内 `runs`（字体、字号、粗体、斜体、颜色、letter-spacing），保留语义行宽不拆行。
+- 默认页面选择器 `.slide`；**备注契约只认**：页面 `data-notes` 属性、其后代 `[data-notes]` 属性值、以及 `aside.notes` / `[data-role="notes"]` 文本（这些显式备注元素不参与可见图形/文本提取）。普通 `.notes` 容器视为**可见内容**，走原生形状/文本提取，不会被吞成演讲者备注。直接写在 `.slide` 上或直接 inline 子级（如 `<span>`）的可见文本也会作为合法文本块提取。内联 `<small>`/`<em>`/`<code>` 等按字符级样式提取为块内 `runs`（字体、字号、粗体、斜体、颜色、letter-spacing；run schema 不含 `font_weight`，粗体以 `bold` 布尔表达，`font_weight` 仅块级），保留语义行宽不拆行。`sans-serif`/Arial/无衬线族按 sans 度量分类，不误判为 serif。
 
 ## 3. 浏览器提取前置与注入
 
@@ -164,9 +164,10 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
 3. **内置提取器**：自动发现同时满足 `import playwright.sync_api` 的系统 Python（当前解释器 → `python3`/`python` → 常见路径），并发现系统 Chrome/Chromium（`PPTFORGE_CHROME` 或常见可执行名/路径）。可用 `PPTFORGE_HTML_EXTRACTOR_PYTHON` 显式指定带 Playwright 的解释器。
 4. 工具缺失/启动失败时抛 `HtmlToNativeError(code="html_extraction_not_available")`（message 保留 `AESTH-005b`、`snapshot` 及安装/注入/sandbox opt-in 指引；兼容旧文档/测试中的内部别名 `browser_tooling_missing`），不静默失败。
 5. **安全边界（内置提取器默认把输入 HTML 视为不可信）**：
-   - 默认启用 Chromium 进程沙箱；仅当显式设置环境变量 `PPTFORGE_HTML_ALLOW_NO_SANDBOX=1`（以及 CLI/API 显式 opt-in 的传递）时才追加 `--no-sandbox`，此时 `report.security.chromium_sandbox=false` 且 `warnings` 写入告警；限制：仅限可信本地输入。
-   - 使用隔离的临时 `user_data_dir` profile（提取结束删除），并用 Playwright 的 `java_script_enabled=False` 禁用来宾页面脚本/事件处理器执行；外部样式与资源仅允许 `file:`/`data:`/`about:`，其余 scheme 通过路由 `abort()` 阻止（包括 `http(s)`/`ws(s)` 等网络请求）。
-   - 栅格隔离页同样禁用脚本与网络，并在写入前清理 `outerHTML`：移除 `<script>`/`<iframe>`/`<object>`/`<embed>` 等可执行元素、`on*` 事件属性、`srcdoc` 与 `javascript:`/`vbscript:`/`data:text/html` URL；样式中的 `</style` 被转义，外部 stylesheet 链接仅保留 `file:`/`data:`。SVG 元素/结束标签大小写保持不变。
+   - 默认启用 Chromium 进程沙箱：`launch_persistent_context` 与栅格隔离浏览器都显式传 `chromium_sandbox=True`；仅当显式设置环境变量 `PPTFORGE_HTML_ALLOW_NO_SANDBOX=1`（以及 CLI/API 显式 opt-in 的传递）时才设置 `chromium_sandbox=False` 并追加 `--no-sandbox`，此时 `report.security.chromium_sandbox=false` 且 `warnings` 写入告警；限制：仅限可信本地输入。`_builtin_launch_config`/`_builtin_browser_args` 与 `report.security` 保持同一套真实 launch 配置。
+   - 主提取使用隔离的临时 `user_data_dir` persistent context（提取结束删除），并通过 `context.new_page()` 取页，不依赖 persistent context 上不可用的 `context.browser`；栅格隔离页使用单独以相同沙箱配置 `chromium.launch(...)` 的浏览器实例创建独立 context（`device_scale_factor=raster_scale`、`java_script_enabled=False`、`service_workers="block"`）。
+   - 网络路由：允许 `data:`/`about:`；`file:` 仅允许输入 HTML 所在目录以及显式 `asset_roots`（API/CLI `--asset-root` 或环境变量 `PPTFORGE_HTML_ASSET_ROOTS`，`os.pathsep` 分隔）内的路径，并用 `Path.resolve()` 阻止 `..`/符号链接越界；其余 scheme 以及越界 `file:`（link/CSS/SVG image/meta refresh/base 导航等）全部 `abort()`。
+   - 栅格隔离页同样禁用脚本与网络，并在写入前清理 `outerHTML`：移除 `<script>`/`<iframe>`/`<object>`/`<embed>`/`<base>`/`<meta>`/`<link>` 以及 `on*`、`srcdoc`、`javascript:`/`vbscript:`/`data:text/html`；样式中的 `</style` 被转义，外部 stylesheet 链接仅保留允许根内的 `file:`/`data:`。目标尺寸只作用于选中 root（`.pptforge-raster-root > svg:first-child`），不重设嵌套 SVG 尺寸；SVG 元素/结束标签大小写保持不变。
    - `report.security` 记录 `input_trust`、`extractor`、`chromium_sandbox`、`no_sandbox_opt_in`、`isolated_profile`、`network_policy`、`untrusted_javascript`、`raster_html_sanitized` 与 `trust_boundary`；外部提取器由调用方自行保证其沙箱/网络/清洗策略（报告标注 `injected_*`）。
 6. 栅格化保护：只允许显式 `raster_selectors` 选中的局部 SVG/插画；面积 ≥90% 页面报 `full_page_raster_forbidden`；目标含非 SVG HTML 文本报 `raster_target_has_text`；`--raster-pages` 可限定生效页。透明 PNG 在隔离页以 `device_scale_factor=raster_scale` 渲染（默认 2×）。
 
@@ -253,6 +254,9 @@ pptforge design html-to-pptx deck.blueprint.json --out out/deck.pptx
 # HTML 实时提取（需系统 Playwright+Chrome；仅局部 SVG 栅格化）
 pptforge design html-to-pptx deck.html --out out/native \
   --page-selector .slide --raster-selector ".drawing svg" --raster-pages 1,2 --raster-scale 2
+
+# 允许读取 HTML 目录之外的本地字体/资产目录（显式 opt-in；默认仅允许输入 HTML 所在目录）
+pptforge design html-to-pptx deck.html --out out/native --asset-root ../fonts
 
 # 注入外部提取器
 pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_extractor.py"

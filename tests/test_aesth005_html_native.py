@@ -57,6 +57,7 @@ from pptforge.design.html_native import (
     _allow_no_sandbox,
     _builtin_browser_args,
     _builtin_extractor_script,
+    _builtin_launch_config,
     _contrast_ratio,
     _editability_policy_can_represent,
     _editability_policy_from_adapter,
@@ -2398,7 +2399,8 @@ def test_security_sanitizer_browser_args_and_opt_in_report(
     assert security["isolated_profile"] is True
     assert security["untrusted_javascript"] == "disabled"
     assert security["raster_html_sanitized"] is True
-    assert "file/data/about" in security["network_policy"]
+    assert "data/about" in security["network_policy"]
+    assert "file restricted" in security["network_policy"]
     assert warnings == []
     monkeypatch.setenv(NO_SANDBOX_OPT_IN_ENV, "1")
     assert _allow_no_sandbox() is True
@@ -2421,6 +2423,9 @@ def test_security_sanitizer_browser_args_and_opt_in_report(
         "<script>alert(1)</script>"
         '<a href="javascript:alert(2)">x</a>'
         '<iframe src="x"></iframe>'
+        '<base href="file:///outside/">'
+        '<meta http-equiv="refresh" content="0;url=file:///outside/x">'
+        '<link rel="stylesheet" href="file:///outside/x.css">'
         '<svg viewBox="0 0 10 10" onload="x">'
         '<linearGradient id="g"></linearGradient><circle r="2"/></svg></div>'
     )
@@ -2429,6 +2434,7 @@ def test_security_sanitizer_browser_args_and_opt_in_report(
     assert "script" not in lowered
     assert "onclick" not in lowered and "onload" not in lowered
     assert "javascript:" not in lowered and "iframe" not in lowered
+    assert "<base" not in lowered and "<meta" not in lowered and "<link" not in lowered
     assert 'viewBox="0 0 10 10"' in clean
     assert "<linearGradient" in clean and "</linearGradient>" in clean
     assert "<circle" in clean
@@ -2439,6 +2445,17 @@ def test_security_sanitizer_browser_args_and_opt_in_report(
     assert "if args.allow_no_sandbox:" in script
     assert 'launch_args = ["--force-color-profile=srgb"' in script
     assert '"--no-sandbox",\n        "--force-color-profile' not in script
+    assert '"chromium_sandbox": not args.allow_no_sandbox' in script
+    assert "context.browser" not in script
+    assert "无法获取浏览器实例" not in script
+    assert "get_raster_browser" in script and "p.chromium.launch" in script
+    assert "file_url_allowed" in script
+    assert ".pptforge-raster-root > svg:first-child" in script
+    assert "svg{display:block;width:" not in script
+    for allow in (False, True):
+        config = _builtin_launch_config(allow)
+        assert config["chromium_sandbox"] is (not allow)
+        assert ("--no-sandbox" in config["args"]) is allow
     # Report integration records the built-in opt-in warning even without a browser.
     html_path = tmp_path / "deck.html"
     html_path.write_text("<html><body><div class='slide'>x</div></body></html>", encoding="utf-8")
@@ -2558,7 +2575,8 @@ def test_live_security_scripts_disabled_network_blocked_sandbox_default(
         assert security["chromium_sandbox"] is True
         assert security["no_sandbox_opt_in"] is False
         assert security["untrusted_javascript"] == "disabled"
-        assert security["network_policy"] == "file/data/about only; other schemes aborted"
+        assert "data/about" in security["network_policy"]
+        assert "file restricted" in security["network_policy"]
         assert security["raster_html_sanitized"] is True
         assert not any(
             NO_SANDBOX_OPT_IN_ENV in warning for warning in result.report["warnings"]
@@ -2742,6 +2760,46 @@ def test_live_layout_small_page_number_flex_year_pair_and_no_wrap(
             block for block in blocks if block["text"] == "ARCHITECTURE OVERVIEW"
         )
         assert label["font_family"] == "Archivo"
+
+
+def test_font_kind_and_run_schema_strictness(tmp_path: Path) -> None:
+    assert html_native._font_kind("sans-serif") == "sans"
+    assert html_native._font_kind("Arial") == "sans"
+    assert html_native._font_kind("Helvetica Neue") == "sans"
+    assert html_native._font_kind("Source Han Sans CN") == "sans"
+    assert html_native._font_kind("serif") == "serif"
+    assert html_native._font_kind("Newsreader") == "serif"
+    assert html_native._font_kind("IBM Plex Mono") == "mono"
+    snapshot = _rich_snapshot()
+    snapshot["pages"][0]["text_blocks"][1]["runs"][0]["font_weight"] = 700
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        snapshot_to_blueprint(snapshot)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert "font_weight" in exc_info.value.message
+
+
+def test_builtin_launch_config_matches_security_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(NO_SANDBOX_OPT_IN_ENV, raising=False)
+    monkeypatch.delenv("PPTFORGE_HTML_EXTRACTOR", raising=False)
+    default = _builtin_launch_config(False)
+    security, warnings = _security_report("html", None)
+    assert default["chromium_sandbox"] is security["chromium_sandbox"] is True
+    assert "--no-sandbox" not in default["args"]
+    assert warnings == []
+    monkeypatch.setenv(NO_SANDBOX_OPT_IN_ENV, "1")
+    opt_in = _builtin_launch_config(True)
+    opt_security, opt_warnings = _security_report("html", None)
+    assert opt_in["chromium_sandbox"] is opt_security["chromium_sandbox"] is False
+    assert "--no-sandbox" in opt_in["args"]
+    assert any(NO_SANDBOX_OPT_IN_ENV in warning for warning in opt_warnings)
+    script = _builtin_extractor_script()
+    assert '"chromium_sandbox": not args.allow_no_sandbox' in script
+    assert "chromium_sandbox" in script
+    assert "context.browser" not in script
+    assert "file_url_allowed(url, roots)" in script
+    assert "pptforge-raster-root > svg:first-child" in script
 
 def test_builtin_notes_contract_selectors_and_run_markers() -> None:
     script = _builtin_extractor_script()
@@ -3340,6 +3398,98 @@ def test_html_missing_tooling_uses_compat_error_code(
     assert "AESTH-005b" in stderr
     assert "html_extraction_not_available" in stderr
     assert not cli_out.exists()
+
+
+
+def _count_magenta_pixels(image: Image.Image) -> int:
+    data = image.tobytes()
+    count = 0
+    for offset in range(0, len(data), 4):
+        red, green, blue, alpha = data[offset : offset + 4]
+        if alpha > 0 and red > 200 and green < 80 and blue > 200:
+            count += 1
+    return count
+
+def test_live_file_url_restriction_inline_text_and_nested_svg(
+    tmp_path: Path,
+) -> None:
+    html_parent = tmp_path / "doc"
+    html_parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    _make_png(outside / "secret.png", size=(32, 32))
+    Image.new("RGB", (32, 32), (255, 0, 255)).save(
+        outside / "secret.png", format="PNG"
+    )
+    (outside / "secret.css").write_text(
+        ".title { color: #FF00FF !important; }", encoding="utf-8"
+    )
+    secret_uri = (outside / "secret.png").as_uri()
+    secret_css_uri = (outside / "secret.css").as_uri()
+    html_path = html_parent / "deck.html"
+    html_path.write_text(
+        f"""<!doctype html><html><head><meta charset="utf-8"><title>Root Test</title>
+<base href="{outside.as_uri()}/">
+<link rel="stylesheet" href="{secret_css_uri}">
+<link rel="stylesheet" href="secret.css">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+.slide{{position:relative;width:1920px;height:1080px;background:#F7F6F1;overflow:hidden}}
+.title{{position:absolute;left:100px;top:100px;font:700 48px/1.2 sans-serif;color:#111111}}
+.box{{position:absolute;left:100px;top:260px;width:300px;height:120px;background:#1E2BFF}}
+.illus{{position:absolute;left:700px;top:300px;width:260px;height:180px}}
+.illus svg{{display:block;width:260px;height:180px}}
+.probe{{position:absolute;left:1200px;top:300px;width:80px;height:80px}}
+</style></head><body>
+<div class="slide" data-notes="root security">
+Direct slide text<span> inline span text</span>
+<div class="title">Safe Title</div>
+<div class="box"></div>
+<div class="illus">
+<svg class="outer" xmlns="http://www.w3.org/2000/svg" width="260" height="180"
+     viewBox="0 0 260 180">
+  <rect x="0" y="0" width="260" height="180" fill="none"/>
+  <svg x="20" y="20" width="60" height="60" viewBox="0 0 60 60">
+    <circle cx="30" cy="30" r="25" fill="#00C853"/>
+  </svg>
+  <image href="{secret_uri}" x="140" y="20" width="80" height="80"/>
+</svg>
+</div>
+<img class="probe" src="secret.png" alt="">
+</div></body></html>
+""",
+        encoding="utf-8",
+    )
+    assets_dir = html_parent / "assets"
+    try:
+        snapshot = extract_html_snapshot(
+            html_path,
+            raster_selectors=[".illus svg.outer", ".probe"],
+            raster_scale=2,
+            assets_dir=assets_dir,
+        )
+    except HtmlToNativeError as exc:
+        assert exc.code == "html_extraction_not_available"
+        return
+    blocks = snapshot["pages"][0]["text_blocks"]
+    joined = "\n".join(block["text"] for block in blocks)
+    assert "Direct slide text" in joined
+    assert "inline span text" in joined
+    title = next(block for block in blocks if "Safe Title" in block["text"])
+    assert title["color"] != "#FF00FF"
+    images = snapshot["pages"][0]["images"]
+    assert len(images) == 2
+    outer_img = next(item for item in images if "p01-raster0" in item["path"])
+    probe_img = next(item for item in images if "p01-raster1" in item["path"])
+    with Image.open(assets_dir.parent / outer_img["path"]) as image:
+        rgba = image.convert("RGBA")
+        assert image.width >= 500 and image.height >= 340
+        assert rgba.getpixel((50 * 2, 50 * 2))[1] > 120
+        assert rgba.getpixel((100 * 2, 100 * 2))[3] == 0
+        assert _count_magenta_pixels(rgba) == 0
+    with Image.open(assets_dir.parent / probe_img["path"]) as image:
+        rgba = image.convert("RGBA")
+        assert _count_magenta_pixels(rgba) == 0
 
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]

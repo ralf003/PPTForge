@@ -983,6 +983,7 @@ def _cmd_design_html_to_pptx(args: argparse.Namespace) -> int:
             raster_pages=args.raster_pages or None,
             raster_scale=args.raster_scale,
             extractor=args.extractor,
+            asset_roots=args.asset_root or (),
         )
     except (html_native.HtmlToNativeError, ValueError, OSError) as exc:
         print(f"错误：{redact_report_text(str(exc))}", file=sys.stderr)
@@ -1484,6 +1485,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--extractor",
         default=None,
         help="外部 DOM 提取器命令或 .py 脚本路径（默认自动发现 Playwright+Chrome）",
+    )
+    p_htp.add_argument(
+        "--asset-root",
+        action="append",
+        default=[],
+        help="额外允许读取的本地资源根目录（可重复；默认仅允许输入 HTML 所在目录）",
     )
     return parser
 

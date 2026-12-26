@@ -550,7 +550,6 @@ def _parse_text_run(value: Any, context: str) -> _TextRunSpec:
         "color",
         "font_family",
         "font_size_px",
-        "font_weight",
         "letter_spacing_px",
     }
     _reject_unknown(mapping, allowed, context)
@@ -561,13 +560,6 @@ def _parse_text_run(value: Any, context: str) -> _TextRunSpec:
     bold: bool | None = None
     if raw_bold is not None:
         bold = _as_bool(raw_bold, f"{context}.bold")
-    raw_weight = mapping.get("font_weight")
-    if raw_weight is not None:
-        weight = _as_float(
-            raw_weight, f"{context}.font_weight", minimum=1.0, maximum=1000.0
-        )
-        if bold is None:
-            bold = weight >= 600.0
     raw_italic = mapping.get("italic")
     italic: bool | None = None
     if raw_italic is not None:
@@ -1340,6 +1332,8 @@ def _font_kind(family: str) -> str:
         )
     ):
         return "mono"
+    if "sans" in key:
+        return "sans"
     if any(
         token in key
         for token in (
@@ -3585,7 +3579,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 import re
 
 
@@ -3810,7 +3804,7 @@ EXTRACT_JS = r"""
     if (!node.textContent || !node.textContent.replace(/\s+/g, '').length) continue;
     let cur = parent;
     while (cur && cur !== slide && !isBlockish(cur)) cur = cur.parentElement;
-    if (!cur || cur === slide) continue;
+    if (!cur) continue;
     const cs = getComputedStyle(cur);
     if (cs.display === 'none' || cs.visibility === 'hidden') continue;
     let arr = ownerMap.get(cur);
@@ -4027,7 +4021,6 @@ EXTRACT_JS = r"""
           bold: !!seg.st.bold,
           italic: !!seg.st.italic,
           color: seg.st.color,
-          font_weight: +seg.st.weight,
           font_size_px: +seg.st.size.toFixed(2),
           letter_spacing_px: +(seg.st.letterSpacing || 0).toFixed(2),
         };
@@ -4139,13 +4132,50 @@ def find_chrome(explicit):
     return None
 
 
-def apply_network_block(context):
-    def handler(route):
+def _resolve_network_roots(roots):
+    resolved = []
+    for root in roots or []:
         try:
-            scheme = urlparse(route.request.url).scheme.lower()
+            resolved.append(Path(root).resolve())
+        except OSError:
+            continue
+    return resolved
+
+
+def file_url_allowed(url, roots):
+    try:
+        parsed = urlparse(str(url))
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "file":
+        return False
+    if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+        return False
+    try:
+        target = Path(unquote(parsed.path)).resolve()
+    except (OSError, ValueError):
+        return False
+    for root in roots:
+        try:
+            if target == root or root in target.parents:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def apply_network_block(context, allowed_roots):
+    roots = _resolve_network_roots(allowed_roots)
+
+    def handler(route):
+        url = route.request.url
+        try:
+            scheme = urlparse(url).scheme.lower()
         except Exception:
             scheme = ""
-        if scheme in ("file", "data", "about"):
+        if scheme in ("data", "about"):
+            route.continue_()
+        elif scheme == "file" and file_url_allowed(url, roots):
             route.continue_()
         else:
             route.abort()
@@ -4156,8 +4186,8 @@ def apply_network_block(context):
     except Exception:
         pass
 
-
-def build_iso_html(parts, html_path, style_bundle, width, height):
+def build_iso_html(parts, html_path, style_bundle, width, height, allowed_roots=None):
+    roots = _resolve_network_roots(allowed_roots or [html_path.parent])
     pieces = [
         "<!doctype html><html><head><meta charset='utf-8'>",
         "<base href='" + html.escape(html_path.parent.as_uri()) + "/'>",
@@ -4168,6 +4198,8 @@ def build_iso_html(parts, html_path, style_bundle, width, height):
             scheme = urlparse(href_text).scheme.lower()
         except Exception:
             scheme = ""
+        if scheme == "file" and not file_url_allowed(href_text, roots):
+            continue
         if scheme not in ("file", "data", ""):
             continue
         pieces.append("<link rel='stylesheet' href='" + html.escape(href_text) + "'>")
@@ -4175,12 +4207,17 @@ def build_iso_html(parts, html_path, style_bundle, width, height):
     if styles:
         styles = re.sub(r"(?i)</style", r"<\/style", styles)
         pieces.append("<style>" + styles + "</style>")
+    target_w = str(int(round(width)))
+    target_h = str(int(round(height)))
     override = (
         "<style>"
-        "html,body{margin:0;padding:0;background:transparent!important;}"
+        "html,body{margin:0;padding:0;background:transparent!important;"
+        "width:" + target_w + "px;height:" + target_h + "px;overflow:hidden;}"
         "*{box-shadow:none!important;}"
-        "svg{display:block;width:" + str(int(round(width))) +
-        "px;height:" + str(int(round(height))) + "px;}"
+        ".pptforge-raster-root{display:block;width:" + target_w +
+        "px;height:" + target_h + "px;line-height:0;}"
+        ".pptforge-raster-root > svg:first-child{display:block;width:" + target_w +
+        "px!important;height:" + target_h + "px!important;}"
         "</style>"
     )
     pieces.append(override)
@@ -4203,7 +4240,9 @@ def build_iso_html(parts, html_path, style_bundle, width, height):
         if ident:
             attr += " id='" + ident + "'"
         pieces.append("<" + tag + attr + " style=\"" + style + "\">")
+    pieces.append("<div class='pptforge-raster-root'>")
     pieces.append(_sanitize_active_markup(str(parts.get("outer", ""))))
+    pieces.append("</div>")
     for anc in reversed(chain):
         tag = anc.get("tag") or "div"
         tag = re.sub(r"[^a-zA-Z0-9:-]", "", tag) or "div"
@@ -4213,9 +4252,9 @@ def build_iso_html(parts, html_path, style_bundle, width, height):
     pieces.append("</body></html>")
     return "".join(pieces)
 
-
 def rasterize_page_assets(browser, page, html_path, slide_index, page_no, selectors,
-                          assets_dir, scale, page_selector, style_bundle):
+                          assets_dir, scale, page_selector, style_bundle,
+                          allowed_roots):
     assets = []
     slide_loc = page.locator(page_selector).nth(slide_index)
     for sel_idx, selector in enumerate(selectors):
@@ -4244,7 +4283,9 @@ def rasterize_page_assets(browser, page, html_path, slide_index, page_no, select
                     6,
                 )
             parts = el.evaluate(ISO_JS, {"selector": page_selector, "index": slide_index})
-            iso_html = build_iso_html(parts, html_path, style_bundle, rect["w"], rect["h"])
+            iso_html = build_iso_html(
+                parts, html_path, style_bundle, rect["w"], rect["h"], allowed_roots
+            )
             tmp_fd, tmp_name = tempfile.mkstemp(
                 prefix=".raster-", suffix=".html", dir=str(assets_dir)
             )
@@ -4261,7 +4302,9 @@ def rasterize_page_assets(browser, page, html_path, slide_index, page_no, select
                     java_script_enabled=False,
                     service_workers="block",
                 )
-                apply_network_block(iso_ctx)
+                apply_network_block(
+                    iso_ctx, list(allowed_roots) + [str(assets_dir)]
+                )
                 iso_page = iso_ctx.new_page()
                 try:
                     iso_page.goto(tmp_path.as_uri(), wait_until="load")
@@ -4305,6 +4348,7 @@ def main():
     ap.add_argument("--raster-pages", default="")
     ap.add_argument("--raster-scale", type=float, default=2.0)
     ap.add_argument("--chrome", default=None)
+    ap.add_argument("--asset-root", action="append", default=[])
     ap.add_argument("--allow-no-sandbox", action="store_true")
     ap.add_argument("--viewport-width", type=int, default=1920)
     ap.add_argument("--viewport-height", type=int, default=1080)
@@ -4315,6 +4359,9 @@ def main():
     assets_dir.mkdir(parents=True, exist_ok=True)
     raster_pages = {int(x) for x in args.raster_pages.split(",") if x.strip()}
     chrome = find_chrome(args.chrome)
+    allowed_roots = [html_path.parent.resolve()] + [
+        Path(root).expanduser().resolve() for root in args.asset_root
+    ]
     if args.chrome and not chrome:
         print("CHROME_MISSING: 指定的 Chrome 可执行文件不可用", file=sys.stderr)
         return 3
@@ -4327,7 +4374,7 @@ def main():
     if args.allow_no_sandbox:
         launch_args.insert(0, "--no-sandbox")
     context = None
-    browser = None
+    raster_browser = None
     profile_dir = None
     try:
         with sync_playwright() as p:
@@ -4338,6 +4385,7 @@ def main():
                 "user_data_dir": str(profile_dir),
                 "headless": True,
                 "args": launch_args,
+                "chromium_sandbox": not args.allow_no_sandbox,
                 "java_script_enabled": False,
                 "service_workers": "block",
                 "viewport": {
@@ -4364,12 +4412,22 @@ def main():
                     file=sys.stderr,
                 )
                 return 3
-            apply_network_block(context)
-            browser = context.browser
-            if browser is None:
-                print("EXTRACTOR_ERROR: 无法获取浏览器实例", file=sys.stderr)
-                return 1
+            apply_network_block(context, allowed_roots)
             page = context.pages[0] if context.pages else context.new_page()
+
+            def get_raster_browser():
+                nonlocal raster_browser
+                if raster_browser is None:
+                    raster_kwargs = {
+                        "headless": True,
+                        "args": launch_args,
+                        "chromium_sandbox": not args.allow_no_sandbox,
+                    }
+                    if chrome:
+                        raster_kwargs["executable_path"] = chrome
+                    raster_browser = p.chromium.launch(**raster_kwargs)
+                return raster_browser
+
             page.goto(html_path.as_uri(), wait_until="load")
             try:
                 page.evaluate("document.fonts.ready.then(() => true)")
@@ -4400,8 +4458,9 @@ def main():
                 images = []
                 if active:
                     images = rasterize_page_assets(
-                        browser, page, html_path, i, page_no, active,
-                        assets_dir, args.raster_scale, args.page_selector, style_bundle,
+                        get_raster_browser(), page, html_path, i, page_no, active,
+                        assets_dir, args.raster_scale, args.page_selector,
+                        style_bundle, allowed_roots,
                     )
                 data = page.evaluate(
                     EXTRACT_JS, [i, active, args.page_selector]
@@ -4434,6 +4493,11 @@ def main():
         print("EXTRACTOR_ERROR: " + detail, file=sys.stderr)
         return 1
     finally:
+        if raster_browser is not None:
+            try:
+                raster_browser.close()
+            except Exception:
+                pass
         if context is not None:
             try:
                 context.close()
@@ -4470,6 +4534,13 @@ def _builtin_browser_args(allow_no_sandbox: bool = False) -> list[str]:
     if allow_no_sandbox:
         args.insert(0, "--no-sandbox")
     return args
+
+
+def _builtin_launch_config(allow_no_sandbox: bool = False) -> dict[str, Any]:
+    return {
+        "args": _builtin_browser_args(allow_no_sandbox),
+        "chromium_sandbox": not allow_no_sandbox,
+    }
 
 
 def _extractor_kind(extractor: Any | None) -> str:
@@ -4518,7 +4589,10 @@ def _security_report(
                 "chromium_sandbox": not allow_no_sandbox,
                 "no_sandbox_opt_in": allow_no_sandbox,
                 "isolated_profile": True,
-                "network_policy": "file/data/about only; other schemes aborted",
+                "network_policy": (
+                    "data/about allowed; file restricted to HTML directory and "
+                    "explicit allowed asset roots; other schemes aborted"
+                ),
                 "untrusted_javascript": "disabled",
                 "raster_html_sanitized": True,
                 "trust_boundary": (
@@ -4555,7 +4629,9 @@ def _sanitize_active_markup(markup: str) -> str:
 
     blocked = {
         "script", "iframe", "object", "embed", "applet", "frame", "frameset",
+        "base", "meta", "link",
     }
+    void_blocked = {"base", "meta", "link"}
     event_attr = _re.compile(r"(?i)^on[a-z0-9_:\-]+$")
     dangerous_value = _re.compile(
         r"(?is)^\s*(javascript|vbscript|data\s*:\s*text/html)"
@@ -4600,11 +4676,12 @@ def _sanitize_active_markup(markup: str) -> str:
         def handle_starttag(self, tag: str, attrs: object) -> None:
             low = tag.lower()
             if self.skip_depth:
-                if low in blocked:
+                if low in blocked and low not in void_blocked:
                     self.skip_depth += 1
                 return
             if low in blocked:
-                self.skip_depth = 1
+                if low not in void_blocked:
+                    self.skip_depth = 1
                 return
             raw = self.get_starttag_text() or ("<" + tag + ">")
             cleaned = sanitize_start_tag(raw) or ("<" + tag + ">")
@@ -4911,6 +4988,19 @@ def _resolve_extractor_command(extractor: Any) -> list[str] | None:
         raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
     return parts
 
+def _normalize_asset_roots(asset_roots: Sequence[str | Path] | None) -> list[Path]:
+    roots: list[Path] = []
+    env_raw = os.environ.get("PPTFORGE_HTML_ASSET_ROOTS", "")
+    if env_raw.strip():
+        for part in env_raw.split(os.pathsep):
+            if part.strip():
+                roots.append(Path(part.strip()).expanduser())
+    for item in asset_roots or ():
+        if isinstance(item, (str, Path)) and str(item).strip():
+            roots.append(Path(item).expanduser())
+    return roots
+
+
 def _extract_snapshot_with_workspace(
     html_path: Path,
     *,
@@ -4922,6 +5012,7 @@ def _extract_snapshot_with_workspace(
     extractor: Any,
     timeout_s: float,
     chrome_path: str | None,
+    asset_roots: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     if not isinstance(page_selector, str) or not page_selector.strip():
         raise _fail("invalid_argument", "page_selector 必须是非空字符串")
@@ -4986,6 +5077,9 @@ def _extract_snapshot_with_workspace(
                 full_command.extend(["--chrome", chrome])
             if builtin and _allow_no_sandbox():
                 full_command.append("--allow-no-sandbox")
+            if builtin:
+                for root in _normalize_asset_roots(asset_roots):
+                    full_command.extend(["--asset-root", str(root)])
             try:
                 proc = subprocess.run(
                     full_command,
@@ -5065,6 +5159,7 @@ def extract_html_snapshot(
     extractor: Any | None = None,
     timeout_s: float = DEFAULT_EXTRACTOR_TIMEOUT_S,
     chrome_path: str | None = None,
+    asset_roots: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Extract a structured DOM snapshot from an HTML deck.
 
@@ -5106,6 +5201,7 @@ def extract_html_snapshot(
             extractor=extractor,
             timeout_s=timeout,
             chrome_path=chrome_path,
+            asset_roots=asset_roots,
         )
         if created_root is not None:
             parsed = _parse_snapshot(payload)
@@ -5326,6 +5422,7 @@ def convert_html_to_native(
     extractor: Any | None = None,
     extractor_timeout_s: float = DEFAULT_EXTRACTOR_TIMEOUT_S,
     chrome_path: str | None = None,
+    asset_roots: Sequence[str | Path] = (),
 ) -> HtmlNativeResult:
     """Convert an HTML deck / DOM snapshot / NativeDeckBlueprint to native PPTX.
 
@@ -5413,6 +5510,7 @@ def convert_html_to_native(
                 extractor=extractor,
                 timeout_s=timeout,
                 chrome_path=chrome_path,
+                asset_roots=asset_roots,
             )
             outcome = _snapshot_to_outcome(
                 snapshot,
