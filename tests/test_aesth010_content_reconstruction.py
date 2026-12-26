@@ -1857,3 +1857,39 @@ def test_fit_card_value_slash_move_respects_width_budget() -> None:
     assert lines[1] == "乙" * 13
     assert "…" not in visible
     assert remainder == ""
+
+
+def test_stacked_headings_are_not_consumed_as_targets() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    def u(
+        eid: str,
+        order: int,
+        idx: int,
+        text: str,
+        top: float,
+        height: float = 0.3,
+        width: float = 4.0,
+    ) -> SemanticUnit:
+        return SemanticUnit(eid, "text", order, idx, text, 12, 1.0, top, width, height)
+
+    units = [
+        u("h1", 0, 0, "主标题", 1.0),
+        u("h2", 1, 0, "副标题", 1.45),
+        u("body", 2, 0, "正文第一段。", 1.95, height=0.6),
+        u("body", 3, 1, "正文第二段。", 2.35, height=0.6),
+    ]
+    result = cs.reconstruct_slide_body(
+        units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="页面标题",
+        kicker="",
+    )
+    rendered = "\n".join(_collect_strings([e.to_dict() for e in result.elements]))
+    assert rendered.count("主标题") == 1
+    assert rendered.count("副标题") == 1
+    assert rendered.count("正文第一段") == 1
+    assert rendered.count("正文第二段") == 1

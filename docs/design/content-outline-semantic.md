@@ -1,6 +1,6 @@
 # AESTH-010 内容层语义重构（PPTX 去噪 / 聚合 / 容量 / 可选 LLM）
 
-状态：v1.4（2026-12-26，基线 `origin/main` `b27e110`，修复五轮评审 findings + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
+状态：v1.5（2026-12-26，基线 `origin/main` `b27e110`，修复对抗评审 heading 重复 + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
 
 ## 1. 目标与边界
 
@@ -46,7 +46,7 @@
    - 标题归属：卡片行上方单行标题/窄标题卡（宽 ≤20% 页宽且明显窄于同行卡片）作为该行/组 label，子卡片合并进该组 value；
    - 结论带：位于页面下半部、宽度 ≥72% 页宽、单行小字号结论句合并为唯一 `callout` 元素（STYLE-002 底部结论带），不占主要点计数；
    - 同列堆叠的短步骤框合并为一个完整条目。
-4. **标题归属细节**：`_apply_heading` 对 plain 任意段数转为 card（`value=_join_parts(items,"；")`），stat 原 label 并入 note（`_join_parts([old_label, note],"；")`），不静默丢内容；无法应用时不 consume heading。
+4. **标题归属细节**：`_attach_headings` 以 identity 从 targets 排除全部 heading atoms 且跳过已 consumed heading（堆叠短标题不会被更早标题消费后再次消费，避免标题重复）；`_apply_heading` 对 plain 任意段数转为 card（`value=_join_parts(items,"；")`），stat 原 label 并入 note（`_join_parts([old_label, note],"；")`），不静默丢内容；无法应用时不 consume heading。
 5. **语义块输出**
    - 主元素优先 `cards` / `stat` / `timeline` / `bullets` / `text`，可按需附一个 `callout`；
    - role 采用规则：仅当 `semantic_result.role_hint` 为具体角色（`cards` / `key-points` / `timeline`）时采用；泛化 `content` 落回既有 role 分类分支（例如单卡片页保持 `role=cards`，不降为 `content`）；

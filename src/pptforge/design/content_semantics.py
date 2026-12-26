@@ -721,14 +721,19 @@ def _heading_text(atom: _Atom) -> str:
 
 def _attach_headings(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
     headings = [atom for atom in atoms if _is_heading_atom(atom) and not atom.consumed]
+    heading_ids = {id(atom) for atom in headings}
     targets = [
         atom
         for atom in atoms
-        if atom.kind in ("card", "stat", "code", "plain") and not atom.consumed
+        if atom.kind in ("card", "stat", "code", "plain")
+        and not atom.consumed
+        and id(atom) not in heading_ids
     ]
     if any(atom.kind in ("card", "stat", "code") for atom in targets):
         targets = [atom for atom in targets if atom.kind in ("card", "stat", "code")]
     for heading in headings:
+        if heading.consumed:
+            continue
         text = _heading_text(heading)
         candidates: list[_Atom] = []
         for atom in targets:
