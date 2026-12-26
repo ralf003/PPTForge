@@ -1060,6 +1060,10 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
     ):
         print("错误：质量门未通过（quality.ok/status 非通过状态）", file=sys.stderr)
         return 2
+    visual = report.get("preview", {}).get("visual", {})
+    if args.preview and visual.get("ok") is not True:
+        print("错误：渲染视觉门未通过（quality.visual 非通过状态）", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(result.summary(), ensure_ascii=False, sort_keys=True, indent=2))
         return 0
@@ -1071,7 +1075,10 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
         f"风格={design.get('render_style')}（origin={design.get('origin')}，"
         f"profile={design.get('profile_id')}），交付包 -> {result.out_dir}"
     )
-    print("质量门通过：静态门/OOXML/语义/策略/可编辑语义门")
+    passed_gates = "静态门/OOXML/语义/策略/可编辑语义门"
+    if args.preview:
+        passed_gates += "/渲染视觉门"
+    print(f"质量门通过：{passed_gates}")
     verdict = review_info.get("verdict")
     if verdict == "needs_human":
         print(
@@ -1083,22 +1090,34 @@ def _cmd_redesign(args: argparse.Namespace) -> int:
             f"设计评审：verdict={verdict}，总分={review_info.get('total_score')}，"
             f"findings={review_info.get('findings', 0)}"
         )
-    visual = report.get("preview", {}).get("visual", {})
     if args.preview:
-        if visual.get("ok") is False:
-            print(
-                f"提示：渲染视觉门存在 {len(visual.get('issues', []))} 项非阻断告警"
-                "（详见 report.json/design-review.json；未声称视觉门通过）"
-            )
-        elif visual.get("ok") is True:
-            print("渲染视觉门通过")
+        print("渲染视觉门通过")
         print(f"预览 PNG -> {result.preview_dir}")
         if result.contact_sheet is not None:
             print(f"Contact sheet -> {result.contact_sheet}")
     else:
         print("提示：未使用 --preview，未生成预览 PNG/contact sheet，视觉门未执行")
     if result.warnings:
-        print(f"提示：{len(result.warnings)} 条 warning（详见 report.json）")
+        summary = report.get("warnings_summary", {})
+        unsupported = summary.get("unsupported", {}) if isinstance(summary, dict) else {}
+        parts: list[str] = []
+        if isinstance(unsupported, dict) and unsupported.get("total"):
+            reason_bits = ", ".join(
+                f"{key}={value}"
+                for key, value in (unsupported.get("by_reason") or {}).items()
+            )
+            unsupported_text = f"未映射源元素 {unsupported.get('total')}"
+            if reason_bits:
+                unsupported_text += f"（{reason_bits}）"
+            parts.append(unsupported_text)
+        conv_count = summary.get("conversion_warning_count", 0) if isinstance(summary, dict) else 0
+        visual_count = summary.get("visual_issue_count", 0) if isinstance(summary, dict) else 0
+        if conv_count:
+            parts.append(f"转换提示 {conv_count}")
+        if visual_count:
+            parts.append(f"视觉问题 {visual_count}")
+        detail = "；".join(parts) if parts else "分类见 report.json"
+        print(f"提示：{len(result.warnings)} 条 warning（{detail}；详见 report.json）")
     limitations = report.get("limitations", [])
     if isinstance(limitations, list) and limitations:
         print("限制：")
