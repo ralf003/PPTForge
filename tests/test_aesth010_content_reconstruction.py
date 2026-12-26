@@ -937,3 +937,17 @@ def test_stacked_headings_are_not_consumed_as_targets() -> None:
     assert rendered.count("副标题") == 1
     assert rendered.count("正文第一段") == 1
     assert rendered.count("正文第二段") == 1
+
+
+def test_core_llm_placeholder_does_not_call_backend(tmp_path: Path) -> None:
+    src = _build_scattered_pptx(tmp_path)
+
+    class _BoomBackend:
+        def complete(self, prompt: str) -> str:
+            raise AssertionError("core must not invoke LLM backend")
+
+    result = outline_from_pptx(src, semantic_llm=True, llm_backend=_BoomBackend())
+    assert result.semantic_stats["llm"]["enabled"] is False
+    assert result.semantic_stats["llm"]["available"] is False
+    assert result.semantic_stats["llm"]["applied"] == 0
+    assert any("AESTH-010b" in item for item in result.warnings)
