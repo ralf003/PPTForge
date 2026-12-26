@@ -10,6 +10,11 @@
 #  - prepare_slot_image/add_image_slot preserve original bytes/format when no
 #    crop/mask is needed, keep JPEG crops as JPEG, use PNG only for alpha/mask,
 #    and clamp slot height to the declared bbox (no 0.3in minimum overflow)
+#  - add_box uses plain RECTANGLE (no preset adj) when radius <= 0, and only
+#    ROUNDED_RECTANGLE with preset adjustment when radius > 0 (AESTH-006)
+#  - set_run_font/add_text/add_table_matrix support explicit italic, font family
+#    per run and optional OOXML character spacing (spc) (AESTH-006); legacy
+#    add_text calls omit the italic attribute unless italic is explicitly set
 """Master-grade native python-pptx component toolkit for SlideForge.
 
 Eliminates classic python-pptx visual flaws across any brand palette or slide template:
@@ -154,14 +159,20 @@ def set_run_font(
     size: float = 12,
     color: RGBColor = PALETTE_DEFAULT["ink"],
     bold: bool = False,
+    italic: bool | None = None,
+    char_spacing_pt: float | None = None,
 ) -> None:
     """Set Latin + East Asian + Complex Script font tags for clean CJK rendering."""
     fname = font_name or DEFAULT_FONT
     run.font.name = fname
     run.font.size = Pt(size)
     run.font.bold = bold
+    if italic is not None:
+        run.font.italic = italic
     run.font.color.rgb = color
     rPr = run._r.get_or_add_rPr()
+    if char_spacing_pt is not None:
+        rPr.set("spc", str(int(round(float(char_spacing_pt) * 100))))
     for tag in ("a:latin", "a:ea", "a:cs"):
         for old in rPr.findall(qn(tag)):
             rPr.remove(old)
@@ -243,10 +254,11 @@ def add_box(
     radius: float = 0.05,
     shadow: bool = False,
 ):
+    shape_type = MSO_SHAPE.ROUNDED_RECTANGLE if radius > 0 else MSO_SHAPE.RECTANGLE
     sh = slide.shapes.add_shape(
-        MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h)
+        shape_type, Inches(x), Inches(y), Inches(w), Inches(h)
     )
-    if sh.adjustments:
+    if radius > 0 and sh.adjustments:
         sh.adjustments[0] = radius
     if fill is None:
         sh.fill.background()
@@ -341,6 +353,8 @@ def add_text(
     valign: MSO_ANCHOR = MSO_ANCHOR.TOP,
     line_sp: float = 1.25,
     font_name: str | None = None,
+    italic: bool | None = None,
+    char_spacing_pt: float | None = None,
 ):
     tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
     tf = tb.text_frame
@@ -354,7 +368,15 @@ def add_text(
         p.line_spacing = line_sp
         r = p.add_run()
         r.text = line
-        set_run_font(r, font_name=font_name, size=size, color=color, bold=bold)
+        set_run_font(
+            r,
+            font_name=font_name,
+            size=size,
+            color=color,
+            bold=bold,
+            italic=italic,
+            char_spacing_pt=char_spacing_pt,
+        )
     return tb
 
 
@@ -903,6 +925,7 @@ def add_table_matrix(
     stripe_fill: RGBColor = _TABLE_STRIPE_DEFAULT,
     font_size: float = 10.5,
     header_size: float = 11.5,
+    font_name: str | None = None,
 ):
     """Create a 100% native editable consulting table without theme gridlines."""
     n_rows = 1 + len(rows)
@@ -934,7 +957,13 @@ def add_table_matrix(
         p.alignment = PP_ALIGN.CENTER if c_i == 0 else PP_ALIGN.LEFT
         r = p.add_run()
         r.text = str(text)
-        set_run_font(r, size=header_size, color=PALETTE_DEFAULT["white"], bold=True)
+        set_run_font(
+            r,
+            font_name=font_name,
+            size=header_size,
+            color=PALETTE_DEFAULT["white"],
+            bold=True,
+        )
 
     for r_i, row_vals in enumerate(rows, start=1):
         bg = PALETTE_DEFAULT["white"] if r_i % 2 == 1 else stripe_fill
@@ -953,6 +982,7 @@ def add_table_matrix(
             r.text = str(val)
             set_run_font(
                 r,
+                font_name=font_name,
                 size=font_size,
                 color=PALETTE_DEFAULT["ink"] if c_i == 0 else PALETTE_DEFAULT["body"],
                 bold=(c_i == 0),
