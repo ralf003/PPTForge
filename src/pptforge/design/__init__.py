@@ -37,6 +37,12 @@ from pptforge.design.errors import (
     StylePackNotFoundError,
     StylePackValidationError,
 )
+from pptforge.design.html_native import (
+    HtmlNativeResult,
+    HtmlToNativeError,
+    convert_html_to_native,
+    snapshot_to_blueprint,
+)
 from pptforge.design.models import (
     DEFAULT_PROFILE_ID,
     DESIGN_SCHEMA_VERSION,
@@ -261,4 +267,8 @@ __all__ = [
     "validate_stylepack",
     "validate_stylepack_data",
     "write_review_json",
+    "HtmlNativeResult",
+    "HtmlToNativeError",
+    "convert_html_to_native",
+    "snapshot_to_blueprint",
 ]

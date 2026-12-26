@@ -962,6 +962,44 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_design_html_to_pptx(args: argparse.Namespace) -> int:
+    from pptforge.design import html_native
+    from pptforge.design.validation import redact_report_text
+
+    try:
+        result = html_native.convert_html_to_native(
+            args.source,
+            args.out,
+            canvas=args.canvas,
+            title=args.title,
+            author=args.author,
+        )
+    except (html_native.HtmlToNativeError, ValueError, OSError) as exc:
+        print(f"错误：{redact_report_text(str(exc))}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(
+            f"错误：HTML 转原生 PPTX 失败：{redact_report_text(str(exc))}",
+            file=sys.stderr,
+        )
+        return 2
+    report = result.report
+    totals = report.get("totals", {})
+    pages = totals.get("pages", 0) if isinstance(totals, dict) else 0
+    native_ratio = float(report.get("native_ratio", 0.0))
+    text_editable = bool(report.get("text_editable", False))
+    image_layers = report.get("image_layers", [])
+    layers = len(image_layers) if isinstance(image_layers, list) else 0
+    print(
+        f"HTML 转原生 PPTX 完成：{pages} 页，原生对象比例 "
+        f"{native_ratio * 100:.1f}%，文本可编辑={'是' if text_editable else '否'}，"
+        f"图片层 {layers} 个 -> {result.pptx_path}"
+    )
+    if result.conversion_report_path is not None:
+        print(f"转换报告 -> {result.conversion_report_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(prog="pptforge", description="声明式工程化 PPT 工具链")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1382,6 +1420,36 @@ def build_parser() -> argparse.ArgumentParser:
     r_rew.add_argument(
         "--out", dest="report_out", type=Path, default=None, help="写入报告 JSON 路径"
     )
+
+    p_design = sub.add_parser(
+        "design", help="设计能力：DOM snapshot / NativeDeckBlueprint → 原生可编辑 PPTX"
+    )
+    design_sub = p_design.add_subparsers(dest="design_command", required=True)
+    p_htp = design_sub.add_parser(
+        "html-to-pptx",
+        help="DOM snapshot / NativeDeckBlueprint → 原生可编辑 PPTX（AESTH-005a 核心）",
+    )
+    p_htp.add_argument(
+        "source",
+        type=Path,
+        help="输入 DOM snapshot JSON 或 NativeDeckBlueprint JSON（.html 实时提取在 AESTH-005b）",
+    )
+    p_htp.add_argument(
+        "--out",
+        required=True,
+        type=Path,
+        help="输出目录（完整产物包）或 .pptx 文件路径（原子写、不覆盖已有产物）",
+    )
+    p_htp.add_argument(
+        "--canvas",
+        default=None,
+        help=(
+            "画布：standard（默认标准 13.333×7.5in）/ wide（20×11.25in）/ WxH；"
+            "NativeDeckBlueprint 输入默认保留原画布"
+        ),
+    )
+    p_htp.add_argument("--title", default=None, help="覆盖 deck 标题")
+    p_htp.add_argument("--author", default=None, help="覆盖作者")
     return parser
 
 
@@ -1423,6 +1491,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_generate(args)
     if args.command == "refine":
         return cmd_refine(args)
+    if args.command == "design":
+        if args.design_command == "html-to-pptx":
+            return _cmd_design_html_to_pptx(args)
+        return 2
     return 1
 
 
