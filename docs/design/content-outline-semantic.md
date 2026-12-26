@@ -1,6 +1,6 @@
 # AESTH-010 内容层语义重构（PPTX 去噪 / 聚合 / 容量 / 可选 LLM）
 
-状态：v1.2（2026-12-26，基线 `origin/main` `b27e110`，修复三轮评审 findings + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
+状态：v1.3（2026-12-26，基线 `origin/main` `b27e110`，修复四轮评审 findings + 去除可见机械省略号）。实现：`src/pptforge/design/content_outline.py` + 新增 `src/pptforge/design/content_semantics.py`；测试：`tests/test_aesth010_content_reconstruction.py`。不改 STYLE-002 契约、`html_template.py`、CLI、adapters/editability/critics/C0 与依赖。旧 `outline_from_document`（md/txt/docx/pdf）路径保持不变。
 
 ## 1. 目标与边界
 
@@ -20,9 +20,9 @@
 
 | code | 判定规则（确定性） |
 | --- | --- |
-| `repeated_header_footer` | 跨页重复文本：同一规范化文本出现在 ≥max(2, ceil(页数×0.5)) 页的**真实边缘带**：顶部/底部 13%，或 `ratio<=0.20/>=0.80` 且高度≤0.45in 且字号≤11.5pt 的近边小字；几何缺失（`top>=1e8`）不视作边缘带，避免误删页面中部跨页重复小字正文 |
-| `page_number` | `NN`、`NN/14`、`第N页`、`page N`/`p.N` 等且**必须位于真实边缘带**（`_is_edge_band`）；页面中部独立的 `12/14` 不再误删；被丢弃的页码文本追加 `raw_lines` 归档 notes |
-| `isolated_number` | 孤立纯数字仅在真实边缘带、前导零（如 `03`）或等于源页序号时跳过；不再按 `size<=14pt` blanket 删除（小号独立 KPI 如 12pt `8` 保留），被丢弃数字文本追加 `raw_lines` 归档 notes |
+| `repeated_header_footer` | 跨页重复文本：同一规范化文本出现在 ≥max(2, ceil(页数×0.5)) 页的**严格边缘带**：必须同时满足小高度（`0<height<=0.45in`）与小字号（`0<size<=12pt`），且位于顶部/底部带（`top/slide_height<=0.13`、`bottom/slide_height>=0.87` 或 `top/slide_height>=0.82`）；几何缺失（`top>=1e8`）或正常高正文框（如 top=0.8in,height=5in）不视作边缘带；任何 skipped unit 原文无条件追加 `raw_lines` 归档 notes |
+| `page_number` | `NN`、`NN/14`、`第N页`、`page N`/`p.N` 及短数字仅在**严格边缘带**（小 height+小 font，`_is_edge_band`）时按页码丢弃；页面中部独立 `12/14`、顶部/底部大字号/高框 KPI（如 `36`）均保留；被丢弃的页码文本追加 `raw_lines` 归档 notes |
+| `isolated_number` | 孤立纯数字仅在严格边缘带、前导零（如 `03`）时跳过；等于源页序号也仅在严格边缘带（小 font/height）时生效；不再按 `size<=14pt` blanket 删除（小号独立 KPI 如 12pt `8`、页序等值 KPI 保留）；被丢弃数字文本无条件追加 `raw_lines` 归档 notes |
 | `decorative_symbol` | 仅符号/箭头/圆点（无可读字母/数字/CJK，且不含代码括号/分号等结构符号）或归一列表标记后为空的文本；代码闭合括号行保留 |
 | `duplicate_units` | 仅**同一源 shape 内**归一后完全重复的段落（保留首次出现，重复文本仍进入 `raw_lines` 归档）；跨 shape 的相同标签/数值（KPI 网格 6 个“指标”卡）全部保留，不破坏形状分组 |
 
@@ -59,7 +59,7 @@
 常量（`content_semantics.py`）：`MAX_PAGE_BLOCKS=6`、`MAX_CARDS=6`、`MAX_BULLETS=4`（≤6 契约内，避免 Swiss 5 条行高触发多列回退）、`MAX_ITEM_CHARS=300`、`MAX_CALLOUT_CHARS=360`、`MAX_TITLE_CHARS=120`；另按显示宽度（CJK/全角=2，ASCII=1）控制可见长度：卡片值每行 ≤26（≥5 卡可排 2 行完整分句；≤4 卡可排 3 行），卡片 label ≤18，要点条按数量 ≤52–86，时间线值 ≤60，统计 label ≤70 / text ≤80 / note >24 移入 notes，结论带 ≤60 且保留完整分句；不生成机械省略号，超预算只保留完整分句/短语，余下进 notes。
 
 - 主语义块（cards pairs / bullets items / stat pairs / timeline pairs）每页 ≤6；条数安全上限：`MAX_BULLETS=4`（仍在 ≤6 契约内，避免 Swiss 5 条要点触发行高不足回退多列并溢出）；`callout` 为独立结论带，不计入主块。
-- stat / timeline / mixed cards 的 STYLE-002 校验失败或降级均转完整 `bullets`：fallback 序列化保留 `label/value/note`（`_pair_bullet_text` / `_fallback_bullet_items`），并强制 `compressed=True`/`needs_archive=True`，原 note 与原文进 notes 归档；不产生空主元素/role=section。可见卡片/要点保持原前缀阅读顺序，绝不以后续更长 clause 替换已选前缀（`_fit_card_value` 无 reorder 分支）。
+- stat / timeline / mixed cards 的 STYLE-002 校验失败或降级均转完整 `bullets`：fallback 序列化保留 `label/value/note`（`_pair_bullet_text` / `_fallback_bullet_items`），stat fallback 额外包含 context `element_text` 于可见 bullets，并强制 `compressed=True`/`needs_archive=True`，原 note 与原文进 notes 归档；不产生空主元素/role=section。可见卡片/要点保持原前缀阅读顺序，绝不以后续更长 clause 替换已选前缀（`_fit_card_value` 无 reorder 分支）。
 - 不可断超长单元（无分句/逗号分隔）由 `_bounded_grapheme_prefix` 取有界字符/grapheme 前缀（≤宽度预算，余下进 archive），不生成机械省略号，不突破 label/card/bullet 宽度预算。
 - 三卡页的版式密度适配：窄标题行若含 ≥3 个源卡，末位子卡独立成卡（如架构页 6 卡）；仅有 3 卡且源文件有多条底部结论条时，把额外结论条转为第 4 张卡；避免 Swiss 3 列单行卡片留下大片空白，同时保留语义。
 - 超长条目按句子/行边界切分（`（续二）` 等后缀）并计入块数；仍超 6 条时保留阅读顺序前 6 条可见，其余完整移入 `SlideSpec.notes`。
@@ -81,9 +81,9 @@
 
 - 开启方式：**必须显式** `outline_from_pptx(..., semantic_llm=True, llm_backend=...)`（或调用方 CLI flag）；环境变量 `PPTFORGE_OUTLINE_LLM` **不再自动开启**（避免 CI/宿主继承环境误把全稿正文发到外部端点）；显式启用后才复用 `pptforge.roles.llm.OpenAICompatibleBackend`（`PPTFORGE_LLM_BASE_URL`/`PPTFORGE_LLM_API_KEY`/`PPTFORGE_LLM_MODEL`），不落密钥、不写 prompt/正文到报告。
 - 默认离线：未显式传 `semantic_llm=True`（即使环境存在 `PPTFORGE_OUTLINE_LLM=1` 与 `PPTFORGE_LLM_*`）也完全不导入/不调用网络；显式要求但未配置端点时记 `llm_unavailable` 并回退离线确定性结果，不联网重试。
-- 输出契约：仅接受严格 JSON `{title, kicker, elements, notes}`；主元素恰好 1 个（`cards` 或 `bullets`），可选 1 个 `callout`，且 **primary 必须在 callout 之前**（callout-first 按 `element_order_invalid` 拒绝）；按 kind 严格限定字段：cards `{kind,pairs,title}`、bullets `{kind,items,title}`、callout `{kind,text}`（跨 kind 多余字段 `schema_invalid`）；主块 1–6；事项长度/标题长度有上限；拒绝未知 kind/字段/超容量/空项。
+- 输出契约：仅接受严格 JSON `{title, kicker, elements, notes}`；主元素恰好 1 个（`cards` 或 `bullets`），可选 1 个 `callout`，且 **primary 必须在 callout 之前**（callout-first 按 `element_order_invalid` 拒绝）；按 kind 严格限定字段：cards `{kind,pairs,title}`、bullets `{kind,items,title}`、callout `{kind,text}`（跨 kind 多余字段 `schema_invalid`）；主块 1–6（cards pairs 1–6、bullets items 1–4，与 prompt 及 `MAX_BULLETS=4` 一致）；per-item 长度与确定性显示宽度预算一致：label ≤18、card value ≤78、note ≤24、bullet item ≤82、callout ≤60 显示宽度；拒绝未知 kind/字段/超容量/空项/越界项。
 - 保真校验：`source_text` 覆盖源 title/kicker + 正文；`visible_text` 覆盖 LLM title/kicker、cards/bullets 的 element-level title 与全部 pair/item；抽取数字（含单位/百分比/年份）、引用 `[n]` 与英文术语/路径 token 要求输出全部保留；数字 token 采用规范化集合精确成员比较（源 `2026`/`99.95%` 不会被输出 `20`/`95%` 子串绕过，缺失/新增数字分别报 `facts_missing`/`facts_invented`）。source/element title 均限长 `MAX_TITLE_CHARS=120`，超限按 `title_invalid` 拒绝。任一违规即拒绝并回退确定性结果，记录固定原因码（如 `llm_rejected(facts_missing)`、`llm_rejected(capacity_exceeded)`、`llm_rejected(title_invalid)`、`llm_fallback(json_invalid)`、`llm_fallback(request_error_...)`）。
-- 溯源：LLM 生效时始终在 `SlideSpec.notes` 归档完整原文与“LLM 语义改写已应用（原文保留于备注）”，`provenance.semantic.stats.llm` 记录 applied/fallback/rejected 计数；LLM 输出的 `notes` 字段仅做长度/类型校验，不覆盖原文归档。
+- 预算与溯源：构造 `SlideElement` 前对已验证 LLM pairs/items 跑 `_fit_card_pairs`/`_trim_items_budget`（及 callout 完整前缀裁剪），被裁尾巴写入 notes 归档；LLM 生效时始终在 `SlideSpec.notes` 归档完整原文与“LLM 语义改写已应用（原文保留于备注）”，`provenance.semantic.stats.llm` 记录 applied/fallback/rejected 计数；LLM 输出的 `notes` 字段仅做长度/类型校验，不覆盖原文归档。
 
 ## 7. 已知局限
 

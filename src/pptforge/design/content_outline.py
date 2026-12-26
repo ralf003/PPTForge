@@ -1380,7 +1380,11 @@ def _map_pptx_slide(
             return _MappedSlide(
                 slide=None,
                 record=record,
-                semantic_warnings=tuple(semantic_result.warnings) if semantic_result else (),
+                semantic_warnings=(
+                    tuple(semantic_result.warnings)
+                    if semantic_result is not None
+                    else base_semantic_warnings
+                ),
                 semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
             )
 
@@ -1449,7 +1453,11 @@ def _map_pptx_slide(
         return _MappedSlide(
             slide=None,
             record=record,
-            semantic_warnings=tuple(semantic_result.warnings) if semantic_result else (),
+            semantic_warnings=(
+                    tuple(semantic_result.warnings)
+                    if semantic_result is not None
+                    else base_semantic_warnings
+                ),
             semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
         )
     record = _build_slide_record(
@@ -1464,7 +1472,11 @@ def _map_pptx_slide(
     return _MappedSlide(
         slide=slide_spec,
         record=record,
-        semantic_warnings=tuple(semantic_result.warnings) if semantic_result else (),
+        semantic_warnings=(
+                    tuple(semantic_result.warnings)
+                    if semantic_result is not None
+                    else base_semantic_warnings
+                ),
         semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
     )
 

@@ -46,12 +46,7 @@ _NOISE_PAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _SHORT_NUMBER_RE = re.compile(r"^(?:[0-3]?\d|0\d{1,3})$")
 _PAGE_NUMBER_FULL_RE = re.compile(r"^\d{1,3}\s*[/／]\s*\d{1,3}$")
-_DECORATIVE_RE = re.compile(r"^[\s\W_·•●▪◦‣–—\-*#>]+$", re.UNICODE)
 _LIST_MARKER_RE = re.compile(r"^\s*(?:[·•●▪◦‣]+|[-–—*]\s+)\s*")
-_STRONG_METRIC_RE = re.compile(
-    r"\d+(?:[.,:]\d+)*(?:\s*[%％]|\s*(?:MB|GB|KB|TB|ms|s|分钟|小时|步|个|倍|万|亿|Q[1-4]))?",
-    re.IGNORECASE,
-)
 _PAIR_RE = re.compile(r"^([^：:\n]{1,24}?)\s*[：:]\s*(.+)$")
 _SENTENCE_PUNCT_RE = re.compile(r"[。！？!?，,；;]")
 _SENTENCE_END_RE = re.compile(r"[。！？!?]$")
@@ -65,11 +60,6 @@ _DATE_LABEL_RE = re.compile(
     r"^(?:\d{4}(?:\s*[-/年.]\s*\d{1,2})?(?:\s*Q[1-4])?|\d{4}\s*Q[1-4]|Q[1-4]|Phase\s*\d|阶段\s*\d|Tier\s*\d)$",
     re.IGNORECASE,
 )
-_CODE_LINE_RE = re.compile(
-    r"^\s*(?://|#|/\*|\*|pub\s|fn\s|use\s|struct\s|enum\s|impl\s|def\s|class\s|import\s|from\s|"
-    r"const\s|let\s|var\s|return\s|[{}]|[-A-Za-z_][\w.-]*\s*:|[A-Za-z_][\w.]*\s*\(|"
-    r"\.\w+\s*\(|[A-Za-z_][\w:]*::)"
-)
 _NUMBER_TOKEN_RE = re.compile(
     r"\d+(?:[.,:]\d+)*(?:[%％]|(?:MB|GB|KB|TB|ms|s|分钟|小时|步|个|倍|万|亿))?"
 )
@@ -82,7 +72,6 @@ _TERM_TOKEN_RE = re.compile(
 _TERM_STOPWORDS = frozenset(
     {"the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "not", "but"}
 )
-_LLM_TRUE_VALUES = frozenset({"1", "true", "yes", "on", "enabled"})
 
 
 @dataclass(frozen=True)
@@ -147,17 +136,13 @@ def _compact(text: str) -> str:
 def _is_edge_band(unit: SemanticUnit, slide_height: float) -> bool:
     if slide_height <= 0 or unit.top >= 1e8:
         return False
-    ratio = unit.top / slide_height
-    if ratio >= 0.82 or ratio <= 0.13:
-        return True
-    near_edge = ratio <= 0.20 or ratio >= 0.80
-    return (
-        near_edge
-        and unit.height > 0
-        and unit.height <= 0.45
-        and unit.size > 0
-        and unit.size <= 11.5
-    )
+    if unit.height <= 0 or unit.height > 0.45:
+        return False
+    if unit.size <= 0 or unit.size > 12.0:
+        return False
+    top_ratio = unit.top / slide_height
+    bottom_ratio = (unit.top + unit.height) / slide_height
+    return top_ratio <= 0.13 or bottom_ratio >= 0.87 or top_ratio >= 0.82
 
 
 def build_noise_profile(
@@ -207,7 +192,7 @@ def _is_isolated_number(unit: SemanticUnit, slide_index: int, slide_height: floa
     edge = _is_edge_band(unit, slide_height)
     leading_zero = candidate.startswith("0") and len(candidate) > 1
     matches_page = candidate == str(slide_index)
-    return edge or leading_zero or matches_page
+    return edge or leading_zero or (matches_page and edge)
 
 
 def clean_slide_units(
@@ -232,8 +217,7 @@ def clean_slide_units(
         normalized_key = _norm_text(text)
         if normalized_key in profile.repeated_texts and _is_edge_band(unit, slide_height):
             skipped["repeated_header_footer"] += 1
-            if re.search(r"\d", text):
-                raw_lines.append(text)
+            raw_lines.append(text)
             continue
         if _is_page_number(text) and _is_edge_band(unit, slide_height):
             skipped["page_number"] += 1
@@ -247,8 +231,7 @@ def clean_slide_units(
         has_code_punct = bool(re.search(r"[{}\[\]();=<>]", text))
         if not has_word and not has_code_punct:
             skipped["decorative_symbol"] += 1
-            if re.search(r"\d", text):
-                raw_lines.append(text)
+            raw_lines.append(text)
             continue
         cleaned = text
         bullet_marked = unit.bullet_marked or bool(_LIST_MARKER_RE.match(cleaned))
@@ -256,10 +239,12 @@ def clean_slide_units(
             cleaned = _LIST_MARKER_RE.sub("", cleaned, count=1).strip()
         if not cleaned:
             skipped["decorative_symbol"] += 1
+            raw_lines.append(text)
             continue
         dedupe_key = (unit.element_id, _compact(cleaned))
         if not dedupe_key[1]:
             skipped["decorative_symbol"] += 1
+            raw_lines.append(text)
             continue
         if dedupe_key in seen_shape_text:
             duplicate_count += 1
@@ -1138,32 +1123,6 @@ def _is_timeline(atoms: Sequence[_Atom]) -> bool:
     return len(rows) == 1
 
 
-def _blocks_from_atoms(atoms: Sequence[_Atom]) -> list[dict[str, Any]]:
-    ordered = sorted(atoms, key=lambda atom: (atom.top, atom.left, atom.order))
-    blocks: list[dict[str, Any]] = []
-    for atom in ordered:
-        if atom.kind == "card":
-            blocks.append(
-                {"kind": "card", "label": atom.label, "value": atom.value, "note": atom.note}
-            )
-        elif atom.kind == "stat":
-            blocks.append(
-                {"kind": "stat", "label": atom.label, "value": atom.value, "note": atom.note}
-            )
-        elif atom.kind == "code":
-            blocks.append(
-                {
-                    "kind": "card",
-                    "label": atom.label or "代码 / 配置",
-                    "value": atom.value,
-                    "note": "",
-                }
-            )
-        elif atom.kind == "plain":
-            blocks.append({"kind": "plain", "items": list(atom.items)})
-    return blocks
-
-
 def _compress_blocks_to_bullets(
     atoms: Sequence[_Atom],
 ) -> tuple[list[str], int]:
@@ -1235,7 +1194,6 @@ def _split_items(items: Sequence[str]) -> list[str]:
 
 CARD_LABEL_UNITS = 18
 CALLOUT_UNITS = 60
-CALLOUT_MAX_CHARS = 360
 TIMELINE_VALUE_UNITS = 60
 STAT_LABEL_UNITS = 70
 STAT_NOTE_UNITS = 24
@@ -1595,6 +1553,7 @@ def _fit_card_pairs(
     label_limit: int,
     value_limit: int,
     max_value_lines: int,
+    trimmed_notes: list[str] | None = None,
 ) -> tuple[list[LabelValue], int]:
     out: list[LabelValue] = []
     trimmed = 0
@@ -1608,6 +1567,10 @@ def _fit_card_pairs(
             note = ""
         if label_tail or value_tail or note_tail:
             trimmed += 1
+            if trimmed_notes is not None:
+                for tail in (label_tail, value_tail, note_tail):
+                    if tail:
+                        trimmed_notes.append(tail)
         out.append(
             LabelValue(
                 label=label or pair.label,
@@ -1646,14 +1609,10 @@ def _trim_pair_budget(
     return out, trimmed
 
 
-def _trim_chars(
-    text: str, limit: int, *, split_colon: bool = True
-) -> tuple[str, str]:
-    return _complete_prefix(text, limit, char_mode=True, split_colon=split_colon)
-
-
 def _trim_items_budget(
-    items: Sequence[str], count_hint: int | None = None
+    items: Sequence[str],
+    count_hint: int | None = None,
+    trimmed_notes: list[str] | None = None,
 ) -> tuple[list[str], int]:
     count = count_hint if count_hint is not None else len(items)
     limit = _bullet_limit(count)
@@ -1663,6 +1622,8 @@ def _trim_items_budget(
         visible, tail = _fit_card_value(item, limit, 1)
         if tail:
             trimmed += 1
+            if trimmed_notes is not None:
+                trimmed_notes.append(tail)
         out.append(visible or item)
     return out, trimmed
 
@@ -1677,9 +1638,14 @@ def _pair_bullet_text(pair: LabelValue) -> str:
 
 
 def _fallback_bullet_items(
-    pairs: Sequence[LabelValue], *, overflow_notes: list[str]
+    pairs: Sequence[LabelValue],
+    *,
+    overflow_notes: list[str],
+    extra_items: Sequence[str] = (),
 ) -> tuple[list[str], int, int]:
-    items = [_pair_bullet_text(pair) for pair in pairs]
+    items = [item for item in extra_items if item.strip()] + [
+        _pair_bullet_text(pair) for pair in pairs
+    ]
     items = _split_items(items)
     overflow = 0
     if len(items) > MAX_BULLETS:
@@ -1803,12 +1769,10 @@ def reconstruct_slide_body(
     skipped = dict(sorted((skipped_counts or {}).items()))
     merged_flag: list[int] = []
     shapes: dict[str, list[_Paragraph]] = {}
-    shape_order: dict[str, int] = {}
     for unit in sorted(units, key=lambda item: item.order):
         shapes.setdefault(unit.element_id, []).append(
             _Paragraph(unit=unit, text=unit.text, size=unit.size, bullet=unit.bullet_marked)
         )
-        shape_order.setdefault(unit.element_id, unit.order)
     atoms: list[_Atom] = []
     for shape_id, paragraphs in shapes.items():
         atoms.extend(_shape_atoms(shape_id, paragraphs))
@@ -1922,7 +1886,9 @@ def reconstruct_slide_body(
             elements = []
             compressed = True
             fallback_items, added_overflow, added_trimmed = _fallback_bullet_items(
-                pairs, overflow_notes=overflow_notes
+                pairs,
+                overflow_notes=overflow_notes,
+                extra_items=(element_text,) if element_text else (),
             )
             overflow_count += added_overflow
             trimmed_count += added_trimmed
@@ -2214,7 +2180,13 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
                 label = _norm_text(raw_label)
                 value = _norm_text(raw_value)
                 note = _norm_text(raw_note)
-                if not label or not value or len(label) > 80 or len(value) > 300 or len(note) > 160:
+                if (
+                    not label
+                    or not value
+                    or _display_width(label) > CARD_LABEL_UNITS
+                    or _display_width(value) > _card_value_limit(4) * 3
+                    or _display_width(note) > STAT_NOTE_UNITS
+                ):
                     return None, "item_invalid"
                 pairs.append({"label": label, "value": value, "note": note})
             block_total += len(pairs)
@@ -2247,7 +2219,7 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
                 if not isinstance(entry, str):
                     return None, "schema_invalid"
                 text = _norm_text(entry)
-                if not text or len(text) > MAX_ITEM_CHARS:
+                if not text or _display_width(text) > _bullet_limit(MAX_BULLETS):
                     return None, "item_invalid"
                 items_out.append(text)
             block_total += len(items_out)
@@ -2278,7 +2250,7 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
             if not isinstance(callout_raw, str):
                 return None, "schema_invalid"
             callout_text = _norm_text(callout_raw)
-            if not callout_text or len(callout_text) > MAX_CALLOUT_CHARS:
+            if not callout_text or _display_width(callout_text) > CALLOUT_UNITS:
                 return None, "item_invalid"
             elements.append({"kind": "callout", "text": callout_text})
         else:
@@ -2365,12 +2337,15 @@ def _build_llm_prompt(
         "| {\"kind\": \"callout\", \"text\": str}], \"notes\": str}\n"
         "规则：\n"
         "1. elements 必须恰好包含 1 个主元素（cards 或 bullets）和可选 1 个 callout。\n"
-        "2. 主元素条目数 3–6（cards 的 pairs 或 bullets 的 items 合计不超过 6）。\n"
+        "2. 主元素条目数：cards 的 pairs 1–6，bullets 的 items 1–4（合计不超过 6）；"
+        "callout 可选 1 个且必须放在主元素之后。\n"
         "3. 所有数字、单位、百分比、英文术语、接口/路径、引用标记必须原样保留，"
         "禁止编造新数字或事实。\n"
         "4. 标题改写为一句行动/结论句（<=40 字）；合并碎片为完整中文要点，"
         "不保留页码、页脚、孤立编号。\n"
-        "5. 每项长度 <= 120 字；代码/配置块可概括但要保留关键标识符与数字。\n"
+        "5. 长度上限：卡片 label <=18 显示宽度，卡片 value <=78 显示宽度，"
+        "要点每条 <=82 显示宽度，callout <=60 显示宽度；"
+        "代码/配置块可概括但要保留关键标识符与数字。\n"
         f"源页信息（JSON）：{blob}"
     )
 
@@ -2444,17 +2419,26 @@ def _apply_llm_refinement(
         return deterministic
     new_elements: list[SlideElement] = []
     block_counts: dict[str, int] = {}
+    llm_tails: list[str] = []
     try:
         for element in validated["elements"]:
             if element["kind"] == "cards":
-                pairs = tuple(
+                raw_pairs = [
                     LabelValue(
                         label=pair["label"],
                         value=pair["value"],
                         note=pair.get("note", ""),
                     )
                     for pair in element["pairs"]
+                ]
+                raw_pairs, _ = _fit_card_pairs(
+                    raw_pairs,
+                    label_limit=CARD_LABEL_UNITS,
+                    value_limit=_card_value_limit(len(raw_pairs)),
+                    max_value_lines=2 if len(raw_pairs) >= 5 else 3,
+                    trimmed_notes=llm_tails,
                 )
+                pairs = tuple(raw_pairs)
                 title_text = element.get("title", "")
                 new_elements.append(
                     SlideElement(
@@ -2465,7 +2449,10 @@ def _apply_llm_refinement(
                 )
                 block_counts["cards"] = len(pairs)
             elif element["kind"] == "bullets":
-                items = tuple(element["items"])
+                fitted_items, _ = _trim_items_budget(
+                    list(element["items"]), trimmed_notes=llm_tails
+                )
+                items = tuple(fitted_items)
                 title_text = element.get("title", "")
                 new_elements.append(
                     SlideElement(
@@ -2476,7 +2463,14 @@ def _apply_llm_refinement(
                 )
                 block_counts["bullets"] = len(items)
             else:
-                new_elements.append(SlideElement(kind="callout", text=element["text"]))
+                callout_visible, callout_tail = _complete_prefix(
+                    element["text"], CALLOUT_UNITS, split_colon=False
+                )
+                if callout_tail:
+                    llm_tails.append(callout_tail)
+                new_elements.append(
+                    SlideElement(kind="callout", text=callout_visible or element["text"])
+                )
                 block_counts["callout"] = block_counts.get("callout", 0) + 1
     except DesignValidationError:
         deterministic.stats["llm_status"] = "rejected"
@@ -2499,7 +2493,7 @@ def _apply_llm_refinement(
     stats["llm_status"] = "applied"
     stats["llm_reason"] = ""
     stats["blocks"] = dict(block_counts)
-    archive_lines = _extract_archive_lines(raw_lines)
+    archive_lines = _extract_archive_lines(raw_lines, extra=tuple(llm_tails))
     result = SemanticSlide(
         elements=tuple(new_elements),
         title=validated["title"],
