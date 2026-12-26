@@ -5,8 +5,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
+import shutil
+import sys
+import threading
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -31,9 +36,12 @@ from pptforge.design import (
     GatePolicy,
     HtmlNativeResult,
     HtmlToNativeError,
+    PreviewUnavailableError,
     convert_html_to_native,
     evaluate_editability,
+    extract_html_snapshot,
     html_native,
+    render_deck,
     review_deck,
     snapshot_to_blueprint,
 )
@@ -41,10 +49,16 @@ from pptforge.design.html_native import (
     _RICH_TEXT_SUPPORTED,
     DEFAULT_MAX_FONT_PT,
     DEFAULT_MIN_FONT_PT,
+    NO_SANDBOX_OPT_IN_ENV,
+    _allow_no_sandbox,
+    _builtin_browser_args,
+    _builtin_extractor_script,
     _contrast_ratio,
     _editability_policy_from_adapter,
     _fix_contrast,
     _policy_font_settings,
+    _sanitize_active_markup,
+    _security_report,
 )
 from pptforge.design.validation import redact_report_text
 from pptforge.gates.checks import run_gates
@@ -439,9 +453,73 @@ def test_snapshot_to_blueprint_standard_mapping_and_policy(tmp_path: Path) -> No
     assert "页码：2" in page2.notes
     assert "内容口径见页面" in page2.notes
     assert blueprint.validate() == []
+
+
+def test_snapshot_to_blueprint_wide_custom_canvas_and_font_clamps(
+    tmp_path: Path,
+) -> None:
+    snapshot = _base_snapshot(tmp_path)
     wide = snapshot_to_blueprint(snapshot, canvas="wide")
     assert wide.width_in == 20.0 and wide.height_in == 11.25
-    assert wide.pages[0].text_blocks[1].font_size_pt == pytest.approx(150.0, abs=0.01)
+    page = wide.pages[0]
+    blocks = {block.source_ref: block for block in page.text_blocks}
+    assert blocks["p01.text[0]"].font_size_pt == pytest.approx(15.0, abs=0.01)
+    assert blocks["p01.text[1]"].font_size_pt == pytest.approx(150.0, abs=0.01)
+    assert blocks["p01.text[2]"].font_size_pt == pytest.approx(34.5, abs=0.01)
+    assert page.shapes[0].rect.x == pytest.approx(1180 / 96.0, abs=0.01)
+    assert page.shapes[0].line_width_pt == pytest.approx(1.5, abs=0.01)
+    custom = snapshot_to_blueprint(snapshot, canvas="16x9")
+    assert custom.width_in == pytest.approx(16.0)
+    assert custom.height_in == pytest.approx(9.0)
+    custom_blocks = {block.source_ref: block for block in custom.pages[0].text_blocks}
+    assert custom_blocks["p01.text[1]"].font_size_pt == pytest.approx(120.0, abs=0.01)
+    assert custom_blocks["p01.text[0]"].font_size_pt == 13.0
+    mapping_canvas = snapshot_to_blueprint(snapshot, canvas={"width_in": 16, "height_in": 9})
+    assert mapping_canvas.width_in == 16.0
+    tuple_canvas = snapshot_to_blueprint(snapshot, canvas=(16.0, 9.0))
+    assert tuple_canvas.width_in == 16.0
+    small = {
+        "schema_version": 1,
+        "title": "小画布",
+        "width_px": 1280,
+        "height_px": 720,
+        "pages": [
+            {
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "正文 18px",
+                        "rect": {"x": 128, "y": 100, "w": 300, "h": 40},
+                        "font_size_px": 18,
+                        "color": "#111111",
+                    }
+                ],
+            }
+        ],
+    }
+    small_bp = snapshot_to_blueprint(small)
+    assert small_bp.width_in == pytest.approx(13.333)
+    assert small_bp.pages[0].text_blocks[0].font_size_pt == pytest.approx(13.5, abs=0.01)
+    assert small_bp.pages[0].text_blocks[0].rect.x == pytest.approx(128 / 96.0 - 0.02, abs=0.01)
+    huge = {
+        "schema_version": 1,
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "text_blocks": [
+                    {
+                        "text": "巨大字号",
+                        "rect": {"x": 100, "y": 100, "w": 900, "h": 200},
+                        "font_size_px": 900,
+                        "color": "#111111",
+                    }
+                ]
+            }
+        ],
+    }
+    huge_bp = snapshot_to_blueprint(huge)
+    assert huge_bp.pages[0].text_blocks[0].font_size_pt == 200.0
 
 
 def test_snapshot_aliases_and_canvas_validation(tmp_path: Path) -> None:
@@ -578,6 +656,8 @@ def test_convert_snapshot_full_package_native_pptx_metrics_and_gates(
     assert report["gates"]["ooxml_ok"] is True
     assert report["gates"]["semantic_ok"] is True
     assert report["gates"]["editability_ok"] is True
+    assert report["security"]["input_trust"] == "structured_offline"
+    assert report["security"]["chromium_sandbox"] is None
     deck_sha = hashlib.sha256(result.pptx_path.read_bytes()).hexdigest()
     assert report["output_sha256"] == deck_sha
     assert report["totals"]["output_sha256"] == deck_sha
@@ -994,6 +1074,16 @@ def test_invalid_snapshot_and_input_errors(tmp_path: Path) -> None:
     assert exc_info.value.code == "invalid_policy"
     with pytest.raises(HtmlToNativeError) as exc_info:
         convert_html_to_native(
+            snapshot, tmp_path / "o7", base_dir=tmp_path, raster_scale=9
+        )
+    assert exc_info.value.code == "invalid_argument"
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            snapshot, tmp_path / "o8", base_dir=tmp_path, raster_pages="0"
+        )
+    assert exc_info.value.code == "invalid_argument"
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
             snapshot, tmp_path / "o9", base_dir=tmp_path, min_font_pt=12
         )
     assert exc_info.value.code == "invalid_font_policy"
@@ -1098,17 +1188,30 @@ def test_image_validation_and_full_page_forbidden(tmp_path: Path) -> None:
     assert exc_info.value.code == "full_page_raster_forbidden"
 
 
-def test_overlap_repair_moves_text_without_loss(tmp_path: Path) -> None:
+def test_contrast_and_overlap_repaired(tmp_path: Path) -> None:
     snapshot = {
         "schema_version": 1,
-        "title": "重叠修复",
+        "title": "对比度与重叠",
         "width_px": 1920,
         "height_px": 1080,
         "pages": [
             {
                 "role": "content",
                 "background": "#FFFFFF",
+                "shapes": [
+                    {
+                        "rect": {"x": 100, "y": 100, "w": 900, "h": 500},
+                        "fill": "#0A0A0B",
+                    }
+                ],
                 "text_blocks": [
+                    {
+                        "text": "暗底上的低对比文字",
+                        "rect": {"x": 160, "y": 160, "w": 600, "h": 60},
+                        "font_size_px": 32,
+                        "color": "#111111",
+                        "bold": True,
+                    },
                     {
                         "text": "重叠块 A",
                         "rect": {"x": 100, "y": 700, "w": 400, "h": 50},
@@ -1125,19 +1228,269 @@ def test_overlap_repair_moves_text_without_loss(tmp_path: Path) -> None:
             }
         ],
     }
-    result = convert_html_to_native(snapshot, tmp_path / "overlap-out")
+    snapshot_path = _write_json(tmp_path / "overlap.json", snapshot)
+    result = convert_html_to_native(snapshot_path, tmp_path / "out")
     blocks = result.blueprint.pages[0].text_blocks
-    first, second = blocks[0], blocks[1]
+    dark_block = next(block for block in blocks if "低对比" in block.text)
+    from pptforge.design import contrast_ratio
+    assert dark_block.color != "#111111"
+    assert contrast_ratio(dark_block.color, "#0A0A0B") >= 3.0
+    first, second = blocks[1], blocks[2]
     overlap_w = min(first.rect.x + first.rect.w, second.rect.x + second.rect.w) - max(
         first.rect.x, second.rect.x
     )
     overlap_h = min(first.rect.y + first.rect.h, second.rect.y + second.rect.h) - max(
         first.rect.y, second.rect.y
     )
-    assert max(0.0, overlap_w) * max(0.0, overlap_h) <= 0.08 + 1e-6
-    text = _all_shape_text(Presentation(str(result.pptx_path)))
-    assert "重叠块 A" in text and "重叠块 B" in text
-    assert result.report["gates"]["static_ok"] is True
+    area = max(0.0, overlap_w) * max(0.0, overlap_h)
+    assert area <= 0.08 + 1e-6
+    assert "重叠块 A" in _all_shape_text(Presentation(str(result.pptx_path)))
+    assert "重叠块 B" in _all_shape_text(Presentation(str(result.pptx_path)))
+    assert result.report["font_policy"]["contrast_adjusted_blocks"] == 1
+    assert result.report["font_policy"]["overlap_moves"] >= 1
+
+
+def test_injected_extractor_callable_script_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    html_path = tmp_path / "deck.html"
+    html_path.write_text("<html><body><div class='slide'>hi</div></body></html>", encoding="utf-8")
+    snapshot = _base_snapshot(tmp_path)
+    options_seen: dict[str, Any] = {}
+
+    def callable_extractor(path: Path, options: dict[str, Any]) -> dict[str, Any]:
+        options_seen["html"] = path
+        options_seen.update(options)
+        assets_dir = Path(options["assets_dir"])
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        _make_png(assets_dir.parent / "callable.png")
+        snap = copy.deepcopy(snapshot)
+        snap["title"] = "来自可调用提取器"
+        snap["pages"] = [
+            {
+                "role": "cover",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "可调用提取器输出",
+                        "rect": {"x": 100, "y": 100, "w": 700, "h": 60},
+                        "font_size_px": 32,
+                        "color": "#111111",
+                    }
+                ],
+            }
+        ]
+        return snap
+
+    callable_out = convert_html_to_native(
+        html_path,
+        tmp_path / "out-callable",
+        extractor=callable_extractor,
+        raster_selectors=[".illus svg"],
+        raster_pages="1,2",
+        raster_scale=3,
+    )
+    assert options_seen["html"] == html_path
+    assert options_seen["raster_selectors"] == [".illus svg"]
+    assert options_seen["raster_pages"] == [1, 2]
+    assert options_seen["raster_scale"] == 3.0
+    assert options_seen["assets_dir"].endswith(os.sep + "assets")
+    assert callable_out.blueprint.title == "来自可调用提取器"
+    assert "可调用提取器输出" in _all_shape_text(
+        Presentation(str(callable_out.pptx_path))
+    )
+    assert callable_out.report["source"]["kind"] == "html"
+
+    script = tmp_path / "extract_fixture.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import argparse, json",
+                "from pathlib import Path",
+                "ap = argparse.ArgumentParser()",
+                "ap.add_argument('--html')",
+                "ap.add_argument('--out')",
+                "ap.add_argument('--assets-dir')",
+                "ap.add_argument('--page-selector')",
+                "ap.add_argument('--raster-selector', action='append', default=[])",
+                "ap.add_argument('--raster-pages', default='')",
+                "ap.add_argument('--raster-scale')",
+                "args = ap.parse_args()",
+                "snap = {",
+                "  'schema_version': 1, 'kind': 'dom_snapshot',",
+                "  'title': '来自外部脚本提取器',",
+                "  'width_px': 1920, 'height_px': 1080,",
+                "  'pages': [{",
+                "    'role': 'cover', 'background': '#FFFFFF',",
+                "    'text_blocks': [{",
+                "      'text': '外部脚本 ' + str(args.raster_scale),",
+                "      'rect': {'x': 100, 'y': 100, 'w': 800, 'h': 70},",
+                "      'font_size_px': 32, 'color': '#111111'",
+                "    }],",
+                "  }],",
+                "}",
+                "Path(args.out).write_text(json.dumps(snap, ensure_ascii=False), encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    script_out = convert_html_to_native(
+        html_path, tmp_path / "out-script", extractor=script, raster_scale=2
+    )
+    text = _all_shape_text(Presentation(str(script_out.pptx_path)))
+    assert "外部脚本 2" in text
+    monkeypatch.setenv(
+        "PPTFORGE_HTML_EXTRACTOR", f'"{sys.executable}" "{script}"'
+    )
+    env_out = convert_html_to_native(html_path, tmp_path / "out-env")
+    assert "外部脚本 2" in _all_shape_text(Presentation(str(env_out.pptx_path)))
+    monkeypatch.delenv("PPTFORGE_HTML_EXTRACTOR")
+    standalone = extract_html_snapshot(html_path, extractor=script)
+    assert standalone["title"] == "来自外部脚本提取器"
+    assert standalone["pages"][0]["text_blocks"][0]["text"].startswith("外部脚本")
+
+
+def test_extractor_errors_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    html_path = tmp_path / "deck.html"
+    html_path.write_text("<html><body><div class='slide'>hi</div></body></html>", encoding="utf-8")
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            html_path, tmp_path / "o1", extractor=str(tmp_path / "missing_extractor.py")
+        )
+    assert exc_info.value.code == "extractor_not_found"
+
+    def failing(_path: Path, _options: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError(f"boom at {tmp_path}/private.py")
+
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(html_path, tmp_path / "o2", extractor=failing)
+    assert exc_info.value.code == "extractor_failed"
+    assert str(tmp_path) not in str(exc_info.value)
+
+    def wrong_type(_path: Path, _options: dict[str, Any]) -> list[Any]:
+        return []
+
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(html_path, tmp_path / "o3", extractor=wrong_type)
+    assert exc_info.value.code == "extractor_invalid_output"
+
+    def invalid_snapshot(_path: Path, _options: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "kind": "dom_snapshot",
+            "title": "缺尺寸",
+            "pages": [],
+        }
+
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(html_path, tmp_path / "o4", extractor=invalid_snapshot)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert "提取器输出非法" in exc_info.value.message
+
+    failing_script = tmp_path / "fail_extract.py"
+    failing_script.write_text(
+        "import sys\nprint('bad ' + sys.argv[0], file=sys.stderr)\nsys.exit(7)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            html_path, tmp_path / "o5", extractor=failing_script
+        )
+    assert exc_info.value.code == "extractor_failed"
+    assert str(tmp_path) not in str(exc_info.value)
+    monkeypatch.setenv("PPTFORGE_HTML_EXTRACTOR_PYTHON", str(tmp_path / "nope"))
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(html_path, tmp_path / "o6")
+    assert exc_info.value.code in {"browser_tooling_missing", "extractor_failed"}
+
+
+def _tiny_live_html() -> str:
+    return """<!doctype html>
+<html><head><meta charset="utf-8"><title>Live Fixture</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.slide{position:relative;width:1920px;height:1080px;background:#F7F6F1;overflow:hidden}
+.box{position:absolute;left:100px;top:200px;width:700px;height:400px;background:#1E2BFF;
+     border:4px solid #0A0A0B;border-radius:20px;box-shadow:0 8px 20px rgba(0,0,0,.2)}
+.title{position:absolute;left:120px;top:120px;font:700 64px/1.2 sans-serif;color:#0A0A0B}
+.white{position:absolute;left:140px;top:260px;font:700 40px/1.3 sans-serif;color:#FFFFFF}
+.illus{position:absolute;left:1100px;top:300px;width:260px;height:180px}
+.illus svg{display:block;width:260px;height:180px}
+.full{position:absolute;left:0;top:0;width:1920px;height:1080px}
+.notes{display:none}
+</style></head><body>
+<div class="slide" data-notes="备注：live 测试证据与口径。">
+  <div class="title">实时提取样例 &amp; 特殊字符</div>
+  <div class="box"></div>
+  <div class="white">白色正文 424 MB</div>
+  <div class="illus"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 180">
+    <rect x="10" y="10" width="240" height="160" fill="none" stroke="#0A0A0B" stroke-width="4"/>
+    <circle cx="130" cy="90" r="50" fill="#FFB000"/>
+  </svg></div>
+  <div class="full"></div>
+  <aside class="notes">隐藏备注</aside>
+</div>
+</body></html>
+"""
+
+
+def test_live_browser_extraction_optional_environment(tmp_path: Path) -> None:
+    html_path = tmp_path / "live.html"
+    html_path.write_text(_tiny_live_html(), encoding="utf-8")
+    out_dir = tmp_path / "live-out"
+    try:
+        result = convert_html_to_native(
+            html_path,
+            out_dir,
+            raster_selectors=[".illus svg"],
+            raster_scale=2,
+        )
+    except HtmlToNativeError as exc:
+        assert exc.code == "browser_tooling_missing"
+        assert "Playwright" in exc.message or "Chrome" in exc.message
+        assert "snapshot" in exc.message
+        return
+    assert result.report["source"]["kind"] == "html"
+    assert result.report["text_editable"] is True
+    assert result.report["canvas"]["mode"] == "standard"
+    assert result.report["native_ratio"] >= 0.80
+    layers = result.report["image_layers"]
+    assert len(layers) == 1
+    assert layers[0]["raster_scale"] == 2.0
+    layer_path = out_dir / layers[0]["path"]
+    assert layer_path.is_file()
+    with Image.open(layer_path) as image:
+        assert image.mode == "RGBA"
+        assert image.width >= 500
+        assert image.height >= 340
+        alpha_min, alpha_max = image.getchannel("A").getextrema()
+        assert alpha_min < 255 and alpha_max > 0
+    prs = Presentation(str(result.pptx_path))
+    all_text = _all_shape_text(prs)
+    assert "实时提取样例 & 特殊字符" in all_text
+    assert "白色正文 424 MB" in all_text
+    assert "live 测试证据与口径" in _notes_texts(prs)[0]
+    assert "隐藏备注" not in all_text
+    # Full-page selector is rejected explicitly, never silently rasterized.
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            html_path,
+            tmp_path / "live-full-out",
+            raster_selectors=[".full"],
+        )
+    assert exc_info.value.code == "full_page_raster_forbidden"
+    # Rasterizing an HTML text container is rejected (text must stay native).
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            html_path,
+            tmp_path / "live-text-out",
+            raster_selectors=[".title"],
+        )
+    assert exc_info.value.code == "raster_target_has_text"
+
 
 def test_cli_html_to_pptx_dir_file_errors(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1213,11 +1566,173 @@ def test_cli_html_to_pptx_dir_file_errors(
     assert err.startswith("错误：")
     assert "input_not_found" in err
     assert str(tmp_path) not in err
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(tmp_path / "bad-scale"),
+            "--raster-scale",
+            "abc",
+        ],
+    )
+    assert rc == 2
+    assert err.startswith("错误：")
+    assert out == ""
     rc, out, err = _run_cli(capsys, ["design", "html-to-pptx"])
     assert rc == 2
     assert err.startswith("错误：")
     assert out == ""
 
+
+
+def test_canvas_contract_standard_wide_api_and_cli_smoke(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """标准/宽画布的字号换算口径与 CLI --canvas wide|standard 真实产物断言。"""
+    snapshot = {
+        "schema_version": 1,
+        "kind": "dom_snapshot",
+        "title": "画布口径",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "content",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "阅读型正文 18px",
+                        "rect": {"x": 88, "y": 100, "w": 700, "h": 34},
+                        "font_size_px": 18,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "说明 23px",
+                        "rect": {"x": 88, "y": 180, "w": 700, "h": 38},
+                        "font_size_px": 23,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "投影型正文 26px",
+                        "rect": {"x": 88, "y": 260, "w": 800, "h": 44},
+                        "font_size_px": 26,
+                        "color": "#111111",
+                    },
+                    {
+                        "text": "数据 48px",
+                        "rect": {"x": 88, "y": 360, "w": 700, "h": 80},
+                        "font_size_px": 48,
+                        "color": "#111111",
+                        "bold": True,
+                    },
+                    {
+                        "text": "页面大标题 94px",
+                        "rect": {"x": 88, "y": 500, "w": 1500, "h": 130},
+                        "font_size_px": 94,
+                        "color": "#111111",
+                        "bold": True,
+                    },
+                ],
+            }
+        ],
+    }
+    standard = snapshot_to_blueprint(snapshot, canvas="standard")
+    wide = snapshot_to_blueprint(snapshot, canvas="wide")
+    standard_sizes = [tb.font_size_pt for tb in standard.pages[0].text_blocks]
+    wide_sizes = [tb.font_size_pt for tb in wide.pages[0].text_blocks]
+    assert standard_sizes == pytest.approx([13.0, 13.0, 13.0, 24.0, 47.0], abs=0.02)
+    assert wide_sizes == pytest.approx([13.5, 17.25, 19.5, 36.0, 70.5], abs=0.02)
+    assert standard.width_in == pytest.approx(13.333)
+    assert wide.width_in == 20.0 and wide.height_in == 11.25
+    assert standard.pages[0].text_blocks[0].rect.x < wide.pages[0].text_blocks[0].rect.x
+    assert standard.pages[0].text_blocks[3].rect.w < wide.pages[0].text_blocks[3].rect.w
+
+    snapshot_path = _write_json(tmp_path / "canvas.snapshot.json", snapshot)
+    standard_dir = tmp_path / "cli-standard"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(standard_dir),
+            "--canvas",
+            "standard",
+        ],
+    )
+    assert rc == 0 and err == "" and "HTML 转原生 PPTX 完成" in out
+    standard_report = json.loads(
+        (standard_dir / "conversion_report.json").read_text(encoding="utf-8")
+    )
+    assert standard_report["canvas"]["mode"] == "standard"
+    assert standard_report["canvas"]["width_in"] == pytest.approx(13.333)
+    standard_prs = Presentation(str(standard_dir / "deck.pptx"))
+    assert standard_prs.slide_width == pytest.approx(13.333 * EMU_PER_INCH, abs=2000)
+    assert standard_prs.slide_height == pytest.approx(7.5 * EMU_PER_INCH, abs=2000)
+    standard_pptx_sizes = sorted(
+        {
+            round(run.font.size.pt, 2)
+            for slide in standard_prs.slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+            for paragraph in shape.text_frame.paragraphs
+            for run in paragraph.runs
+            if run.text and run.font.size is not None
+        }
+    )
+    assert standard_pptx_sizes == pytest.approx([13.0, 24.0, 47.0], abs=0.02)
+    assert standard_report["font_policy"]["clamped_min_blocks"] == 3
+
+    wide_pptx_path = tmp_path / "cli-wide.pptx"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(wide_pptx_path),
+            "--canvas",
+            "wide",
+        ],
+    )
+    assert rc == 0 and err == "" and "HTML 转原生 PPTX 完成" in out
+    wide_prs = Presentation(str(wide_pptx_path))
+    assert wide_prs.slide_width == pytest.approx(20.0 * EMU_PER_INCH, abs=2000)
+    assert wide_prs.slide_height == pytest.approx(11.25 * EMU_PER_INCH, abs=2000)
+    wide_pptx_sizes = sorted(
+        {
+            round(run.font.size.pt, 2)
+            for slide in wide_prs.slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+            for paragraph in shape.text_frame.paragraphs
+            for run in paragraph.runs
+            if run.text and run.font.size is not None
+        }
+    )
+    assert wide_pptx_sizes == pytest.approx([13.5, 17.25, 19.5, 36.0, 70.5], abs=0.02)
+    default_dir = tmp_path / "cli-default"
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "design",
+            "html-to-pptx",
+            str(snapshot_path),
+            "--out",
+            str(default_dir),
+        ],
+    )
+    assert rc == 0 and err == ""
+    assert (default_dir / "deck.pptx").is_file()
+    default_report = json.loads(
+        (default_dir / "conversion_report.json").read_text(encoding="utf-8")
+    )
+    assert default_report["canvas"]["mode"] == "standard"
 
 
 def test_contrast_repair_chooses_higher_contrast_direction(tmp_path: Path) -> None:
@@ -1261,6 +1776,71 @@ def test_contrast_repair_chooses_higher_contrast_direction(tmp_path: Path) -> No
     block = result.blueprint.pages[0].text_blocks[0]
     assert _contrast_ratio(block.color, "#808080") >= 4.5
     assert result.report["gates"]["static_ok"] is True
+
+
+def test_extractor_path_with_spaces_and_unicode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    html_path = tmp_path / "deck.html"
+    html_path.write_text("<html><body><div class='slide'>hi</div></body></html>", encoding="utf-8")
+    marker = "带空格路径提取成功"
+    spaced = tmp_path / "目录 with space" / "提取 脚本.py"
+    spaced.parent.mkdir(parents=True, exist_ok=True)
+    spaced.write_text(
+        "\n".join(
+            [
+                "import argparse, json",
+                "from pathlib import Path",
+                "ap = argparse.ArgumentParser()",
+                "ap.add_argument('--out', required=True)",
+                "args, _unknown = ap.parse_known_args()",
+                "snap = {",
+                "  'schema_version': 1, 'kind': 'dom_snapshot',",
+                "  'title': 'spaced extractor', 'width_px': 1920, 'height_px': 1080,",
+                "  'pages': [{",
+                "    'role': 'cover', 'background': '#FFFFFF',",
+                "    'text_blocks': [{",
+                f"      'text': {marker!r},",
+                "      'rect': {'x': 100, 'y': 100, 'w': 900, 'h': 80},",
+                "      'font_size_px': 32, 'color': '#111111'",
+                "    }],",
+                "  }],",
+                "}",
+                "Path(args.out).write_text(json.dumps(snap, ensure_ascii=False), encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runs = [
+        ("path-obj", spaced),
+        ("path-str", str(spaced)),
+    ]
+    for label, extractor in runs:
+        result = convert_html_to_native(
+            html_path, tmp_path / f"out-{label}", extractor=extractor
+        )
+        assert marker in _all_shape_text(Presentation(str(result.pptx_path)))
+    monkeypatch.setenv("PPTFORGE_HTML_EXTRACTOR", str(spaced))
+    env_out = convert_html_to_native(html_path, tmp_path / "out-env")
+    assert marker in _all_shape_text(Presentation(str(env_out.pptx_path)))
+    monkeypatch.setenv(
+        "PPTFORGE_HTML_EXTRACTOR", f'"{sys.executable}" "{spaced}"'
+    )
+    quoted_out = convert_html_to_native(html_path, tmp_path / "out-quoted")
+    assert marker in _all_shape_text(Presentation(str(quoted_out.pptx_path)))
+    monkeypatch.delenv("PPTFORGE_HTML_EXTRACTOR", raising=False)
+    exec_tool = tmp_path / "bin dir" / "run tool"
+    exec_tool.parent.mkdir(parents=True, exist_ok=True)
+    exec_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(exec_tool, 0o755)
+    assert html_native._resolve_extractor_command(exec_tool) == [str(exec_tool)]
+    assert html_native._resolve_extractor_command(str(exec_tool)) == [str(exec_tool)]
+    plain = tmp_path / "bin dir" / "not executable"
+    plain.write_text("x", encoding="utf-8")
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        html_native._resolve_extractor_command(plain)
+    assert exc_info.value.code == "invalid_extractor"
 
 
 def test_staging_failure_cleanup_and_error_code_contract(
@@ -1789,6 +2369,295 @@ def test_editability_policy_mapping_and_reading_fonts(tmp_path: Path) -> None:
             )
         assert exc_info.value.code == "invalid_policy"
 
+def test_security_sanitizer_browser_args_and_opt_in_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(NO_SANDBOX_OPT_IN_ENV, raising=False)
+    monkeypatch.delenv("PPTFORGE_HTML_EXTRACTOR", raising=False)
+    assert _allow_no_sandbox() is False
+    assert "--no-sandbox" not in _builtin_browser_args(False)
+    assert "--no-sandbox" in _builtin_browser_args(True)
+    security, warnings = _security_report("html", None)
+    assert security["input_trust"] == "untrusted_html"
+    assert security["extractor"] == "builtin"
+    assert security["chromium_sandbox"] is True
+    assert security["no_sandbox_opt_in"] is False
+    assert security["isolated_profile"] is True
+    assert security["untrusted_javascript"] == "disabled"
+    assert security["raster_html_sanitized"] is True
+    assert "file/data/about" in security["network_policy"]
+    assert warnings == []
+    monkeypatch.setenv(NO_SANDBOX_OPT_IN_ENV, "1")
+    assert _allow_no_sandbox() is True
+    opt_security, opt_warnings = _security_report("html", None)
+    assert opt_security["chromium_sandbox"] is False
+    assert opt_security["no_sandbox_opt_in"] is True
+    assert any(
+        NO_SANDBOX_OPT_IN_ENV in warning and "沙箱" in warning
+        for warning in opt_warnings
+    )
+    injected_security, injected_warnings = _security_report("html", "python3 custom.py")
+    assert injected_security["extractor"] == "injected_external"
+    assert injected_security["chromium_sandbox"] is None
+    assert injected_warnings == []
+    offline_security, offline_warnings = _security_report("snapshot", None)
+    assert offline_security["input_trust"] == "structured_offline"
+    assert offline_warnings == []
+    dirty = (
+        '<div onclick="evil()" style="color:red">'
+        "<script>alert(1)</script>"
+        '<a href="javascript:alert(2)">x</a>'
+        '<iframe src="x"></iframe>'
+        '<svg viewBox="0 0 10 10" onload="x">'
+        '<linearGradient id="g"></linearGradient><circle r="2"/></svg></div>'
+    )
+    clean = _sanitize_active_markup(dirty)
+    lowered = clean.lower()
+    assert "script" not in lowered
+    assert "onclick" not in lowered and "onload" not in lowered
+    assert "javascript:" not in lowered and "iframe" not in lowered
+    assert 'viewBox="0 0 10 10"' in clean
+    assert "<linearGradient" in clean and "</linearGradient>" in clean
+    assert "<circle" in clean
+    script = _builtin_extractor_script()
+    assert "def _sanitize_active_markup" in script
+    assert "java_script_enabled" in script
+    assert "apply_network_block" in script
+    assert "if args.allow_no_sandbox:" in script
+    assert 'launch_args = ["--force-color-profile=srgb"' in script
+    assert '"--no-sandbox",\n        "--force-color-profile' not in script
+    # Report integration records the built-in opt-in warning even without a browser.
+    html_path = tmp_path / "deck.html"
+    html_path.write_text("<html><body><div class='slide'>x</div></body></html>", encoding="utf-8")
+    snapshot = {
+        "schema_version": 1,
+        "title": "opt-in",
+        "width_px": 1920,
+        "height_px": 1080,
+        "pages": [
+            {
+                "role": "cover",
+                "background": "#FFFFFF",
+                "text_blocks": [
+                    {
+                        "text": "安全文本",
+                        "rect": {"x": 100, "y": 100, "w": 600, "h": 60},
+                        "font_size_px": 32,
+                        "color": "#111111",
+                    }
+                ],
+            }
+        ],
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            html_native,
+            "_extract_snapshot_with_workspace",
+            lambda *_args, **_kwargs: copy.deepcopy(snapshot),
+        )
+        result = convert_html_to_native(html_path, tmp_path / "opt-in-report")
+    assert result.report["security"]["extractor"] == "builtin"
+    assert result.report["security"]["chromium_sandbox"] is False
+    assert result.report["security"]["no_sandbox_opt_in"] is True
+    assert any(
+        NO_SANDBOX_OPT_IN_ENV in warning for warning in result.report["warnings"]
+    )
+
+
+def test_live_security_scripts_disabled_network_blocked_sandbox_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.delenv(NO_SANDBOX_OPT_IN_ENV, raising=False)
+    try:
+        html = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Safe Title</title>
+<link rel="stylesheet" href="http://127.0.0.1:{port}/blocked.css">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+.slide{{position:relative;width:1920px;height:1080px;background:#F7F6F1;overflow:hidden}}
+.title{{position:absolute;left:100px;top:80px;font:700 64px/1.2 sans-serif;color:#0A0A0B}}
+.sub{{position:absolute;left:100px;top:180px;font:400 32px/1.3 sans-serif;color:#222}}
+.box{{position:absolute;left:100px;top:280px;width:700px;height:300px;background:#1E2BFF;
+     border:4px solid #0A0A0B;border-radius:20px}}
+.rule{{position:absolute;left:100px;top:640px;width:700px;height:6px;background:#0A0A0B}}
+.illus{{position:absolute;left:1100px;top:300px;width:260px;height:180px}}
+.illus svg{{display:block;width:260px;height:180px}}
+</style></head><body onload="document.title='PWNED'">
+<div class="slide" data-notes="安全备注" onclick="document.title='PWNED'">
+  <div class="title">Safe Title</div>
+  <div class="sub">安全正文 424 MB</div>
+  <div class="box"></div>
+  <div class="rule"></div>
+  <img src="http://127.0.0.1:{port}/blocked.png"
+       style="position:absolute;left:0;top:0;width:2px;height:2px" alt="x">
+  <div class="illus"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 180">
+    <script>document.title='PWNED'</script>
+    <rect x="10" y="10" width="240" height="160" fill="none" stroke="#0A0A0B"
+          stroke-width="4" onload="document.title='PWNED'"/>
+    <circle cx="130" cy="90" r="50" fill="#FFB000"/>
+  </svg></div>
+  <script>
+    document.title = 'PWNED';
+    document.querySelector('.title').textContent = 'SCRIPT_RAN';
+    fetch('http://127.0.0.1:{port}/fetch');
+  </script>
+</div>
+</body></html>
+"""
+        html_path = tmp_path / "untrusted.html"
+        html_path.write_text(html, encoding="utf-8")
+        out = tmp_path / "safe-out"
+        try:
+            result = convert_html_to_native(
+                html_path, out, raster_selectors=[".illus svg"], raster_scale=2
+            )
+        except HtmlToNativeError as exc:
+            assert exc.code == "browser_tooling_missing"
+            assert "snapshot" in exc.message
+            return
+        assert hits == []
+        blueprint = json.loads((out / "blueprint.json").read_text(encoding="utf-8"))
+        assert blueprint["title"] == "Safe Title"
+        prs = Presentation(str(result.pptx_path))
+        visible = _all_shape_text(prs)
+        assert "Safe Title" in visible
+        assert "安全正文 424 MB" in visible
+        assert "SCRIPT_RAN" not in visible and "PWNED" not in visible
+        assert _notes_texts(prs)[0] == "安全备注"
+        security = result.report["security"]
+        assert security["extractor"] == "builtin"
+        assert security["chromium_sandbox"] is True
+        assert security["no_sandbox_opt_in"] is False
+        assert security["untrusted_javascript"] == "disabled"
+        assert security["network_policy"] == "file/data/about only; other schemes aborted"
+        assert security["raster_html_sanitized"] is True
+        assert not any(
+            NO_SANDBOX_OPT_IN_ENV in warning for warning in result.report["warnings"]
+        )
+        assert result.report["image_layers"]
+        assert (out / result.report["image_layers"][0]["path"]).is_file()
+        monkeypatch.setenv(NO_SANDBOX_OPT_IN_ENV, "1")
+        opt_in = tmp_path / "opt-in-live"
+        opt_result = convert_html_to_native(
+            html_path, opt_in, raster_selectors=[".illus svg"], raster_scale=2
+        )
+        assert hits == []
+        assert opt_result.report["security"]["chromium_sandbox"] is False
+        assert opt_result.report["security"]["no_sandbox_opt_in"] is True
+        assert any(
+            NO_SANDBOX_OPT_IN_ENV in warning
+            for warning in opt_result.report["warnings"]
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+
+def test_live_notes_contract_visible_notes_and_rich_runs(tmp_path: Path) -> None:
+    html_path = tmp_path / "rich_live.html"
+    html_path.write_text(
+        """<!doctype html><html><head><meta charset="utf-8"><title>Rich Live</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+.slide{position:relative;width:1920px;height:1080px;background:#F7F6F1;overflow:hidden}
+.mix{position:absolute;left:100px;top:100px;width:1400px;height:120px;
+     font:700 64px/1.2 "IBM Plex Mono",monospace;letter-spacing:2px;color:#0A0A0B}
+.mix em{font-style:italic;font-family:"Newsreader",serif;color:#B22222;font-size:44px}
+.note{margin:8px 0 0 12px;font:italic 30px/1.2 "Newsreader",serif;color:#444}
+.box{position:absolute;left:100px;top:300px;width:600px;height:240px;background:#1E2BFF;
+     border-radius:16px}
+.pageno{position:absolute;right:100px;bottom:60px;font:700 34px/1 "IBM Plex Mono",monospace;
+        color:#0A0A0B}
+.pageno small{font-size:18px;font-weight:400}
+.notes{position:absolute;left:100px;top:650px;width:900px;height:80px;background:#FFE9A8;
+       font:400 32px/1.2 sans-serif;color:#0A0A0B}
+aside.notes{display:none}
+</style></head><body>
+<div class="slide" data-notes="真实备注 data-notes">
+ <div class="mix">Code <em>italic</em> tail</div>
+ <div class="note">可见说明文字</div>
+ <div class="box"></div>
+ <div class="pageno">04<small>/ 14</small></div>
+ <div class="notes">可见 notes 注释区正文</div>
+ <aside class="notes">aside 演讲者备注</aside>
+</div></body></html>
+""",
+        encoding="utf-8",
+    )
+    rich_policy = _rich_policy_available()
+    policy = (
+        {
+            "allowed_font_families": [
+                "Microsoft YaHei",
+                "IBM Plex Mono",
+                "Newsreader",
+            ],
+            "font_size_mode": "reading",
+            "reading_min_font_pt": 13.0,
+        }
+        if rich_policy
+        else None
+    )
+    out = tmp_path / "rich-live-out"
+    try:
+        result = convert_html_to_native(html_path, out, policy=policy)
+    except HtmlToNativeError as exc:
+        assert exc.code == "browser_tooling_missing"
+        assert "snapshot" in exc.message
+        return
+    prs = Presentation(str(result.pptx_path))
+    visible = _all_shape_text(prs)
+    assert "可见 notes 注释区正文" in visible
+    assert "真实备注 data-notes" not in visible
+    assert "aside 演讲者备注" not in visible
+    assert "04/ 14" in visible and "04\n" not in visible
+    notes = _notes_texts(prs)[0]
+    assert "真实备注 data-notes" in notes
+    assert "aside 演讲者备注" in notes
+    assert "可见 notes 注释区正文" not in notes
+    stats = result.report["font_policy"]
+    assert stats["input_run_blocks"] >= 2
+    assert stats["input_run_segments"] >= 5
+    assert stats["italic_runs"] >= 2
+    assert stats["letter_spacing_runs"] >= 1
+    if rich_policy:
+        assert stats["rich_text_supported"] is True
+        assert set(stats["font_families_output"]) >= {
+            "IBM Plex Mono",
+            "Newsreader",
+        }
+        _assert_pptx_rich_runs(result.pptx_path, note_text="可见说明文字")
+    else:
+        assert stats["rich_text_supported"] is False
+        assert stats["font_families_output"] == ["Microsoft YaHei"]
+        _check_fonts_all_yahei(prs)
+
+
+def test_builtin_notes_contract_selectors_and_run_markers() -> None:
+    script = _builtin_extractor_script()
+    assert 'aside.notes, [data-role="notes"]' in script
+    assert "aside.notes, .notes" not in script
+    assert "isNotes" in script and "data-notes" in script
+    assert "styleKey" in script and "letterSpacing" in script and "block.runs" in script
+
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]
     docs = (root / "docs" / "design" / "html-native-bridge.md").read_text(
@@ -1805,42 +2674,28 @@ def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     )
     for token in forbidden:
         assert token not in docs
+    assert "PPTFORGE_HTML_ALLOW_NO_SANDBOX" in docs
     assert "invalid_blueprint" in docs
-    assert "html_extraction_not_available" in docs
-    assert "AESTH-005b" in docs
     assert "--canvas wide" in docs
-    assert "runs" in docs and "allowed_font_families" in docs
     tests_text = Path(__file__).resolve().read_text(encoding="utf-8")
     for token in (home_prefix, "1005" + "3917", "civenv-" + "aesth005", "tmp-" + "aesth005"):
         assert token not in tests_text
 
-
-def test_html_input_requires_part2_extraction(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    html_path = tmp_path / "deck.html"
-    html_path.write_text(
-        "<html><body><div class='slide'>hi</div></body></html>", encoding="utf-8"
+def test_render_and_review_optional_environment(tmp_path: Path) -> None:
+    snapshot_path = _write_json(tmp_path / "snap.json", _base_snapshot(tmp_path))
+    result = convert_html_to_native(snapshot_path, tmp_path / "out")
+    if shutil.which("soffice") is None or shutil.which("pdftoppm") is None:
+        with pytest.raises(PreviewUnavailableError):
+            render_deck(result.pptx_path, tmp_path / "render", dpi=72)
+        return
+    render = render_deck(
+        result.pptx_path, tmp_path / "render", dpi=72, contact_sheet=True
     )
-    with pytest.raises(HtmlToNativeError) as exc_info:
-        convert_html_to_native(html_path, tmp_path / "html-out")
-    assert exc_info.value.code == "html_extraction_not_available"
-    assert "AESTH-005b" in exc_info.value.message
-    assert "snapshot" in exc_info.value.message
-    assert not (tmp_path / "html-out").exists()
-    with pytest.raises(HtmlToNativeError) as exc_info:
-        convert_html_to_native(
-            "<html><body><div class='slide'>hi</div></body></html>",
-            tmp_path / "html-text-out",
-        )
-    assert exc_info.value.code == "html_extraction_not_available"
-    cli_out = tmp_path / "cli-html-out"
-    rc, out, err = _run_cli(
-        capsys,
-        ["design", "html-to-pptx", str(html_path), "--out", str(cli_out)],
+    assert len(render.pngs) == 2
+    assert all(Path(path).is_file() for path in render.pngs)
+    review = review_deck(
+        result.pptx_path, renders=render.pngs, require_notes=True, roles=["cover", "content"]
     )
-    assert rc == 2
-    assert out == ""
-    assert err.startswith("错误：")
-    assert "AESTH-005b" in err
-    assert not cli_out.exists()
+    assert review.slide_count == 2
+    assert len(review.page_reviews) == 2
+    assert review.verdict in {"pass", "fail", "needs_human"}

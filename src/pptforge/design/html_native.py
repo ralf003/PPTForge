@@ -1,17 +1,25 @@
-"""AESTH-005a core bridge (Part 1): deterministic offline conversion from a
-structured DOM snapshot JSON / mapping or NativeDeckBlueprint into
-:class:`NativeDeckBlueprint` and then native editable PPTX via
-``SlideForgeNativeAdapter.build``.
+"""HTML deck → NativeDeckBlueprint → native editable PPTX bridge (AESTH-005).
 
-Live HTML DOM extraction (system Playwright + Chrome / injected extractor,
-sandbox/network/script isolation and CLI ``.html`` entry) is delivered in
-AESTH-005b (Part 2, stacked on this branch); passing ``.html`` here raises an
-explicit ``html_extraction_not_available`` error.
+Two input paths share one deterministic DOM→blueprint→PPTX mapping:
+
+- Offline / deterministic (CI main path): a structured DOM snapshot JSON (or
+  mapping) → :class:`NativeDeckBlueprint` → ``SlideForgeNativeAdapter.build``.
+- Live HTML DOM extraction: invokes an existing local browser stack
+  (system Playwright Python + Chrome) or an explicitly injected extractor
+  (``extractor`` argument / ``PPTFORGE_HTML_EXTRACTOR``). It never adds a
+  Python dependency and never makes a browser required for CI; missing tooling
+  raises :class:`HtmlToNativeError` with guidance.
+
+The converter keeps body/title/data text as native text boxes, keeps shapes
+and lines native, strips shadows (the adapter strips ``<p:style>``), and only
+rasterizes explicitly selected SVG/complex illustrations to high-DPI
+transparent PNG image layers. Full-page screenshot rasterization is rejected.
 
 Public API:
 - :class:`HtmlToNativeError`
 - :class:`HtmlNativeResult`
 - :func:`snapshot_to_blueprint`
+- :func:`extract_html_snapshot`
 - :func:`convert_html_to_native`
 """
 
@@ -21,11 +29,15 @@ import copy
 import ctypes
 import errno
 import hashlib
+import importlib.util
+import inspect
 import json
 import math
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -66,6 +78,10 @@ CANVAS_STANDARD_IN: tuple[float, float] = (13.333, 7.5)
 CANVAS_WIDE_IN: tuple[float, float] = (20.0, 11.25)
 DEFAULT_MIN_FONT_PT = 13.0
 DEFAULT_MAX_FONT_PT = 200.0
+DEFAULT_RASTER_SCALE = 2.0
+DEFAULT_PAGE_SELECTOR = ".slide"
+DEFAULT_EXTRACTOR_TIMEOUT_S = 180.0
+NO_SANDBOX_OPT_IN_ENV = "PPTFORGE_HTML_ALLOW_NO_SANDBOX"
 
 _NATIVE_TEXT_FIELDS = frozenset(
     getattr(NativeTextBlock, "__dataclass_fields__", {}).keys()
@@ -2963,15 +2979,6 @@ def _stage_images(
     return layers
 
 
-def _html_extraction_unavailable() -> HtmlToNativeError:
-    return _fail(
-        "html_extraction_not_available",
-        "实时 HTML DOM 提取位于 AESTH-005b（Part 2）；Part 1 核心桥接支持 "
-        "DOM snapshot JSON 与 NativeDeckBlueprint JSON/对象。请先抽取 snapshot，"
-        "或在 Part 2 分支使用 .html 实时提取。",
-    )
-
-
 def _load_source(
     source: Any,
     base_dir: str | Path | None,
@@ -2984,21 +2991,21 @@ def _load_source(
     if isinstance(source, str):
         existing = Path(source)
         if not existing.exists() and "<" in source and ">" in source:
-            raise _html_extraction_unavailable()
+            return "html_text", source, None
         path = existing
     elif isinstance(source, Path):
         path = source
     else:
         raise _fail(
             "invalid_input",
-            f"不支持的输入类型：{type(source).__name__}（期望 snapshot JSON、"
-            "NativeDeckBlueprint JSON 或 mapping）",
+            f"不支持的输入类型：{type(source).__name__}（期望 HTML 文件路径、snapshot JSON、"
+            "NativeDeckBlueprint 或 mapping）",
         )
     if not path.is_file():
         raise _fail("input_not_found", "输入文件不存在或不是普通文件")
     suffix = path.suffix.lower()
     if suffix in (".html", ".htm"):
-        raise _html_extraction_unavailable()
+        return "html", path, path
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -3013,10 +3020,10 @@ def _load_source(
         return _classify_mapping(payload), payload, path
     lowered = text.lower()
     if any(token in lowered for token in ("<html", "<!doctype html", "<body", "<section")):
-        raise _html_extraction_unavailable()
+        return "html", path, path
     raise _fail(
         "unrecognized_input",
-        "无法识别输入类型（支持 DOM snapshot JSON 或 NativeDeckBlueprint JSON）",
+        "无法识别输入类型（支持 .html/.htm、DOM snapshot JSON 或 NativeDeckBlueprint JSON）",
     )
 
 
@@ -3079,6 +3086,7 @@ def _build_conversion_report(
     editability: Any,
     source_kind: str,
     output_sha256: str,
+    security: Mapping[str, Any],
 ) -> dict[str, Any]:
     page_rows = [page.to_report() for page in outcome.pages]
     gate_results = adapter_report.get("gate_results", {})
@@ -3166,6 +3174,7 @@ def _build_conversion_report(
         "source": {"kind": source_kind},
         "canvas": dict(outcome.canvas_report),
         "font_policy": dict(outcome.font_policy),
+        "security": dict(security),
         "native_ratio": native_ratio,
         "native_object_count": adapter_report.get("native_object_count", 0),
         "total_object_count": adapter_report.get("total_object_count", 0),
@@ -3213,11 +3222,1557 @@ def _rewrite_adapter_report(report_path: Path) -> dict[str, Any]:
     return cleaned
 
 
+_BUILTIN_EXTRACTOR_SCRIPT = r'''#!/usr/bin/env python3
+import argparse
+import html
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+import re
+
+
+# __SANITIZER__
+
+
+class RasterError(Exception):
+    def __init__(self, message, exit_code):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+EXTRACT_JS = r"""
+([slideIndex, rasterSelectors, pageSelector]) => {
+  const slide = document.querySelectorAll(pageSelector)[slideIndex];
+  if (!slide) return null;
+  const sr = slide.getBoundingClientRect();
+  const W = sr.width;
+  const H = sr.height;
+  const isRaster = (el) => rasterSelectors.some((sel) => {
+    try { return !!el.closest(sel); } catch (e) { return false; }
+  });
+  const isNotes = (el) => {
+    try {
+      return !!el.closest('aside.notes, [data-role="notes"]');
+    } catch (e) { return false; }
+  };
+  function parseColor(str) {
+    if (!str) return null;
+    if (str === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+    const m = str.match(/^rgba?\(([^)]+)\)/);
+    if (!m) return null;
+    const p = m[1].split(',').map((s) => parseFloat(s));
+    if (p.length < 3 || p.some((v) => isNaN(v))) return null;
+    return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+  }
+  const toHex = (c) => '#' + [c.r, c.g, c.b].map((v) =>
+    Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')
+  ).join('').toUpperCase();
+  const blend = (fg, bg) => ({
+    r: fg.r * fg.a + bg.r * (1 - fg.a),
+    g: fg.g * fg.a + bg.g * (1 - fg.a),
+    b: fg.b * fg.a + bg.b * (1 - fg.a),
+    a: 1,
+  });
+  const sbc = parseColor(getComputedStyle(slide).backgroundColor);
+  const slideBg = sbc && sbc.a > 0.001
+    ? blend(sbc, { r: 255, g: 255, b: 255, a: 1 })
+    : { r: 255, g: 255, b: 255, a: 1 };
+  const bgCache = new Map();
+  function effBg(el) {
+    if (!el) return slideBg;
+    if (bgCache.has(el)) return bgCache.get(el);
+    const chain = [];
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      const c = parseColor(getComputedStyle(cur).backgroundColor);
+      if (c && c.a > 0.001) {
+        chain.push(c);
+        if (c.a >= 0.999) break;
+      }
+      cur = cur.parentElement;
+    }
+    let base = slideBg;
+    for (let i = chain.length - 1; i >= 0; i--) base = blend(chain[i], base);
+    bgCache.set(el, base);
+    return base;
+  }
+  const rel = (r) => ({
+    x: r.left - sr.left, y: r.top - sr.top, w: r.width, h: r.height,
+  });
+  const shapes = [];
+  const lines = [];
+  function addShape(px, py, pw, ph, fill, lineColor, lineWidth, dashed, radius, shadow) {
+    let x = Math.max(0, Math.min(px, W));
+    let y = Math.max(0, Math.min(py, H));
+    let w = Math.min(pw, W - x);
+    let h = Math.min(ph, H - y);
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w <= 0.01 || h <= 0.01) return;
+    shapes.push({
+      rect: { x: +x.toFixed(2), y: +y.toFixed(2), w: +w.toFixed(2), h: +h.toFixed(2) },
+      fill: fill || null,
+      line_color: lineColor || null,
+      line_width_px: lineColor ? +lineWidth.toFixed(2) : 1.0,
+      dashed: !!dashed,
+      radius_px: +Math.max(0, radius || 0).toFixed(2),
+      shadow: !!shadow,
+    });
+  }
+  function addLine(x1, y1, x2, y2, color, widthPx, dashed) {
+    const cl = (v, lim) => Math.max(0, Math.min(v, lim));
+    const ax = cl(x1, W);
+    const ay = cl(y1, H);
+    const bx = cl(x2, W);
+    const by = cl(y2, H);
+    if (Math.abs(ax - bx) < 0.01 && Math.abs(ay - by) < 0.01) return;
+    lines.push({
+      x1: +ax.toFixed(2), y1: +ay.toFixed(2), x2: +bx.toFixed(2), y2: +by.toFixed(2),
+      color, width_px: +Math.max(0.1, widthPx).toFixed(2), dashed: !!dashed,
+    });
+  }
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'BR', 'LINK', 'META', 'NOSCRIPT', 'TEMPLATE']);
+  for (const el of slide.querySelectorAll('*')) {
+    const tag = el.tagName.toUpperCase();
+    if (SKIP_TAGS.has(tag)) continue;
+    if (el.closest('svg') || isRaster(el) || isNotes(el)) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) {
+      continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width < 0.8 || r.height < 0.8) continue;
+    const R = rel(r);
+    if (R.x + R.w < -20 || R.x > W + 20 || R.y + R.h < -20 || R.y > H + 20) continue;
+    const bgImage = cs.backgroundImage || '';
+    if (bgImage.includes('repeating-linear-gradient')) {
+      const m = bgImage.match(/rgba?\([^)]+\)/);
+      const gc = m ? parseColor(m[0]) : null;
+      const grid = parseFloat(cs.backgroundSize) || 96;
+      if (gc && gc.a > 0.001 && grid >= 2) {
+        const col = toHex(blend(gc, slideBg));
+        for (let gx = 0; gx < W; gx += grid) addShape(gx, 0, 1, H, col, null, 1, false, 0, false);
+        for (let gy = 0; gy < H; gy += grid) addShape(0, gy, W, 1, col, null, 1, false, 0, false);
+      }
+      continue;
+    }
+    const bg = parseColor(cs.backgroundColor);
+    const hasBg = !!(bg && bg.a > 0.001);
+    const sides = ['Top', 'Right', 'Bottom', 'Left'].map((side) => {
+      const w = parseFloat(cs['border' + side + 'Width']) || 0;
+      const st = cs['border' + side + 'Style'];
+      const cc = parseColor(cs['border' + side + 'Color']);
+      const on = w >= 0.5 && st !== 'none' && st !== 'hidden' && cc && cc.a > 0.001;
+      return {
+        w, on,
+        color: on ? toHex(blend(cc, effBg(el))) : null,
+        dashed: st === 'dashed' || st === 'dotted',
+      };
+    });
+    const uniform = sides.every((s) => s.on && Math.abs(s.w - sides[0].w) < 0.01 &&
+      s.color === sides[0].color);
+    const radiusStr = (cs.borderTopLeftRadius || '0').trim();
+    let radiusPx = parseFloat(radiusStr) || 0;
+    if (radiusStr.endsWith('%')) radiusPx = radiusPx / 100 * Math.min(R.w, R.h);
+    const shadow = !!cs.boxShadow && cs.boxShadow !== 'none';
+    let consumed = false;
+    if (hasBg) {
+      const fill = toHex(bg.a >= 0.999 ? bg : blend(bg, effBg(el.parentElement || el)));
+      if (uniform) {
+        addShape(R.x, R.y, R.w, R.h, fill, sides[0].color, sides[0].w, sides[0].dashed,
+          radiusPx, shadow);
+        consumed = true;
+      } else {
+        addShape(R.x, R.y, R.w, R.h, fill, null, 1, false, radiusPx, shadow);
+      }
+    } else if (uniform) {
+      addShape(R.x, R.y, R.w, R.h, null, sides[0].color, sides[0].w, sides[0].dashed,
+        radiusPx, shadow);
+      consumed = true;
+    }
+    if (!consumed) {
+      const t = sides[0];
+      const rr = sides[1];
+      const b = sides[2];
+      const l = sides[3];
+      if (t.on) {
+        addLine(R.x, R.y + t.w / 2, R.x + R.w, R.y + t.w / 2, t.color, t.w, t.dashed);
+      }
+      if (b.on) {
+        addLine(R.x, R.y + R.h - b.w / 2, R.x + R.w, R.y + R.h - b.w / 2,
+          b.color, b.w, b.dashed);
+      }
+      if (l.on) {
+        addLine(R.x + l.w / 2, R.y, R.x + l.w / 2, R.y + R.h, l.color, l.w, l.dashed);
+      }
+      if (rr.on) {
+        addLine(R.x + R.w - rr.w / 2, R.y, R.x + R.w - rr.w / 2, R.y + R.h,
+          rr.color, rr.w, rr.dashed);
+      }
+    }
+  }
+  const BLOCKISH_EXCLUDE = new Set(['inline', 'contents', 'none']);
+  const isBlockish = (el) => !BLOCKISH_EXCLUDE.has(getComputedStyle(el).display);
+  function styleOf(el) {
+    const cs = getComputedStyle(el);
+    const fs = parseFloat(cs.fontSize) || 16;
+    let lh = parseFloat(cs.lineHeight);
+    if (!lh || isNaN(lh)) lh = fs * 1.2;
+    const cc = parseColor(cs.color) || { r: 0, g: 0, b: 0, a: 1 };
+    const col = toHex(cc.a >= 0.999 ? cc : blend(cc, effBg(el)));
+    const weight = parseInt(cs.fontWeight, 10) || 400;
+    const familyRaw = (cs.fontFamily || '').split(',')[0] || '';
+    const family = familyRaw.replace(/^['"]|['"]$/g, '').trim();
+    const fstyle = (cs.fontStyle || '').toLowerCase();
+    const italic = fstyle === 'italic' || fstyle.startsWith('oblique');
+    let letterSpacing = 0;
+    if (cs.letterSpacing && cs.letterSpacing !== 'normal') {
+      const parsedSpacing = parseFloat(cs.letterSpacing);
+      if (!isNaN(parsedSpacing)) letterSpacing = parsedSpacing;
+    }
+    const ta = (cs.textAlign || 'left').toLowerCase();
+    let align = 'left';
+    if (ta === 'center' || ta === 'centre') align = 'center';
+    else if (ta === 'right' || ta === 'end') align = 'right';
+    return {
+      size: fs, weight, bold: weight >= 600, color: col, lh,
+      pre: !!el.closest('pre'), align, family, italic, letterSpacing,
+    };
+  }
+  const styleKey = (st) => [
+    st.size, st.weight, st.bold, st.italic, st.color, st.family, st.letterSpacing,
+  ].join('|');
+  const ownerMap = new Map();
+  const walker = document.createTreeWalker(slide, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const parent = node.parentElement;
+    if (!parent) continue;
+    if (parent.closest('svg,script,style') || isRaster(parent) || isNotes(parent)) continue;
+    if (!node.textContent || !node.textContent.replace(/\s+/g, '').length) continue;
+    let cur = parent;
+    while (cur && cur !== slide && !isBlockish(cur)) cur = cur.parentElement;
+    if (!cur || cur === slide) continue;
+    const cs = getComputedStyle(cur);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    let arr = ownerMap.get(cur);
+    if (!arr) {
+      arr = [];
+      ownerMap.set(cur, arr);
+    }
+    arr.push(node);
+  }
+  const blocks = [];
+  for (const [el, textNodes] of ownerMap.entries()) {
+    if (!el.getBoundingClientRect) continue;
+    if (el.closest('svg') || isRaster(el) || isNotes(el)) continue;
+    const els = el.getBoundingClientRect();
+    if (els.width < 1 || els.height < 1) continue;
+    const pieces = [];
+    for (const tn of textNodes) {
+      const par = tn.parentElement;
+      const st = styleOf(par);
+      const raw = tn.textContent;
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (ch === '\n' || ch === '\r' || ch === '\t') continue;
+        const range = document.createRange();
+        range.setStart(tn, i);
+        range.setEnd(tn, i + 1);
+        const rects = range.getClientRects();
+        if (!rects.length) continue;
+        const r = rects[0];
+        if (r.width < 0.25 && !st.pre) continue;
+        if (r.width < 0.1 && ch.trim() === '') continue;
+        if (r.height < 0.5) continue;
+        const left = r.left - sr.left;
+        const right = r.right - sr.left;
+        const top = r.top - sr.top;
+        const bottom = r.bottom - sr.top;
+        if (right < -20 || left > W + 20 || bottom < -20 || top > H + 20) continue;
+        pieces.push({ ch, left, right, top, bottom, st });
+      }
+    }
+    if (!pieces.length) continue;
+    pieces.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+    const rawLines = [];
+    for (const p of pieces) {
+      const cy = (p.top + p.bottom) / 2;
+      let ln = null;
+      for (const cand of rawLines) {
+        if (cy >= cand.top - 2 && cy <= cand.bottom + 2) {
+          ln = cand;
+          break;
+        }
+      }
+      if (!ln) {
+        ln = { top: p.top, bottom: p.bottom, pieces: [] };
+        rawLines.push(ln);
+      }
+      ln.pieces.push(p);
+      ln.top = Math.min(ln.top, p.top);
+      ln.bottom = Math.max(ln.bottom, p.bottom);
+    }
+    rawLines.sort((a, b) => a.top - b.top);
+    const lines = [];
+    for (const l of rawLines) {
+      l.pieces.sort((a, b) => a.left - b.left);
+      let prev = null;
+      let lineLeft = Infinity;
+      let lineRight = -Infinity;
+      const chars = [];
+      for (const p of l.pieces) {
+        if (prev) {
+          const preMode = prev.st.pre;
+          const gap = p.left - prev.right;
+          const sizeRef = Math.max(p.st.size, prev.st.size);
+          if (!preMode && gap > 0.22 * sizeRef) {
+            const lastChar = chars.length ? chars[chars.length - 1].ch : '';
+            if (!/\s/.test(lastChar) && !/^\s/.test(p.ch)) {
+              chars.push({ ch: ' ', st: prev.st });
+            }
+          }
+        }
+        chars.push({ ch: p.ch, st: p.st });
+        lineLeft = Math.min(lineLeft, p.left);
+        lineRight = Math.max(lineRight, p.right);
+        prev = p;
+      }
+      const preMode = l.pieces[0].st.pre;
+      const norm = [];
+      if (preMode) {
+        let endIdx = chars.length;
+        while (endIdx > 0 && /\s/.test(chars[endIdx - 1].ch)) endIdx--;
+        for (let i = 0; i < endIdx; i++) norm.push(chars[i]);
+      } else {
+        let lastWasSpace = true;
+        for (const c of chars) {
+          if (/\s/.test(c.ch)) {
+            if (!lastWasSpace) {
+              norm.push({ ch: ' ', st: c.st });
+              lastWasSpace = true;
+            }
+          } else {
+            norm.push(c);
+            lastWasSpace = false;
+          }
+        }
+        while (norm.length && /\s/.test(norm[norm.length - 1].ch)) norm.pop();
+      }
+      const text = norm.map((c) => c.ch).join('');
+      if (!text.length) continue;
+      const styleCounts = new Map();
+      const styleObjects = new Map();
+      for (const c of norm) {
+        const key = styleKey(c.st);
+        styleCounts.set(key, (styleCounts.get(key) || 0) + 1);
+        styleObjects.set(key, c.st);
+      }
+      let best = null;
+      let bestCount = -1;
+      for (const [key, count] of styleCounts.entries()) {
+        const st = styleObjects.get(key);
+        if (!best || st.size > best.size ||
+            (Math.abs(st.size - best.size) < 0.01 && count > bestCount)) {
+          best = st;
+          bestCount = count;
+        }
+      }
+      const runSegments = [];
+      for (const c of norm) {
+        const key = styleKey(c.st);
+        if (runSegments.length && runSegments[runSegments.length - 1].key === key) {
+          runSegments[runSegments.length - 1].text += c.ch;
+        } else {
+          runSegments.push({ key, text: c.ch, st: c.st });
+        }
+      }
+      lines.push({
+        text, left: lineLeft, right: lineRight, top: l.top,
+        bottom: l.bottom, st: best, runs: runSegments,
+      });
+    }
+    if (!lines.length) continue;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    const blockStyleCounts = new Map();
+    const blockStyles = new Map();
+    for (const l of lines) {
+      x0 = Math.min(x0, l.left);
+      y0 = Math.min(y0, l.top);
+      x1 = Math.max(x1, l.right);
+      y1 = Math.max(y1, l.bottom);
+      const key = styleKey(l.st);
+      blockStyleCounts.set(key, (blockStyleCounts.get(key) || 0) + l.text.length);
+      blockStyles.set(key, l.st);
+    }
+    let base = null;
+    let baseChars = -1;
+    for (const [key, count] of blockStyleCounts.entries()) {
+      const st = blockStyles.get(key);
+      if (!base || st.size > base.size ||
+          (Math.abs(st.size - base.size) < 0.01 && count > baseChars)) {
+        base = st;
+        baseChars = count;
+      }
+    }
+    if (!base) continue;
+    const lineHeight = base.size > 0 && base.lh > 0 ? base.lh / base.size : 1.2;
+    const text = lines.map((l) => l.text).join('\n');
+    const blockRuns = [];
+    lines.forEach((l, lineIndex) => {
+      if (lineIndex > 0) {
+        if (blockRuns.length) {
+          blockRuns[blockRuns.length - 1].text += '\n';
+        } else {
+          blockRuns.push({ text: '\n', st: l.st });
+        }
+      }
+      for (const seg of l.runs) {
+        if (!seg.text.trim() && blockRuns.length) {
+          blockRuns[blockRuns.length - 1].text += seg.text;
+          continue;
+        }
+        const key = styleKey(seg.st);
+        const last = blockRuns.length ? blockRuns[blockRuns.length - 1] : null;
+        if (last && styleKey(last.st) === key) {
+          last.text += seg.text;
+        } else {
+          blockRuns.push({ text: seg.text, st: seg.st });
+        }
+      }
+    });
+    const block = {
+      text,
+      rect: {
+        x: +x0.toFixed(2), y: +y0.toFixed(2),
+        w: +(x1 - x0).toFixed(2), h: +(y1 - y0).toFixed(2),
+      },
+      font_size_px: +base.size.toFixed(2),
+      color: base.color,
+      bold: !!base.bold,
+      font_weight: +base.weight,
+      italic: !!base.italic,
+      align: base.align || 'left',
+      valign: 'top',
+      line_height: +Math.min(3, Math.max(0.5, lineHeight)).toFixed(3),
+      letter_spacing_px: +(base.letterSpacing || 0).toFixed(2),
+      pre: !!base.pre,
+    };
+    if (base.family) block.font_family = base.family;
+    if (blockRuns.length > 1) {
+      block.runs = blockRuns.map((seg) => {
+        const run = {
+          text: seg.text,
+          bold: !!seg.st.bold,
+          italic: !!seg.st.italic,
+          color: seg.st.color,
+          font_weight: +seg.st.weight,
+          font_size_px: +seg.st.size.toFixed(2),
+          letter_spacing_px: +(seg.st.letterSpacing || 0).toFixed(2),
+        };
+        if (seg.st.family) run.font_family = seg.st.family;
+        return run;
+      });
+    }
+    blocks.push(block);
+  }
+  const notesParts = [];
+  const slideNotes = slide.getAttribute('data-notes');
+  if (slideNotes && slideNotes.trim()) notesParts.push(slideNotes.trim());
+  for (const el of slide.querySelectorAll('[data-notes]')) {
+    const val = el.getAttribute('data-notes');
+    if (val && val.trim()) notesParts.push(val.trim());
+  }
+  for (const el of slide.querySelectorAll('aside.notes, [data-role="notes"]')) {
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (txt) notesParts.push(txt);
+  }
+  const uniqueNotes = Array.from(new Set(notesParts)).join('\n');
+  return {
+    width: W,
+    height: H,
+    background: toHex(slideBg),
+    role: slide.getAttribute('data-role') || null,
+    notes: uniqueNotes,
+    shapes,
+    lines,
+    text_blocks: blocks,
+  };
+}
+"""
+
+INFO_JS = r"""
+(e, args) => {
+  const slides = document.querySelectorAll(args.selector);
+  const slide = slides[args.index];
+  if (!slide) return null;
+  const r = e.getBoundingClientRect();
+  const sr = slide.getBoundingClientRect();
+  const slideArea = Math.max(1, sr.width * sr.height);
+  const tag = e.tagName.toLowerCase();
+  const isSlide = e === slide || e.contains(slide);
+  let htmlText = "";
+  if (tag !== "svg") {
+    const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (parent && parent.closest("svg")) continue;
+      const text = (node.textContent || "").trim();
+      if (!text) continue;
+      htmlText += text;
+      if (htmlText.length > 32) break;
+    }
+  }
+  return {
+    rect: { x: r.left - sr.left, y: r.top - sr.top, w: r.width, h: r.height },
+    area: r.width * r.height,
+    slideArea, isSlide, tag, htmlText,
+  };
+}
+"""
+
+ISO_JS = r"""
+(e, args) => {
+  const slides = document.querySelectorAll(args.selector);
+  const slide = slides[args.index];
+  const chain = [];
+  let cur = e.parentElement;
+  while (cur && cur !== document.documentElement && cur !== document.body) {
+    let cls = "";
+    if (typeof cur.className === "string") cls = cur.className;
+    chain.push({ tag: cur.tagName.toLowerCase(), cls, id: cur.id || "" });
+    if (cur === slide) break;
+    cur = cur.parentElement;
+  }
+  chain.reverse();
+  return { outer: e.outerHTML, chain };
+}
+"""
+
+def find_chrome(explicit):
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env_chrome = os.environ.get("PPTFORGE_CHROME")
+    if env_chrome:
+        candidates.append(env_chrome)
+    for name in ("google-chrome", "google-chrome-stable", "chromium",
+                 "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for fixed in ("/usr/bin/google-chrome", "/usr/bin/chromium",
+                  "/usr/bin/chromium-browser"):
+        if Path(fixed).is_file():
+            candidates.append(fixed)
+    for cand in candidates:
+        if not cand:
+            continue
+        if os.path.isabs(cand) or os.sep in cand:
+            path = cand
+        else:
+            path = shutil.which(cand)
+        if path and Path(path).is_file() and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def apply_network_block(context):
+    def handler(route):
+        try:
+            scheme = urlparse(route.request.url).scheme.lower()
+        except Exception:
+            scheme = ""
+        if scheme in ("file", "data", "about"):
+            route.continue_()
+        else:
+            route.abort()
+
+    context.route("**/*", handler)
+    try:
+        context.route_web_socket("**/*", lambda ws: ws.close())
+    except Exception:
+        pass
+
+
+def build_iso_html(parts, html_path, style_bundle, width, height):
+    pieces = [
+        "<!doctype html><html><head><meta charset='utf-8'>",
+        "<base href='" + html.escape(html_path.parent.as_uri()) + "/'>",
+    ]
+    for href in style_bundle.get("links", []):
+        href_text = str(href)
+        try:
+            scheme = urlparse(href_text).scheme.lower()
+        except Exception:
+            scheme = ""
+        if scheme not in ("file", "data", ""):
+            continue
+        pieces.append("<link rel='stylesheet' href='" + html.escape(href_text) + "'>")
+    styles = style_bundle.get("styles", "")
+    if styles:
+        styles = re.sub(r"(?i)</style", r"<\/style", styles)
+        pieces.append("<style>" + styles + "</style>")
+    override = (
+        "<style>"
+        "html,body{margin:0;padding:0;background:transparent!important;}"
+        "*{box-shadow:none!important;}"
+        "svg{display:block;width:" + str(int(round(width))) +
+        "px;height:" + str(int(round(height))) + "px;}"
+        "</style>"
+    )
+    pieces.append(override)
+    pieces.append("</head><body>")
+    chain = parts.get("chain", [])
+    for anc in chain:
+        tag = anc.get("tag") or "div"
+        tag = re.sub(r"[^a-zA-Z0-9:-]", "", tag) or "div"
+        if tag in ("script", "style", "html", "body"):
+            tag = "div"
+        cls = html.escape(str(anc.get("cls", "")), quote=True)
+        ident = html.escape(str(anc.get("id", "")), quote=True)
+        style = (
+            "background:transparent!important;border:none!important;"
+            "box-shadow:none!important;position:static!important;"
+            "padding:0!important;margin:0!important;width:auto!important;"
+            "height:auto!important;display:block!important;overflow:visible!important;"
+        )
+        attr = " class='" + cls + "'" if cls else ""
+        if ident:
+            attr += " id='" + ident + "'"
+        pieces.append("<" + tag + attr + " style=\"" + style + "\">")
+    pieces.append(_sanitize_active_markup(str(parts.get("outer", ""))))
+    for anc in reversed(chain):
+        tag = anc.get("tag") or "div"
+        tag = re.sub(r"[^a-zA-Z0-9:-]", "", tag) or "div"
+        if tag in ("script", "style", "html", "body"):
+            tag = "div"
+        pieces.append("</" + tag + ">")
+    pieces.append("</body></html>")
+    return "".join(pieces)
+
+
+def rasterize_page_assets(browser, page, html_path, slide_index, page_no, selectors,
+                          assets_dir, scale, page_selector, style_bundle):
+    assets = []
+    slide_loc = page.locator(page_selector).nth(slide_index)
+    for sel_idx, selector in enumerate(selectors):
+        try:
+            els = slide_loc.locator(selector)
+            count = els.count()
+        except Exception as exc:
+            raise RasterError("EXTRACTOR_ERROR: 栅格化选择器无效", 1) from exc
+        for j in range(count):
+            el = els.nth(j)
+            info = el.evaluate(INFO_JS, {"selector": page_selector, "index": slide_index})
+            if not info:
+                continue
+            rect = info["rect"]
+            if rect["w"] < 2 or rect["h"] < 2:
+                continue
+            if info["isSlide"] or info["area"] >= 0.90 * info["slideArea"]:
+                raise RasterError(
+                    "FULL_PAGE_RASTER: 禁止整页截图/整页位图；请只选择局部 SVG/插画元素",
+                    5,
+                )
+            if info["tag"] != "svg" and info["htmlText"].strip():
+                raise RasterError(
+                    "RASTER_TARGET_HAS_TEXT: 栅格化目标包含 HTML 文本；"
+                    "正文/标题/数据必须保留为原生文本，请只选择 SVG 插画",
+                    6,
+                )
+            parts = el.evaluate(ISO_JS, {"selector": page_selector, "index": slide_index})
+            iso_html = build_iso_html(parts, html_path, style_bundle, rect["w"], rect["h"])
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".raster-", suffix=".html", dir=str(assets_dir)
+            )
+            os.close(tmp_fd)
+            tmp_path = Path(tmp_name)
+            try:
+                tmp_path.write_text(iso_html, encoding="utf-8")
+                iso_ctx = browser.new_context(
+                    viewport={
+                        "width": max(1, int(round(rect["w"]))),
+                        "height": max(1, int(round(rect["h"]))),
+                    },
+                    device_scale_factor=float(scale),
+                    java_script_enabled=False,
+                    service_workers="block",
+                )
+                apply_network_block(iso_ctx)
+                iso_page = iso_ctx.new_page()
+                try:
+                    iso_page.goto(tmp_path.as_uri(), wait_until="load")
+                    try:
+                        iso_page.evaluate("document.fonts.ready.then(() => true)")
+                    except Exception:
+                        pass
+                    iso_page.wait_for_timeout(200)
+                    png_name = "p%02d-raster%d-%d.png" % (page_no, sel_idx, j)
+                    png_path = assets_dir / png_name
+                    iso_page.screenshot(path=str(png_path), omit_background=True)
+                finally:
+                    iso_ctx.close()
+                alt = "高 DPI 透明 PNG 插画图层（%g× 栅格化）" % float(scale)
+                rel = assets_dir.name + "/" + png_name
+                assets.append({
+                    "path": rel,
+                    "rect": {
+                        "x": rect["x"], "y": rect["y"],
+                        "w": rect["w"], "h": rect["h"],
+                    },
+                    "fit": "stretch",
+                    "alt": alt,
+                    "raster_scale": float(scale),
+                })
+            finally:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    return assets
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--html", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--assets-dir", required=True)
+    ap.add_argument("--page-selector", default=".slide")
+    ap.add_argument("--raster-selector", action="append", default=[])
+    ap.add_argument("--raster-pages", default="")
+    ap.add_argument("--raster-scale", type=float, default=2.0)
+    ap.add_argument("--chrome", default=None)
+    ap.add_argument("--allow-no-sandbox", action="store_true")
+    ap.add_argument("--viewport-width", type=int, default=1920)
+    ap.add_argument("--viewport-height", type=int, default=1080)
+    args = ap.parse_args()
+    html_path = Path(args.html).resolve()
+    out_path = Path(args.out).resolve()
+    assets_dir = Path(args.assets_dir).resolve()
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    raster_pages = {int(x) for x in args.raster_pages.split(",") if x.strip()}
+    chrome = find_chrome(args.chrome)
+    if args.chrome and not chrome:
+        print("CHROME_MISSING: 指定的 Chrome 可执行文件不可用", file=sys.stderr)
+        return 3
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        print("PLAYWRIGHT_MISSING: 无法导入 playwright", file=sys.stderr)
+        return 3
+    launch_args = ["--force-color-profile=srgb", "--font-render-hinting=none"]
+    if args.allow_no_sandbox:
+        launch_args.insert(0, "--no-sandbox")
+    context = None
+    browser = None
+    profile_dir = None
+    try:
+        with sync_playwright() as p:
+            profile_dir = Path(
+                tempfile.mkdtemp(prefix="pptforge-browser-profile-")
+            )
+            launch_kwargs = {
+                "user_data_dir": str(profile_dir),
+                "headless": True,
+                "args": launch_args,
+                "java_script_enabled": False,
+                "service_workers": "block",
+                "viewport": {
+                    "width": args.viewport_width,
+                    "height": args.viewport_height,
+                },
+                "device_scale_factor": 1,
+            }
+            if chrome:
+                launch_kwargs["executable_path"] = chrome
+            try:
+                context = p.chromium.launch_persistent_context(**launch_kwargs)
+            except Exception as exc:
+                detail = str(exc).splitlines()[0] if str(exc) else "launch failed"
+                hint = ""
+                if not args.allow_no_sandbox:
+                    hint = (
+                        "；默认启用 Chromium 沙箱。若在受信任本地环境因沙箱限制"
+                        "无法启动，可显式设置 PPTFORGE_HTML_ALLOW_NO_SANDBOX=1"
+                        "（会记录安全告警）"
+                    )
+                print(
+                    "CHROME_MISSING: 无法启动 Chrome/Chromium: " + detail + hint,
+                    file=sys.stderr,
+                )
+                return 3
+            apply_network_block(context)
+            browser = context.browser
+            if browser is None:
+                print("EXTRACTOR_ERROR: 无法获取浏览器实例", file=sys.stderr)
+                return 1
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(html_path.as_uri(), wait_until="load")
+            try:
+                page.evaluate("document.fonts.ready.then(() => true)")
+            except Exception:
+                pass
+            page.wait_for_timeout(400)
+            slide_count = page.locator(args.page_selector).count()
+            if slide_count <= 0:
+                print("PAGE_SELECTOR_EMPTY: " + args.page_selector, file=sys.stderr)
+                return 4
+            title = page.title()
+            style_bundle = page.evaluate(
+                "() => ({"
+                "styles: Array.from(document.querySelectorAll('style'))"
+                ".map((s) => s.textContent || '').join('\\n'),"
+                "links: Array.from(document.querySelectorAll('link[rel=\"stylesheet\"]'))"
+                ".map((l) => l.href).filter(Boolean)"
+                "})"
+            )
+            pages = []
+            root_w = None
+            root_h = None
+            for i in range(slide_count):
+                page_no = i + 1
+                active = args.raster_selector
+                if raster_pages and page_no not in raster_pages:
+                    active = []
+                images = []
+                if active:
+                    images = rasterize_page_assets(
+                        browser, page, html_path, i, page_no, active,
+                        assets_dir, args.raster_scale, args.page_selector, style_bundle,
+                    )
+                data = page.evaluate(
+                    EXTRACT_JS, [i, active, args.page_selector]
+                )
+                if not data:
+                    print("PAGE_SELECTOR_EMPTY: " + args.page_selector, file=sys.stderr)
+                    return 4
+                width = float(data["width"])
+                height = float(data["height"])
+                if root_w is None:
+                    root_w = width
+                    root_h = height
+                elif abs(width - root_w) > 0.5 or abs(height - root_h) > 0.5:
+                    print("PAGE_SIZE_MISMATCH: 页面尺寸不一致", file=sys.stderr)
+                    return 7
+                pages.append({
+                    "role": data.get("role"),
+                    "background": data["background"],
+                    "notes": data.get("notes", ""),
+                    "shapes": data["shapes"],
+                    "lines": data["lines"],
+                    "text_blocks": data["text_blocks"],
+                    "images": images,
+                })
+    except RasterError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.exit_code
+    except Exception as exc:
+        detail = str(exc).splitlines()[0] if str(exc) else "extractor error"
+        print("EXTRACTOR_ERROR: " + detail, file=sys.stderr)
+        return 1
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
+        if profile_dir is not None:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+    snapshot = {
+        "schema_version": 1,
+        "kind": "dom_snapshot",
+        "title": (title or "HTML Deck").strip() or "HTML Deck",
+        "width_px": root_w,
+        "height_px": root_h,
+        "pages": pages,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+def _allow_no_sandbox() -> bool:
+    value = os.environ.get(NO_SANDBOX_OPT_IN_ENV, "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _builtin_browser_args(allow_no_sandbox: bool = False) -> list[str]:
+    args = ["--force-color-profile=srgb", "--font-render-hinting=none"]
+    if allow_no_sandbox:
+        args.insert(0, "--no-sandbox")
+    return args
+
+
+def _extractor_kind(extractor: Any | None) -> str:
+    if callable(extractor):
+        return "injected_callable"
+    if extractor is not None:
+        return "injected_external"
+    if os.environ.get("PPTFORGE_HTML_EXTRACTOR", "").strip():
+        return "injected_external"
+    return "builtin"
+
+
+def _security_report(
+    source_kind: str, extractor: Any | None
+) -> tuple[dict[str, Any], list[str]]:
+    if source_kind not in ("html", "html_text"):
+        return (
+            {
+                "input_trust": "structured_offline",
+                "extractor": None,
+                "chromium_sandbox": None,
+                "no_sandbox_opt_in": None,
+                "isolated_profile": None,
+                "network_policy": None,
+                "untrusted_javascript": None,
+                "raster_html_sanitized": None,
+                "trust_boundary": (
+                    "离线 snapshot/blueprint 不启动浏览器；仅按 base_dir 相对路径读取本地图片"
+                ),
+            },
+            [],
+        )
+    kind = _extractor_kind(extractor)
+    if kind == "builtin":
+        allow_no_sandbox = _allow_no_sandbox()
+        warnings: list[str] = []
+        if allow_no_sandbox:
+            warnings.append(
+                f"Chromium 沙箱已按显式 opt-in（{NO_SANDBOX_OPT_IN_ENV}）关闭；"
+                "仅限可信输入，默认启用沙箱"
+            )
+        return (
+            {
+                "input_trust": "untrusted_html",
+                "extractor": "builtin",
+                "chromium_sandbox": not allow_no_sandbox,
+                "no_sandbox_opt_in": allow_no_sandbox,
+                "isolated_profile": True,
+                "network_policy": "file/data/about only; other schemes aborted",
+                "untrusted_javascript": "disabled",
+                "raster_html_sanitized": True,
+                "trust_boundary": (
+                    "内置提取器把输入 HTML 视为不可信：默认启用 Chromium 沙箱、"
+                    "禁用页面脚本、阻止非本地网络请求、使用隔离临时 profile，"
+                    "并在栅格隔离页移除 script/事件处理器/javascript: URL"
+                ),
+            },
+            warnings,
+        )
+    return (
+        {
+            "input_trust": "untrusted_html",
+            "extractor": kind,
+            "chromium_sandbox": None,
+            "no_sandbox_opt_in": None,
+            "isolated_profile": None,
+            "network_policy": None,
+            "untrusted_javascript": None,
+            "raster_html_sanitized": None,
+            "trust_boundary": (
+                "外部提取器由调用方自行保证沙箱、网络隔离与内容清洗；桥接不控制其浏览器行为"
+            ),
+        },
+        [],
+    )
+
+
+def _sanitize_active_markup(markup: str) -> str:
+    """Strip script-capable elements/attributes from an HTML/SVG fragment."""
+    import html as _html
+    import re as _re
+    from html.parser import HTMLParser
+
+    blocked = {
+        "script", "iframe", "object", "embed", "applet", "frame", "frameset",
+    }
+    event_attr = _re.compile(r"(?i)^on[a-z0-9_:\-]+$")
+    dangerous_value = _re.compile(
+        r"(?is)^\s*(javascript|vbscript|data\s*:\s*text/html)"
+    )
+    attr_re = _re.compile(
+        r"(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)"
+        r"(\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?"
+    )
+    tag_re = _re.compile(r"(?s)^<\s*([a-zA-Z0-9:_-]+)(.*?)(/?>)$")
+
+    def sanitize_start_tag(raw_tag: str) -> str:
+        match = tag_re.match(raw_tag)
+        if not match:
+            return ""
+        tag_name = match.group(1)
+        attrs_raw = match.group(2)
+        kept: list[str] = []
+        for attr_match in attr_re.finditer(attrs_raw):
+            name = attr_match.group(1)
+            value_raw = attr_match.group(3) or ""
+            low = name.lower()
+            if event_attr.match(name):
+                continue
+            if low in ("srcdoc",):
+                continue
+            if low in ("href", "xlink:href", "src", "action", "formaction"):
+                value = _html.unescape(value_raw).strip().strip("\"'")
+                if dangerous_value.match(value):
+                    continue
+            kept.append(attr_match.group(0).strip())
+        suffix = "/>" if raw_tag.rstrip().endswith("/>") else ">"
+        attr_text = (" " + " ".join(kept)) if kept else ""
+        return "<" + tag_name + attr_text + suffix
+
+    class _Sanitizer(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.parts: list[str] = []
+            self.skip_depth = 0
+            self.open_tags: list[tuple[str, str]] = []
+
+        def handle_starttag(self, tag: str, attrs: object) -> None:
+            low = tag.lower()
+            if self.skip_depth:
+                if low in blocked:
+                    self.skip_depth += 1
+                return
+            if low in blocked:
+                self.skip_depth = 1
+                return
+            raw = self.get_starttag_text() or ("<" + tag + ">")
+            cleaned = sanitize_start_tag(raw) or ("<" + tag + ">")
+            self.parts.append(cleaned)
+            name_match = tag_re.match(cleaned)
+            original = name_match.group(1) if name_match else tag
+            if not cleaned.rstrip().endswith("/>"):
+                self.open_tags.append((low, original))
+
+        def handle_startendtag(self, tag: str, attrs: object) -> None:
+            low = tag.lower()
+            if self.skip_depth or low in blocked:
+                return
+            raw = self.get_starttag_text() or ("<" + tag + "/>")
+            cleaned = sanitize_start_tag(raw) or ("<" + tag + "/>")
+            if not cleaned.rstrip().endswith("/>"):
+                cleaned = cleaned[:-1] + "/>"
+            self.parts.append(cleaned)
+
+        def handle_endtag(self, tag: str) -> None:
+            low = tag.lower()
+            if self.skip_depth:
+                if low in blocked:
+                    self.skip_depth -= 1
+                return
+            if low in blocked:
+                return
+            original = tag
+            for index in range(len(self.open_tags) - 1, -1, -1):
+                if self.open_tags[index][0] == low:
+                    original = self.open_tags[index][1]
+                    del self.open_tags[index:]
+                    break
+            self.parts.append("</" + original + ">")
+
+        def handle_data(self, data: str) -> None:
+            if not self.skip_depth:
+                self.parts.append(data)
+
+        def handle_entityref(self, name: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("&" + name + ";")
+
+        def handle_charref(self, name: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("&#" + name + ";")
+
+        def handle_comment(self, data: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("<!--" + data + "-->")
+
+        def handle_decl(self, decl: str) -> None:
+            if not self.skip_depth:
+                self.parts.append("<!" + decl + ">")
+
+        def handle_pi(self, data: str) -> None:
+            pass
+
+        def unknown_decl(self, data: str) -> None:
+            pass
+
+    parser = _Sanitizer()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception:
+        return _html.escape(_re.sub(r"(?is)<[^>]*>", "", markup))
+    return "".join(parser.parts)
+
+
+def _builtin_extractor_script() -> str:
+    sanitizer_source = inspect.getsource(_sanitize_active_markup).rstrip() + "\n"
+    return _BUILTIN_EXTRACTOR_SCRIPT.replace("# __SANITIZER__\n", sanitizer_source)
+
+
 def _sanitize_error_detail(text: str) -> str:
     cleaned = redact_report_text(text or "").replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) > 400:
         cleaned = cleaned[:400] + "..."
     return cleaned or "未知错误"
+
+
+def _normalize_raster_selectors(raster_selectors: Any) -> list[str]:
+    if raster_selectors is None:
+        return []
+    if isinstance(raster_selectors, str):
+        raw = [raster_selectors]
+    elif isinstance(raster_selectors, (list, tuple)):
+        raw = list(raster_selectors)
+    else:
+        raise _fail("invalid_argument", "raster_selectors 必须是字符串或字符串序列")
+    result: list[str] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise _fail(
+                "invalid_argument", f"raster_selectors[{index}] 必须是非空字符串"
+            )
+        result.append(item.strip())
+    return result
+
+
+def _normalize_raster_pages(raster_pages: Any) -> list[int]:
+    if raster_pages is None:
+        return []
+    raw_items: list[Any]
+    if isinstance(raster_pages, str):
+        if not raster_pages.strip():
+            return []
+        raw_items = [part.strip() for part in raster_pages.split(",") if part.strip()]
+        try:
+            values = [int(part) for part in raw_items]
+        except ValueError as exc:
+            raise _fail(
+                "invalid_argument", "raster_pages 必须是逗号分隔的正整数页码"
+            ) from exc
+    elif isinstance(raster_pages, int) and not isinstance(raster_pages, bool):
+        values = [raster_pages]
+    elif isinstance(raster_pages, (list, tuple)):
+        values = []
+        for item in raster_pages:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise _fail("invalid_argument", "raster_pages 必须只包含整数页码")
+            values.append(item)
+    else:
+        raise _fail(
+            "invalid_argument", "raster_pages 必须是页码序列或逗号分隔字符串"
+        )
+    for value in values:
+        if value < 1:
+            raise _fail("invalid_argument", "raster_pages 页码必须 >= 1")
+    return sorted(set(values))
+
+
+def _validate_raster_scale(raster_scale: Any) -> float:
+    if not _is_number(raster_scale) or not math.isfinite(float(raster_scale)):
+        raise _fail("invalid_argument", "raster_scale 必须是有限数值")
+    value = float(raster_scale)
+    if not (1.0 <= value <= 8.0):
+        raise _fail("invalid_argument", "raster_scale 必须在 1..8 之间")
+    return value
+
+
+def _validate_timeout(timeout_s: Any) -> float:
+    if not _is_number(timeout_s) or not math.isfinite(float(timeout_s)):
+        raise _fail("invalid_argument", "extractor_timeout_s 必须是有限数值")
+    value = float(timeout_s)
+    if value <= 0:
+        raise _fail("invalid_argument", "extractor_timeout_s 必须大于 0")
+    return value
+
+
+def _check_python_has_playwright(candidate: str) -> str | None:
+    raw = Path(candidate).expanduser()
+    if os.sep in candidate or (os.altsep and os.altsep in candidate):
+        resolved = str(raw)
+        if not raw.is_file():
+            return None
+    else:
+        found = shutil.which(candidate)
+        if not found:
+            return None
+        resolved = found
+    try:
+        proc = subprocess.run(
+            [resolved, "-c", "import playwright.sync_api"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return resolved if proc.returncode == 0 else None
+
+
+def _discover_playwright_python() -> str:
+    override = os.environ.get("PPTFORGE_HTML_EXTRACTOR_PYTHON", "").strip()
+    if override:
+        resolved = _check_python_has_playwright(override)
+        if resolved:
+            return resolved
+        raise _fail(
+            "browser_tooling_missing",
+            "环境变量 PPTFORGE_HTML_EXTRACTOR_PYTHON 指定的解释器不可用或未安装 "
+            "Playwright；请修正该环境变量，或改用 snapshot JSON / 注入外部提取器",
+        )
+    try:
+        if importlib.util.find_spec("playwright.sync_api") is not None:
+            return sys.executable
+    except (ImportError, ValueError):
+        pass
+    candidates: list[str] = []
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for fixed in ("/usr/bin/python3", "/usr/local/bin/python3"):
+        if Path(fixed).is_file():
+            candidates.append(fixed)
+    seen: set[str] = set()
+    for candidate in candidates:
+        real = os.path.realpath(candidate)
+        if real in seen:
+            continue
+        seen.add(real)
+        resolved = _check_python_has_playwright(candidate)
+        if resolved:
+            return resolved
+    raise _fail(
+        "browser_tooling_missing",
+        "HTML 实时 DOM 提取需要本机已有 Playwright（Python）与 Chrome/Chromium；"
+        "当前环境未发现可用工具。请安装 Playwright/Chrome，或通过 "
+        "PPTFORGE_HTML_EXTRACTOR / extractor 注入外部提取器；"
+        "CI/离线场景请直接使用 snapshot JSON。",
+    )
+
+
+def _discover_chrome(explicit: str | None) -> str | None:
+    selected = explicit if explicit is not None else os.environ.get("PPTFORGE_CHROME")
+    if selected is not None and str(selected).strip():
+        raw = str(selected).strip()
+        path = raw if os.path.isabs(raw) else shutil.which(raw)
+        if path and Path(path).is_file() and os.access(path, os.X_OK):
+            return path
+        raise _fail(
+            "browser_tooling_missing",
+            "指定的 Chrome/Chromium 路径不可用（请检查 chrome_path 或 PPTFORGE_CHROME）",
+        )
+    for name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+        "microsoft-edge",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+    for fixed in (
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ):
+        candidate_path = Path(fixed)
+        if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
+            return fixed
+    return None
+
+
+def _resolve_extractor_file(path: Path) -> list[str]:
+    if path.suffix.lower() == ".py":
+        return [sys.executable, str(path)]
+    if os.access(path, os.X_OK):
+        return [str(path)]
+    raise _fail(
+        "invalid_extractor",
+        "外部提取器文件不可执行（非 .py 文件需要可执行权限）",
+    )
+
+
+def _resolve_extractor_command(extractor: Any) -> list[str] | None:
+    spec = extractor
+    if spec is None:
+        env_value = os.environ.get("PPTFORGE_HTML_EXTRACTOR", "").strip()
+        if not env_value:
+            return None
+        spec = env_value
+    if isinstance(spec, Path):
+        path = spec.expanduser()
+        if not path.is_file():
+            raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
+        return _resolve_extractor_file(path)
+    if not isinstance(spec, str):
+        raise _fail(
+            "invalid_extractor",
+            "extractor 必须是可调用对象、命令字符串、脚本路径或 None",
+        )
+    raw = spec.strip()
+    if not raw:
+        raise _fail("invalid_extractor", "extractor 不能为空")
+    # Existing paths (including paths with spaces or non-ASCII characters) are
+    # direct executable/script specs and must NOT go through shell-like splitting.
+    direct_path = Path(raw).expanduser()
+    if direct_path.is_file():
+        return _resolve_extractor_file(direct_path)
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        raise _fail("invalid_extractor", "extractor 命令引号不匹配") from exc
+    if not parts:
+        raise _fail("invalid_extractor", "extractor 不能为空")
+    if len(parts) == 1:
+        token = parts[0]
+        path = Path(token).expanduser()
+        if path.is_file():
+            return _resolve_extractor_file(path)
+        found = shutil.which(token)
+        if found:
+            return [found]
+        raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
+    first = parts[0]
+    path = Path(first).expanduser()
+    if path.is_file():
+        return _resolve_extractor_file(path) + parts[1:]
+    if os.sep in first or (os.altsep and os.altsep in first) or first.endswith(".py"):
+        raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
+    if shutil.which(first) is None:
+        raise _fail("extractor_not_found", "外部提取器命令不存在或不可执行")
+    return parts
+
+def _extract_snapshot_with_workspace(
+    html_path: Path,
+    *,
+    assets_dir: Path,
+    page_selector: str,
+    raster_selectors: Sequence[str],
+    raster_pages: Sequence[int],
+    raster_scale: float,
+    extractor: Any,
+    timeout_s: float,
+    chrome_path: str | None,
+) -> dict[str, Any]:
+    if not isinstance(page_selector, str) or not page_selector.strip():
+        raise _fail("invalid_argument", "page_selector 必须是非空字符串")
+    if not html_path.is_file():
+        raise _fail("input_not_found", "HTML 输入文件不存在或不是普通文件")
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    options = {
+        "page_selector": page_selector,
+        "raster_selectors": list(raster_selectors),
+        "raster_pages": list(raster_pages),
+        "raster_scale": raster_scale,
+        "assets_dir": str(assets_dir.resolve()),
+        "base_dir": str(assets_dir.resolve().parent),
+    }
+    if callable(extractor):
+        try:
+            raw = extractor(html_path, options)
+        except HtmlToNativeError:
+            raise
+        except Exception as exc:
+            raise _fail(
+                "extractor_failed",
+                f"外部提取器执行失败：{_sanitize_error_detail(str(exc))}",
+            ) from exc
+        if not isinstance(raw, Mapping):
+            raise _fail("extractor_invalid_output", "外部提取器必须返回 snapshot 对象")
+        payload: dict[str, Any] = dict(raw)
+    else:
+        command = _resolve_extractor_command(extractor)
+        tmpdir = Path(tempfile.mkdtemp(prefix="pptforge-extract-"))
+        try:
+            snapshot_out = tmpdir / "snapshot.json"
+            builtin = False
+            chrome: str | None = None
+            if command is None:
+                python_exe = _discover_playwright_python()
+                chrome = _discover_chrome(chrome_path)
+                script_path = tmpdir / "extract_dom.py"
+                script_path.write_text(_builtin_extractor_script(), encoding="utf-8")
+                command = [python_exe, str(script_path)]
+                builtin = True
+            full_command = [
+                *command,
+                "--html",
+                str(html_path.resolve()),
+                "--out",
+                str(snapshot_out),
+                "--assets-dir",
+                str(assets_dir.resolve()),
+                "--page-selector",
+                page_selector,
+                "--raster-scale",
+                f"{raster_scale:g}",
+            ]
+            for selector in raster_selectors:
+                full_command.extend(["--raster-selector", selector])
+            if raster_pages:
+                full_command.extend(
+                    ["--raster-pages", ",".join(str(page) for page in raster_pages)]
+                )
+            if builtin and chrome:
+                full_command.extend(["--chrome", chrome])
+            if builtin and _allow_no_sandbox():
+                full_command.append("--allow-no-sandbox")
+            try:
+                proc = subprocess.run(
+                    full_command,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    env=os.environ.copy(),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise _fail(
+                    "extractor_timeout", f"HTML DOM 提取超时（>{timeout_s:g}s）"
+                ) from exc
+            except OSError as exc:
+                raise _fail(
+                    "extractor_failed",
+                    f"无法启动提取器：{_sanitize_error_detail(str(exc))}",
+                ) from exc
+            if proc.returncode != 0:
+                stderr = proc.stderr or ""
+                if "CHROME_MISSING" in stderr or "PLAYWRIGHT_MISSING" in stderr:
+                    raise _fail(
+                        "browser_tooling_missing",
+                        "HTML 实时提取需要本机已有 Playwright（Python）与 "
+                        "Chrome/Chromium（默认启用沙箱）；无法启动浏览器。"
+                        "请安装/配置浏览器（可设置 PPTFORGE_CHROME）；若在受信任本地"
+                        f"环境因沙箱限制无法启动，可显式设置 {NO_SANDBOX_OPT_IN_ENV}=1"
+                        "（会记录安全告警），或改用 snapshot JSON / 注入外部提取器。",
+                    )
+                if "FULL_PAGE_RASTER" in stderr:
+                    raise _fail(
+                        "full_page_raster_forbidden",
+                        "禁止整页截图/整页位图；请只选择局部 SVG/插画元素",
+                    )
+                if "RASTER_TARGET_HAS_TEXT" in stderr:
+                    raise _fail(
+                        "raster_target_has_text",
+                        "栅格化目标包含 HTML 文本；正文/标题/数据必须保留为原生文本",
+                    )
+                if "PAGE_SELECTOR_EMPTY" in stderr:
+                    raise _fail(
+                        "page_selector_empty",
+                        "未找到匹配页面选择器的页面（默认 .slide），请检查 page_selector",
+                    )
+                if "PAGE_SIZE_MISMATCH" in stderr:
+                    raise _fail("page_size_mismatch", "各页尺寸不一致，无法统一映射")
+                detail = _sanitize_error_detail(
+                    stderr or proc.stdout or f"exit {proc.returncode}"
+                )
+                raise _fail("extractor_failed", f"HTML DOM 提取失败：{detail}")
+            if not snapshot_out.is_file():
+                raise _fail("extractor_failed", "外部提取器未生成 snapshot JSON")
+            try:
+                parsed = json.loads(snapshot_out.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise _fail("extractor_invalid_output", "提取器输出不是合法 JSON") from exc
+            if not isinstance(parsed, Mapping):
+                raise _fail("extractor_invalid_output", "提取器输出根必须是对象")
+            payload = dict(parsed)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    try:
+        _parse_snapshot(payload)
+    except HtmlToNativeError as exc:
+        raise _fail(
+            exc.code, f"提取器输出非法：{exc.message}", exc.issues
+        ) from exc
+    return payload
+
+
+def extract_html_snapshot(
+    html_path: str | Path,
+    *,
+    assets_dir: str | Path | None = None,
+    page_selector: str = DEFAULT_PAGE_SELECTOR,
+    raster_selectors: Sequence[str] = (),
+    raster_pages: Sequence[int] | str | None = None,
+    raster_scale: float = DEFAULT_RASTER_SCALE,
+    extractor: Any | None = None,
+    timeout_s: float = DEFAULT_EXTRACTOR_TIMEOUT_S,
+    chrome_path: str | None = None,
+) -> dict[str, Any]:
+    """Extract a structured DOM snapshot from an HTML deck.
+
+    Live extraction uses an injected callable (``extractor(html_path, options)``),
+    an external command/script (``extractor`` or ``PPTFORGE_HTML_EXTRACTOR``),
+    or the built-in Playwright+Chrome extractor discovered from the system.
+    Browser tooling is never a Python dependency; missing tools raise
+    :class:`HtmlToNativeError` with code ``browser_tooling_missing``.
+    """
+    path = Path(html_path)
+    if not path.is_file():
+        raise _fail("input_not_found", "HTML 输入文件不存在或不是普通文件")
+    selectors = _normalize_raster_selectors(raster_selectors)
+    pages = _normalize_raster_pages(raster_pages)
+    scale = _validate_raster_scale(raster_scale)
+    timeout = _validate_timeout(timeout_s)
+    created_root: Path | None = None
+    if assets_dir is None:
+        if selectors:
+            raise _fail(
+                "assets_dir_required",
+                "使用 raster_selectors 时需要显式提供 assets_dir（或调用 convert_html_to_native）",
+            )
+        created_root = Path(tempfile.mkdtemp(prefix="pptforge-html-extract-"))
+        assets_path = created_root / "assets"
+    else:
+        assets_path = Path(assets_dir)
+        if assets_path.exists() and not assets_path.is_dir():
+            raise _fail("invalid_argument", "assets_dir 必须是目录")
+    try:
+        payload = _extract_snapshot_with_workspace(
+            path,
+            assets_dir=assets_path,
+            page_selector=page_selector,
+            raster_selectors=selectors,
+            raster_pages=pages,
+            raster_scale=scale,
+            extractor=extractor,
+            timeout_s=timeout,
+            chrome_path=chrome_path,
+        )
+        if created_root is not None:
+            parsed = _parse_snapshot(payload)
+            has_images = any(page.images for page in parsed.pages)
+            if has_images:
+                raise _fail(
+                    "assets_dir_required",
+                    "提取结果包含图片层；请显式提供 assets_dir 或使用 convert_html_to_native",
+                )
+        return payload
+    finally:
+        if created_root is not None:
+            shutil.rmtree(created_root, ignore_errors=True)
 
 
 def _ensure_parent_dirs(parent: Path) -> list[Path]:
@@ -3418,6 +4973,13 @@ def convert_html_to_native(
     max_font_pt: float = DEFAULT_MAX_FONT_PT,
     policy: AdapterGatePolicy | Mapping[str, Any] | None = None,
     base_dir: str | Path | None = None,
+    page_selector: str = DEFAULT_PAGE_SELECTOR,
+    raster_selectors: Sequence[str] = (),
+    raster_pages: Sequence[int] | str | None = None,
+    raster_scale: float = DEFAULT_RASTER_SCALE,
+    extractor: Any | None = None,
+    extractor_timeout_s: float = DEFAULT_EXTRACTOR_TIMEOUT_S,
+    chrome_path: str | None = None,
 ) -> HtmlNativeResult:
     """Convert an HTML deck / DOM snapshot / NativeDeckBlueprint to native PPTX.
 
@@ -3434,6 +4996,12 @@ def convert_html_to_native(
     min_value, max_value = _validate_font_bounds(min_font_pt, max_font_pt)
     adapter_policy = _resolve_adapter_policy(policy, min_value)
     allowed_families, fallback_family = _policy_font_settings(adapter_policy)
+    selectors = _normalize_raster_selectors(raster_selectors)
+    raster_page_list = _normalize_raster_pages(raster_pages)
+    scale = _validate_raster_scale(raster_scale)
+    timeout = _validate_timeout(extractor_timeout_s)
+    if not isinstance(page_selector, str) or not page_selector.strip():
+        raise _fail("invalid_argument", "page_selector 必须是非空字符串")
     source_kind, payload, source_path = _load_source(source, base_dir)
     if base_dir is not None:
         base_dir_path = Path(base_dir)
@@ -3483,9 +5051,39 @@ def convert_html_to_native(
         assets_dir = work_root / "assets"
         pkg_dir = stage_root / "pkg"
         assets_dir.mkdir(parents=True, exist_ok=True)
-        assert outcome is not None
-        image_base = base_dir_path
-        source_report_kind = source_kind
+        if source_kind in ("html", "html_text"):
+            if source_kind == "html_text":
+                html_file = stage_root / "input.html"
+                html_file.write_text(str(payload), encoding="utf-8")
+            else:
+                html_file = Path(payload)
+            snapshot = _extract_snapshot_with_workspace(
+                html_file,
+                assets_dir=assets_dir,
+                page_selector=page_selector,
+                raster_selectors=selectors,
+                raster_pages=raster_page_list,
+                raster_scale=scale,
+                extractor=extractor,
+                timeout_s=timeout,
+                chrome_path=chrome_path,
+            )
+            outcome = _snapshot_to_outcome(
+                snapshot,
+                canvas=canvas,
+                title=title_override,
+                author=author_override,
+                min_font_pt=min_value,
+                max_font_pt=max_value,
+                allowed_families=allowed_families,
+                fallback_family=fallback_family,
+            )
+            image_base = work_root
+            source_report_kind = source_kind
+        else:
+            assert outcome is not None
+            image_base = base_dir_path
+            source_report_kind = source_kind
         image_layers = _stage_images(
             outcome.blueprint,
             base_dir=image_base,
@@ -3566,6 +5164,12 @@ def convert_html_to_native(
                 raise _fail("adapter_report_error", "适配器 report.json 结构非法")
             adapter_report = dict(loaded)
         output_sha = _sha256_file(staged_pptx)
+        security, security_warnings = _security_report(
+            source_report_kind, extractor
+        )
+        for warning in security_warnings:
+            if warning not in outcome.warnings:
+                outcome.warnings.append(warning)
         conversion_report = _build_conversion_report(
             outcome,
             image_layers=image_layers,
@@ -3573,6 +5177,7 @@ def convert_html_to_native(
             editability=editability,
             source_kind=source_report_kind,
             output_sha256=output_sha,
+            security=security,
         )
         if is_file_target:
             _commit_file_noreplace(staged_pptx, out_path)
@@ -3625,12 +5230,16 @@ __all__ = [
     "CANVAS_WIDE_IN",
     "CONVERSION_REPORT_SCHEMA_VERSION",
     "DEFAULT_CANVAS",
+    "DEFAULT_EXTRACTOR_TIMEOUT_S",
     "DEFAULT_MAX_FONT_PT",
     "DEFAULT_MIN_FONT_PT",
+    "DEFAULT_PAGE_SELECTOR",
+    "DEFAULT_RASTER_SCALE",
     "SNAPSHOT_SCHEMA_VERSION",
     "CanvasSpec",
     "HtmlNativeResult",
     "HtmlToNativeError",
     "convert_html_to_native",
+    "extract_html_snapshot",
     "snapshot_to_blueprint",
 ]
