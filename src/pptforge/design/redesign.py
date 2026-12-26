@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -112,7 +113,7 @@ PREVIEW_DIR_NAME = "preview"
 _PREVIEW_FILE_RE = re.compile(r"^slide-\d+\.png$")
 _MAX_WARNING_TEXT = 300
 _MAX_LIMITATION_TEXT = 360
-_OVERLAP_RETRY_LIMITS: tuple[int, ...] = (12, 8)
+_OVERLAP_RETRY_LIMITS: tuple[int, ...] = (24, 18, 12, 8)
 _ZIP_FIXED_DATETIME = (1980, 1, 1, 0, 0, 0)
 
 
@@ -485,7 +486,14 @@ def _paginate_dense_bullets(
         ):
             element = slide.elements[0]
             items = list(element.items)
-            parts = [items[i : i + max_items] for i in range(0, len(items), max_items)]
+            page_count = math.ceil(len(items) / max_items)
+            base, remainder = divmod(len(items), page_count)
+            parts: list[list[str]] = []
+            cursor = 0
+            for part_index in range(page_count):
+                size = base + (1 if part_index < remainder else 0)
+                parts.append(items[cursor : cursor + size])
+                cursor += size
             for part_index, chunk in enumerate(parts):
                 title = (
                     slide.title
@@ -647,7 +655,7 @@ def _render_preview(
         "visual": {
             "status": "passed" if visual.ok else "issues",
             "ok": bool(visual.ok),
-            "blocking": False,
+            "blocking": True,
             "issues": [_safe_warning(issue) for issue in visual.issues],
             "pages": pages,
         },
@@ -702,8 +710,8 @@ def _design_limitations(
         )
     elif isinstance(visual, Mapping) and visual.get("ok") is False:
         limitations.append(
-            "渲染视觉门（--preview）存在非阻断告警（轻量纸本风格墨迹/留白阈值待标定）；"
-            "已如实记录 quality.visual，不声称视觉门通过。"
+            "渲染视觉门（--preview）未通过：视觉门在 --preview 下为阻断门禁，"
+            "不提交交付包，不声称质量门通过。"
         )
     if review_verdict == "needs_human":
         limitations.append(
@@ -755,8 +763,49 @@ def _design_warnings(
     if isinstance(visual, Mapping) and visual.get("ok") is False:
         issues = visual.get("issues", [])
         count = len(issues) if isinstance(issues, list) else 0
-        warnings.append(f"渲染视觉门存在 {count} 项非阻断告警（详见 quality.visual）")
+        warnings.append(f"渲染视觉门存在 {count} 项阻断问题（详见 quality.visual）")
     return _dedupe([_safe_warning(item) for item in warnings if str(item).strip()])
+
+
+def _warning_summary(
+    content: ContentOutlineResult,
+    conversion: Mapping[str, Any],
+    adaptation: Mapping[str, Any] | None,
+    preview_info: Mapping[str, Any],
+    total_warnings: int,
+) -> dict[str, Any]:
+    by_reason: dict[str, int] = {}
+    by_source_kind: dict[str, int] = {}
+    for item in content.unsupported:
+        by_reason[item.reason] = by_reason.get(item.reason, 0) + 1
+        by_source_kind[item.source_kind] = by_source_kind.get(item.source_kind, 0) + 1
+    conv_warnings = conversion.get("warnings", [])
+    conv_count = len(conv_warnings) if isinstance(conv_warnings, list) else 0
+    visual = preview_info.get("visual", {})
+    visual_issues = visual.get("issues", []) if isinstance(visual, Mapping) else []
+    visual_count = len(visual_issues) if isinstance(visual_issues, list) else 0
+    accounted = (
+        len(content.unsupported)
+        + conv_count
+        + visual_count
+        + (1 if adaptation else 0)
+    )
+    return {
+        "total": total_warnings,
+        "unsupported": {
+            "total": len(content.unsupported),
+            "by_reason": dict(sorted(by_reason.items())),
+            "by_source_kind": dict(sorted(by_source_kind.items())),
+            "note": (
+                "未映射源元素逐条记录于 content.unsupported（脱敏 source_kind/reason/detail）；"
+                "正文/数字/notes 以 adapter semantic 门枚举校验为准，不从 warning 数量推断。"
+            ),
+        },
+        "conversion_warning_count": conv_count,
+        "adaptation_count": 1 if adaptation else 0,
+        "visual_issue_count": visual_count,
+        "design_notice_count": max(0, total_warnings - accounted),
+    }
 
 
 def _build_report(
@@ -791,7 +840,21 @@ def _build_report(
         "policy_ok": bool(gates_map.get("adapter_policy_ok", False)),
         "editability_ok": bool(editability.ok),
     }
-    blocking_ok = all(quality_gates.values())
+    visual_info = preview_info.get("visual", {})
+    visual_rendered = bool(preview_info.get("rendered"))
+    visual_ok = visual_info.get("ok") if isinstance(visual_info, Mapping) else None
+    blocking_ok = all(quality_gates.values()) and (
+        visual_ok is True if visual_rendered else True
+    )
+    blocking_gates = [
+        "adapter.static",
+        "adapter.ooxml",
+        "adapter.semantic",
+        "adapter.policy",
+        "editability",
+    ]
+    if visual_rendered:
+        blocking_gates.append("visual")
     content_source = content.provenance.get("source", {})
     content_source_map = content_source if isinstance(content_source, Mapping) else {}
     outline_roles = [slide.role for slide in outline.slides]
@@ -868,13 +931,7 @@ def _build_report(
         "quality": {
             "ok": blocking_ok,
             "blocking": True,
-            "blocking_gates": [
-                "adapter.static",
-                "adapter.ooxml",
-                "adapter.semantic",
-                "adapter.policy",
-                "editability",
-            ],
+            "blocking_gates": blocking_gates,
             "static": {"ok": quality_gates["static_ok"]},
             "ooxml": {"ok": quality_gates["ooxml_ok"]},
             "semantic": {"ok": quality_gates["semantic_ok"]},
@@ -905,6 +962,9 @@ def _build_report(
         "artifacts": dict(artifacts),
         "limitations": list(limitations),
         "warnings": list(warnings),
+        "warnings_summary": _warning_summary(
+            content, conversion, adaptation, preview_info, len(warnings)
+        ),
     }
     return report
 
@@ -1459,6 +1519,14 @@ def redesign_source(
                     "pages": [],
                 },
             }
+        if preview and preview_info.get("visual", {}).get("ok") is not True:
+            visual_info = preview_info.get("visual", {})
+            issues = visual_info.get("issues", [])
+            raise RedesignError(
+                f"渲染视觉门未通过（{len(issues)} 项问题；--preview 下视觉门为阻断门禁）",
+                code="quality_gate_failed",
+                issues=[str(item) for item in issues[:10]],
+            )
         limitations = _design_limitations(
             design_source=design_source,
             render_style_id=render_style_id,

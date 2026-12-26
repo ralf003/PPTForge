@@ -1370,8 +1370,91 @@ class _BaseStyle:
         else:
             content_bottom = int(self.layout["content_bottom_px"])
         height = max(1, content_bottom - content_top)
+        if (
+            callout is None
+            and len(elements) == 1
+            and elements[0].kind == "text"
+            and not elements[0].title.strip()
+            and not elements[0].caption.strip()
+            and elements[0].text.strip()
+        ):
+            self.statement_text(
+                s, elements[0], self.ctx.mx, content_top, self.ctx.content_w, height
+            )
+            self.footer(s, slide, index, total)
+            return
         self.render_region(s, elements, self.ctx.mx, content_top, self.ctx.content_w, height)
         self.footer(s, slide, index, total)
+
+    def statement_text(
+        self,
+        s: _SlideCanvas,
+        element: SlideElement,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+    ) -> None:
+        pad_x = self.d(56)
+        pad_y = self.d(48)
+        inner_w = max(40.0, w - 2 * pad_x)
+        max_size = self.type["item_name"]
+        min_size = self.type["footnote"]
+        line_height = 1.42
+        max_inner_h = max(1.0, h - 2 * pad_y)
+        paragraphs = [line for line in element.text.split("\n") if line.strip()]
+        selected_size = min_size
+        for candidate in range(max_size, min_size - 1, -1):
+            widest = max(
+                (_line_width_px(line, float(candidate)) for line in paragraphs),
+                default=0.0,
+            )
+            if (
+                widest <= inner_w * 0.92
+                and max(1, len(paragraphs)) * candidate * line_height <= max_inner_h
+            ):
+                selected_size = candidate
+                break
+        size = selected_size
+        text_h = self.fit_height(element.text, inner_w, size, line_height)
+        panel_h = min(h, max(h * 0.56, text_h + 2 * pad_y))
+        panel_y = y + (h - panel_h) / 2
+        if self.style_id == "editorial":
+            fill = "panel"
+            color = "on_accent"
+            stroke = None
+        elif self.style_id == "technical":
+            fill = "panel"
+            color = "ink"
+            stroke = "accent_alt"
+        else:
+            fill = "accent"
+            color = "on_accent"
+            stroke = None
+        s.shape(
+            x,
+            panel_y,
+            w,
+            panel_h,
+            fill=fill,
+            stroke=stroke,
+            stroke_px=float(self.ctx.hairline_px) if stroke else 0.0,
+            role="statement-panel",
+        )
+        s.text(
+            x + pad_x,
+            panel_y + pad_y,
+            inner_w,
+            max(1.0, panel_h - 2 * pad_y),
+            element.text,
+            font="body",
+            size=size,
+            color=color,
+            weight=self.weights["strong"],
+            line_height=line_height,
+            valign="middle",
+            role="body",
+        )
 
     def _as_timeline_element(self, element: SlideElement) -> SlideElement:
         if element.kind == "timeline":
@@ -2939,6 +3022,79 @@ class _EditorialStyle(_BaseStyle):
         if element.text.strip():
             y, h = self._draw_intro(s, element, x, y, w, h)
         n = len(element.items)
+        if n == 0:
+            return
+        if n > 12:
+            col_gap = float(self.ctx.layout_gap("column_gap_px"))
+            cols = 2
+            col_w = (w - col_gap * (cols - 1)) / cols
+            line_height = 1.32
+            flow_gap = 6.0
+            block_w = 46.0
+            block_h = 40.0
+            body_w = max(40.0, col_w - block_w - self.d(12) - 32.0)
+            half = math.ceil(n / 2)
+            column_items = [element.items[:half], element.items[half:]]
+            sizes = (
+                self.type["body"],
+                34,
+                32,
+                30,
+                28,
+                self.type["footnote"],
+            )
+            size = self.type["footnote"]
+            for candidate in sizes:
+                col_heights = [0.0] * cols
+                for ci, items in enumerate(column_items):
+                    for item in items:
+                        lines = _wrapped_line_count(item, body_w, candidate)
+                        col_heights[ci] += lines * candidate * line_height + flow_gap
+                if max(col_heights) - flow_gap <= h:
+                    size = candidate
+                    break
+            num_size = self.type["footnote"]
+            start_index = 0
+            for ci, items in enumerate(column_items):
+                cx = x + ci * (col_w + col_gap)
+                top = 0.0
+                for offset, item in enumerate(items):
+                    idx = start_index + offset
+                    lines = _wrapped_line_count(item, body_w, size)
+                    item_h = lines * size * line_height
+                    cy = y + top
+                    s.shape(cx, cy, block_w, block_h, fill="accent", role="bullet-number-block")
+                    s.text(
+                        cx,
+                        cy,
+                        block_w,
+                        block_h,
+                        f"{idx + 1:02d}",
+                        font="display",
+                        size=num_size,
+                        color="on_accent",
+                        weight=self.weights["display"],
+                        align="center",
+                        valign="middle",
+                        line_height=1.0,
+                        role="bullet-number",
+                    )
+                    s.text(
+                        cx + block_w + self.d(12),
+                        cy,
+                        body_w,
+                        item_h,
+                        item,
+                        font="body",
+                        size=size,
+                        color="ink",
+                        weight=self.weights["body"],
+                        line_height=line_height,
+                        role="bullet",
+                    )
+                    top += item_h + flow_gap
+                start_index += len(items)
+            return
         cols = 2 if n > 6 else 1
         rows = math.ceil(n / cols)
         col_gap = self.ctx.layout_gap("column_gap_px")
@@ -3704,42 +3860,69 @@ class _SwissStyle(_BaseStyle):
             role="kicker",
         )
         number = f"{index + 1:02d}"
-        num_w = min(760.0, w * 0.46)
+        content_bottom = int(self.layout["content_bottom_px"])
+        panel_w = min(700.0, w * 0.38)
+        panel_gap = self.d(56)
+        panel_h = min(600.0, max(420.0, float(content_bottom - top - 120)))
+        panel_x = x + w - panel_w
+        panel_y = float(top)
+        s.shape(panel_x, panel_y, panel_w, panel_h, fill="accent", role="section-panel")
+        pad = self.d(40)
         num_size = self.fit(
             number,
-            num_w,
-            self.type["stat"] * 1.0,
+            max(40.0, panel_w - 2 * pad),
+            max(40.0, panel_h - 2 * pad),
             self.type["stat"],
             self.type["section"],
             0.95,
             single_line=True,
         )
-        num_h = _round_int(num_size * 0.95)
         s.text(
-            x,
-            top,
-            num_w,
-            num_h,
+            panel_x + pad,
+            panel_y + pad,
+            max(40.0, panel_w - 2 * pad),
+            max(40.0, panel_h - 2 * pad),
             number,
             font="display",
             size=num_size,
-            color="accent",
+            color="on_accent",
             weight=self.weights["heading"],
+            align="center",
+            valign="middle",
             line_height=0.95,
             role="section-number",
         )
-        cursor: float = float(top + num_h + self.d(6))
-        title_w = w * 0.78
-        max_h = 260.0
-        size = self.fit(
+        title_w = max(120.0, w - panel_w - panel_gap)
+        max_h = min(260.0, panel_h - 40.0)
+        single_size = self.fit(
             slide.title,
             title_w,
             max_h,
-            self.type["section"],
-            self.type["item_name"],
-            1.1,
+            self.type["cover_title"],
+            self.type["caption"],
+            1.05,
+            single_line=True,
         )
-        title_h = self.fit_height(slide.title, title_w, size, 1.1, max_h=max_h)
+        widest_line = max(
+            (_line_width_px(line, float(single_size)) for line in slide.title.split("\n")),
+            default=0.0,
+        )
+        single_fits = (
+            widest_line <= title_w * 0.94 and single_size * 1.05 <= max_h * 0.98
+        )
+        if single_fits:
+            size = single_size
+        else:
+            size = self.fit(
+                slide.title,
+                title_w,
+                max_h,
+                self.type["cover_title"],
+                self.type["caption"],
+                1.05,
+            )
+        title_h = self.fit_height(slide.title, title_w, size, 1.05, max_h=max_h)
+        cursor: float = panel_y + max(0.0, (panel_h - title_h) / 2 - self.d(10))
         s.text(
             x,
             cursor,
@@ -3750,16 +3933,25 @@ class _SwissStyle(_BaseStyle):
             size=size,
             color="ink",
             weight=self.weights["heading"],
-            line_height=1.1,
+            line_height=1.05,
             role="title",
         )
         cursor += title_h + self.d(16)
-        cursor = self._add_action_title(
-            s, slide, x, cursor, title_w, font="display", max_size=self.type["item_name"]
-        )
-        if slide.action_title.strip():
-            cursor += self.d(8)
-        self._add_subtitle(s, slide, x, cursor, title_w * 0.9, max_size=self.type["body"])
+        if slide.action_title.strip() and cursor < panel_y + panel_h - 40:
+            cursor = self._add_action_title(
+                s, slide, x, cursor, title_w, font="display", max_size=self.type["item_name"]
+            )
+            if cursor < panel_y + panel_h - 20:
+                cursor += self.d(8)
+        if slide.subtitle.strip() and cursor < panel_y + panel_h - 30:
+            self._add_subtitle(
+                s,
+                slide,
+                x,
+                cursor,
+                title_w * 0.94,
+                max_size=self.type["body"],
+            )
         self.footer(s, slide, index, total)
 
     def layout_agenda(self, s: _SlideCanvas, slide: SlideSpec, index: int, total: int) -> None:
@@ -3797,7 +3989,7 @@ class _SwissStyle(_BaseStyle):
             entries = [(pair.label, pair.value) for pair in list_el.pairs]
         n = len(entries)
         row_h = rows_h / max(1, n)
-        num_w = min(100.0, rows_w * 0.085)
+        num_w = min(120.0, rows_w * 0.085)
         title_w = min(360.0, rows_w * 0.3) if any(lbl for lbl, _ in entries) else 0.0
         for idx, (entry_label, body) in enumerate(entries):
             row_y = content_top + idx * row_h
@@ -3809,13 +4001,13 @@ class _SwissStyle(_BaseStyle):
                 max(3.0, float(self.ctx.hairline_px) + 1.0),
                 role="agenda-rule",
             )
-            pad_top = self.d(12)
+            pad_top = self.d(8)
             num_text = f"{idx + 1:02d}"
             num_size = self.fit(
                 num_text,
                 num_w,
                 max(1.0, row_h - pad_top),
-                self.type["item_name"],
+                self.type["page_title"],
                 self.type["caption"],
                 1.0,
                 single_line=True,
@@ -3863,9 +4055,9 @@ class _SwissStyle(_BaseStyle):
                     body,
                     d_w,
                     max(1.0, row_h - pad_top),
-                    self.type["body"],
+                    self.type["page_title"],
                     self.type["footnote"],
-                    1.35,
+                    1.15,
                 )
                 s.text(
                     d_x,
@@ -3877,7 +4069,7 @@ class _SwissStyle(_BaseStyle):
                     size=b_size,
                     color="muted" if entry_label else "ink",
                     weight=self.weights["body"],
-                    line_height=1.35,
+                    line_height=1.15,
                     role="agenda-desc",
                 )
         if panel_el is not None:
@@ -3908,56 +4100,263 @@ class _SwissStyle(_BaseStyle):
         if element.text.strip():
             y, h = self._draw_intro(s, element, x, y, w, h)
         n = len(element.items)
-        cols = min(int(self.layout["bullets_columns"]), max(1, n))
-        rows = math.ceil(n / cols)
-        gap_x = self.ctx.layout_gap("column_gap_px")
-        gap_y = self.ctx.layout_gap("row_gap_px")
-        cell_w = (w - gap_x * (cols - 1)) / cols
-        cell_h = (h - gap_y * (rows - 1)) / rows
+        if n == 0:
+            return
+        gap_x = float(self.ctx.layout_gap("column_gap_px"))
+        gap_y = float(self.ctx.layout_gap("row_gap_px"))
+        if n <= 6:
+            row_h = h / n
+            num_w = min(160.0, max(112.0, w * 0.09))
+            num_gap = self.d(14)
+            body_w = max(80.0, w - num_w - num_gap)
+            pad = self.d(20)
+            inner_h = max(24.0, row_h - 2 * pad)
+            line_height = 1.3
+            min_px = self.type["footnote"]
+            max_px = self.type["page_title"]
+            multi_wrap_w = body_w * 0.92
+            rows_layout: list[tuple[int, float]] = []
+            rows_fit = True
+            for item in element.items:
+                single_size = self.fit(
+                    item,
+                    body_w,
+                    inner_h,
+                    max_px,
+                    min_px,
+                    line_height,
+                    single_line=True,
+                )
+                widest = max(
+                    (_line_width_px(line, float(single_size)) for line in item.split("\n")),
+                    default=0.0,
+                )
+                single_ok = (
+                    widest <= body_w * 0.94 and single_size * line_height <= inner_h * 0.98
+                )
+                if single_ok:
+                    b_size = single_size
+                    needed = self.fit_height(item, body_w, b_size, line_height)
+                    if needed > inner_h:
+                        rows_fit = False
+                        break
+                    body_h = needed
+                else:
+                    b_size = self.fit(
+                        item,
+                        multi_wrap_w,
+                        inner_h,
+                        max_px,
+                        min_px,
+                        line_height,
+                    )
+                    needed = self.fit_height(item, multi_wrap_w, b_size, line_height)
+                    if needed > inner_h:
+                        rows_fit = False
+                        break
+                    body_h = needed
+                rows_layout.append((b_size, body_h))
+            if rows_fit:
+                for idx, item in enumerate(element.items):
+                    b_size, body_h = rows_layout[idx]
+                    row_y = y + idx * row_h
+                    s.hline(
+                        x,
+                        row_y,
+                        w,
+                        "accent" if idx == 0 else "ink",
+                        max(3.0, float(self.ctx.hairline_px) + 1.0),
+                        role="point-rule",
+                    )
+                    num = f"{idx + 1:02d}"
+                    num_size = self.fit(
+                        num,
+                        num_w,
+                        inner_h,
+                        self.type["page_title"],
+                        self.type["caption"],
+                        1.0,
+                        single_line=True,
+                    )
+                    block_y = row_y + pad
+                    s.shape(
+                        x,
+                        block_y,
+                        num_w,
+                        inner_h,
+                        fill="accent",
+                        role="point-number-block",
+                    )
+                    s.text(
+                        x,
+                        block_y,
+                        num_w,
+                        inner_h,
+                        num,
+                        font="display",
+                        size=num_size,
+                        color="on_accent",
+                        weight=self.weights["heading"],
+                        align="center",
+                        valign="middle",
+                        line_height=1.05,
+                        role="point-number",
+                    )
+                    body_y = row_y + max(pad, (row_h - body_h) / 2)
+                    s.text(
+                        x + num_w + num_gap,
+                        body_y,
+                        body_w,
+                        body_h,
+                        item,
+                        font="body",
+                        size=b_size,
+                        color="ink",
+                        weight=self.weights["body"],
+                        line_height=line_height,
+                        role="point",
+                    )
+                return
+        if n <= 12:
+            cols = 2 if n in (2, 4) else min(int(self.layout["bullets_columns"]), n)
+            rows = math.ceil(n / cols)
+            cell_w = (w - gap_x * (cols - 1)) / cols
+            cell_h = (h - gap_y * (rows - 1)) / rows
+            max_px = self.type["body"]
+            for idx, item in enumerate(element.items):
+                col = idx % cols
+                row = idx // cols
+                cx = x + col * (cell_w + gap_x)
+                cy = y + row * (cell_h + gap_y)
+                s.hline(
+                    cx,
+                    cy,
+                    cell_w,
+                    "accent" if idx == 0 else "ink",
+                    max(3.0, float(self.ctx.hairline_px)),
+                    role="point-rule",
+                )
+                pad_top = self.d(12)
+                num = f"{idx + 1:02d}"
+                num_h = _round_int(self.type["caption"] * 1.25)
+                s.text(
+                    cx,
+                    cy + pad_top,
+                    cell_w,
+                    num_h,
+                    num,
+                    font="mono",
+                    size=self.type["caption"],
+                    color="accent",
+                    weight=self.weights["label"],
+                    letter_spacing=1.0,
+                    line_height=1.2,
+                    role="point-number",
+                )
+                body_top = cy + pad_top + num_h + self.d(8)
+                body_h = max(1.0, cy + cell_h - body_top)
+                b_size = self.fit(item, cell_w, body_h, max_px, self.type["footnote"], 1.4)
+                s.text(
+                    cx,
+                    body_top,
+                    cell_w,
+                    body_h,
+                    item,
+                    font="body",
+                    size=b_size,
+                    color="ink",
+                    weight=self.weights["body"],
+                    line_height=1.4,
+                    role="point",
+                )
+            return
+        num_w = 42.0
+        num_gap = self.d(24)
+        flow_gap = self.d(12)
+        line_height = 1.35
+        top_pad = self.d(14)
+        avail_h = max(40.0, h - top_pad)
+        sizes = (self.type["body"], 34, 32, 30, 28, self.type["footnote"])
+        chosen: tuple[int, int, float] | None = None
+        for cols in (3, 4, 5):
+            if cols > n:
+                continue
+            col_w = (w - gap_x * (cols - 1)) / cols
+            body_w = max(40.0, col_w - num_w - num_gap)
+            for size in sizes:
+                heights = [0.0] * cols
+                for item in element.items:
+                    ci = min(range(cols), key=lambda c: heights[c])
+                    lines = _wrapped_line_count(item, body_w, size)
+                    heights[ci] += lines * size * line_height + flow_gap
+                if max(heights) - flow_gap <= avail_h:
+                    chosen = (cols, size, col_w)
+                    break
+            if chosen is not None:
+                break
+        if chosen is None:
+            cols = min(5, n)
+            size = self.type["footnote"]
+            col_w = (w - gap_x * (cols - 1)) / cols
+            chosen = (cols, size, col_w)
+        cols, size, col_w = chosen
+        body_w = max(40.0, col_w - num_w - num_gap)
+        num_size = min(self.type["caption"], max(self.type["footnote"], int(size * 0.8)))
+        placements: list[tuple[int, int, float, float]] = []
+        col_heights = [0.0] * cols
         for idx, item in enumerate(element.items):
-            col = idx % cols
-            row = idx // cols
-            cx = x + col * (cell_w + gap_x)
-            cy = y + row * (cell_h + gap_y)
-            s.hline(
-                cx,
-                cy,
-                cell_w,
-                "accent" if idx == 0 else "ink",
-                max(3.0, float(self.ctx.hairline_px)),
-                role="point-rule",
+            ci = min(range(cols), key=lambda c: col_heights[c])
+            top = col_heights[ci]
+            lines = _wrapped_line_count(item, body_w, size)
+            item_h = lines * size * line_height
+            col_heights[ci] += item_h + flow_gap
+            placements.append((idx, ci, top, item_h))
+        rule_color = "ink"
+        rule_w = max(2.0, float(self.ctx.hairline_px))
+        for ci in range(cols):
+            cx = x + ci * (col_w + gap_x)
+            role = "point-rule"
+            s.hline(cx, y, col_w, "accent" if ci == 0 else rule_color, rule_w, role=role)
+        for ci in range(1, cols):
+            vx = x + ci * (col_w + gap_x) - gap_x / 2.0
+            s.vline(
+                vx,
+                y,
+                min(h, top_pad + max(col_heights)),
+                rule_color,
+                rule_w,
+                role="column-rule",
             )
-            pad_top = self.d(12)
+        for idx, ci, top, item_h in placements:
+            item = element.items[idx]
+            cx = x + ci * (col_w + gap_x)
+            cy = y + top_pad + top
             num = f"{idx + 1:02d}"
-            num_h = _round_int(self.type["caption"] * 1.25)
             s.text(
                 cx,
-                cy + pad_top,
-                cell_w,
-                num_h,
+                cy,
+                num_w,
+                max(1.0, min(item_h, num_size * 1.3)),
                 num,
                 font="mono",
-                size=self.type["caption"],
+                size=num_size,
                 color="accent",
                 weight=self.weights["label"],
-                letter_spacing=1.0,
+                letter_spacing=0.5,
                 line_height=1.2,
                 role="point-number",
             )
-            body_top = cy + pad_top + num_h + self.d(8)
-            body_h = max(1.0, cy + cell_h - body_top)
-            b_size = self.fit(item, cell_w, body_h, self.type["body"], self.type["footnote"], 1.4)
             s.text(
-                cx,
-                body_top,
-                cell_w,
-                body_h,
+                cx + num_w + num_gap,
+                cy,
+                body_w,
+                item_h,
                 item,
                 font="body",
-                size=b_size,
+                size=size,
                 color="ink",
                 weight=self.weights["body"],
-                line_height=1.4,
+                line_height=line_height,
                 role="point",
             )
 

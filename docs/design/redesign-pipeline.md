@@ -3,7 +3,8 @@
 - 日期：2026-12-26
 - 分支：`agent/aesth007b-redesign-cli-20261226-1350`
 - 基线：`origin/main` `8218b48`（STYLE-002 #167、AESTH-005a/005b #164/#166、AESTH-006a/b #163/#165、AESTH-007a #169、AESTH-001..004 已合）
-- 范围：`src/pptforge/design/redesign.py`、`src/pptforge/design/__init__.py`（薄导出）、`src/pptforge/cli.py`（新增 `redesign`）、`tests/test_aesth007b_redesign_pipeline.py`、本文件。
+- 更新（AESTH-008，基于 `origin/main` `c002e4e`）：修复真实导出暴露的超密分页过度、稀疏页留白/墨迹不足、`--preview` 视觉门非阻断误导；阈值与角色分档未放宽，标定与实测见 `docs/design/redesign-quality-calibration.md`。
+- 范围：`src/pptforge/design/redesign.py`、`src/pptforge/design/html_template.py`、`src/pptforge/cli.py`、`src/pptforge/design/__init__.py`（薄导出）、`tests/test_aesth007b_redesign_pipeline.py`、`tests/test_aesth008_redesign_quality.py`、本文件与校准文档。
 - 不变量：不新增依赖（仍仅 python-pptx / PyYAML / Pillow）、不改 adapters/editability/critics 核心逻辑、不改旧测试、源文件只读、无联网/LLM/浏览器依赖。
 
 ## 1. 目标与总体架构
@@ -30,7 +31,7 @@ ContentOutlineResult(outline=DeckOutline, provenance, warnings, unsupported)
   adapter gates（static / ooxml / semantic / policy）
   evaluate_editability(deck.pptx, policy=design_source_to_gate_policy(...))
   review_deck(deck.pptx, profile=design_source_to_review_profile(...)) → design-review.json + appendix
-  可选 --preview：soffice→pdftoppm 渲染 PNG + contact sheet；visual gate 指标记录（非阻断）
+  可选 --preview：soffice→pdftoppm 渲染 PNG + contact sheet；visual gate 作为阻断硬门（失败 rc=2 不交付）
   ▼
 原子交付包 out_dir/：deck.pptx、deck.html、outline.json、design-review.json、
   editable-map.json、conversion-report.json、report.json、[preview/、contact-sheet.png]
@@ -42,11 +43,13 @@ ContentOutlineResult(outline=DeckOutline, provenance, warnings, unsupported)
 - 同时调用 `render_html_deck(outline, style_id)` 产出独立静态 `deck.html`（1920×1080，样式内联，含 `data-notes`），供预览/审阅/后续 live HTML 交付。
 - AESTH-005b 的 HTML/blueprint 输入路径未在默认主路径使用，也未在本次新增 live 浏览器提取；后续若需要 live HTML 截图/交互审阅，可在不改交付包契约的前提下作为可选前置步骤接入。
 
-### 1.2 超密要点页确定性续页（重叠回退）
+### 1.2 超密要点页自适应布局与确定性续页回退
 
-真实旧 PPT 常把一页塞入大量要点；STYLE-002 固定网格在极端条数下可能让原生文本框重叠，触发 adapter 质量门 `quality_gate_failed`（"文本框重叠"）。
+真实旧 PPT 常把一页塞入大量要点（如实测 14 页私有稿中单页 34 条）。AESTH-008 起先在版式层消化密度，仅在仍存在文本框重叠时才续页：
 
-- 仅当首次原生转换因文本框重叠失败时触发回退；依次尝试每页上限 12、8 条；续页使用 `dataclasses.replace` 保留 `SlideElement`/`SlideSpec`/`DeckOutline` 全部现有与扩展字段（含 notes/subtitle/action_title/kicker 及未来/子类字段）；
+- **swiss 密集要点（>12 条）**：自适应多栏流式布局（按估算高度在 3/4/5 栏中选择，字号从正文 36px 逐档降到 footnote 26px；列顶与列间细线构成可见网格；编号与正文横向并列），不再使用固定行高网格。实测 34/31 条单页在一个 content 区域内完成转换，不触发续页；`report.outline.slides` 保持 14。
+- **editorial 密集要点（>12 条）**：2 栏流式布局 + 实心强调色编号块，字号自适应；**swiss 稀疏要点（<=6 条）**：全宽编号行 + 强调色编号块 + 顶部细线，正文先尝试单行安全宽度拟合，长条目回退多行 `fit` 并用 `fit_height` 按实际换行计算框高（不超过行内可用高度，必要时回退 3 栏网格避免溢出）；**单文本页**：standalone statement 布局（大字号、垂直居中、实心面板承载正文）；**swiss section**：标题用多行 `fit` + `fit_height(max_h=260)`（短标题仍可单行安全拟合），按实际换行高度设置标题框。所有布局文本均为原生可编辑文本框/形状。
+- 仅当首次原生转换仍因文本框重叠失败时触发回退；依次尝试每页上限 **24、18、12、8** 条（容量高于旧 12/8，避免把 14 页密集稿放大到 31 页）；分块按页数均衡（如 34 条上限 24 → 17+17 两页）；续页使用 `dataclasses.replace` 保留 `SlideElement`/`SlideSpec`/`DeckOutline` 全部现有与扩展字段（含 notes/subtitle/action_title/kicker 及未来/子类字段）；
 - 只拆分"单 elements 且 kind=bullets、条数超上限"的 slide：保留原 role/notes/action_title/subtitle/kicker 与全部条目顺序；首个续页保留原标题，后续页标题追加 `（续N）`；
 - 拆分后重新 `outline_to_snapshot` + `convert_html_to_native`，HTML/outline.json 均以最终大纲为准；
 - `report.outline.adapted=true`、`report.outline.adaptations` 记录 `{page, items, pages}`（只含结构计数，不含正文），limitations/warnings 明确标注；
@@ -66,13 +69,13 @@ pptforge redesign <source> --out <dir> [options]
 | `--style editorial\|swiss\|technical` | 自动 | 不传时按优先级自动解析（见 §3）；无显式风格且无模板/源品牌时预设回退 `swiss`；未知值由 `get_stylepack`/`resolve_design_source` 校验并 rc=2（不使用 argparse choices） |
 | `--template PPTX` | 无 | 用户模板（只读；拒绝位于 `--out` 内或与 `--report` 同路径）；最高优先级解析 provenance；**当前不会注入任意模板母版/主题**，限制写入 report/design-review，不假装已套用 |
 | `--canvas standard\|wide` | `wide` | `standard=13.333×7.5in` / `wide=20×11.25in`（默认与已验 wide 口径一致）；未知值由 `_validate_canvas` 校验并 rc=2（不使用 argparse choices） |
-| `--preview` | 关 | 用现有 render/preview（soffice→pdftoppm）生成逐页 PNG + contact sheet；工具缺失显式报错 rc=2，不产生交付 |
+| `--preview` | 关 | 用现有 render/preview（soffice→pdftoppm）生成逐页 PNG + contact sheet，并执行**阻断式视觉门**（`quality.visual.blocking=true`，未通过 rc=2、不产生/不覆盖交付）；工具缺失显式报错 rc=2 |
 | `--dpi N` | `110` | 预览 DPI（72..300；CLI 解析整数后由 `validate_dpi` 校验，非整数/越界 rc=2） |
 | `--profile NAME` | 自动映射 | 覆盖评审 profile（内置 editorial/consulting/swiss/technical/executive）；未知值 rc=2 |
 | `--report FILE` | 无 | 额外写 `report.json` 副本（必须在交付目录外、不能是源文件）；与交付同事务提交/回滚 |
 | `--json` | 关 | stdout 只输出纯 JSON 摘要（含 ok/status/style/origin/slides/quality_ok/review_verdict/warnings/limitations/artifacts）；失败时 stdout 为空 |
 
-- 成功：rc=0；普通模式输出完成摘要、质量门结论、评审 verdict、限制、预览路径（如启用）。
+- 成功：rc=0；普通模式输出完成摘要、质量门结论（`--preview` 时含“渲染视觉门”）、评审 verdict、限制、预览路径（如启用）。警告只打印分类汇总，不逐条倾倒源装饰形状提示。
 - 所有失败（参数错误、缺失/空/损坏/不支持输入、未知 style/profile、非法 canvas/dpi、模板错误、模板/源只读冲突、adapter 硬门失败、可编辑语义门失败、渲染工具缺失/渲染失败、提交失败）：rc=2，stderr 以 `错误：` 开头，stdout 为空。
 - `redesign` 的 `--style`/`--canvas` 不使用 argparse `choices`，`--dpi` 以字符串接收后在 `_cmd_redesign` 解析，`--out` 缺失也在 `_cmd_redesign` 显式报错；非法参数均经命令错误处理返回 2，不输出 argparse usage/不抛出 `SystemExit`（`main` 仍保留对解析器 `SystemExit` 的统一兜底）。
 - `--out` 在 `Path` 转换前检查原始字符串：`""`/全空白直接参数错误 rc=2，stdout 空且不向 CWD 写任何产物；显式 `--out .` 按原始值区分并仅在源/模板不在该目录树内时允许。
@@ -101,7 +104,7 @@ pptforge redesign <source> --out <dir> [options]
 - 源文件抽取与大纲校验（AESTH-007a）；
 - 原生转换 adapter gates：`static_ok`、`ooxml_ok`、`semantic_ok`、`adapter_policy_ok`、`editability_ok`（`convert_html_to_native` 自身失败会直接抛 `HtmlToNativeError`；报告缺失 `gates` 或 `gates` 非 Mapping 时抛 `RedesignError(code="quality_gate_failed")`，不静默跳过；必需 gate 值必须为布尔 `true`）；
 - 可编辑语义门：`evaluate_editability(deck.pptx, policy=design_source_to_gate_policy(...))`（文本可编辑比例、原生对象比例、notes 覆盖、字体白名单/字号分档等）；写包与提交前再次断言 `report.quality.ok=true` 且 `status=passed`，否则阻断；CLI 仅在 `quality.ok=true` 时打印成功并返回 0；
-- `--preview` 渲染可用性：缺 soffice/pdftoppm 或渲染失败 → rc=2；页数与大纲不一致 → rc=2；
+- `--preview` 渲染可用性与**渲染视觉门**：缺 soffice/pdftoppm、渲染失败、页数与大纲不一致、视觉门未通过（`quality.visual.ok != true`）→ 抛出 `RedesignError(code="quality_gate_failed")` / rc=2，不写交付、不覆盖已有交付，CLI 不打印“质量门通过”；`blocking_gates` 在 `--preview` 时加入 `"visual"`；
 - 交付包提交事务失败 → 回滚并 rc=2；`_cmd_redesign` 对任何非 `quality.ok=true` 结果输出 `错误：` 并返回 rc=2。
 
 ### 4.2 设计评审（离线 heuristic，advisory 记录）
@@ -113,13 +116,13 @@ pptforge redesign <source> --out <dir> [options]
   - 不把 review 伪报为 pass。
 - 阻断判据始终是 §4.1 的 adapter gates + 可编辑语义门。
 
-### 4.3 `--preview` 视觉门（如实记录，不假通过）
+### 4.3 `--preview` 视觉门（阻断硬门，不假通过）
 
-- 渲染 PNG/contact sheet 后运行现有 `run_visual_gates`（按最终 outline 角色映射 cover/section/summary/content），指标写入 `report.quality.visual` / `report.preview.visual`（status=`passed|issues`、ok、issues、逐页 ink_ratio/max_empty_ratio）。
-- 真实私有稿实测：轻量纸本风格（editorial/swiss）在 wide 画布上部分页面墨迹约 11%–15%，低于旧视觉门 15% 下限（swiss 拆页后 13 项告警、13.1%–14.9%）；属于旧阈值对 STYLE-002 浅色风格的标定偏差，本次**不弱化/不改动视觉门阈值**，也不把视觉门标为 passed：
-  - `visual.blocking=false`，`visual.ok=false` 如实记录，limitations/warnings 明确提示"未声称视觉门通过"；
-  - 未使用 `--preview` 时 `visual.status="not_run"`，limitations 明确未执行视觉门；
-  - 是否将视觉门提升为某风格/画布下的硬门，需后续按真实语料重新标定阈值后单独决策。
+- 渲染 PNG/contact sheet 后运行 `run_visual_gates`（按最终 outline 角色映射 cover/section/summary/content），指标写入 `report.quality.visual` / `report.preview.visual`（status=`passed|issues`、ok、blocking=true、issues、逐页 ink_ratio/max_empty_ratio）。
+- **阈值与角色分档保持 `gates/visual.py` 既有标定，不放宽**：内容页 ink≥15% 且最大空白块≤28%；cover 2%/72%、section 2%/70%、summary 2%/60%；深底满版页沿用既有防假红豁免。空白/极低墨迹页仍会被判失败（见 `tests/test_aesth008_redesign_quality.py`）。
+- 修复靠布局与排版而非放宽门禁：swiss section 改为“标题 + 实心强调色章节号面板”，单文本页改为大字号实心 statement 面板，稀疏要点页改全宽编号行+强调色编号块，密集要点页自适应多栏；生成前按原生 converter 的实际换行/扩宽阈值拟合单行/换行，避免溢出与重叠。
+- 语义：`--preview` 时视觉门是**阻断门禁**。`quality.visual.ok != true` → `RedesignError(code="quality_gate_failed")`，rc=2，不提交/不覆盖交付包，不打印“质量门通过”；成功时 `quality.blocking_gates` 含 `"visual"`，CLI 明示“渲染视觉门通过”。
+- 未使用 `--preview` 时 `visual.status="not_run"`、`blocking=false`，limitations 明确说明未执行视觉门；`report.quality.ok/status=passed` 仅代表已执行的阻断门全部通过。
 
 ### 4.4 原子交付与不覆盖语义
 
@@ -167,16 +170,16 @@ pptforge redesign <source> --out <dir> [options]
     "design_source": {"...": "AESTH-004 DesignSource.to_dict()"},
     "notices": [{"code": "...", "level": "...", "message": "..."}]
   },
-  "outline": {"slides": 31, "roles": ["cover", "..."], "sha256": "...", "adapted": true, "adaptations": [{"page": 2, "items": 34, "pages": 3}], "html_canvas_px": {"width": 1920, "height": 1080}},
+  "outline": {"slides": 14, "roles": ["cover", "..."], "sha256": "...", "adapted": false, "adaptations": [], "html_canvas_px": {"width": 1920, "height": 1080}},
   "content": {"source": {}, "warnings": [], "unsupported": []},
   "conversion": {"output_sha256": "...", "native_ratio": 1.0, "text_editable": true, "editable_text_ratio": 1.0, "editable_text_chars": 8683, "gates": {}, "skipped": [], "warnings": [], "metrics": {}, "font_policy": {}},
   "quality": {
     "ok": true, "blocking": true,
-    "blocking_gates": ["adapter.static", "adapter.ooxml", "adapter.semantic", "adapter.policy", "editability"],
+    "blocking_gates": ["adapter.static", "adapter.ooxml", "adapter.semantic", "adapter.policy", "editability", "visual"],
     "static": {"ok": true}, "ooxml": {"ok": true}, "semantic": {"ok": true}, "policy": {"ok": true},
     "editability": {"ok": true, "native_object_ratio": 1.0, "editable_text_ratio": 1.0, "notes_page_count": 31, "missing_notes_pages": [], "min_font_pt": 19.32, "fonts": ["Microsoft YaHei"], "font_family_violations": 0, "issues": [], "policy": {}},
     "design_review": {"ok": true, "verdict": "needs_human", "blocking": false, "advisory": true, "heuristic_needs_human": true},
-    "visual": {"status": "passed|issues|not_run", "ok": true, "blocking": false, "issues": [], "pages": []}
+    "visual": {"status": "passed|issues|not_run", "ok": true, "blocking": true, "issues": [], "pages": []}
   },
   "review": {"profile_id": "...", "verdict": "...", "total_score": 100.0, "confidence": 0.6, "redlines": [], "findings": 0, "critical_findings": 0, "needs_human_reasons": [], "input_sha256": "..."},
   "preview": {"rendered": true, "dpi": 110, "pages": [1, 2], "files": ["slide-1.png", "slide-2.png"], "contact_sheet": "preview/contact-sheet.png", "persisted": true, "visual": {}},
@@ -192,11 +195,20 @@ pptforge redesign <source> --out <dir> [options]
     "contact_sheet": {"path": "contact-sheet.png", "sha256": "...", "bytes": 0}
   },
   "limitations": ["..."],
-  "warnings": ["..."]
+  "warnings": ["..."],
+  "warnings_summary": {
+    "total": 194,
+    "unsupported": {"total": 189, "by_reason": {"decoration_not_preserved": 109, "unsupported_shape": 80}, "by_source_kind": {"other": 189}, "note": "..."},
+    "conversion_warning_count": 5,
+    "adaptation_count": 0,
+    "visual_issue_count": 0,
+    "design_notice_count": 0
+  }
 }
 ```
 
 - 报告与 JSON 附录统一脱敏：不含内部临时/staging/绝对路径、不含源正文/标题/备注文本；`report.source` 仅格式/sha256/字节数/源页数；`report.design.design_source` 仅结构化 provenance/metadata/tokens；`content.content.warnings`/`unsupported` 仅结构化映射信息；`report.json` 中不包含交付目录路径。`Limitations` 记录模板/源品牌边界、图片占位、图表类型重绘、续页、评审/视觉门说明。
+- `warnings_summary` 是给用户/CLI 的分类汇总：`total` 与 `report.warnings` 等长；`unsupported.by_reason/by_source_kind` 仅含脱敏分类计数，不改变 `report.warnings`/`content.unsupported` 的全量结构化记录，也不据此声称文字保真（正文/数字/notes 以 adapter 门与 editability 门校验为准）。
 - 确定性：无时间戳、随机量、临时路径；`redesign` 输出端将 `deck.pptx` 规范化 ZIP（条目按文件名排序、`date_time` 固定 `1980-01-01 00:00:00`、固定属性/压缩类型、重写后校验可读性），并同步更新 `conversion-report.json`/`report.json` 的 `output_sha256` 与 design review 的 `input_sha256` 基于规范化后的 `deck.pptx`；同一输入/参数重复运行，固定 JSON 与 `deck.pptx`/`deck.html` 字节一致且跨时间/时区稳定（`--preview` PNG 字节依赖本机 LibreOffice/pdftoppm 版本，不承诺跨机一致）。
 
 ## 6. 本地验证记录（不提交私有内容/产物）
@@ -205,35 +217,40 @@ pptforge redesign <source> --out <dir> [options]
 
 `tests/test_aesth007b_redesign_pipeline.py`（无 skip）覆盖：合成 PPTX（cover/content/table/chart/notes/summary）端到端交付包与全部 schema；三风格；确定性；md/txt 文档输入；模板来源优先级与限制；源稿品牌 source_theme 限制；`--preview`（注入 fake render 工具，不依赖本机 soffice 即可测）；错误输入与硬门失败 rc=2/无残留/已有交付不被覆盖；预览工具缺失阻断；CLI `--json`/`--report`/重跑替换受管文件并清理 stale preview；超密要点续页保真；outline 纯 schema；源位于输出树拒绝；报告脱敏。
 
-### 6.2 真实私有稿本地 smoke（仅本地 `/home/.../PPTForge_demo/redesign-v1` 等，不入库）
+### 6.2 真实样例 v2 本地复验（仅本地 `/home/10053917/PPTForge_demo/redesign-v2`，不入库）
 
-输入：一份 14 页真实架构汇报 PPTX（只读）。输出包未入库，仅记录指标：
+干净 venv `/home/10053917/civenv-aesth008` 安装 `.[dev]`，CLI 跑全部 7 稿（真实私有 14 页 PPTX × 3 风格 + `examples/product/source_docs/` 4 份文档 swiss），全部 `--preview`、rc=0：
 
-| 风格 | 页数 | 结果 | native_ratio | 可编辑文本 | notes | 字体 | review | 备注 |
+| 稿件/风格 | 页数 | visual（硬门） | 墨迹范围 / 最大空白 | native_ratio / 可编辑文本 | notes | min_font_pt | review | warnings 分类 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| editorial | 14 | rc=0 | 1.0 | 1.0 | 全页 | Microsoft YaHei | needs_human 100.0，findings 0 | 未预览 |
-| technical | 14 | rc=0 | 1.0 | 1.0 | 全页 | Microsoft YaHei | needs_human 100.0，findings 0 | 未预览 |
-| swiss | 31（14→31 续页） | rc=0，`--preview` | 1.0 | 1.0（8683 字符） | 31/31 | Microsoft YaHei（min 19.32pt，违规 0） | needs_human 100.0，findings 0 | 13 项视觉门告警（墨迹 13.1%–14.9% < 15%，非阻断） |
+| 私有稿 swiss | **14**（v1 31） | passed（0 issue） | 19.2%–34.2% / 29.7%（cover） | 1.0 / 1.0 | 14/14 | 19.32 | needs_human 100.0 | 194 = 未映射源元素 189（decoration_not_preserved 109 + unsupported_shape 80）+ 转换 5 |
+| 私有稿 editorial | 14 | passed（0 issue） | 15.7%–28.4% / 23.6% | 1.0 / 1.0 | 14/14 | 19.5 | needs_human 100.0 | 193 = 未映射源元素 189 + 转换 4 |
+| 私有稿 technical | 14 | passed（0 issue） | 9.7%–25.6% / 31.7%（深底豁免） | 1.0 / 1.0 | 14/14 | 17.94 | needs_human 100.0 | 193 = 未映射源元素 189 + 转换 4 |
+| doc-md（AIOps 报告）swiss | 14 | passed | 19.9%–38.2% / 34.2% | 1.0 / 1.0 | 14/14 | 20.25 | needs_human 98.2 | 3（转换提示） |
+| doc-txt（制造升级说明）swiss | 15 | passed | 15.9%–39.5% / 27.6% | 1.0 / 1.0 | 15/15 | 21.0 | needs_human 94.6 | 3（转换提示） |
+| doc-docx（季度复盘）swiss | 11 | passed | 15.9%–40.5% / 26.3% | 1.0 / 1.0 | 11/11 | 20.25 | needs_human 96.4 | 3（转换提示） |
+| doc-pdf（数据治理说明）swiss | 13 | passed | 16.8%–33.8% / 26.9% | 1.0 / 1.0 | 13/13 | 21.0 | needs_human 94.6 | 3（转换提示） |
 
-- swiss 完整预览产物：31 张 2200×1238 PNG（wide 画布 110 DPI） + `preview/contact-sheet.png` + 根 `contact-sheet.png`（1520×3486）；`deck.html` 288,821 字节、31 处 `data-notes`、无 `<script>`/无外链资源标签（源文本中的 URL 仅作为正文转义文本保留）。人工快速回看 contact sheet：页面网格/页码/标题/要点清晰，无空页；浅色纸本小字号密集页墨迹低于旧视觉门阈值属标定偏差。
-- 输入源 189 个非文本"other"装饰形状被 AESTH-007a 记为 unsupported（文本/数字/表格/图表/notes 保留）；报告 warnings 共 195 条（结构化，含续页、转换、视觉提示）。
-- 源文件哈希在测试中核对不变；报告/评审无本机绝对路径与源正文。
+- v1 私有稿对照：swiss 14→31 页且 visual issues=13、editorial visual issues=1、technical visual issues=0；v2 均 14 页、0 issue、review 仍为 `needs_human`（不伪装 pass）。
+- 私有稿 189 个非文本 "other" 装饰形状由 AESTH-007a 记为 `content.unsupported`，按 `by_reason` 汇总在 `warnings_summary`；正文/数字/notes 经 adapter editability 与 semantic 门核对（notes 14/14、native=1.0、editable_text_ratio=1.0）。
+- 文档输入 v2 的 review 仅剩风格层级提示 `HIER003`（advisory，非阻断，verdict 仍为 needs_human；最高分稿件为 98.2，非 100）；不把 advisory 伪报为 pass。
+- 本机未验证 PowerPoint 桌面端渲染；预览 PNG 依赖本机 LibreOffice/pdftoppm。模板/源品牌母版仍未注入（见 §3/§7）。
 
 ### 6.3 验证命令
 
 ```bash
-/home/10053917/civenv-aesth007b/bin/ruff check src tests
-/home/10053917/civenv-aesth007b/bin/mypy src
-/home/10053917/civenv-aesth007b/bin/pytest
+/home/10053917/civenv-aesth008/bin/ruff check src tests
+/home/10053917/civenv-aesth008/bin/mypy src
+/home/10053917/civenv-aesth008/bin/pytest
 ```
 
 ## 7. 已知边界与残余限制
 
 1. 用户模板/源稿品牌仅解析 provenance 与优先级，不注入母版/版式/主题色/字体（STYLE-002 仅内置三风格 tokens）；不静默假称已套用。
 2. 图片元素仅保留 STYLE-002 占位框 + 相对路径文本，不导出/内嵌源图片二进制；图表按 STYLE-002 原生柱/条重绘，原图表类型不保留（数据保留）；源稿非文本装饰形状可能被记为 unsupported。
-3. 超密要点页会确定性续页拆分（上限 12/8 条），页数与源稿不再一一对应；条目/顺序/notes 全量保留。
+3. 超密要点页优先由 swiss/editorial 自适应多栏布局在单页消化（方向：保持原页数）；仅在仍重叠时按 24/18/12/8 条上限均衡续页，页数可能与源稿不再一一对应；条目/顺序/notes 全量保留。
 4. 离线 HeuristicCritic 不替代人工/VLM 审美确认；其 `SLOP002` 对 STYLE-002 表格/装饰形状可能假阳性（editorial/technical 合成表格用例复现），当前为 advisory，不阻断硬门，需人工复核 design-review。
-5. 视觉门阈值（内容页墨迹 ≥15%、最大空白 ≤28%）源自旧流水线，对 STYLE-002 浅色纸本风格偏严；`--preview` 如实记录 issues 且不标为通过，阈值标定与是否升级为硬门留待后续独立决策。
+5. 视觉门阈值未改动（内容页墨迹 ≥15%、最大空白 ≤28%；cover/section/summary 分档），`--preview` 下已作为阻断硬门；标定依据与逐项修复见 `docs/design/redesign-quality-calibration.md`。文档输入 residual `HIER003` 为 advisory 提示，不影响硬门。
 6. 默认无 live HTML/浏览器提取路径；`deck.html` 为静态独立审阅产物。预览 PNG 字节依赖本机 LibreOffice/pdftoppm 版本。
 7. 字体仅写 OOXML 字体名（Microsoft YaHei 体系），不打包字体；查看端缺字体时由系统回退。
 8. 不改 `pyproject.toml` 依赖、C0/`examples/**`/`docs/overnight/**`/`.kilo/**`、旧测试、adapters/editability/critics 核心逻辑。
