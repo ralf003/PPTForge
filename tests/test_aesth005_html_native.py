@@ -1409,7 +1409,7 @@ def test_extractor_errors_and_redaction(
     monkeypatch.setenv("PPTFORGE_HTML_EXTRACTOR_PYTHON", str(tmp_path / "nope"))
     with pytest.raises(HtmlToNativeError) as exc_info:
         convert_html_to_native(html_path, tmp_path / "o6")
-    assert exc_info.value.code in {"browser_tooling_missing", "extractor_failed"}
+    assert exc_info.value.code in {"html_extraction_not_available", "extractor_failed"}
 
 
 def _tiny_live_html() -> str:
@@ -1454,7 +1454,7 @@ def test_live_browser_extraction_optional_environment(tmp_path: Path) -> None:
             raster_scale=2,
         )
     except HtmlToNativeError as exc:
-        assert exc.code == "browser_tooling_missing"
+        assert exc.code == "html_extraction_not_available"
         assert "Playwright" in exc.message or "Chrome" in exc.message
         assert "snapshot" in exc.message
         return
@@ -2541,7 +2541,7 @@ def test_live_security_scripts_disabled_network_blocked_sandbox_default(
                 html_path, out, raster_selectors=[".illus svg"], raster_scale=2
             )
         except HtmlToNativeError as exc:
-            assert exc.code == "browser_tooling_missing"
+            assert exc.code == "html_extraction_not_available"
             assert "snapshot" in exc.message
             return
         assert hits == []
@@ -2633,7 +2633,7 @@ aside.notes{display:none}
     try:
         result = convert_html_to_native(html_path, out, policy=policy)
     except HtmlToNativeError as exc:
-        assert exc.code == "browser_tooling_missing"
+        assert exc.code == "html_extraction_not_available"
         assert "snapshot" in exc.message
         return
     prs = Presentation(str(result.pptx_path))
@@ -2712,7 +2712,7 @@ def test_live_layout_small_page_number_flex_year_pair_and_no_wrap(
             html_path, out, canvas="wide", policy=policy
         )
     except HtmlToNativeError as exc:
-        assert exc.code == "browser_tooling_missing"
+        assert exc.code == "html_extraction_not_available"
         assert "snapshot" in exc.message
         return
     blueprint = json.loads((out / "blueprint.json").read_text(encoding="utf-8"))
@@ -3300,6 +3300,47 @@ def test_adapter_failure_code_uses_failing_gate(
     assert not target.exists()
 
 
+
+def test_html_missing_tooling_uses_compat_error_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    html_path = tmp_path / "deck.html"
+    html_path.write_text(
+        "<html><body><div class='slide'>compat</div></body></html>",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PPTFORGE_HTML_EXTRACTOR", raising=False)
+    monkeypatch.setenv(
+        "PPTFORGE_HTML_EXTRACTOR_PYTHON", str(tmp_path / "missing-python")
+    )
+    out = tmp_path / "compat-out"
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(html_path, out)
+    assert exc_info.value.code == "html_extraction_not_available"
+    assert "AESTH-005b" in exc_info.value.message
+    assert "snapshot" in exc_info.value.message
+    assert not out.exists()
+    with pytest.raises(HtmlToNativeError) as exc_info:
+        convert_html_to_native(
+            "<html><body><div class='slide'>compat</div></body></html>",
+            tmp_path / "compat-text-out",
+        )
+    assert exc_info.value.code == "html_extraction_not_available"
+    assert not (tmp_path / "compat-text-out").exists()
+    cli_out = tmp_path / "compat-cli-out"
+    rc, stdout, stderr = _run_cli(
+        capsys,
+        ["design", "html-to-pptx", str(html_path), "--out", str(cli_out)],
+    )
+    assert rc == 2
+    assert stdout == ""
+    assert stderr.startswith("错误：")
+    assert "AESTH-005b" in stderr
+    assert "html_extraction_not_available" in stderr
+    assert not cli_out.exists()
+
 def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
     root = Path(__file__).resolve().parents[1]
     docs = (root / "docs" / "design" / "html-native-bridge.md").read_text(
@@ -3318,6 +3359,8 @@ def test_docs_no_local_machine_paths_and_contract_mentions() -> None:
         assert token not in docs
     assert "PPTFORGE_HTML_ALLOW_NO_SANDBOX" in docs
     assert "invalid_blueprint" in docs
+    assert "html_extraction_not_available" in docs
+    assert "AESTH-005b" in docs
     assert "adapter_failed" in docs and "html_to_native_error" in docs
     assert "html_to_native_error" in docs
     assert "--canvas wide" in docs

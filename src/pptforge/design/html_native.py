@@ -296,6 +296,19 @@ class _SnapshotDeck:
     pages: tuple[_PageSpec, ...]
 
 
+def _html_extraction_unavailable_error(detail: str | None = None) -> HtmlToNativeError:
+    message = (
+        "HTML 实时 DOM 提取位于 AESTH-005b，需要本机已有 Playwright（Python）与 "
+        "Chrome/Chromium，或通过 extractor / PPTFORGE_HTML_EXTRACTOR 注入外部提取器。"
+        "请安装/配置浏览器与工具（可设置 PPTFORGE_CHROME / PPTFORGE_HTML_EXTRACTOR_PYTHON；"
+        "受信任本地环境可显式设置 PPTFORGE_HTML_ALLOW_NO_SANDBOX=1），"
+        "或先抽取 DOM snapshot JSON 再转换（CI/离线推荐）。"
+    )
+    if detail:
+        message += f" 详情：{detail}"
+    return _fail("html_extraction_not_available", message)
+
+
 def _fail(code: str, message: str, issues: Sequence[str] | None = None) -> HtmlToNativeError:
     return HtmlToNativeError(message, code=code, issues=issues)
 
@@ -4772,10 +4785,9 @@ def _discover_playwright_python() -> str:
         resolved = _check_python_has_playwright(override)
         if resolved:
             return resolved
-        raise _fail(
-            "browser_tooling_missing",
-            "环境变量 PPTFORGE_HTML_EXTRACTOR_PYTHON 指定的解释器不可用或未安装 "
-            "Playwright；请修正该环境变量，或改用 snapshot JSON / 注入外部提取器",
+        raise _html_extraction_unavailable_error(
+            "PPTFORGE_HTML_EXTRACTOR_PYTHON 指定的解释器不可用或未安装 Playwright；"
+            "请修正该环境变量，或改用 snapshot JSON / 注入外部提取器"
         )
     try:
         if importlib.util.find_spec("playwright.sync_api") is not None:
@@ -4799,12 +4811,8 @@ def _discover_playwright_python() -> str:
         resolved = _check_python_has_playwright(candidate)
         if resolved:
             return resolved
-    raise _fail(
-        "browser_tooling_missing",
-        "HTML 实时 DOM 提取需要本机已有 Playwright（Python）与 Chrome/Chromium；"
-        "当前环境未发现可用工具。请安装 Playwright/Chrome，或通过 "
-        "PPTFORGE_HTML_EXTRACTOR / extractor 注入外部提取器；"
-        "CI/离线场景请直接使用 snapshot JSON。",
+    raise _html_extraction_unavailable_error(
+        "当前环境未发现可用 Playwright/Chrome 工具"
     )
 
 
@@ -4815,9 +4823,8 @@ def _discover_chrome(explicit: str | None) -> str | None:
         path = raw if os.path.isabs(raw) else shutil.which(raw)
         if path and Path(path).is_file() and os.access(path, os.X_OK):
             return path
-        raise _fail(
-            "browser_tooling_missing",
-            "指定的 Chrome/Chromium 路径不可用（请检查 chrome_path 或 PPTFORGE_CHROME）",
+        raise _html_extraction_unavailable_error(
+            "指定的 Chrome/Chromium 路径不可用（请检查 chrome_path 或 PPTFORGE_CHROME）"
         )
     for name in (
         "google-chrome",
@@ -5001,13 +5008,10 @@ def _extract_snapshot_with_workspace(
             if proc.returncode != 0:
                 stderr = proc.stderr or ""
                 if "CHROME_MISSING" in stderr or "PLAYWRIGHT_MISSING" in stderr:
-                    raise _fail(
-                        "browser_tooling_missing",
-                        "HTML 实时提取需要本机已有 Playwright（Python）与 "
-                        "Chrome/Chromium（默认启用沙箱）；无法启动浏览器。"
-                        "请安装/配置浏览器（可设置 PPTFORGE_CHROME）；若在受信任本地"
-                        f"环境因沙箱限制无法启动，可显式设置 {NO_SANDBOX_OPT_IN_ENV}=1"
-                        "（会记录安全告警），或改用 snapshot JSON / 注入外部提取器。",
+                    raise _html_extraction_unavailable_error(
+                        "无法启动浏览器（Chrome/Chromium 缺失或沙箱启动失败）；"
+                        f"可设置 PPTFORGE_CHROME 或显式 opt-in {NO_SANDBOX_OPT_IN_ENV}=1"
+                        "（仅可信本地，会记录安全告警）"
                     )
                 if "FULL_PAGE_RASTER" in stderr:
                     raise _fail(
@@ -5068,7 +5072,8 @@ def extract_html_snapshot(
     an external command/script (``extractor`` or ``PPTFORGE_HTML_EXTRACTOR``),
     or the built-in Playwright+Chrome extractor discovered from the system.
     Browser tooling is never a Python dependency; missing tools raise
-    :class:`HtmlToNativeError` with code ``browser_tooling_missing``.
+    :class:`HtmlToNativeError` with code ``html_extraction_not_available``
+    (legacy alias ``browser_tooling_missing`` in prose).
     """
     path = Path(html_path)
     if not path.is_file():

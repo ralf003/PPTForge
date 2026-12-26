@@ -1,6 +1,6 @@
 # HTML Deck → 原生可编辑 PPTX 桥接（AESTH-005）
 
-本文件说明 `pptforge.design.html_native` 的架构、输入契约、浏览器提取前置、画布/字号策略、原生与图片层边界、CLI 用法、错误契约、CI 测试策略与已知限制，并给出与 AESTH-006 的衔接点。
+本文件说明 `pptforge.design.html_native`（AESTH-005b，Part 2，stacked on AESTH-005a `#164`）的架构、输入契约、浏览器提取前置、画布/字号策略、原生与图片层边界、CLI 用法、错误契约、CI 测试策略与已知限制，并给出与 AESTH-006 的衔接点。
 
 ## 1. 架构
 
@@ -162,7 +162,7 @@ blueprint = snapshot_to_blueprint(snapshot_mapping, canvas="standard")
 1. **注入 callable**：`extractor(html_path, options) -> snapshot mapping`。`options` 含 `page_selector`、`raster_selectors`、`raster_pages`、`raster_scale`、`assets_dir`、`base_dir`；图片路径须相对 `base_dir`（即 `assets_dir.parent`）。
 2. **注入外部命令/脚本**：`extractor` 参数或环境变量 `PPTFORGE_HTML_EXTRACTOR`。`Path` 实例或**指向存在文件的单个路径字符串**（允许空格/中文/特殊字符）会直接作为脚本/可执行文件执行（`.py` 用当前 Python 解释器，其余需可执行位），不经过 `shlex` 拆分；只有真正的命令字符串才按 `shlex` 解析（路径参数请用引号）。命令追加参数：`--html <file> --out <snapshot.json> --assets-dir <dir> --page-selector <sel> --raster-scale <n>`，以及重复的 `--raster-selector <sel>` 与可选 `--raster-pages 1,3`。命令须写出 snapshot JSON 并将 PNG 写入 `assets_dir`（路径相对 `assets_dir.parent`）。
 3. **内置提取器**：自动发现同时满足 `import playwright.sync_api` 的系统 Python（当前解释器 → `python3`/`python` → 常见路径），并发现系统 Chrome/Chromium（`PPTFORGE_CHROME` 或常见可执行名/路径）。可用 `PPTFORGE_HTML_EXTRACTOR_PYTHON` 显式指定带 Playwright 的解释器。
-4. 工具缺失/启动失败时抛 `HtmlToNativeError(code="browser_tooling_missing")` 并给出安装/注入/snapshot/沙箱 opt-in 指引，不静默失败。
+4. 工具缺失/启动失败时抛 `HtmlToNativeError(code="html_extraction_not_available")`（message 保留 `AESTH-005b`、`snapshot` 及安装/注入/sandbox opt-in 指引；兼容旧文档/测试中的内部别名 `browser_tooling_missing`），不静默失败。
 5. **安全边界（内置提取器默认把输入 HTML 视为不可信）**：
    - 默认启用 Chromium 进程沙箱；仅当显式设置环境变量 `PPTFORGE_HTML_ALLOW_NO_SANDBOX=1`（以及 CLI/API 显式 opt-in 的传递）时才追加 `--no-sandbox`，此时 `report.security.chromium_sandbox=false` 且 `warnings` 写入告警；限制：仅限可信本地输入。
    - 使用隔离的临时 `user_data_dir` profile（提取结束删除），并用 Playwright 的 `java_script_enabled=False` 禁用来宾页面脚本/事件处理器执行；外部样式与资源仅允许 `file:`/`data:`/`about:`，其余 scheme 通过路由 `abort()` 阻止（包括 `http(s)`/`ws(s)` 等网络请求）。
@@ -278,7 +278,7 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 | `canvas_aspect_mismatch` / `invalid_canvas` | 画布比例/取值非法 |
 | `invalid_font_policy` | 字号上下限非法（min<13 / max>200 / min>max） |
 | `invalid_argument` / `invalid_policy` / `invalid_extractor` | 其他参数校验 |
-| `browser_tooling_missing` | 实时提取缺少 Playwright/Chrome/可用解释器（含指引） |
+| `html_extraction_not_available` | 无浏览器工具/无注入提取器而需要实时 HTML 提取（message 含 AESTH-005b/snapshot/安装或注入指引；旧名 `browser_tooling_missing` 仅作兼容别名说明） |
 | `extractor_not_found` / `extractor_failed` / `extractor_timeout` / `extractor_invalid_output` | 外部提取器执行/输出失败（stderr 脱敏截断） |
 | `page_selector_empty` / `page_size_mismatch` | 实时提取找不到页或各页尺寸不一致 |
 | `quality_gate_failed` | 适配器 static/ooxml/semantic 质量门失败（或 `AdapterQualityError`），附收集 issues |
@@ -300,7 +300,7 @@ pptforge design html-to-pptx deck.html --out out/native --extractor "python3 my_
 - 输入/错误路径：格式错误、未知字段、重复 ref、损坏/越界/整页图片、输出已存在/符号链接、缺父目录失败清理、临时目录无残留；
 - 外部提取器注入：callable、`.py` 脚本路径、`PPTFORGE_HTML_EXTRACTOR` 环境变量；错误脱敏；
 - **安全回归**：默认无 `--no-sandbox`（显式 `PPTFORGE_HTML_ALLOW_NO_SANDBOX` opt-in 才启用并在报告/警告记录）；恶意 `<script>`/事件处理器不执行；外部 HTTP 请求/资源被阻断（本地计数服务器为 0）；隔离栅格页清除 `<script>`/`on*`/`javascript:`；`_sanitize_active_markup` 单测覆盖 SVG 大小写保留与危险属性清理；
-- **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；可见 `.notes` 保留且仅 `data-notes`/`aside.notes`/`[data-role="notes"]` 进入 notes；`<small>` 页码与 italic/runs/多字体提取（AESTH-006a 环境下验证 PPTX run 字体/斜体/颜色/字距）；混排 run/letter-spacing 盒宽不折行、flex 年份+季度对与标题不被位移/缩小；工具缺失时断言 `browser_tooling_missing` 指引；
+- **实时浏览器分支（可选环境断言，不 skip）**：检测到本机 Playwright+Chrome 时对小型 HTML fixture 执行实时提取、SVG 栅格化、notes/文本原生、整页与文本容器拒绝；可见 `.notes` 保留且仅 `data-notes`/`aside.notes`/`[data-role="notes"]` 进入 notes；`<small>` 页码与 italic/runs/多字体提取（AESTH-006a 环境下验证 PPTX run 字体/斜体/颜色/字距）；混排 run/letter-spacing 盒宽不折行、flex 年份+季度对与标题不被位移/缩小；工具缺失时断言 `html_extraction_not_available`（AESTH-005b/snapshot 指引）；
 - **输入/适配器契约回归**：WEBP/ICO 等不可嵌入图片在输入校验阶段报 `invalid_image`；JPEG/BMP 图片层默认备注格式中性；callable `allowed_families()` 策略三处 helper 一致映射；最小/旧适配器缺富文本字段时安全降级（无 TypeError、`rich_text_supported=false`、plain block）；适配器失败按 static/ooxml/semantic vs policy vs 未知分别映射 `quality_gate_failed`/`policy_failed`/`adapter_failed`；
 - **文档可移植性检查**：`docs/design/html-native-bridge.md` 不含本机绝对路径/用户名/仓外路径引用；
 - CLI：目录/文件模式、重复输出拒绝、非法画布/缺输入/非法参数 rc=2 与 `错误：` 前缀；
