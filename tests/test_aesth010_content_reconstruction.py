@@ -1038,3 +1038,230 @@ def test_provenance_fallback_target_when_semantic_elements_empty(
         target for mapping in record["mappings"] for target in mapping["targets"]
     ]
     assert "elements[0:bullets]" in all_targets
+
+
+def test_bullet_callout_stat_context_tails_are_archived() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    tails: list[str] = []
+    items, trimmed = cs._trim_items_budget(
+        ["甲" * 76 + "要点尾部标记"], trimmed_notes=tails
+    )
+    assert trimmed == 1
+    assert tails and "要点尾部标记" in tails[0]
+    assert items and cs._display_width(items[0]) <= cs._bullet_limit(1)
+
+    notes: list[str] = []
+    fallback_items, overflow, trimmed_fb = cs._fallback_bullet_items(
+        [cs.LabelValue(label="长项", value="乙" * 120 + "兜底尾部标记")],
+        overflow_notes=notes,
+    )
+    assert fallback_items and trimmed_fb >= 1
+    assert overflow == 0
+    assert any("兜底尾部标记" in note for note in notes)
+
+    plain_units = [
+        SemanticUnit(
+            "body",
+            "text",
+            0,
+            0,
+            "甲" * 76 + "要点尾部标记",
+            20,
+            1.0,
+            1.5,
+            8.0,
+            1.0,
+        )
+    ]
+    plain_result = cs.reconstruct_slide_body(
+        plain_units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="长要点页",
+        kicker="",
+    )
+    plain_visible = "\n".join(
+        _collect_strings([e.to_dict() for e in plain_result.elements])
+    )
+    assert "要点尾部标记" not in plain_visible
+    assert any("要点尾部标记" in line for line in plain_result.archive_lines)
+    assert plain_result.stats["trimmed_units"] >= 1
+    assert plain_result.stats["overflow_units"] >= 1
+
+    callout_units = [
+        SemanticUnit("card", "autoshape", 0, 0, "要点", 14, 1.0, 1.5, 4.0, 0.5),
+        SemanticUnit("card", "autoshape", 1, 1, "内容", 10, 1.0, 1.9, 4.0, 0.5),
+        SemanticUnit(
+            "callout",
+            "text",
+            2,
+            0,
+            "结论：" + "丙" * 40 + "结论尾部标记",
+            11,
+            1.0,
+            5.0,
+            10.2,
+            0.4,
+        ),
+    ]
+    callout_result = cs.reconstruct_slide_body(
+        callout_units,
+        slide_index=2,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="结论页",
+        kicker="",
+    )
+    callout_visible = json.dumps(
+        [e.to_dict() for e in callout_result.elements], ensure_ascii=False
+    )
+    assert "结论尾部标记" not in callout_visible
+    assert any("结论尾部标记" in line for line in callout_result.archive_lines)
+    assert callout_result.stats["trimmed_units"] >= 1
+    assert callout_result.stats["overflow_units"] >= 1
+
+    stat_units = [
+        SemanticUnit("stat1", "autoshape", 0, 0, "现在", 11, 1.0, 1.4, 4.0, 0.5),
+        SemanticUnit("stat1", "autoshape", 1, 1, "424 MB", 32, 1.0, 2.0, 3.0, 0.6),
+        SemanticUnit("stat1", "autoshape", 2, 2, "说明一", 10, 1.0, 2.7, 4.0, 0.4),
+        SemanticUnit("stat2", "autoshape", 3, 0, "拆开之后", 11, 6.0, 1.4, 4.0, 0.5),
+        SemanticUnit("stat2", "autoshape", 4, 1, "3.5 MB", 32, 6.0, 2.0, 3.0, 0.6),
+        SemanticUnit("stat2", "autoshape", 5, 2, "说明二", 10, 6.0, 2.7, 4.0, 0.4),
+        SemanticUnit("ctx", "autoshape", 6, 0, "解释", 14, 1.0, 4.2, 5.0, 0.5),
+        SemanticUnit(
+            "ctx", "autoshape", 7, 1, "甲" * 48 + "上下文尾部标记", 10, 1.0, 4.7, 6.0, 0.5
+        ),
+    ]
+    stat_result = cs.reconstruct_slide_body(
+        stat_units,
+        slide_index=3,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="统计页",
+        kicker="",
+    )
+    stat_visible = json.dumps(
+        [e.to_dict() for e in stat_result.elements], ensure_ascii=False
+    )
+    assert "上下文尾部标记" not in stat_visible
+    assert any("上下文尾部标记" in line for line in stat_result.archive_lines)
+    assert stat_result.stats["trimmed_units"] >= 1
+    assert stat_result.stats["overflow_units"] >= 1
+
+
+def test_mixed_fallback_and_containment_row_merge_preserve_notes() -> None:
+    from pptforge.design import content_semantics as cs
+    from pptforge.design.content_semantics import SemanticUnit
+
+    atoms = [
+        cs._Atom(
+            kind="stat",
+            label="指标",
+            value="12%",
+            note="统计备注标记",
+            left=0.0,
+            top=0.0,
+            width=2.0,
+            height=1.0,
+            order=0,
+        )
+    ]
+    items, _ = cs._compress_blocks_to_bullets(atoms)
+    assert items and "统计备注标记" in items[0]
+
+    mixed_units = [
+        SemanticUnit("stat", "autoshape", 0, 0, "现在", 11, 1.0, 1.4, 4.0, 0.5),
+        SemanticUnit("stat", "autoshape", 1, 1, "424 MB", 32, 1.0, 2.0, 3.0, 0.6),
+        SemanticUnit("stat", "autoshape", 2, 2, "统计备注标记", 10, 1.0, 2.7, 4.0, 0.4),
+        SemanticUnit("card", "autoshape", 3, 0, "方案", 14, 6.0, 1.4, 4.0, 0.4),
+        SemanticUnit("card", "autoshape", 4, 1, "只改配置", 10, 6.0, 1.9, 4.0, 0.4),
+        SemanticUnit("plain", "text", 5, 0, "普通正文内容", 12, 1.0, 4.0, 4.0, 0.4),
+    ]
+    mixed_result = cs.reconstruct_slide_body(
+        mixed_units,
+        slide_index=1,
+        slide_width=13.333,
+        slide_height=7.5,
+        title="混合页",
+        kicker="",
+    )
+    mixed_visible = "\n".join(
+        _collect_strings([e.to_dict() for e in mixed_result.elements])
+    )
+    assert "统计备注标记" in mixed_visible
+
+    outer = cs._Atom(
+        kind="card",
+        label="外容器",
+        value="外部值",
+        left=0.0,
+        top=0.0,
+        width=6.0,
+        height=4.0,
+        order=0,
+        element_id="outer",
+    )
+    child = cs._Atom(
+        kind="stat",
+        label="子项",
+        value="10%",
+        note="子项备注标记",
+        left=1.0,
+        top=1.0,
+        width=2.0,
+        height=1.0,
+        order=1,
+        element_id="child",
+    )
+    contained = cs._apply_containment([outer, child], merged_flag=[])
+    assert contained and "子项备注标记" in contained[0].value
+
+    first = cs._Atom(
+        kind="card",
+        label="行标题",
+        value="行值",
+        note="行备注一",
+        left=0.0,
+        top=0.0,
+        width=2.0,
+        height=1.0,
+        order=0,
+        element_id="row1",
+    )
+    second = cs._Atom(
+        kind="card",
+        label="子卡",
+        value="子值",
+        note="行备注二",
+        left=2.2,
+        top=0.0,
+        width=4.0,
+        height=1.0,
+        order=1,
+        element_id="row2",
+    )
+    grouped = cs._apply_row_grouping(
+        [first, second], slide_width=13.333, merged_flag=[]
+    )
+    assert grouped
+    assert "行备注一" in grouped[0].note and "行备注二" in grouped[0].note
+
+
+def test_archive_budget_prioritizes_extra_over_raw_lines() -> None:
+    from pptforge.design.content_semantics import _extract_archive_lines
+
+    raw_lines = [f"原始行{i:03d}" for i in range(130)]
+    archived = _extract_archive_lines(raw_lines, extra=["尾部归档标记"])
+    assert len(archived) <= 120
+    assert "尾部归档标记" in archived
+    assert "原始行000" in archived
+
+    long_raw = [("甲" * 250 + f"{i:02d}") for i in range(40)]
+    archived_chars = _extract_archive_lines(
+        long_raw, extra=["字符预算尾部标记"]
+    )
+    assert "字符预算尾部标记" in archived_chars
+    assert sum(len(line) + 1 for line in archived_chars) <= 6000

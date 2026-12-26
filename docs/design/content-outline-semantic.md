@@ -14,7 +14,8 @@
 
 ## 3. 容量、降级、统计
 - `MAX_PAGE_BLOCKS=6`、`MAX_CARDS=6`、`MAX_BULLETS=4`（避免 Swiss 5 条回退多列）、`MAX_ITEM_CHARS=300`、`MAX_TITLE_CHARS=120`；卡片值每行 ≤26（≥5 卡 2 行、≤4 卡 3 行），label ≤18，要点 ≤52–86，时间线值 ≤60，stat label ≤70/text ≤80/note >24 用 `_trim_to_width` 保留 ≤24 前缀可见、尾入 notes 归档（不整条清空），callout ≤60。
-- cards `_split_pairs` 后 cap `MAX_CARDS`、溢出入 notes、用 split 后 pair 数算行预算；仅真校验失败/混合才 fallback bullets。stat/timeline/mixed 降级 bullets 保留 label/value/note，stat fallback 含 context `element_text`，强制 `compressed/needs_archive`。
+- cards `_split_pairs` 后 cap `MAX_CARDS`、溢出入 notes、用 split 后 pair 数算行预算；仅真校验失败/混合才 fallback bullets。stat/timeline/mixed 降级 bullets 通过 `_atom_bullet_text`/`_pair_bullet_text` 保留 label/value/note；containment 子 atom note 与 narrow-row 合并成员 note 均汇总保留；stat fallback 含 context `element_text`，强制 `compressed/needs_archive`。
+- 有界前缀余文归档：`_trim_items_budget`/`_fallback_bullet_items`/callout tail/stat context tail 均把 tail 追加 `overflow_notes`，并计入 `trimmed_units`/`overflow_units`；`_extract_archive_lines` 先保留 extra 再补 raw_lines（行/字符预算内优先保留被裁内容），避免 raw_lines 接近上限挤掉 extra。
 - provenance：body units 的 targets 始终赋值；semantic elements 为空时 fallback `elements[0:bullets]`，不丢映射。
 - 占位回归：`outline_from_pptx(..., semantic_llm=True, llm_backend=...)` 不调用后端、`llm` stats 全 0 并记录固定 warning；`semantic_stats`/`provenance.semantic` 含 aggregate `source_units/kept_units`、`noise_skipped`、`duplicate_units`、`merged_units`、`overflow_units`、`trimmed_units`、`blocks`、`llm`（全 0）；`semantic_warnings` 仅页号/code/计数；`to_dict()` 恒输出 `semantic_warnings` list + `semantic_stats` dict（schema v1，engine 1.2.0）。
 
