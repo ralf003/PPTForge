@@ -13,7 +13,8 @@
 #  - add_box uses plain RECTANGLE (no preset adj) when radius <= 0, and only
 #    ROUNDED_RECTANGLE with preset adjustment when radius > 0 (AESTH-006)
 #  - set_run_font/add_text/add_table_matrix support explicit italic, font family
-#    per run and optional OOXML character spacing (spc) (AESTH-006)
+#    per run and optional OOXML character spacing (spc) (AESTH-006); legacy
+#    add_text calls omit the italic attribute unless italic is explicitly set
 """Master-grade native python-pptx component toolkit for SlideForge.
 
 Eliminates classic python-pptx visual flaws across any brand palette or slide template:
@@ -352,7 +353,7 @@ def add_text(
     valign: MSO_ANCHOR = MSO_ANCHOR.TOP,
     line_sp: float = 1.25,
     font_name: str | None = None,
-    italic: bool = False,
+    italic: bool | None = None,
     char_spacing_pt: float | None = None,
 ):
     tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))

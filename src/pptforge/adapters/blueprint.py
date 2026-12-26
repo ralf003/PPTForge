@@ -236,8 +236,13 @@ def _check_font_family(problems: list[str], value: Any, context: str) -> None:
     if not isinstance(value, str) or not value.strip():
         problems.append(f"{context} 必须是非空字符串或 null")
         return
-    if len(value) > 200 or any(ch in value for ch in "\r\n\t"):
-        problems.append(f"{context} 字体名不合法（控制字符或过长）")
+    if value != value.strip():
+        problems.append(f"{context} 字体名不能包含首尾空白")
+        return
+    if len(value) > 200 or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        problems.append(f"{context} 字体名不合法（含控制字符或过长）")
 
 
 def _check_optional_bool(problems: list[str], value: Any, context: str) -> None:

@@ -25,7 +25,7 @@ from pptforge.adapters import (
 from pptforge.adapters._vendor.slideforge import SOURCE_COMMIT
 from pptforge.adapters._vendor.slideforge import pptx_kit as K
 from pptforge.adapters.contract import GatePolicy as AdapterGatePolicy
-from pptforge.adapters.errors import BlueprintValidationError
+from pptforge.adapters.errors import AdapterQualityError, BlueprintValidationError
 from pptforge.gates.ooxml import validate_pptx_package
 
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -347,6 +347,7 @@ def test_explicit_font_runs_italic_radius_and_notes_xml(tmp_path: Path) -> None:
         "cs": "Archivo",
     }
     assert by_text["Archivo "]["bold"] == "1"
+    assert by_text["Archivo "]["italic"] is None
     assert by_text["Archivo "]["spc"] == "50"
     assert by_text["Newsreader "]["faces"]["latin"] == "Newsreader"
     assert by_text["Newsreader "]["italic"] == "1"
@@ -358,9 +359,12 @@ def test_explicit_font_runs_italic_radius_and_notes_xml(tmp_path: Path) -> None:
     assert by_text["Explicit Font Deck"]["faces"]["latin"] == "IBM Plex Sans"
     assert by_text["Explicit Font Deck"]["italic"] == "1"
     assert by_text["Square"]["faces"]["latin"] == "Archivo"
+    assert by_text["Square"]["italic"] is None
     assert by_text["Slanted"]["faces"]["latin"] == "Newsreader"
     assert by_text["Slanted"]["italic"] == "1"
     assert by_text["Fallback Archivo paragraph"]["faces"]["latin"] == "Archivo"
+    assert by_text["Fallback Archivo paragraph"]["italic"] is None
+    assert all(item["italic"] != "0" for item in details)
     notes_runs = [item for item in details if item["part"].startswith("ppt/notesSlides/")]
     assert notes_runs and all(
         item["faces"]["latin"] == "Archivo" for item in notes_runs
@@ -407,6 +411,10 @@ def test_default_blueprint_still_uses_microsoft_yahei(tmp_path: Path) -> None:
             "ea": "Microsoft YaHei",
             "cs": "Microsoft YaHei",
         }
+        assert item["italic"] is None
+    with zipfile.ZipFile(output.pptx_path) as archive:
+        slide_xml = archive.read("ppt/slides/slide1.xml").decode("utf-8")
+    assert 'i="0"' not in slide_xml
     presets = _shape_presets(output.pptx_path)
     assert presets["p1.background"]["prst"] == "rect"
 
@@ -428,9 +436,12 @@ def test_adapter_font_policy_whitelist_and_disallowed_violation(
     assert check["allowed_families"] == ["Microsoft YaHei"]
     assert check["actual_families"] == sorted(EXPLICIT_FAMILIES)
     assert denied.report.gate_results["semantic"]["fonts_missing_ea_cs"] == 0
+    assert check["actual_families_by_source"]["slides"] == sorted(EXPLICIT_FAMILIES)
     static_result = denied.report.gate_results["static"]
     assert static_result["ok"] is True
-    assert static_result["policy_handled_issues"]
+    assert static_result["font_family_check"] == "delegated_to_require_font_family"
+    assert static_result["font_probe_normalized_runs"] > 0
+    assert "policy_handled_issues" not in static_result
 
     options_allowed = build_from_blueprint(
         deck,
@@ -522,3 +533,237 @@ def test_adapter_reading_projection_policy_tiers(tmp_path: Path) -> None:
     strict_check = strict_reading.report.gate_results["policy"]["checks"]["min_font_pt"]
     assert strict_check["ok"] is False
     assert strict_check["limit"] == 14.0
+
+
+def test_global_default_font_restored_on_render_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blueprint = _simple_reading_deck()
+    original = K.DEFAULT_FONT
+    try:
+        K.set_default_font("SentinelFont")
+        calls = {"count": 0}
+
+        def boom(*_args: Any, **_kwargs: Any) -> Any:
+            calls["count"] += 1
+            raise RuntimeError("render boom")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(K, "create_deck", boom)
+            with pytest.raises(RuntimeError, match="render boom"):
+                build_from_blueprint(blueprint, tmp_path / "boom-sentinel")
+            assert calls["count"] == 1
+            assert K.DEFAULT_FONT == "SentinelFont"
+
+            K.DEFAULT_FONT = None  # type: ignore[assignment]
+            with pytest.raises(RuntimeError, match="render boom"):
+                build_from_blueprint(blueprint, tmp_path / "boom-none")
+            assert K.DEFAULT_FONT == "Microsoft YaHei"
+    finally:
+        K.set_default_font(original)
+
+    # Success path also restores the previous process-global font (not the
+    # blueprint font that was temporarily installed for rendering).
+    K.set_default_font("PriorFont")
+    try:
+        out = build_from_blueprint(
+            _explicit_deck(),
+            tmp_path / "restore-ok",
+            policy=_explicit_policy(),
+        )
+        assert out.success is True
+        assert K.DEFAULT_FONT == "PriorFont"
+    finally:
+        K.set_default_font(original)
+
+
+def _table_font_deck(table_family: str, *, notes: str = "表格备注") -> NativeDeckBlueprint:
+    page = NativePageBlueprint(
+        role="content",
+        background="#F4F6FA",
+        title="表格字体覆盖",
+        text_blocks=[
+            NativeTextBlock(
+                text="正文保持默认字体",
+                rect=NativeRect(0.08, 0.32, 0.84, 0.12),
+                font_size_pt=18.0,
+                color="#1F2937",
+                font_family="Microsoft YaHei",
+            )
+        ],
+        tables=[
+            NativeTable(
+                rect=NativeRect(0.08, 0.52, 0.84, 0.28),
+                headers=["Metric", "Value"],
+                rows=[["Latency", "12ms"]],
+                font_family=table_family,
+                header_fill="#0A0A0B",
+                stripe_fill="#EEF0F2",
+                font_size_pt=14.0,
+                header_size_pt=14.0,
+                source_ref="table-font",
+            )
+        ],
+        notes=notes,
+    )
+    return NativeDeckBlueprint(title="Table Font", pages=[page])
+
+
+def test_static_font_handoff_lossless_table_and_notes_coverage(
+    tmp_path: Path,
+) -> None:
+    table_bad_deck = _table_font_deck("Arial")
+    table_bad = build_from_blueprint(
+        table_bad_deck, tmp_path / "table-bad", policy=AdapterGatePolicy()
+    )
+    assert table_bad.success is False and table_bad.report is not None
+    assert "policy_failed" in (table_bad.report.error or "")
+    assert not (tmp_path / "table-bad").exists()
+    check = table_bad.report.gate_results["policy"]["checks"]["require_font_family"]
+    assert check["ok"] is False
+    assert "Arial" in check["actual_families"]
+    assert check["actual_families_by_source"]["tables"] == ["Arial"]
+    assert check["actual_families_by_source"]["slides"] == ["Microsoft YaHei"]
+    assert table_bad.report.gate_results["static"]["ok"] is True
+    assert (
+        table_bad.report.gate_results["static"]["font_probe_normalized_runs"] > 0
+    )
+    assert table_bad.report.gate_results["semantic"]["fonts_missing_ea_cs"] == 0
+
+    table_ok = build_from_blueprint(
+        table_bad_deck,
+        tmp_path / "table-ok",
+        policy=AdapterGatePolicy(
+            allowed_font_families=["Microsoft YaHei", "Arial"]
+        ),
+    )
+    assert table_ok.success is True and table_ok.report is not None
+    assert "Arial" in table_ok.report.font_families
+    ok_check = table_ok.report.gate_results["policy"]["checks"]["require_font_family"]
+    assert ok_check["ok"] is True
+    assert ok_check["actual_families_by_source"]["tables"] == ["Arial"]
+
+    notes_deck = NativePageBlueprint(
+        role="content",
+        background="#F4F6FA",
+        title="备注字体覆盖",
+        title_color="#1F2937",
+        title_font_family="Microsoft YaHei",
+        text_blocks=[
+            NativeTextBlock(
+                text="正文保持默认字体",
+                rect=NativeRect(0.08, 0.32, 0.84, 0.12),
+                font_size_pt=18.0,
+                color="#1F2937",
+                font_family="Microsoft YaHei",
+            )
+        ],
+        notes="只有备注使用 Arial",
+    )
+    notes_blueprint = NativeDeckBlueprint(
+        title="Notes Font", pages=[notes_deck], font_family="Arial"
+    )
+    notes_bad = build_from_blueprint(
+        notes_blueprint, tmp_path / "notes-bad", policy=AdapterGatePolicy()
+    )
+    assert notes_bad.success is False and notes_bad.report is not None
+    notes_check = notes_bad.report.gate_results["policy"]["checks"]["require_font_family"]
+    assert notes_check["ok"] is False
+    assert notes_check["actual_families_by_source"]["notes"] == ["Arial"]
+    assert notes_check["actual_families_by_source"]["slides"] == ["Microsoft YaHei"]
+    notes_ok = build_from_blueprint(
+        notes_blueprint,
+        tmp_path / "notes-ok",
+        policy=AdapterGatePolicy(
+            allowed_font_families=["Microsoft YaHei", "Arial"]
+        ),
+    )
+    assert notes_ok.success is True
+
+    contrast_bad = NativeDeckBlueprint(
+        title="Contrast",
+        pages=[
+            NativePageBlueprint(
+                background="#F4F6FA",
+                title="低对比标题",
+                title_color="#F4F6FA",
+                notes="备注",
+            )
+        ],
+    )
+    with pytest.raises(AdapterQualityError) as exc_info:
+        build_from_blueprint(contrast_bad, tmp_path / "contrast-bad")
+    assert "对比度" in str(exc_info.value)
+    assert not (tmp_path / "contrast-bad").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_family",
+    [
+        "\x00Archivo",
+        "Archivo\x0b",
+        "Archivo\x1f",
+        "Archivo\x7f",
+        " Archivo",
+        "Archivo ",
+        " Archivo ",
+    ],
+)
+def test_blueprint_font_family_control_chars_and_whitespace_rejected(
+    bad_family: str,
+) -> None:
+    block = NativeTextBlock(
+        text="字体校验",
+        rect=NativeRect(0.1, 0.2, 0.5, 0.1),
+        font_family=bad_family,
+    )
+    problems = block.validate()
+    assert any("font_family" in problem for problem in problems)
+    with pytest.raises(BlueprintValidationError):
+        NativeDeckBlueprint.from_dict(
+            {
+                "title": "BadFont",
+                "pages": [
+                    {
+                        "text_blocks": [
+                            {
+                                "text": "字体校验",
+                                "rect": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.1},
+                                "font_family": bad_family,
+                            }
+                        ],
+                        "notes": "n",
+                    }
+                ],
+            }
+        )
+    valid = NativeTextBlock(
+        text="字体校验",
+        rect=NativeRect(0.1, 0.2, 0.5, 0.1),
+        font_family="IBM Plex Sans",
+    )
+    assert not any("font_family" in problem for problem in valid.validate())
+
+
+def test_vendor_add_text_legacy_omits_italic_and_explicit_italic_writes(
+    tmp_path: Path,
+) -> None:
+    prs = K.create_deck(13.333, 7.5)
+    slide = K.add_blank_slide(prs)
+    K.add_text(slide, 1.0, 1.0, 4.0, 1.0, "legacy")
+    K.add_text(slide, 1.0, 2.2, 4.0, 1.0, "explicit italic", italic=True)
+    K.add_text(slide, 1.0, 3.4, 4.0, 1.0, "explicit upright", italic=False)
+    path = tmp_path / "italic-legacy.pptx"
+    prs.save(str(path))
+    with zipfile.ZipFile(path) as archive:
+        root = ET.fromstring(archive.read("ppt/slides/slide1.xml"))
+    italic_by_text: dict[str, str | None] = {}
+    for run in root.iter(f"{{{A_NS}}}r"):
+        text_el = run.find(f"{{{A_NS}}}t")
+        rpr = run.find(f"{{{A_NS}}}rPr")
+        italic_by_text[text_el.text if text_el is not None else ""] = (
+            rpr.get("i") if rpr is not None else None
+        )
+    assert italic_by_text["legacy"] is None
+    assert italic_by_text["explicit italic"] == "1"
+    assert italic_by_text["explicit upright"] == "0"
