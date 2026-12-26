@@ -50,6 +50,17 @@ SOURCE_SLOTS: dict[str, str] = {
     "accent2": "0F766E",
     "accent5": "9CA3AF",
 }
+TEMPLATE_PALETTE: dict[str, str] = {
+    "background": "F5F1E8",
+    "surface": "FFFFFF",
+    "panel": "445566",
+    "ink": "112233",
+    "muted": "445566",
+    "accent": "0F5C99",
+    "accent_alt": "8A1C1C",
+    "on_accent": "F5F1E8",
+    "rule": "CCCCCC",
+}
 TEMPLATE_FONT = "Microsoft YaHei UI"
 SOURCE_FONT = "微软雅黑"
 
@@ -62,6 +73,29 @@ def _read_json(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
     return payload
+
+
+def _brand_payload(
+    palette: dict[str, str], *, width_in: float = 16.0, height_in: float = 9.0
+) -> dict[str, Any]:
+    return {
+        "palette": palette,
+        "fonts": {
+            "body": "Microsoft YaHei",
+            "display": "Microsoft YaHei",
+            "mono": "Microsoft YaHei",
+            "allowed": [
+                "Microsoft YaHei",
+                "Microsoft YaHei UI",
+                "微软雅黑",
+                "微软雅黑 UI",
+            ],
+            "fallbacks": ["Microsoft YaHei UI"],
+            "strategy": "test brand font strategy",
+        },
+        "canvas_width_in": width_in,
+        "canvas_height_in": height_in,
+    }
 
 
 def _rewrite_theme(
@@ -868,3 +902,252 @@ def test_template_injection_api_direct_convert_passes_policy(tmp_path: Path) -> 
         assert report["native_ratio"] == 1.0
         prs = Presentation(str(result.pptx_path))
         assert prs.slide_width == Inches(16) and prs.slide_height == Inches(9)
+
+
+def test_brand_warning_redaction_in_report_and_review_appendix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    untrusted_font = (
+        "EvilFont\x00\x01\n\t/home/10053917/private/secret.pptx "
+        "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    )
+    untrusted = {
+        "palette": dict(TEMPLATE_PALETTE),
+        "fonts": {
+            "display": untrusted_font,
+            "body": "Microsoft YaHei",
+            "mono": "Microsoft YaHei",
+            "allowed": [
+                "Microsoft YaHei",
+                "Microsoft YaHei UI",
+                "微软雅黑",
+                "微软雅黑 UI",
+            ],
+            "fallbacks": ["Microsoft YaHei"],
+            "strategy": f"strategy {untrusted_font}",
+        },
+        "canvas_width_in": 16.0,
+        "canvas_height_in": 9.0,
+        "metadata": {"theme_name": untrusted_font},
+    }
+    plan = resolve_brand_injection("swiss", brand_tokens=untrusted)
+    plan_warnings = " | ".join(plan.warnings)
+    assert "EvilFont" in plan_warnings
+    assert "<redacted-path>" in plan_warnings
+    assert "<redacted-secret>" in plan_warnings
+    assert "/home/" not in plan_warnings
+    assert "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" not in plan_warnings
+    assert all(
+        ord(ch) >= 32 and ord(ch) != 127
+        for warning in plan.warnings
+        for ch in warning
+    )
+    plan_dict = plan.to_dict()
+    plan_json = json.dumps(plan_dict, ensure_ascii=False)
+    assert "/home/" not in plan_json
+    assert "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" not in plan_json
+    assert "\x00" not in json.dumps(plan_dict)
+    assert "\\u0000" not in json.dumps(plan_dict)
+
+    source = _build_source(tmp_path / "source.pptx")
+    template = _build_template(tmp_path / "brand_template.pptx")
+    import pptforge.design.redesign as redesign_module
+
+    real_resolve = redesign_module.resolve_brand_injection
+
+    def _untrusted_plan(
+        style_id: str, *, brand_tokens: Any = None, overrides: Any = None
+    ) -> Any:
+        return real_resolve(style_id, brand_tokens=untrusted, overrides=overrides)
+
+    monkeypatch.setattr(redesign_module, "resolve_brand_injection", _untrusted_plan)
+    out_dir = tmp_path / "out-redaction"
+    redesign_source(source, out_dir, template_path=template, style_id="swiss")
+    report = _read_json(out_dir / "report.json")
+    review_text = (out_dir / "design-review.json").read_text(encoding="utf-8")
+    review = json.loads(review_text)
+    report_text = (out_dir / "report.json").read_text(encoding="utf-8")
+
+    def _walk_strings(value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            result: list[str] = []
+            for item in value:
+                result.extend(_walk_strings(item))
+            return result
+        if isinstance(value, dict):
+            result = []
+            for item in value.values():
+                result.extend(_walk_strings(item))
+            return result
+        return []
+
+    for value, text in (
+        (report, report_text),
+        (review, review_text),
+    ):
+        for item in _walk_strings(value):
+            assert untrusted_font not in item
+            assert "/home/" not in item
+            assert "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" not in item
+            assert all(ord(ch) >= 32 and ord(ch) != 127 for ch in item)
+        assert "/home/" not in text
+        assert "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" not in text
+        assert "\\u0000" not in text
+        assert "\\u0001" not in text
+    warnings_list = report["warnings"]
+    limitations_list = report["limitations"]
+    for target in (
+        warnings_list,
+        limitations_list,
+        report["design"]["brand_injection"]["warnings"],
+        review["appendix"]["brand_injection"]["warnings"],
+    ):
+        joined = " | ".join(str(item) for item in target)
+        assert "<redacted-path>" in joined
+        assert "<redacted-secret>" in joined
+        assert all(ord(ch) >= 32 and ord(ch) != 127 for ch in joined)
+
+
+def test_explicit_canvas_override_html_matches_effective_canvas(tmp_path: Path) -> None:
+    source = _build_source(tmp_path / "source.pptx")
+    template = _build_template(tmp_path / "brand_template.pptx")
+    out_dir = tmp_path / "out-canvas-standard"
+    redesign_source(
+        source,
+        out_dir,
+        template_path=template,
+        style_id="swiss",
+        canvas="standard",
+    )
+    report = _read_json(out_dir / "report.json")
+    assert report["design"]["canvas"] == {
+        "mode": "standard",
+        "width_in": 13.333,
+        "height_in": 7.5,
+    }
+    injection = report["design"]["brand_injection"]
+    assert injection["canvas"]["applied"] is False
+    assert injection["canvas"]["reason"] == "explicit_canvas_override"
+    assert injection["canvas"]["width_in"] == 16.0
+    assert injection["canvas"]["height_in"] == 9.0
+    assert injection["effective_canvas"] == {
+        "mode": "standard",
+        "width_in": 13.333,
+        "height_in": 7.5,
+    }
+    assert any(
+        "显式 --canvas" in item and "未采用模板/源稿品牌画布尺寸" in item
+        for item in report["limitations"]
+    )
+    html = (out_dir / "deck.html").read_text(encoding="utf-8")
+    assert 'data-pptf-canvas-width-in="13.333"' in html
+    assert 'data-pptf-canvas-height-in="7.5"' in html
+    assert "--pptf-brand-canvas-width: 13.333in;" in html
+    assert "--pptf-brand-canvas-height: 7.5in;" in html
+    assert 'data-pptf-canvas-width-in="16"' not in html
+    assert 'data-pptf-canvas-height-in="9"' not in html
+    assert "--pptf-brand-canvas-width: 16in;" not in html
+    assert "--pptf-brand-canvas-height: 9in;" not in html
+    assert f"--color-accent: #{TEMPLATE_SLOTS['accent1']};" in html
+    assert f'--font-body: "{TEMPLATE_FONT}"' in html
+    prs = Presentation(str(out_dir / "deck.pptx"))
+    assert prs.slide_width == Inches(13.333)
+    assert prs.slide_height == Inches(7.5)
+
+    design_source = resolve_design_source(template_path=template)
+    outline = _sample_outline()
+    default_deck = render_html_deck(outline, "swiss", brand_tokens=design_source)
+    assert 'data-pptf-canvas-width-in="16"' in default_deck.html
+    assert 'data-pptf-canvas-height-in="9"' in default_deck.html
+    effective_deck = render_html_deck(
+        outline,
+        "swiss",
+        brand_tokens=design_source,
+        canvas=(13.333, 7.5),
+    )
+    assert 'data-pptf-canvas-width-in="13.333"' in effective_deck.html
+    assert 'data-pptf-canvas-height-in="7.5"' in effective_deck.html
+    assert 'data-pptf-canvas-width-in="16"' not in effective_deck.html
+    assert 'data-pptf-canvas-height-in="9"' not in effective_deck.html
+    assert "--pptf-brand-canvas-width: 13.333in;" in effective_deck.html
+    mapped_deck = render_html_deck(
+        outline,
+        "swiss",
+        brand_tokens=design_source,
+        canvas={"width_in": 20.0, "height_in": 11.25},
+    )
+    assert 'data-pptf-canvas-width-in="20"' in mapped_deck.html
+    assert 'data-pptf-canvas-height-in="11.25"' in mapped_deck.html
+    with pytest.raises(DesignValidationError):
+        render_html_deck(outline, "swiss", brand_tokens=design_source, canvas=(0, 7.5))
+    with pytest.raises(DesignValidationError):
+        render_html_deck(
+            outline, "swiss", brand_tokens=design_source, canvas=(16, 9, 1)
+        )
+
+
+def test_override_canvas_requires_safe_policy_and_brand_canvas_boundaries(
+    tmp_path: Path,
+) -> None:
+    outline = _sample_outline()
+    invalid_canvases = (
+        {"width_in": 16.0, "height_in": 10.0},
+        {"width_in": 13.33, "height_in": 7.498125},
+        {"width_in": 10.0, "height_in": 5.625},
+        {"width_in": 48.0, "height_in": 27.0},
+    )
+    for canvas_override in invalid_canvases:
+        with pytest.raises(DesignValidationError) as exc_info:
+            render_html_deck(
+                outline, "swiss", overrides={"canvas": canvas_override}
+            )
+        assert exc_info.value.field == "overrides.canvas"
+    for canvas_override in (
+        {"width_in": 13.333, "height_in": 7.5},
+        {"width_in": 40.0, "height_in": 22.5},
+    ):
+        deck = render_html_deck(outline, "swiss", overrides={"canvas": canvas_override})
+        assert deck.brand is not None
+        assert deck.brand["canvas"]["applied"] is True
+        assert deck.brand["canvas"]["width_in"] == canvas_override["width_in"]
+
+    palette = dict(TEMPLATE_PALETTE)
+    ok_plan = resolve_brand_injection(
+        "swiss", brand_tokens=_brand_payload(palette, width_in=13.333, height_in=7.5)
+    )
+    assert ok_plan.canvas_applied is True
+    assert ok_plan.canvas_width_in == 13.333
+    assert not any("画布" in item for item in ok_plan.warnings)
+
+    small_plan = resolve_brand_injection(
+        "swiss",
+        brand_tokens=_brand_payload(palette, width_in=13.33, height_in=7.498125),
+    )
+    assert small_plan.canvas_applied is False
+    assert small_plan.canvas_reason == "too_small"
+    small_warnings = " | ".join(small_plan.warnings)
+    assert "13.333in" in small_warnings
+    assert "13.323" not in small_warnings
+
+    template_ok = _build_template(
+        tmp_path / "template_13333.pptx", width_in=13.333, height_in=7.5
+    )
+    plan_ok = resolve_brand_injection(
+        "swiss", brand_tokens=resolve_design_source(template_path=template_ok)
+    )
+    assert plan_ok.canvas_applied is True
+    assert plan_ok.canvas_width_in == 13.333
+    assert plan_ok.canvas_height_in == 7.5
+
+    template_small = _build_template(
+        tmp_path / "template_1330.pptx", width_in=13.33, height_in=7.498125
+    )
+    plan_small = resolve_brand_injection(
+        "swiss", brand_tokens=resolve_design_source(template_path=template_small)
+    )
+    assert plan_small.canvas_applied is False
+    assert plan_small.canvas_reason == "too_small"
+    assert any("13.333in" in item for item in plan_small.warnings)
+    assert not any("13.323" in item for item in plan_small.warnings)

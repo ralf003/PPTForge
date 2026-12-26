@@ -121,7 +121,7 @@ BRAND_ORIGINS: tuple[str, ...] = ("user_template", "source_theme")
 _BRAND_FONT_ROLES: tuple[str, ...] = ("display", "body", "mono")
 _BRAND_CANVAS_ASPECT = 16.0 / 9.0
 _BRAND_CANVAS_ASPECT_TOLERANCE = 0.005
-_BRAND_CANVAS_MIN_WIDTH_IN = 13.323
+_BRAND_CANVAS_MIN_WIDTH_IN = 13.333
 _BRAND_CANVAS_MAX_WIDTH_IN = 40.0
 _YAH_ALLOWED_FONTS: tuple[str, ...] = (
     "Microsoft YaHei",
@@ -140,6 +140,20 @@ _BRAND_CONTRAST_CHECKS: tuple[tuple[str, str, float], ...] = (
     ("accent_alt", "background", 4.5),
     ("background", "panel", 4.5),
 )
+
+_BRAND_WARNING_TEXT_LIMIT = 300
+
+
+def _sanitize_report_fragment(value: object, limit: int = _BRAND_WARNING_TEXT_LIMIT) -> str:
+    raw = redact_report_text(str(value))
+    raw = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in raw)
+    raw = redact_report_text(raw)
+    text = re.sub(r"\s+", " ", raw).strip()
+    if not text:
+        return "<invalid>"
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -1011,15 +1025,24 @@ class BrandInjection:
             "font_source": self.font_source,
             "font_families": dict(self.font_families),
             "fonts": {role: list(self.fonts[role]) for role in _BRAND_FONT_ROLES},
-            "font_strategy": self.font_strategy,
+            "font_strategy": _sanitize_report_fragment(self.font_strategy, 200),
             "canvas": {
                 "applied": bool(self.canvas_applied),
                 "width_in": self.canvas_width_in,
                 "height_in": self.canvas_height_in,
                 "reason": self.canvas_reason,
             },
-            "metadata": dict(self.metadata),
-            "warnings": list(self.warnings),
+            "metadata": {
+                key: (
+                    _sanitize_report_fragment(value, 200)
+                    if isinstance(value, str)
+                    else value
+                )
+                for key, value in self.metadata.items()
+            },
+            "warnings": [
+                _sanitize_report_fragment(item) for item in self.warnings
+            ],
         }
         cleaned = sanitize_json_value(payload, "brand_injection")
         if not isinstance(cleaned, dict):
@@ -1055,6 +1078,7 @@ class _Context:
     px_per_in: float
     px_per_pt: float
     brand: BrandInjection
+    effective_canvas_in: tuple[float, float] | None
 
     def color(self, token: str) -> str:
         return self.palette[token]
@@ -1079,6 +1103,7 @@ def _build_context(
     cover_density: str,
     brand_tokens: Any = None,
     overrides: Any = None,
+    canvas: Any = None,
 ) -> _Context:
     stylepack = get_stylepack(style_id)
     tokens = stylepack.tokens
@@ -1087,6 +1112,15 @@ def _build_context(
     brand = _resolve_brand_style(
         style_id, template, stylepack, brand_tokens, overrides
     )
+    effective_canvas_in = _parse_effective_canvas(canvas)
+    if (
+        effective_canvas_in is None
+        and brand.applied
+        and brand.canvas_applied
+        and brand.canvas_width_in is not None
+        and brand.canvas_height_in is not None
+    ):
+        effective_canvas_in = (brand.canvas_width_in, brand.canvas_height_in)
     palette: dict[str, str] = {}
     for key in PALETTE_KEYS:
         raw_color = brand.palette[key]
@@ -1139,6 +1173,7 @@ def _build_context(
         px_per_in=px_per_in,
         px_per_pt=px_per_pt,
         brand=brand,
+        effective_canvas_in=effective_canvas_in,
     )
 
 
@@ -5991,7 +6026,9 @@ def _extract_brand_payload(brand_tokens: Any) -> dict[str, Any] | None:
             if value is None:
                 continue
             metadata[key] = (
-                redact_report_text(value) if isinstance(value, str) else value
+                _sanitize_report_fragment(value, 200)
+                if isinstance(value, str)
+                else value
             )
     return {
         "origin": origin,
@@ -6047,6 +6084,27 @@ def _validate_brand_fonts(raw: Any, field_name: str) -> dict[str, Any]:
                 "字体值必须是字符串或字符串数组", field=f"{field_name}.{key}"
             )
     return result
+
+
+def _validate_override_canvas_policy(width: float, height: float) -> None:
+    ratio = width / height
+    if (
+        abs(ratio - _BRAND_CANVAS_ASPECT) / _BRAND_CANVAS_ASPECT
+        > _BRAND_CANVAS_ASPECT_TOLERANCE
+    ):
+        raise DesignValidationError(
+            "overrides 画布宽高比必须为 16:9（±0.5%）", field="overrides.canvas"
+        )
+    if width + 1e-9 < _BRAND_CANVAS_MIN_WIDTH_IN:
+        raise DesignValidationError(
+            f"overrides 画布宽度不得小于 {_BRAND_CANVAS_MIN_WIDTH_IN:g}in",
+            field="overrides.canvas",
+        )
+    if width > _BRAND_CANVAS_MAX_WIDTH_IN + 1e-9:
+        raise DesignValidationError(
+            f"overrides 画布宽度不得大于 {_BRAND_CANVAS_MAX_WIDTH_IN:g}in",
+            field="overrides.canvas",
+        )
 
 
 def _extract_brand_overrides(
@@ -6108,6 +6166,7 @@ def _extract_brand_overrides(
             raise DesignValidationError(
                 "画布尺寸必须在 1..100 英寸安全范围", field="overrides.canvas"
             )
+        _validate_override_canvas_policy(w_val, h_val)
         canvas = (w_val, h_val)
     return palette, fonts, canvas
 
@@ -6238,11 +6297,12 @@ def _brand_font_stack(
         return None, ""
     canonical = _canonical_allowed_font(primary, allowed)
     if canonical is None:
+        safe_primary = _sanitize_report_fragment(primary, 120)
         warnings.append(
-            f"品牌字体 {primary} 不在允许字体清单（Microsoft YaHei 体系），"
+            f"品牌字体 {safe_primary} 不在允许字体清单（Microsoft YaHei 体系），"
             f"角色 {role} 回退内置风格字体栈"
         )
-        return None, primary
+        return None, safe_primary
     stack: list[str] = [canonical]
     for name in requested[1:]:
         extra = _canonical_allowed_font(name, allowed)
@@ -6302,15 +6362,17 @@ def _resolve_brand_canvas(
             "STYLE-002 固定 1920×1080 布局未采用，回退默认画布"
         )
         return width, height, False, "aspect_mismatch"
-    if width < _BRAND_CANVAS_MIN_WIDTH_IN:
+    if width + 1e-9 < _BRAND_CANVAS_MIN_WIDTH_IN:
         warnings.append(
-            f"品牌画布 {width:g}×{height:g}in 小于安全下限 13.333in"
+            f"品牌画布 {width:g}×{height:g}in 小于安全下限 "
+            f"{_BRAND_CANVAS_MIN_WIDTH_IN:g}in"
             "（投影级字号下限），未采用，回退默认画布"
         )
         return width, height, False, "too_small"
-    if width > _BRAND_CANVAS_MAX_WIDTH_IN:
+    if width > _BRAND_CANVAS_MAX_WIDTH_IN + 1e-9:
         warnings.append(
-            f"品牌画布 {width:g}×{height:g}in 超出安全上限 40in，未采用，回退默认画布"
+            f"品牌画布 {width:g}×{height:g}in 超出安全上限 "
+            f"{_BRAND_CANVAS_MAX_WIDTH_IN:g}in，未采用，回退默认画布"
         )
         return width, height, False, "too_large"
     return width, height, True, None
@@ -6497,32 +6559,6 @@ def _resolve_brand_style(
         canvas_height = float(override_canvas[1])
         canvas_applied = True
         canvas_reason = None
-        # Explicit overrides still obey the safe 16:9/width bounds used by STYLE-002.
-        ratio = canvas_width / canvas_height
-        if (
-            abs(ratio - _BRAND_CANVAS_ASPECT) / _BRAND_CANVAS_ASPECT
-            > _BRAND_CANVAS_ASPECT_TOLERANCE
-        ):
-            canvas_applied = False
-            canvas_reason = "aspect_mismatch"
-            warnings.append(
-                f"覆盖画布 {canvas_width:g}×{canvas_height:g}in 宽高比非 16:9，"
-                "未采用，回退默认画布"
-            )
-        elif canvas_width < _BRAND_CANVAS_MIN_WIDTH_IN:
-            canvas_applied = False
-            canvas_reason = "too_small"
-            warnings.append(
-                f"覆盖画布 {canvas_width:g}×{canvas_height:g}in 小于安全下限 13.333in，"
-                "未采用，回退默认画布"
-            )
-        elif canvas_width > _BRAND_CANVAS_MAX_WIDTH_IN:
-            canvas_applied = False
-            canvas_reason = "too_large"
-            warnings.append(
-                f"覆盖画布 {canvas_width:g}×{canvas_height:g}in 超出安全上限 40in，"
-                "未采用，回退默认画布"
-            )
     elif payload_canvas != (None, None):
         canvas_width, canvas_height, canvas_applied, canvas_reason = _resolve_brand_canvas(
             payload_canvas[0], payload_canvas[1], warnings=warnings, explicit=False
@@ -6534,7 +6570,11 @@ def _resolve_brand_style(
         if payload is not None and override_canvas is None:
             warnings.append("品牌 tokens 未提供画布尺寸，使用默认画布")
 
-    deduped_warnings = tuple(dict.fromkeys(item for item in warnings if item.strip()))
+    deduped_warnings = tuple(
+        dict.fromkeys(
+            _sanitize_report_fragment(item) for item in warnings if item.strip()
+        )
+    )
     return BrandInjection(
         applied=applied,
         origin=origin,
@@ -6552,6 +6592,37 @@ def _resolve_brand_style(
         metadata=metadata,
         warnings=deduped_warnings,
     )
+
+
+def _parse_effective_canvas(canvas: Any) -> tuple[float, float] | None:
+    if canvas is None:
+        return None
+    if isinstance(canvas, Mapping):
+        raw_width = canvas.get("width_in", canvas.get("width"))
+        raw_height = canvas.get("height_in", canvas.get("height"))
+    elif isinstance(canvas, (list, tuple)) and len(canvas) == 2:
+        raw_width, raw_height = canvas[0], canvas[1]
+    else:
+        raise DesignValidationError(
+            "canvas 必须是 (width_in, height_in) 或含 width_in/height_in 的映射",
+            field="canvas",
+        )
+    if isinstance(raw_width, bool) or isinstance(raw_height, bool):
+        raise DesignValidationError("canvas 尺寸必须是数值", field="canvas")
+    if raw_width is None or raw_height is None:
+        raise DesignValidationError("canvas 必须同时提供宽度与高度", field="canvas")
+    try:
+        width = float(raw_width)
+        height = float(raw_height)
+    except (TypeError, ValueError):
+        raise DesignValidationError("canvas 尺寸必须是数值", field="canvas") from None
+    if not (math.isfinite(width) and math.isfinite(height)) or not (
+        1.0 <= width <= 100.0 and 1.0 <= height <= 100.0
+    ):
+        raise DesignValidationError(
+            "canvas 尺寸必须在 1..100 英寸安全范围", field="canvas"
+        )
+    return width, height
 
 
 def resolve_brand_injection(
@@ -6609,13 +6680,13 @@ def _render_css(ctx: _Context) -> str:
         brand_palette = _css_string(ctx.brand.palette_source)
         lines.append(f'  --pptf-brand-origin: "{brand_origin}";')
         lines.append(f'  --pptf-brand-palette: "{brand_palette}";')
-        if ctx.brand.canvas_applied and ctx.brand.canvas_width_in is not None:
+        if ctx.effective_canvas_in is not None:
+            canvas_width, canvas_height = ctx.effective_canvas_in
             lines.append(
-                f"  --pptf-brand-canvas-width: {_fmt_inches(ctx.brand.canvas_width_in)}in;"
+                f"  --pptf-brand-canvas-width: {_fmt_inches(canvas_width)}in;"
             )
-        if ctx.brand.canvas_applied and ctx.brand.canvas_height_in is not None:
             lines.append(
-                f"  --pptf-brand-canvas-height: {_fmt_inches(ctx.brand.canvas_height_in)}in;"
+                f"  --pptf-brand-canvas-height: {_fmt_inches(canvas_height)}in;"
             )
     for key in PALETTE_KEYS:
         lines.append(f"  --color-{key.replace('_', '-')}: {ctx.palette[key].upper()};")
@@ -6810,13 +6881,13 @@ def _brand_data_attrs(ctx: _Context) -> str:
     attrs.append(
         f'data-pptf-brand-palette="{_html.escape(ctx.brand.palette_source, quote=True)}"'
     )
-    if ctx.brand.canvas_applied and ctx.brand.canvas_width_in is not None:
+    if ctx.effective_canvas_in is not None:
+        canvas_width, canvas_height = ctx.effective_canvas_in
         attrs.append(
-            f'data-pptf-canvas-width-in="{_fmt_inches(ctx.brand.canvas_width_in)}"'
+            f'data-pptf-canvas-width-in="{_fmt_inches(canvas_width)}"'
         )
-    if ctx.brand.canvas_applied and ctx.brand.canvas_height_in is not None:
         attrs.append(
-            f'data-pptf-canvas-height-in="{_fmt_inches(ctx.brand.canvas_height_in)}"'
+            f'data-pptf-canvas-height-in="{_fmt_inches(canvas_height)}"'
         )
     return " " + " ".join(attrs) if attrs else ""
 
@@ -6867,6 +6938,7 @@ def _build_layouts(
     cover_density: str,
     brand_tokens: Any = None,
     overrides: Any = None,
+    canvas: Any = None,
 ) -> tuple[_Context, list[_SlideCanvas]]:
     if not isinstance(outline, DeckOutline):
         raise DesignValidationError("outline 必须是 DeckOutline 实例", field="outline")
@@ -6887,6 +6959,7 @@ def _build_layouts(
         cover_density=cover_value,
         brand_tokens=brand_tokens,
         overrides=overrides,
+        canvas=canvas,
     )
     renderer = renderer_cls(ctx, outline)
     total = len(outline.slides)
@@ -6967,6 +7040,7 @@ def render_html_deck(
     out_path: str | Path | None = None,
     brand_tokens: Any = None,
     overrides: Any = None,
+    canvas: Any = None,
 ) -> HtmlDeck:
     """渲染 1920×1080 确定性 standalone HTML deck。
 
@@ -6975,7 +7049,9 @@ def render_html_deck(
     - 可选 ``out_path`` 原子写入 UTF-8 HTML（不写时间戳，不联网）；
     - 可选 ``brand_tokens``（DesignSource/TemplateTokens/映射）与 ``overrides``
       将模板/源稿品牌色板/字体/画布注入 CSS 变量与 layout，保留所选风格版式语法，
-      WCAG 对比度不足时安全修正或回退并在 ``HtmlDeck.brand`` 记录 warning。
+      WCAG 对比度不足时安全修正或回退并在 ``HtmlDeck.brand`` 记录 warning；
+    - 可选 ``canvas=(width_in, height_in)`` 指定 effective 输出画布（如显式 --canvas
+      覆盖品牌画布时），CSS/``data-pptf-canvas-*`` 仅输出 effective 尺寸。
     """
     cover_value = density if cover_density is None else cover_density
     ctx, layouts = _build_layouts(
@@ -6985,6 +7061,7 @@ def render_html_deck(
         cover_density=cover_value,
         brand_tokens=brand_tokens,
         overrides=overrides,
+        canvas=canvas,
     )
     html_text = _render_html_document(layouts, ctx, outline)
     written: Path | None = None

@@ -198,17 +198,23 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _strip_control_chars(text: str) -> str:
+    return "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in text)
+
+
 def _safe_warning(value: object) -> str:
-    text = redact_report_text(str(value))
-    text = re.sub(r"\s+", " ", text).strip()
+    text = redact_report_text(_strip_control_chars(str(value)))
+    text = redact_report_text(text)
+    text = re.sub(r"\s+", " ", _strip_control_chars(text)).strip()
     if len(text) > _MAX_WARNING_TEXT:
         text = text[: _MAX_WARNING_TEXT - 1] + "…"
     return text
 
 
 def _safe_limitation(value: object) -> str:
-    text = redact_report_text(str(value))
-    text = re.sub(r"\s+", " ", text).strip()
+    text = redact_report_text(_strip_control_chars(str(value)))
+    text = redact_report_text(text)
+    text = re.sub(r"\s+", " ", _strip_control_chars(text)).strip()
     if len(text) > _MAX_LIMITATION_TEXT:
         text = text[: _MAX_LIMITATION_TEXT - 1] + "…"
     return text
@@ -840,7 +846,7 @@ def _design_warnings(
         if isinstance(raw_warnings, Sequence) and not isinstance(
             raw_warnings, (str, bytes, bytearray)
         ):
-            warnings.extend(str(item) for item in raw_warnings)
+            warnings.extend(_safe_warning(item) for item in raw_warnings)
     warnings.extend(content.warnings)
     conv_warnings = conversion.get("warnings", [])
     if isinstance(conv_warnings, list):
@@ -1616,7 +1622,10 @@ def redesign_source(
             )
         try:
             html_deck = render_html_deck(
-                final_outline, render_style_id, brand_tokens=brand_tokens
+                final_outline,
+                render_style_id,
+                brand_tokens=brand_tokens,
+                canvas=(canvas_width, canvas_height),
             )
         except (DesignValidationError, ValueError) as exc:
             raise RedesignError(
