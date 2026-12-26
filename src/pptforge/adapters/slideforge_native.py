@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import shutil
 import sys
 import tempfile
@@ -33,6 +32,7 @@ from pptx.enum.dml import MSO_LINE_DASH_STYLE
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
+from pptx.oxml.xmlchemy import OxmlElement
 from pptx.presentation import Presentation as PptxPresentation
 from pptx.util import Inches
 
@@ -98,7 +98,6 @@ _CORE_FIXED_DATETIME = datetime(2000, 1, 1, 0, 0, 0)
 _NOTES_FONT_SIZE_PT = float(DEFAULT_THEME.scale.footnote)
 _NOTES_FONT_COLOR = "#" + DEFAULT_THEME.palette.ink
 _CHART_SKIP_REASON = "pptx_kit 无原生图表构造器，NativeChart 本轮显式跳过"
-_STATIC_FONT_ISSUE_RE = re.compile(r"^P\d+\s+字体非")
 _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 
@@ -317,7 +316,7 @@ def _append_paragraph_runs(
     base_size: float,
     base_color: str,
     base_bold: bool,
-    base_italic: bool,
+    base_italic: bool | None,
     base_spacing: float | None,
 ) -> None:
     for text_part, run_style in segments:
@@ -380,7 +379,7 @@ def _add_rich_textbox(
     valign: str,
     line_spacing: float,
     font_family: str,
-    italic: bool,
+    italic: bool | None,
     char_spacing_pt: float | None,
 ) -> Any:
     box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
@@ -417,7 +416,7 @@ def _apply_shape_text(
     align: str,
     valign: str,
     font_family: str = FONT_FAMILY,
-    italic: bool = False,
+    italic: bool | None = None,
     runs: Sequence[NativeTextRun] = (),
     char_spacing_pt: float | None = None,
 ) -> None:
@@ -654,7 +653,7 @@ def _build_page(
                 align=shape.align,
                 valign=shape.valign,
                 font_family=shape.font_family or default_font,
-                italic=shape.italic,
+                italic=True if shape.italic else None,
                 runs=shape.runs,
                 char_spacing_pt=shape.char_spacing_pt,
             )
@@ -762,7 +761,7 @@ def _build_page(
                 valign=block.valign,
                 line_spacing=block.line_spacing,
                 font_family=block_font,
-                italic=block.italic,
+                italic=True if block.italic else None,
                 char_spacing_pt=block.char_spacing_pt,
             )
         else:
@@ -780,7 +779,7 @@ def _build_page(
                 valign=_map_valign(block.valign),
                 line_sp=block.line_spacing,
                 font_name=block_font,
-                italic=block.italic,
+                italic=True if block.italic else None,
                 char_spacing_pt=block.char_spacing_pt,
             )
         _name_shape(obj, ref)
@@ -804,7 +803,7 @@ def _build_page(
             valign=MSO_ANCHOR.TOP,
             line_sp=1.1,
             font_name=page.title_font_family or default_font,
-            italic=page.title_italic,
+            italic=True if page.title_italic else None,
         )
         _name_shape(obj, title_ref)
         elements.append(_element_from_shape(title_ref, "text", obj))
@@ -827,7 +826,7 @@ def _build_page(
             valign=MSO_ANCHOR.TOP,
             line_sp=1.15,
             font_name=page.subtitle_font_family or default_font,
-            italic=page.subtitle_italic,
+            italic=True if page.subtitle_italic else None,
         )
         _name_shape(obj, subtitle_ref)
         elements.append(_element_from_shape(subtitle_ref, "text", obj))
@@ -892,45 +891,86 @@ def _render_deck(
     list[EditableMap], list[dict[str, Any]], list[str], list[dict[str, Any]]
 ]:
     default_font = blueprint.font_family or FONT_FAMILY
+    previous_default = getattr(K, "DEFAULT_FONT", FONT_FAMILY)
+    restore_default = (
+        previous_default
+        if isinstance(previous_default, str) and previous_default.strip()
+        else FONT_FAMILY
+    )
     K.set_default_font(default_font)
-    prs = K.create_deck(float(blueprint.width_in), float(blueprint.height_in))
-    maps: list[EditableMap] = []
-    skipped: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    media_records: list[dict[str, Any]] = []
-    for page_index, page in enumerate(blueprint.pages, start=1):
-        slide = K.add_blank_slide(prs)
-        try:
-            page_map, page_skipped, page_warnings, page_media = _build_page(
-                slide,
-                blueprint,
-                page,
-                page_index,
-                image_paths,
-                default_font=default_font,
-            )
-        except (OSError, UnidentifiedImageError) as exc:
-            raise BlueprintValidationError(
-                f"第{page_index}页图片或元素渲染失败：{exc}"
-            ) from exc
-        maps.append(page_map)
-        skipped.extend(page_skipped)
-        warnings.extend(page_warnings)
-        media_records.extend(page_media)
+    try:
+        prs = K.create_deck(float(blueprint.width_in), float(blueprint.height_in))
+        maps: list[EditableMap] = []
+        skipped: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        media_records: list[dict[str, Any]] = []
+        for page_index, page in enumerate(blueprint.pages, start=1):
+            slide = K.add_blank_slide(prs)
+            try:
+                page_map, page_skipped, page_warnings, page_media = _build_page(
+                    slide,
+                    blueprint,
+                    page,
+                    page_index,
+                    image_paths,
+                    default_font=default_font,
+                )
+            except (OSError, UnidentifiedImageError) as exc:
+                raise BlueprintValidationError(
+                    f"第{page_index}页图片或元素渲染失败：{exc}"
+                ) from exc
+            maps.append(page_map)
+            skipped.extend(page_skipped)
+            warnings.extend(page_warnings)
+            media_records.extend(page_media)
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                _strip_theme_style(shape)
+        apply_theme_xml(prs, Theme())
+        properties = prs.core_properties
+        properties.title = blueprint.title
+        properties.author = blueprint.author or "PPTForge"
+        properties.last_modified_by = "PPTForge"
+        properties.revision = 1
+        properties.created = _CORE_FIXED_DATETIME
+        properties.modified = _CORE_FIXED_DATETIME
+        prs.save(str(destination))
+        return maps, skipped, warnings, media_records
+    finally:
+        K.set_default_font(restore_default)
+
+
+def _normalize_fonts_for_static_gate(prs: PptxPresentation) -> int:
+    """Rewrite run typefaces to the static gate's expected family on a probe copy.
+
+    Font-family whitelist enforcement is a structured policy check
+    (``require_font_family``) over every slide/table/notes run measured by
+    ``_analyze_deck``. Running ``run_gates`` on a font-normalized probe keeps
+    all non-font static checks (bounds/overflow/overlap/contrast/size) intact
+    without prose-string filtering, and any residual static issue still blocks.
+    """
+    normalized = 0
+
+    def normalize_run(run: Any) -> None:
+        nonlocal normalized
+        rpr = run._r.get_or_add_rPr()
+        for tag in ("a:latin", "a:ea", "a:cs"):
+            for old in rpr.findall(qn(tag)):
+                rpr.remove(old)
+            element = OxmlElement(tag)
+            element.set("typeface", FONT_FAMILY)
+            rpr.append(element)
+        normalized += 1
+
     for slide in prs.slides:
         for shape in slide.shapes:
-            _strip_theme_style(shape)
-    apply_theme_xml(prs, Theme())
-    properties = prs.core_properties
-    properties.title = blueprint.title
-    properties.author = blueprint.author or "PPTForge"
-    properties.last_modified_by = "PPTForge"
-    properties.revision = 1
-    properties.created = _CORE_FIXED_DATETIME
-    properties.modified = _CORE_FIXED_DATETIME
-    prs.save(str(destination))
-    K.set_default_font(FONT_FAMILY)
-    return maps, skipped, warnings, media_records
+            for run in _iter_runs(shape):
+                normalize_run(run)
+        if slide.has_notes_slide:
+            for paragraph in slide.notes_slide.notes_text_frame.paragraphs:
+                for run in paragraph.runs:
+                    normalize_run(run)
+    return normalized
 
 
 def _normalize_pptx_zip(path: Path) -> None:
@@ -1003,6 +1043,11 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
     font_runs = 0
     missing_font_runs = 0
     font_families: set[str] = set()
+    font_family_sources: dict[str, set[str]] = {
+        "slides": set(),
+        "tables": set(),
+        "notes": set(),
+    }
     min_font_size: float | None = None
 
     for slide in prs.slides:
@@ -1024,6 +1069,7 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
                 editable_text_chars += chars
                 if getattr(shape, "has_text_frame", False):
                     text_shape_count += 1
+            source = "tables" if getattr(shape, "has_table", False) else "slides"
             for run in _iter_runs(shape):
                 font_runs += 1
                 faces = _run_font_typefaces(run)
@@ -1031,6 +1077,7 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
                     face = faces.get(tag)
                     if face:
                         font_families.add(face)
+                        font_family_sources[source].add(face)
                 if not _run_font_ok(run):
                     missing_font_runs += 1
                 if run.font.size is not None:
@@ -1051,6 +1098,7 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
                         face = faces.get(tag)
                         if face:
                             font_families.add(face)
+                            font_family_sources["notes"].add(face)
                     if not _run_font_ok(run):
                         missing_font_runs += 1
                     if run.font.size is not None:
@@ -1090,6 +1138,10 @@ def _analyze_deck(prs: PptxPresentation, pptx_path: Path) -> dict[str, Any]:
         "external_relationships": external_relationships,
         "font_family": measured_family,
         "font_families": measured_families,
+        "font_family_sources": {
+            source: sorted(families)
+            for source, families in font_family_sources.items()
+        },
         "font_runs": font_runs,
         "fonts_missing_ea_cs": missing_font_runs,
         "min_font_pt": round(min_font_size, 2) if min_font_size is not None else None,
@@ -1176,6 +1228,10 @@ def _evaluate_policy(
             "allowed_families": allowed_families,
             "actual": actual_family,
             "actual_families": actual_families,
+            "actual_families_by_source": dict(
+                metrics.get("font_family_sources", {})
+            ),
+            "font_runs": font_runs,
         },
         f"实测字体族 {actual_families!r} 不满足允许清单 {allowed_families!r}",
     )
@@ -1505,17 +1561,10 @@ class SlideForgeNativeAdapter:
 
             prs = Presentation(str(deck_stage))
             metrics = _analyze_deck(prs, deck_stage)
-            static_report = run_gates(prs)
-            static_policy_handled = [
-                issue
-                for issue in static_report.issues
-                if _STATIC_FONT_ISSUE_RE.match(str(issue))
-            ]
-            static_issues = [
-                issue
-                for issue in static_report.issues
-                if not _STATIC_FONT_ISSUE_RE.match(str(issue))
-            ]
+            gate_prs = Presentation(str(deck_stage))
+            font_probe_normalized_runs = _normalize_fonts_for_static_gate(gate_prs)
+            static_report = run_gates(gate_prs)
+            static_issues = list(static_report.issues)
             static_ok = not static_issues
             ooxml_report = validate_pptx_package(deck_stage)
             semantic_issues: list[str] = []
@@ -1537,7 +1586,8 @@ class SlideForgeNativeAdapter:
                 "static": {
                     "ok": static_ok,
                     "issues": list(static_issues),
-                    "policy_handled_issues": list(static_policy_handled),
+                    "font_family_check": "delegated_to_require_font_family",
+                    "font_probe_normalized_runs": font_probe_normalized_runs,
                 },
                 "ooxml": {
                     "ok": ooxml_report.ok,
@@ -1548,6 +1598,7 @@ class SlideForgeNativeAdapter:
                     "issues": semantic_issues,
                     "font_family": metrics["font_family"],
                     "font_families": metrics["font_families"],
+                    "font_family_sources": metrics["font_family_sources"],
                     "font_runs": metrics["font_runs"],
                     "fonts_missing_ea_cs": metrics["fonts_missing_ea_cs"],
                     "theme_style_refs": metrics["theme_style_refs"],

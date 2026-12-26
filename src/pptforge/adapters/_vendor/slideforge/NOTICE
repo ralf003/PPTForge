@@ -52,5 +52,6 @@ Modifications to the vendored file
 - set_run_font supports optional italic and OOXML character spacing (spc),
   and add_text/add_table_matrix accept per-run font family/italic/char spacing
   options for explicit stylepack/template font fidelity (AESTH-006). Legacy
-  calls without these arguments keep the previous defaults.
+  calls without these arguments keep the previous defaults; in particular,
+  add_text omits the OOXML italic attribute unless italic is explicitly set.
 OOXML construction intent and palette values are otherwise unchanged.
