@@ -45,6 +45,7 @@ DEFAULT_ASSET_PREFIX = "assets"
 DEFAULT_DOCUMENT_ITEMS_PER_PAGE = 5
 MAX_CHART_VALUE = 1e12
 _MAX_REPORT_TEXT = 300
+_ChartValue = int | float | str
 
 _PAIR_RE = re.compile(r"^([^：:\n]{1,40}?)\s*[：:]\s*(.+)$")
 _METRIC_ONLY_RE = re.compile(r"^[\d\s.,%％+\-−×xX/()（）]+$")
@@ -86,12 +87,12 @@ class UnsupportedElement:
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "slide": self.slide,
-            "element_id": self.element_id,
-            "source_kind": self.source_kind,
-            "reason": self.reason,
+            "element_id": _report_text(self.element_id, 120),
+            "source_kind": _report_text(self.source_kind, 60),
+            "reason": _report_text(self.reason, 120),
         }
         if self.detail:
-            payload["detail"] = self.detail
+            payload["detail"] = _report_text(self.detail, 240)
         return payload
 
 
@@ -144,26 +145,25 @@ def _clean(text: str) -> str:
     return sanitize_text(text).strip()
 
 
-def _format_value(value: float) -> str:
-    if not math.isfinite(value):
+def _format_value(value: int | float) -> str:
+    if isinstance(value, bool):
         return str(value)
-    if abs(value) < 1e-12:
-        return "0"
-    rounded = round(value)
-    if abs(value - rounded) < 1e-9:
-        return str(int(rounded))
-    return format(value, ".15g")
+    if isinstance(value, int):
+        return str(value)
+    if not math.isfinite(value):
+        return repr(value)
+    if value.is_integer():
+        return str(int(value))
+    return repr(value)
 
 
 def _letters(index: int) -> str:
-    result = ""
-    value = max(0, index)
-    while True:
-        value, rem = divmod(value, 26)
-        result = chr(ord("A") + rem) + result
-        if value == 0:
-            break
-    return result
+    chars: list[str] = []
+    value = max(0, index) + 1
+    while value > 0:
+        value, rem = divmod(value - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
 
 
 def _column_label(index: int) -> str:
@@ -194,20 +194,22 @@ def _zh_number(value: int) -> str:
 def _validate_relative_prefix(prefix: str) -> str:
     if not isinstance(prefix, str):
         raise ValueError("asset_prefix 必须是字符串")
-    text = prefix.strip()
-    if not text:
+    if not prefix:
         raise ValueError("asset_prefix 不能为空")
     if (
-        text.startswith(("/", "\\", "~"))
-        or _DRIVE_RE.match(text)
-        or _SCHEME_RE.match(text)
-        or "\\" in text
-        or "\x00" in text
+        prefix.startswith(("/", "\\", "~"))
+        or _DRIVE_RE.match(prefix)
+        or _SCHEME_RE.match(prefix)
+        or "\\" in prefix
+        or any(ord(ch) < 32 or ch.isspace() for ch in prefix)
     ):
-        raise ValueError("asset_prefix 必须是相对路径（禁止绝对路径/盘符/URL/反斜杠）")
-    parts = [part for part in text.split("/") if part not in ("", ".")]
-    if not parts or any(part == ".." for part in parts):
-        raise ValueError("asset_prefix 不得包含 .. 或为空")
+        raise ValueError("asset_prefix 必须是安全的相对路径（禁止绝对路径/盘符/URL/空白/控制字符）")
+    parts = prefix.split("/")
+    for part in parts:
+        if part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part):
+            raise ValueError(
+                "asset_prefix 每段只允许 [A-Za-z0-9._-]+，禁止 . / .. /引号/尖括号/控制字符"
+            )
     return "/".join(parts)
 
 
@@ -355,15 +357,17 @@ def _walk_leaf_elements(
 def _pick_title_unit(units: list[_TextUnit]) -> _TextUnit | None:
     if not units:
         return None
-    max_size = max(unit.size for unit in units)
+    non_metric = [
+        unit for unit in units if not _METRIC_ONLY_RE.match(unit.text.strip())
+    ]
+    pool_all = non_metric or list(units)
+    max_size = max(unit.size for unit in pool_all)
     if max_size > 0:
-        candidates = [unit for unit in units if abs(unit.size - max_size) < 0.01]
+        candidates = [unit for unit in pool_all if abs(unit.size - max_size) < 0.01]
     else:
-        candidates = list(units)
-    non_metric = [unit for unit in candidates if not _METRIC_ONLY_RE.match(unit.text)]
-    pool = non_metric or candidates
-    pool.sort(key=lambda unit: (unit.top, unit.left, unit.order))
-    return pool[0]
+        candidates = list(pool_all)
+    candidates.sort(key=lambda unit: (unit.top, unit.left, unit.order))
+    return candidates[0]
 
 
 def _map_table_rows(
@@ -431,7 +435,7 @@ def _map_table_rows(
                 element_id=element_id,
                 source_kind="table",
                 reason="table_mapping_failed",
-                detail=str(exc),
+                detail=f"STYLE-002 要点校验失败（{type(exc).__name__}）",
             )
             return None
     headers: list[str] = []
@@ -459,7 +463,7 @@ def _map_table_rows(
             element_id=element_id,
             source_kind="table",
             reason="table_mapping_failed",
-            detail=str(exc),
+            detail=f"STYLE-002 表格校验失败（{type(exc).__name__}）",
         )
         fallback_items = tuple(
             " | ".join(cell for cell in row if cell.strip()) for row in nonempty
@@ -477,8 +481,40 @@ def _clean_row(row: Sequence[str], width: int) -> list[str]:
     return cells
 
 
+def _convert_chart_value(value: object) -> tuple[_ChartValue, str | None]:
+    if isinstance(value, bool):
+        return _clean(str(value)), "non_numeric_values"
+    if isinstance(value, int):
+        return value, None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return value, "non_finite_values"
+        return value, None
+    raw_text = _clean(str(value))
+    if not raw_text:
+        return raw_text, "non_numeric_values"
+    if re.fullmatch(r"[+-]?\d+", raw_text):
+        try:
+            return int(raw_text), None
+        except ValueError:
+            pass
+    try:
+        number = float(raw_text)
+    except (TypeError, ValueError):
+        return raw_text, "non_numeric_values"
+    if not math.isfinite(number):
+        return raw_text, "non_finite_values"
+    return number, None
+
+
+def _chart_cell_text(value: _ChartValue) -> str:
+    if isinstance(value, str):
+        return value
+    return _format_value(value)
+
+
 def _chart_reasons(
-    categories: list[str], series_items: list[tuple[str, list[float]]]
+    categories: list[str], series_items: list[tuple[str, list[_ChartValue]]]
 ) -> list[str]:
     reasons: list[str] = []
     if not categories:
@@ -494,6 +530,17 @@ def _chart_reasons(
             reasons.append("series_length_mismatch")
             return reasons
         for value in values:
+            if isinstance(value, str):
+                reasons.append("non_numeric_values")
+                return reasons
+            if isinstance(value, int):
+                if value < 0:
+                    reasons.append("negative_values")
+                    return reasons
+                if value > MAX_CHART_VALUE:
+                    reasons.append("value_out_of_range")
+                    return reasons
+                continue
             if not math.isfinite(value):
                 reasons.append("non_finite_values")
                 return reasons
@@ -543,7 +590,8 @@ def _map_chart(
             normalized_category = True
     if normalized_category:
         report.warn(f"P{slide_index} {element.id}: 空图表分类名以结构标签补齐（未改数值）")
-    series_items: list[tuple[str, list[float]]] = []
+    series_items: list[tuple[str, list[_ChartValue]]] = []
+    conversion_reasons: list[str] = []
     normalized_series = False
     for index, series in enumerate(element.chart_series):
         name = _clean(str(series.label or ""))
@@ -551,26 +599,43 @@ def _map_chart(
             name = _series_label(index)
             normalized_series = True
         try:
-            values = [float(value) for value in series.values]
-        except (TypeError, ValueError):
-            values = []
+            raw_values = list(series.values)
+        except TypeError:
+            raw_values = []
+        values: list[_ChartValue] = []
+        for raw_value in raw_values:
+            converted, issue = _convert_chart_value(raw_value)
+            values.append(converted)
+            if issue is not None and issue not in conversion_reasons:
+                conversion_reasons.append(issue)
         series_items.append((name, values))
     if normalized_series:
         report.warn(f"P{slide_index} {element.id}: 空图表系列名以结构标签补齐（未改数值）")
     reasons = _chart_reasons(categories, series_items)
+    for issue in conversion_reasons:
+        if issue not in reasons:
+            reasons.append(issue)
     if not reasons:
         try:
+            chart_series_payload: list[ChartSeries] = []
+            for name, values in series_items:
+                numeric_values = tuple(
+                    float(value) for value in values if not isinstance(value, str)
+                )
+                chart_series_payload.append(ChartSeries(name=name, values=numeric_values))
             chart_element = SlideElement(
                 kind="chart",
                 title=title,
                 categories=tuple(categories),
-                series=tuple(
-                    ChartSeries(name=name, values=tuple(values)) for name, values in series_items
-                ),
+                series=tuple(chart_series_payload),
             )
             return chart_element, {"mapping": "chart", "chart_type": chart_type}
         except DesignValidationError as exc:
-            reasons = [f"validation_failed:{exc}"]
+            reasons = ["validation_failed"]
+            report.warn(
+                f"P{slide_index} {element.id}: 图表元素契约校验失败（{type(exc).__name__}），"
+                "已按表格保留原始分类/系列/数值"
+            )
     detail = "原因：" + "、".join(dict.fromkeys(reasons)) + "；已保留原始分类/系列/数值"
     if series_items:
         report.add_unsupported(
@@ -589,7 +654,7 @@ def _map_chart(
                 cells = [category]
                 for _name, values in series_items:
                     if row_index < len(values):
-                        cells.append(_format_value(values[row_index]))
+                        cells.append(_chart_cell_text(values[row_index]))
                     else:
                         cells.append("")
                 if any(cell.strip() for cell in cells):
@@ -603,7 +668,7 @@ def _map_chart(
             if not values:
                 rows.append([name, ""])
             for value in values:
-                rows.append([name, _format_value(value)])
+                rows.append([name, _chart_cell_text(value)])
         fallback = _fallback_table_element(headers, rows, title=title)
         if fallback is not None:
             return fallback, {"mapping": "table_fallback", "chart_type": chart_type}
@@ -654,8 +719,8 @@ def _map_picture(
         return None
     extension = _safe_extension(media_part)
     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", element.id).strip("-") or "img"
-    digest = digest_source[:8] if digest_source else "nohash"
-    filename = f"slide-{slide_index:02d}-{safe_id}-{digest}.{extension}"
+    safe_digest = re.sub(r"[^A-Za-z0-9]+", "", digest_source[:8]) or "nohash"
+    filename = f"slide-{slide_index:02d}-{safe_id}-{safe_digest}.{extension}"
     image_path = f"{asset_prefix}/{filename}"
     exported = False
     if asset_dir is not None:
@@ -683,12 +748,13 @@ def _map_picture(
             f"P{slide_index} {element.id}: 图片资产未导出（未提供 asset_dir），"
             f"仅保留相对占位引用 {image_path}"
         )
+    sanitized_digest = re.sub(r"[^A-Za-z0-9]+", "", digest_source)[:64] or None
     report.media.append(
         {
             "slide": slide_index,
             "element_id": _report_text(element.id, 80),
             "asset": image_path,
-            "sha256": _report_text(digest_source, 64) if digest_source else None,
+            "sha256": sanitized_digest,
             "exported": exported,
         }
     )
@@ -700,7 +766,7 @@ def _map_picture(
             element_id=element.id,
             source_kind="picture",
             reason="image_mapping_failed",
-            detail=str(exc),
+            detail=f"STYLE-002 图片元素校验失败（{type(exc).__name__}）",
         )
         return None
 
@@ -759,7 +825,7 @@ def _map_pptx_slide(
                     element_id=element.id,
                     source_kind=element.kind,
                     reason="decoration_not_preserved",
-                    detail=element.degradation_note,
+                    detail="源形状主题/颜色等装饰样式未保留，文本内容保留",
                 )
             for paragraph in element.paragraphs:
                 text = _clean(paragraph.text)
@@ -821,8 +887,8 @@ def _map_pptx_slide(
                 slide=index,
                 element_id=element.id,
                 source_kind="other",
-                reason=element.unsupported_reason or "unsupported_shape",
-                detail="STYLE-002 无对应槽位",
+                reason="unsupported_shape",
+                detail="源形状无对应 STYLE-002 槽位",
             )
             add_target(element.id, "other", "unsupported")
         else:
@@ -949,7 +1015,7 @@ def _map_pptx_slide(
                 element_id="slide",
                 source_kind="slide",
                 reason="slide_mapping_failed",
-                detail=str(exc),
+                detail=f"STYLE-002 封面契约校验失败（{type(exc).__name__}）",
             )
             record = _build_slide_record(
                 index,
@@ -1000,7 +1066,7 @@ def _map_pptx_slide(
                 element_id="slide",
                 source_kind="slide",
                 reason="slide_mapping_failed",
-                detail=str(exc),
+                detail=f"STYLE-002 章节页契约校验失败（{type(exc).__name__}）",
             )
             record = _build_slide_record(
                 index,
@@ -1086,17 +1152,19 @@ def _map_pptx_slide(
             )
             return _MappedSlide(slide=None, record=record)
 
+    mapped_has_chart = any(element.kind == "chart" for element in elements)
+    mapped_has_table = any(element.kind == "table" for element in elements)
     if not elements:
         role = "section"
     elif source_slide.role_hint == "summary" or (
         is_last and bool(_SUMMARY_TITLE_RE.search(title_text))
     ):
         role = "summary"
-    elif has_chart and has_table:
+    elif mapped_has_chart and mapped_has_table:
         role = "data"
-    elif has_chart:
+    elif mapped_has_chart:
         role = "chart"
-    elif has_table:
+    elif mapped_has_table:
         role = "table"
     elif len(elements) == 1 and elements[0].kind == "cards":
         role = "cards"
@@ -1122,7 +1190,7 @@ def _map_pptx_slide(
             element_id="slide",
             source_kind="slide",
             reason="slide_mapping_failed",
-            detail=str(exc),
+            detail=f"STYLE-002 页面契约校验失败（{type(exc).__name__}）",
         )
         record = _build_slide_record(
             index,
@@ -1451,7 +1519,12 @@ def _build_doc_blocks(
         for block in section_blocks:
             if not block.source_title:
                 block.display_title = _derive_block_title(block)
-                if block.display_title == "要点" and not block.items and not block.tables:
+                if (
+                    block.display_title == "要点"
+                    and not block.items
+                    and not block.tables
+                    and not block.images
+                ):
                     continue
             blocks.append(block)
     for block in blocks:
@@ -1536,7 +1609,8 @@ def outline_from_document(
         title_section_index=title_section_index,
     )
     content_blocks = [block for block in blocks if block.items or block.tables]
-    if not content_blocks:
+    total_images = sum(len(block.images) for block in blocks)
+    if not content_blocks and total_images == 0:
         raise ValueError("文档为空或没有可映射的正文内容")
 
     metadata = document.metadata
@@ -1600,11 +1674,27 @@ def outline_from_document(
         )
 
     emit_sections = len(content_blocks) >= 2
-    for block in blocks:
+    for block_index, block in enumerate(blocks, start=1):
         if not block.items and not block.tables:
             if not block.source_title:
+                for image_index, image in enumerate(block.images, start=1):
+                    report.add_unsupported(
+                        slide=None,
+                        element_id=f"image:{image.locator}:{image_index}",
+                        source_kind="image",
+                        reason="document_image_not_extracted",
+                        detail="文档图片仅有元数据引用，未导出资产",
+                    )
                 continue
             if block.is_title_section:
+                for image_index, image in enumerate(block.images, start=1):
+                    report.add_unsupported(
+                        slide=None,
+                        element_id=f"image:{image.locator}:{image_index}",
+                        source_kind="image",
+                        reason="document_image_not_extracted",
+                        detail="文档图片仅有元数据引用，未导出资产",
+                    )
                 continue
             page_index = len(drafts) + 1
             for image_index, image in enumerate(block.images, start=1):
@@ -1651,7 +1741,10 @@ def outline_from_document(
         else:
             chunks = [[]]
         if len(chunks) > 1:
-            report.warn(f"章节「{block.display_title}」共 {len(block.items)} 条要点，顺序分页")
+            report.warn(
+                f"章节#{block_index}: 共 {len(block.items)} 条要点，"
+                f"按每页最多 {max_items_per_page} 条顺序分页"
+            )
         for chunk_index, chunk in enumerate(chunks):
             page_index = len(drafts) + 1
             elements: list[SlideElement] = []
@@ -1684,7 +1777,7 @@ def outline_from_document(
                         )
                         table_locators.append(locator)
             if not elements:
-                report.warn(f"章节「{block.display_title}」无可用映射元素，已跳过该页")
+                report.warn(f"章节#{block_index}: 无可映射元素，已跳过该页")
                 continue
             locators: list[str] = []
             _append_unique(locators, [item.locator for item in chunk])
@@ -1724,53 +1817,56 @@ def outline_from_document(
                 )
             )
 
-    summary_title = "总结"
-    for block in content_blocks:
-        if block.source_title and _SUMMARY_TITLE_RE.search(block.source_title):
-            summary_title = block.source_title
-    summary_points: list[str] = []
-    summary_locators: list[str] = []
-    for block in content_blocks:
-        candidate = ""
-        if block.source_title and not block.is_title_section:
-            candidate = block.source_title
-        elif block.items:
-            candidate = _first_sentence(block.items[0].text)
-        elif block.tables:
-            table_rows = block.tables[0][0]
-            if table_rows:
-                cells = [_clean(cell) for cell in table_rows[0][:3] if _clean(cell)]
-                if cells:
-                    candidate = " | ".join(cells)
-        if not candidate and block.source_title:
-            candidate = block.source_title
-        candidate = candidate.strip()
-        if candidate and candidate not in summary_points:
-            summary_points.append(candidate)
-        _append_unique(summary_locators, block.locators)
-    if not summary_points:
-        summary_points.append("正文要点")
-        report.warn("总结页未找到可用要点，以结构文本占位")
-    if len(summary_locators) > 20:
-        extra = len(summary_locators) - 20
-        summary_locators = [*summary_locators[:20], f"…等 {extra} 条"]
-    summary_notes = (
-        f"规则生成：汇总 {len(content_blocks)} 个内容主题；"
-        f"来源：{'；'.join(summary_locators)}；规则抽取（离线确定性）"
-    )
-    drafts.append(
-        _PageDraft(
-            slide=SlideSpec(
-                role="summary",
-                title=summary_title,
-                elements=(SlideElement(kind="bullets", items=tuple(summary_points)),),
-                notes=summary_notes,
-            ),
-            locators=summary_locators,
-            targets=["summary:generated"],
-            origin="summary",
+    if content_blocks:
+        summary_title = "总结"
+        for block in content_blocks:
+            if block.source_title and _SUMMARY_TITLE_RE.search(block.source_title):
+                summary_title = block.source_title
+        summary_points: list[str] = []
+        summary_locators: list[str] = []
+        for block in content_blocks:
+            candidate = ""
+            if block.source_title and not block.is_title_section:
+                candidate = block.source_title
+            elif block.items:
+                candidate = _first_sentence(block.items[0].text)
+            elif block.tables:
+                table_rows = block.tables[0][0]
+                if table_rows:
+                    cells = [_clean(cell) for cell in table_rows[0][:3] if _clean(cell)]
+                    if cells:
+                        candidate = " | ".join(cells)
+            if not candidate and block.source_title:
+                candidate = block.source_title
+            candidate = candidate.strip()
+            if candidate and candidate not in summary_points:
+                summary_points.append(candidate)
+            _append_unique(summary_locators, block.locators)
+        if not summary_points:
+            summary_points.append("正文要点")
+            report.warn("总结页未找到可用要点，以结构文本占位")
+        if len(summary_locators) > 20:
+            extra = len(summary_locators) - 20
+            summary_locators = [*summary_locators[:20], f"…等 {extra} 条"]
+        summary_notes = (
+            f"规则生成：汇总 {len(content_blocks)} 个内容主题；"
+            f"来源：{'；'.join(summary_locators)}；规则抽取（离线确定性）"
         )
-    )
+        drafts.append(
+            _PageDraft(
+                slide=SlideSpec(
+                    role="summary",
+                    title=summary_title,
+                    elements=(SlideElement(kind="bullets", items=tuple(summary_points)),),
+                    notes=summary_notes,
+                ),
+                locators=summary_locators,
+                targets=["summary:generated"],
+                origin="summary",
+            )
+        )
+    else:
+        report.warn("文档未包含可映射的文本或表格内容，仅生成封面与未支持元素报告")
 
     outline = DeckOutline(
         title=deck_title,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -20,14 +21,26 @@ from pptforge.design.content_outline import (
     CONTENT_OUTLINE_SCHEMA_VERSION,
     ContentOutlineResult,
     UnsupportedElement,
+    _column_label,
+    _format_value,
+    _letters,
+    _map_chart,
+    _map_picture,
+    _map_table_rows,
+    _pick_title_unit,
+    _Report,
+    _TextUnit,
+    _validate_relative_prefix,
     outline_from_document,
     outline_from_pptx,
 )
 from pptforge.design.html_template import (
     DeckOutline,
     SlideElement,
+    SlideSpec,
     render_html_deck,
 )
+from pptforge.refine.ir import ChartSeriesData, SourceElement
 
 STYLES: tuple[str, ...] = ("editorial", "swiss", "technical")
 
@@ -431,6 +444,8 @@ def test_outline_from_pptx_chart_fallback_and_merged_table(tmp_path: Path) -> No
 
     result = outline_from_pptx(out)
     assert deck_roundtrip(result.outline)
+    data_slide = next(slide for slide in result.outline.slides if slide.title == "负值图表")
+    assert data_slide.role == "table"
     all_elements = [element for _, element in _iter_elements(result.outline)]
     assert not any(element.kind == "chart" for element in all_elements)
     tables = [element for element in all_elements if element.kind == "table"]
@@ -454,6 +469,61 @@ def test_outline_from_pptx_chart_fallback_and_merged_table(tmp_path: Path) -> No
     _assert_three_style_html(
         result.outline, must_contain=["回退验证", "净变化", "-5", "10", "68%"]
     )
+
+
+def _write_image_docx(
+    path: Path,
+    *,
+    heading: str | None = None,
+    paragraphs: tuple[str, ...] = (),
+    image_count: int = 1,
+    extra_headings: tuple[str, ...] = (),
+) -> Path:
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    body: list[str] = []
+    if heading is not None:
+        body.append(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            f"<w:r><w:t>{heading}</w:t></w:r></w:p>"
+        )
+    for text in paragraphs:
+        body.append(f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    for extra_heading in extra_headings:
+        body.append(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            f"<w:r><w:t>{extra_heading}</w:t></w:r></w:p>"
+        )
+    relationships: list[str] = []
+    for index in range(1, image_count + 1):
+        body.append(
+            '<w:p><w:r><w:drawing><a:blip r:embed="rId'
+            f'{index}"/></w:drawing></w:r></w:p>'
+        )
+        relationships.append(
+            f'<Relationship Id="rId{index}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            f'relationships/image" Target="media/image{index}.png"/>'
+        )
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:document xmlns:w="{w_ns}" xmlns:a="{a_ns}" xmlns:r="{r_ns}">'
+        f'<w:body>{"".join(body)}</w:body></w:document>'
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships xmlns="{rel_ns}">{"".join(relationships)}</Relationships>'
+    )
+    png_path = _write_png(path.with_suffix(".png"))
+    image_bytes = png_path.read_bytes()
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml", document_xml)
+        archive.writestr("word/_rels/document.xml.rels", rels_xml)
+        for index in range(1, image_count + 1):
+            archive.writestr(f"word/media/image{index}.png", image_bytes)
+    return path
 
 
 def _build_markdown(tmp_path: Path) -> tuple[Path, str]:
@@ -668,6 +738,330 @@ def test_outline_errors_are_explicit(tmp_path: Path) -> None:
         outline_from_document(md_path, title="   ")
     with pytest.raises(ValueError):
         outline_from_document(md_path, author="")
+
+
+def test_title_ignores_larger_metric_only_unit(tmp_path: Path) -> None:
+    units = [
+        _TextUnit("p2:s1", "text", 0, "99.95%", 48.0, 0.1, 0.1),
+        _TextUnit("p2:s2", "text", 1, "真实标题", 32.0, 1.0, 0.5),
+    ]
+    picked = _pick_title_unit(units)
+    assert picked is not None and picked.text == "真实标题"
+    only_metric = [_TextUnit("p2:s1", "text", 0, "99.95%", 48.0, 0.1, 0.1)]
+    fallback = _pick_title_unit(only_metric)
+    assert fallback is not None and fallback.text == "99.95%"
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["指标封面"], left=0.8, top=1.2, width=8.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["99.95%"], left=0.8, top=0.4, width=4.0, height=0.8, size=48)
+    _add_text_lines(
+        content, ["真实标题"], left=0.8, top=1.5, width=8.0, height=0.8, size=32, bold=True
+    )
+    _add_text_lines(
+        content, ["正文指标 35%"], left=0.8, top=2.6, width=8.0, height=0.6, size=20
+    )
+    summary = prs.slides.add_slide(blank)
+    _add_text_lines(summary, ["总结"], left=0.8, top=0.6, width=8.0, height=0.8, size=32)
+    _add_text_lines(summary, ["保留数据"], left=0.8, top=1.8, width=8.0, height=0.6, size=20)
+    out = tmp_path / "metric_title.pptx"
+    prs.save(str(out))
+
+    result = outline_from_pptx(out)
+    assert deck_roundtrip(result.outline)
+    content_slide = next(slide for slide in result.outline.slides if slide.title == "真实标题")
+    assert content_slide.role != "cover"
+    slide_text = "\n".join(_collect_strings(content_slide.to_dict()))
+    assert "99.95%" in slide_text and "正文指标 35%" in slide_text
+
+
+def test_single_row_table_fallback_role_uses_mapped_elements(tmp_path: Path) -> None:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(blank)
+    _add_text_lines(cover, ["封面"], left=0.8, top=1.2, width=8.0, height=0.9, size=36)
+    content = prs.slides.add_slide(blank)
+    _add_text_lines(content, ["单行表"], left=0.8, top=0.6, width=8.0, height=0.8, size=32)
+    table = content.shapes.add_table(1, 2, Inches(0.8), Inches(1.8), Inches(4.8), Inches(0.8)).table
+    table.cell(0, 0).text = "项目"
+    table.cell(0, 1).text = "值"
+    out = tmp_path / "single_row.pptx"
+    prs.save(str(out))
+
+    result = outline_from_pptx(out)
+    assert deck_roundtrip(result.outline)
+    data_slide = next(slide for slide in result.outline.slides if slide.title == "单行表")
+    assert data_slide.role == "key-points"
+    assert all(element.kind == "bullets" for element in data_slide.elements)
+    assert data_slide.elements[0].items == ("项目", "值")
+    assert any("单行表格" in warning for warning in result.warnings)
+    _assert_three_style_html(result.outline, must_contain=["单行表", "项目", "值"])
+
+
+def test_chart_value_conversion_preserves_valid_and_invalid_values() -> None:
+    element = SourceElement(
+        id="p2:s1",
+        kind="chart",
+        name="Chart 1",
+        chart_title="混合值",
+        chart_categories=["A", "B", "C"],
+        chart_series=[
+            ChartSeriesData(label="S1", values=[1.5, "N/A", 3.0]),  # type: ignore[list-item]
+            ChartSeriesData(label="S2", values=[2.0, 4.0, 6.0]),
+        ],
+    )
+    report = _Report()
+    mapped, extra = _map_chart(element, slide_index=2, report=report)
+    assert mapped is not None
+    assert mapped.kind == "table"
+    assert mapped.title == "混合值"
+    assert mapped.headers == ("类别", "S1", "S2")
+    assert mapped.rows == (
+        ("A", "1.5", "2"),
+        ("B", "N/A", "4"),
+        ("C", "3", "6"),
+    )
+    assert extra["mapping"] == "table_fallback"
+    assert any(item.reason == "chart_fallback_table" for item in report.unsupported)
+    detail = report.unsupported[0].detail
+    assert "non_numeric_values" in detail
+    report_blob = json.dumps(
+        {
+            "warnings": report.warnings,
+            "unsupported": [item.to_dict() for item in report.unsupported],
+        },
+        ensure_ascii=False,
+    )
+    assert "混合值" not in report_blob and "N/A" not in report_blob
+
+    non_finite = SourceElement(
+        id="p2:s2",
+        kind="chart",
+        name="Chart 2",
+        chart_title="非法数值",
+        chart_categories=["A", "B"],
+        chart_series=[
+            ChartSeriesData(label="S", values=[1.0, "NaN"]),  # type: ignore[list-item]
+        ],
+    )
+    report2 = _Report()
+    mapped2, _ = _map_chart(non_finite, slide_index=2, report=report2)
+    assert mapped2 is not None and mapped2.kind == "table"
+    assert mapped2.rows == (("A", "1"), ("B", "NaN"))
+    assert "non_finite_values" in report2.unsupported[0].detail
+
+    negative = SourceElement(
+        id="p2:s3",
+        kind="chart",
+        name="Chart 3",
+        chart_title="精度",
+        chart_categories=["A", "B", "C"],
+        chart_series=[
+            ChartSeriesData(
+                label="精度",
+                values=[-0.9999999995, 1e-13, -1234567890123456789],
+            )
+        ],
+    )
+    mapped3, _ = _map_chart(negative, slide_index=2, report=_Report())
+    assert mapped3 is not None and mapped3.kind == "table"
+    assert mapped3.rows == (
+        ("A", "-0.9999999995"),
+        ("B", "1e-13"),
+        ("C", "-1234567890123456789"),
+    )
+
+
+def test_number_formatting_bijective_labels_and_wide_tables() -> None:
+    assert _format_value(0.9999999995) == "0.9999999995"
+    assert _format_value(1e-13) == "1e-13"
+    assert _format_value(1234567890123456.0) == "1234567890123456"
+    assert _format_value(1234567890123456.5) == repr(1234567890123456.5)
+    assert _format_value(float("inf")) == "inf"
+    assert _format_value(float("nan")) == "nan"
+    assert [_letters(i) for i in (0, 25, 26, 27, 51, 52)] == [
+        "A",
+        "Z",
+        "AA",
+        "AB",
+        "AZ",
+        "BA",
+    ]
+    assert _column_label(26) == "列AA"
+
+    report = _Report()
+    rows = [["H"] + [""] * 27, ["值"] * 28]
+    mapped = _map_table_rows(rows, slide_index=1, element_id="p1:s1", report=report)
+    assert mapped is not None and mapped.kind == "table"
+    assert len(mapped.headers) == 28
+    assert mapped.headers[0] == "H"
+    assert mapped.headers[1] == "列B"
+    assert mapped.headers[26] == "列AA"
+    assert mapped.headers[27] == "列AB"
+    assert mapped.rows == (("值",) * 28,)
+
+
+def test_asset_prefix_allowlist_and_media_digest_sanitized(tmp_path: Path) -> None:
+    assert _validate_relative_prefix("assets/sub-1.v2") == "assets/sub-1.v2"
+    bad_prefixes = (
+        "",
+        " ",
+        " assets",
+        "assets ",
+        "assets x",
+        'assets"x',
+        "assets/<x>",
+        "assets/./x",
+        "assets/../x",
+        "assets//x",
+        "assets/.",
+        "assets/..",
+        "/abs",
+        "C:/x",
+        "https://example.com/x",
+        "assets\\x",
+        "assets/\x00x",
+        "assets/~x",
+    )
+    for bad_prefix in bad_prefixes:
+        with pytest.raises(ValueError):
+            _validate_relative_prefix(bad_prefix)
+
+    element = SourceElement(
+        id="p2:s1",
+        kind="picture",
+        name="Pic",
+        media_part="ppt/media/image1.png",
+        media_sha256="../../etc/passwd",
+        alt_text="示意图",
+    )
+    report = _Report()
+    image = _map_picture(
+        element,
+        slide_index=2,
+        source_path=tmp_path / "unused.pptx",
+        asset_dir=None,
+        asset_prefix="assets",
+        report=report,
+    )
+    assert image is not None and image.kind == "image"
+    assert image.image_path.startswith("assets/slide-02-")
+    assert ".." not in image.image_path
+    filename = image.image_path.rsplit("/", 1)[1]
+    assert re.fullmatch(r"slide-02-[A-Za-z0-9_-]+-[A-Za-z0-9]+\.png", filename)
+    assert "/" not in str(report.media[0]["sha256"])
+    assert "." not in str(report.media[0]["sha256"])
+    assert str(tmp_path) not in json.dumps(report.media)
+
+
+def test_unsupported_to_dict_and_warnings_are_redacted() -> None:
+    item = UnsupportedElement(
+        slide=2,
+        element_id="p2:s1\nx",
+        source_kind="other",
+        reason="token=supersecret123",
+        detail="/home/10053917/private/case.txt\n第二行",
+    )
+    cleaned = item.to_dict()
+    blob = json.dumps(cleaned, ensure_ascii=False)
+    assert "\n" not in json.dumps(cleaned)
+    assert "/home/10053917" not in blob
+    assert "supersecret123" not in blob
+    assert "<redacted" in blob
+    outline = DeckOutline(title="T", slides=(SlideSpec(role="cover", title="T"),))
+    result = ContentOutlineResult(
+        outline=outline,
+        warnings=("/tmp/secret/file.txt Bearer abcdefghijklmnop",),
+        unsupported=(item,),
+    )
+    payload = result.to_dict()
+    payload_blob = json.dumps(payload, ensure_ascii=False)
+    assert "/tmp/secret" not in payload_blob
+    assert "abcdefghijklmnop" not in payload_blob
+
+
+def test_document_reports_do_not_leak_source_text(tmp_path: Path) -> None:
+    path = tmp_path / "secret_notes.txt"
+    path.write_text(
+        "机密首句 35%\n机密第二行 12%\n机密第三行 99%\n机密第四行 78%\n机密第五行 20%\n",
+        encoding="utf-8",
+    )
+    result = outline_from_document(path, max_items_per_page=2)
+    assert deck_roundtrip(result.outline)
+    assert any("章节#" in warning and "分页" in warning for warning in result.warnings)
+    report_blob = json.dumps(
+        {
+            "provenance": result.to_dict()["provenance"],
+            "warnings": result.to_dict()["warnings"],
+            "unsupported": result.to_dict()["unsupported"],
+        },
+        ensure_ascii=False,
+    )
+    for sensitive in ("机密首句", "35%", "12%", "99%", str(tmp_path.resolve())):
+        assert sensitive not in report_blob
+
+
+def test_document_image_only_blocks_are_reported_not_dropped(tmp_path: Path) -> None:
+    image_only = _write_image_docx(tmp_path / "image_only.docx", image_count=2)
+    result = outline_from_document(image_only)
+    assert deck_roundtrip(result.outline)
+    assert [slide.role for slide in result.outline.slides] == ["cover"]
+    assert result.provenance["source"]["image_count"] == 2
+    image_items = [
+        item for item in result.unsupported if item.reason == "document_image_not_extracted"
+    ]
+    assert len(image_items) == 2
+    assert all(item.slide is None and item.source_kind == "image" for item in image_items)
+    assert any("仅生成封面" in warning for warning in result.warnings)
+    assert str(tmp_path.resolve()) not in result.to_json()
+    _assert_three_style_html(result.outline, must_contain=["未命名文档"])
+
+    section_only = _write_image_docx(
+        tmp_path / "image_section.docx",
+        heading="报告",
+        image_count=1,
+        extra_headings=("附图",),
+    )
+    result2 = outline_from_document(section_only)
+    assert deck_roundtrip(result2.outline)
+    assert [slide.role for slide in result2.outline.slides] == ["cover", "section"]
+    image_items2 = [
+        item for item in result2.unsupported if item.reason == "document_image_not_extracted"
+    ]
+    assert len(image_items2) == 1
+    assert image_items2[0].slide == 2
+
+    mixed = _write_image_docx(
+        tmp_path / "mixed.docx",
+        heading="一、正文",
+        paragraphs=("关键数据 99.95%",),
+        image_count=1,
+    )
+    result3 = outline_from_document(mixed)
+    assert deck_roundtrip(result3.outline)
+    mixed_items = [
+        item for item in result3.unsupported if item.reason == "document_image_not_extracted"
+    ]
+    assert len(mixed_items) == 1
+    assert "99.95%" in "\n".join(_collect_strings(result3.outline.to_dict()))
+
+    titled_image_only = _write_image_docx(
+        tmp_path / "titled_image_only.docx", heading="标题图", image_count=1
+    )
+    result4 = outline_from_document(titled_image_only)
+    assert deck_roundtrip(result4.outline)
+    assert [slide.role for slide in result4.outline.slides] == ["cover"]
+    titled_items = [
+        item for item in result4.unsupported if item.reason == "document_image_not_extracted"
+    ]
+    assert len(titled_items) == 1
+    assert titled_items[0].slide is None
 
 
 def deck_roundtrip(outline: DeckOutline) -> bool:
