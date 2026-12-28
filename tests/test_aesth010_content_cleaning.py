@@ -616,6 +616,11 @@ def test_archive_early_exit_newline_conservation_and_constants_runtime() -> None
     long_spaces = "甲" * 14 + "  乙" * 6
     lines_visible, lines_remainder = _fit_card_value(long_spaces, 10, 2)
     assert lines_visible.replace("\n", "") + lines_remainder == long_spaces
+    newline_visible, newline_remainder = _fit_card_value("甲" * 13 + "\n乙", 26, 1)
+    assert newline_visible + newline_remainder == "甲" * 13 + "\n乙"
+    lead_visible, lead_remainder = _fit_card_value("甲" * 12 + "。" + "  乙丙", 26, 2)
+    assert lead_visible.replace("\n", "") + lead_remainder == "甲" * 12 + "。" + "  乙丙"
+    assert _fit_card_value("甲", 10, 0) == ("", "甲")
 
     assert CARD_LABEL_UNITS == 18
     assert STAT_NOTE_UNITS == 24

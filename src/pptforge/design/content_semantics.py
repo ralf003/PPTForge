@@ -799,7 +799,25 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
                 units.append(piece)
             else:
                 units.extend(_split_ws_chunks(piece, limit))
-    return [restore(unit) for unit in units if unit.strip()]
+    combined: list[str] = []
+    pending = ""
+    for unit in units:
+        if not unit:
+            continue
+        if not unit.strip():
+            if combined:
+                combined[-1] += unit
+            else:
+                pending += unit
+            continue
+        combined.append(pending + unit)
+        pending = ""
+    if pending:
+        if combined:
+            combined[-1] += pending
+        else:
+            combined.append(pending)
+    return [restore(unit) for unit in combined]
 
 
 def _bullet_limit(count: int) -> int:
@@ -815,6 +833,8 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
     cleaned = text.strip()
     if not cleaned:
         return "", ""
+    if max_lines <= 0:
+        return "", cleaned
     units = _expand_complete_units(cleaned, limit)
     lines: list[str] = []
     remainder_parts: list[str] = []
@@ -871,7 +891,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
     if not lines:
         return "", cleaned
     remainder = "".join(remainder_parts)
-    normalized_lines = [line.strip() for line in lines if line.strip()]
+    normalized_lines = [line for line in lines if line]
     if remainder and normalized_lines:
         last_line = normalized_lines[-1]
         sentence_matches = list(re.finditer(r"[。！？!?]", last_line))
@@ -890,7 +910,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             if _display_width(candidate) <= limit:
                 normalized_lines[index] = line[:-1].rstrip()
                 normalized_lines[index + 1] = candidate
-    normalized_lines = [line.strip() for line in normalized_lines if line.strip()]
+    normalized_lines = [line for line in normalized_lines if line]
     if remainder and normalized_lines:
         last_line = normalized_lines[-1]
         stripped_line = last_line.rstrip("，,、；;：:|｜")
