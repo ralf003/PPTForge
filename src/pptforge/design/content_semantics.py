@@ -1,0 +1,695 @@
+"""AESTH-010a 内容层语义重构基础库（Part A1：清洗 / 文本宽度 / 归档）。
+
+纯离线确定性原语，供后续 A2 拟合/预算 helper 与 Part B/C 聚类/集成复用：
+- 去噪清污：严格边缘带页眉页脚、页码、孤立编号、装饰符号、同 shape 去重；
+- 文本处理：grapheme 宽度、完整分句/有界 grapheme 前缀、长文本切分；
+- 归档：skipped/trimmed/overflow 原文按行/字符预算归档（extra 优先）。
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
+
+SEMANTIC_SCHEMA_VERSION = 1
+
+
+SEMANTIC_ENGINE_VERSION = "1.0.0"
+
+
+MAX_BULLETS = 4
+
+
+MAX_ITEM_CHARS = 300
+
+
+MAX_CALLOUT_CHARS = 360
+
+
+MAX_ARCHIVE_LINES = 120
+
+
+MAX_ARCHIVE_CHARS = 6000
+
+
+_NOISE_PAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\d{1,3}\s*[/／]\s*\d{1,3}$"),
+    re.compile(r"^第\s*\d{1,3}\s*页$"),
+    re.compile(r"^(?:page|p\.?)\s*\d{1,3}(?:\s*[/／]\s*\d{1,3})?$", re.IGNORECASE),
+)
+
+
+_SHORT_NUMBER_RE = re.compile(r"^\d{1,3}$")
+
+
+_PAGE_NUMBER_FULL_RE = re.compile(r"^\d{1,3}\s*[/／]\s*\d{1,3}$")
+
+
+_LIST_MARKER_RE = re.compile(r"^\s*[·•●▪◦‣]+\s*")
+
+
+_DASH_MARKER_RE = re.compile(r"^\s*([-–—*])\s+(.+)$")
+
+
+_SENTENCE_END_RE = re.compile(r"[。！？!?]$")
+
+
+@dataclass(frozen=True)
+class SemanticUnit:
+    """一个源段落文本单元（带几何与字号，供去噪/聚类）。"""
+
+    element_id: str
+    source_kind: str
+    order: int
+    paragraph_index: int
+    text: str
+    size: float
+    left: float
+    top: float
+    width: float = 0.0
+    height: float = 0.0
+    bullet_marked: bool = False
+
+
+@dataclass(frozen=True)
+class NoiseProfile:
+    """整稿重复页眉/页脚文本（规范化后）集合；repeated_counts 为只读 mapping（实例不可哈希）。"""
+
+    repeated_texts: frozenset[str] = frozenset()
+    repeated_counts: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+
+@dataclass
+class CleanedSlide:
+    """单页去噪结果（保留原文行用于 notes 归档）。"""
+
+    kept: list[SemanticUnit] = field(default_factory=list)
+    skipped_counts: dict[str, int] = field(default_factory=dict)
+    duplicate_count: int = 0
+    raw_lines: list[str] = field(default_factory=list)
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
+
+
+def _strip_list_markers(text: str) -> tuple[str, bool]:
+    """剥离列表标记；保留叙事破折号（—/– 及数字/百分比开头的 dash）。"""
+    cleaned = text.strip()
+    marked = False
+    while True:
+        match = _LIST_MARKER_RE.match(cleaned)
+        if match:
+            cleaned = cleaned[match.end() :].strip()
+            marked = True
+            continue
+        dash_match = _DASH_MARKER_RE.match(cleaned)
+        if dash_match:
+            dash, rest = dash_match.group(1), dash_match.group(2).strip()
+            if dash in "-*" and rest and not re.match(r"^[\d%％¥$€£]", rest):
+                cleaned = rest
+                marked = True
+                continue
+        break
+    return cleaned, marked
+
+
+def _is_edge_band(unit: SemanticUnit, slide_height: float) -> bool:
+    if slide_height <= 0 or unit.top >= 1e8:
+        return False
+    if unit.height <= 0 or unit.height > 0.45:
+        return False
+    if unit.size <= 0 or unit.size > 12.0:
+        return False
+    top_ratio = unit.top / slide_height
+    bottom_ratio = (unit.top + unit.height) / slide_height
+    return top_ratio <= 0.13 or bottom_ratio >= 0.87 or top_ratio >= 0.82
+
+
+def build_noise_profile(
+    slides: Sequence[Sequence[SemanticUnit]],
+    *,
+    slide_width: float,
+    slide_height: float,
+) -> NoiseProfile:
+    """识别跨多页、位于页眉/页脚边带的重复文本。"""
+    del slide_width
+    if len(slides) < 2:
+        return NoiseProfile()
+    counts: Counter[str] = Counter()
+    for units in slides:
+        seen: set[str] = set()
+        for unit in units:
+            if not _is_edge_band(unit, slide_height):
+                continue
+            key = _compact(_strip_list_markers(unit.text)[0])
+            if len(key) < 2 or key in seen:
+                continue
+            seen.add(key)
+            counts[key] += 1
+    threshold = max(2, math.ceil(len(slides) * 0.5))
+    repeated = frozenset(key for key, count in counts.items() if count >= threshold)
+    return NoiseProfile(
+        repeated_texts=repeated,
+        repeated_counts=MappingProxyType(
+            {key: counts[key] for key in sorted(repeated)}
+        ),
+    )
+
+
+def _is_page_number(text: str) -> bool:
+    candidate = text.strip()
+    if any(pattern.match(candidate) for pattern in _NOISE_PAGE_PATTERNS):
+        return True
+    if _PAGE_NUMBER_FULL_RE.match(candidate):
+        return True
+    if _SHORT_NUMBER_RE.match(candidate):
+        return True
+    return False
+
+
+def _is_isolated_number(unit: SemanticUnit, slide_index: int, slide_height: float) -> bool:
+    candidate = unit.text.strip()
+    if not re.fullmatch(r"\d{1,3}", candidate):
+        return False
+    del slide_index
+    edge = _is_edge_band(unit, slide_height)
+    leading_zero = candidate.startswith("0") and len(candidate) > 1
+    return edge or leading_zero
+
+
+def clean_slide_units(
+    units: Sequence[SemanticUnit],
+    *,
+    slide_index: int,
+    profile: NoiseProfile,
+    slide_width: float,
+    slide_height: float,
+) -> CleanedSlide:
+    """去噪 + 列表标记归一 + 页内去重（保留原文行归档）。"""
+    del slide_width
+    skipped: Counter[str] = Counter()
+    kept: list[SemanticUnit] = []
+    raw_lines: list[str] = []
+    seen_shape_text: set[tuple[str, str]] = set()
+    duplicate_count = 0
+    for unit in units:
+        text = unit.text.strip()
+        if not text:
+            continue
+        cleaned, marker_removed = _strip_list_markers(text)
+        bullet_marked = unit.bullet_marked or marker_removed
+        if not cleaned:
+            skipped["decorative_symbol"] += 1
+            raw_lines.append(text)
+            continue
+        compact_text = _compact(cleaned)
+        if not compact_text:
+            skipped["decorative_symbol"] += 1
+            raw_lines.append(text)
+            continue
+        if compact_text in profile.repeated_texts and _is_edge_band(unit, slide_height):
+            skipped["repeated_header_footer"] += 1
+            raw_lines.append(text)
+            continue
+        if _is_page_number(cleaned) and _is_edge_band(unit, slide_height):
+            skipped["page_number"] += 1
+            raw_lines.append(text)
+            continue
+        probe_unit = unit
+        if cleaned != text:
+            probe_unit = SemanticUnit(
+                element_id=unit.element_id,
+                source_kind=unit.source_kind,
+                order=unit.order,
+                paragraph_index=unit.paragraph_index,
+                text=cleaned,
+                size=unit.size,
+                left=unit.left,
+                top=unit.top,
+                width=unit.width,
+                height=unit.height,
+                bullet_marked=bullet_marked,
+            )
+        if _is_isolated_number(probe_unit, slide_index, slide_height):
+            skipped["isolated_number"] += 1
+            raw_lines.append(text)
+            continue
+        has_word = bool(re.search(r"[\w\u4e00-\u9fff]", cleaned))
+        has_code_punct = bool(re.search(r"[{}\[\]();=<>]", cleaned))
+        if not has_word and not has_code_punct:
+            skipped["decorative_symbol"] += 1
+            raw_lines.append(text)
+            continue
+        dedupe_key = (unit.element_id, compact_text)
+        if dedupe_key in seen_shape_text:
+            duplicate_count += 1
+            raw_lines.append(text)
+            continue
+        seen_shape_text.add(dedupe_key)
+        kept.append(
+            SemanticUnit(
+                element_id=unit.element_id,
+                source_kind=unit.source_kind,
+                order=unit.order,
+                paragraph_index=unit.paragraph_index,
+                text=cleaned,
+                size=unit.size,
+                left=unit.left,
+                top=unit.top,
+                width=unit.width,
+                height=unit.height,
+                bullet_marked=bullet_marked,
+            )
+        )
+    return CleanedSlide(
+        kept=kept,
+        skipped_counts=dict(sorted(skipped.items())),
+        duplicate_count=duplicate_count,
+        raw_lines=raw_lines,
+    )
+
+
+def _join_parts(parts: Sequence[str], sep: str = "；") -> str:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        key = _compact(cleaned)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+    joined = ""
+    for part in out:
+        if not joined:
+            joined = part
+            continue
+        if sep == "；" and _SENTENCE_END_RE.search(joined.rstrip()):
+            joined = f"{joined.rstrip()} {part}"
+        else:
+            joined = f"{joined}{sep}{part}"
+    return joined
+
+
+def _join_fragments(left: str, right: str) -> str:
+    left = left.rstrip()
+    right = right.lstrip()
+    if not left:
+        return right
+    if not right:
+        return left
+    if re.search(r"[A-Za-z0-9)]$", left) and re.search(r"^[A-Za-z0-9]", right):
+        return f"{left} {right}"
+    if re.search(r"[）】\]】]$", left) and re.search(r"^[A-Za-z0-9]", right):
+        return f"{left} {right}"
+    return f"{left}{right}"
+
+
+def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    pieces: list[str] = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) <= limit:
+            pieces.append(line)
+            continue
+        segments = re.split(r"(?<=[。！？!?；;，,])", line)
+        buffer = ""
+        for segment in segments:
+            segment = segment.strip()
+            if not segment:
+                continue
+            if len(segment) > limit:
+                if buffer:
+                    pieces.append(buffer)
+                    buffer = ""
+                clusters = _grapheme_clusters(segment)
+                chunk: list[str] = []
+                chunk_chars = 0
+                for cluster in clusters:
+                    cluster_len = len(cluster)
+                    if chunk and chunk_chars + cluster_len > limit:
+                        pieces.append("".join(chunk))
+                        chunk = []
+                        chunk_chars = 0
+                    chunk.append(cluster)
+                    chunk_chars += cluster_len
+                if chunk:
+                    pieces.append("".join(chunk))
+                continue
+            if buffer and len(buffer) + len(segment) > limit:
+                pieces.append(buffer)
+                buffer = segment
+            else:
+                buffer = _join_fragments(buffer, segment)
+        if buffer:
+            pieces.append(buffer)
+    chunks: list[str] = []
+    current = ""
+    for piece in pieces or [text]:
+        if not current:
+            current = piece
+            continue
+        if len(current) + len(piece) + 1 <= limit:
+            current = f"{current}\n{piece}" if "\n" in text else _join_fragments(current, piece)
+        else:
+            chunks.append(current)
+            current = piece
+    if current:
+        chunks.append(current)
+    return chunks or [text[:limit]]
+
+
+def _split_items(items: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for item in items:
+        out.extend(_split_long_text(item, MAX_ITEM_CHARS))
+    return out
+
+
+CARD_LABEL_UNITS = 18
+
+
+CALLOUT_UNITS = 60
+
+
+TIMELINE_VALUE_UNITS = 60
+
+
+STAT_LABEL_UNITS = 70
+
+
+STAT_NOTE_UNITS = 24
+
+
+STAT_TEXT_UNITS = 80
+
+
+_NEWLINE_DISPLAY_WIDTH = 2
+
+
+def _grapheme_clusters(text: str) -> list[str]:
+    clusters: list[str] = []
+    join_next = False
+    for ch in text:
+        codepoint = ord(ch)
+        regional_pair = (
+            bool(clusters)
+            and len(clusters[-1]) == 1
+            and 0x1F1E6 <= ord(clusters[-1]) <= 0x1F1FF
+            and 0x1F1E6 <= codepoint <= 0x1F1FF
+        )
+        if clusters and (
+            join_next
+            or ch == "\u200d"
+            or unicodedata.combining(ch)
+            or unicodedata.category(ch) in ("Mn", "Me")
+            or ch in ("\ufe0e", "\ufe0f")
+            or 0x1F3FB <= codepoint <= 0x1F3FF
+            or regional_pair
+        ):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+        join_next = ch == "\u200d"
+    return clusters
+
+
+def _cluster_width(cluster: str) -> int:
+    if not cluster:
+        return 0
+    first = cluster[0]
+    if first == "\n":
+        return _NEWLINE_DISPLAY_WIDTH
+    codepoint = ord(first)
+    if (
+        unicodedata.category(first) in ("Mn", "Me", "Cf")
+        or first in ("\ufe0e", "\ufe0f")
+        or 0x1F3FB <= codepoint <= 0x1F3FF
+    ):
+        return 0
+    if 0x1F1E6 <= codepoint <= 0x1F1FF:
+        return 2
+    if 0x1F000 <= codepoint <= 0x1FAFF:
+        return 2
+    if "\ufe0f" in cluster or "\u200d" in cluster or "\u20e3" in cluster:
+        return 2
+    if unicodedata.east_asian_width(first) in ("W", "F"):
+        return 2
+    return 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_cluster_width(cluster) for cluster in _grapheme_clusters(text))
+
+
+def _split_top_level(
+    text: str, delimiters: str, *, keep_whitespace: bool = False
+) -> list[str]:
+    """按顶层分隔符切分（忽略括号/成对引号内分隔符），保留分隔符。"""
+    pieces: list[str] = []
+    buffer: list[str] = []
+    depth = 0
+    quote_close = ""
+    closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    for index, ch in enumerate(text):
+        buffer.append(ch)
+        if quote_close:
+            if ch == quote_close:
+                quote_close = ""
+            continue
+        if ch in ("（", "(", "【", "[", "《"):
+            depth += 1
+        elif ch in ("）", ")", "】", "]", "》"):
+            depth = max(0, depth - 1)
+        elif ch in closer_map:
+            closing = closer_map[ch]
+            if ch == "'":
+                previous = text[index - 1] if index > 0 else ""
+                following = text[index + 1] if index + 1 < len(text) else ""
+                if previous and (previous.isalnum() or previous == "_"):
+                    continue
+                if not following or following.isspace():
+                    continue
+            if closing in text[index + 1 :]:
+                quote_close = closing
+        if depth == 0 and not quote_close and ch in delimiters:
+            pieces.append("".join(buffer))
+            buffer = []
+    if buffer:
+        pieces.append("".join(buffer))
+    if keep_whitespace:
+        return pieces
+    return [piece for piece in pieces if piece.strip()]
+
+
+def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) -> tuple[str, str]:
+    if not text or limit <= 0:
+        return "", text
+    clusters = _grapheme_clusters(text)
+    parts: list[str] = []
+    total = 0
+    consumed = 0
+    for cluster in clusters:
+        width = len(cluster) if char_mode else _cluster_width(cluster)
+        if total + width > limit:
+            if char_mode and consumed == 0:
+                parts.append(cluster)
+                consumed += len(cluster)
+            break
+        parts.append(cluster)
+        total += width
+        consumed += len(cluster)
+    return "".join(parts), text[consumed:]
+
+
+def _complete_prefix(
+    text: str, limit: int, *, char_mode: bool = False, split_colon: bool = True
+) -> tuple[str, str]:
+    """保留完整分句/短语前缀（不生成机械省略号）；返回 (可见文本, 余下文本)。"""
+    cleaned = text
+
+    def size(value: str) -> int:
+        return len(value) if char_mode else _display_width(value)
+
+    if not cleaned:
+        return "", ""
+    if limit <= 0:
+        return "", cleaned
+    if size(cleaned) <= limit:
+        return cleaned, ""
+    units = _split_top_level(
+        cleaned, "\n。！？!?；;|｜", keep_whitespace=True
+    )
+    pieces: list[str] = []
+    sub_delimiters = "，,、：:" if split_colon else "，,、"
+    for unit in units:
+        if size(unit) <= limit:
+            pieces.append(unit)
+            continue
+        sub_parts = _split_top_level(unit, sub_delimiters, keep_whitespace=True)
+        if len(sub_parts) == 1:
+            pieces.append(unit)
+        else:
+            pieces.extend(sub_parts)
+    visible = ""
+    rest: list[str] = []
+    for piece in pieces:
+        if not rest and size(visible + piece) <= limit:
+            visible += piece
+        else:
+            rest.append(piece)
+    remainder = "".join(rest)
+    if not visible and pieces:
+        first = pieces[0]
+        if size(first) > limit:
+            bounded, tail = _bounded_grapheme_prefix(
+                first, limit, char_mode=char_mode
+            )
+            if not bounded:
+                return "", cleaned
+            visible = bounded
+            remainder = tail + "".join(pieces[1:])
+        else:
+            visible = first
+            remainder = "".join(pieces[1:])
+    if remainder:
+        stripped = visible.rstrip(" \t\r\n，,、；;：:|｜")
+        if stripped:
+            suffix = visible[len(stripped) :]
+            visible = stripped
+            if suffix:
+                remainder = suffix + remainder
+    if not visible:
+        return "", remainder or cleaned
+    return visible, remainder
+
+
+def _trim_to_width(
+    text: str, limit: int, *, split_colon: bool = True
+) -> tuple[str, str]:
+    return _complete_prefix(text, limit, char_mode=False, split_colon=split_colon)
+
+
+def _extract_archive_lines(
+    raw_lines: Sequence[str], *, extra: Sequence[str] = ()
+) -> tuple[str, ...]:
+    seen: set[str] = set()
+    selected_extra: list[str] = []
+    selected_raw: list[str] = []
+    total_lines = 0
+    total_chars = 0
+
+    def consume(source: Sequence[str], target: list[str]) -> None:
+        nonlocal total_lines, total_chars
+        for line in source:
+            if total_lines >= MAX_ARCHIVE_LINES:
+                return
+            cleaned = line.strip()
+            if not cleaned:
+                continue
+            key = _compact(cleaned)
+            if key in seen:
+                continue
+            if total_chars + len(cleaned) + 1 > MAX_ARCHIVE_CHARS:
+                remaining = MAX_ARCHIVE_CHARS - total_chars - 1
+                if remaining <= 0:
+                    continue
+                prefix, _ = _bounded_grapheme_prefix(
+                    cleaned, remaining, char_mode=True
+                )
+                if not prefix:
+                    continue
+                cleaned = prefix
+            seen.add(key)
+            target.append(cleaned)
+            total_lines += 1
+            total_chars += len(cleaned) + 1
+
+    consume(extra, selected_extra)
+    consume(raw_lines, selected_raw)
+    return tuple([*selected_raw, *selected_extra])
+
+
+def archive_lines_from_raw(raw_lines: Sequence[str]) -> tuple[str, ...]:
+    return _extract_archive_lines(raw_lines)
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _semantic_warning_lines(
+    slide_index: int, stats: Mapping[str, Any]
+) -> list[str]:
+    lines: list[str] = []
+    safe_slide = _safe_int(slide_index)
+    skipped = stats.get("skipped") or {}
+    if isinstance(skipped, Mapping) and skipped:
+        parts: list[str] = []
+        for code, count in sorted(skipped.items(), key=lambda item: str(item[0])):
+            safe_code = re.sub(r"[^A-Za-z0-9_]", "_", str(code))
+            safe_count = _safe_int(count)
+            if safe_count:
+                parts.append(f"{safe_code}={safe_count}")
+        if parts:
+            lines.append(f"P{safe_slide}: noise_skipped[{','.join(parts)}]")
+    duplicate_count = _safe_int(stats.get("duplicate_units", 0))
+    if duplicate_count:
+        lines.append(f"P{safe_slide}: duplicate_units={duplicate_count}")
+    merged = _safe_int(stats.get("merged_units", 0))
+    if merged:
+        lines.append(f"P{safe_slide}: merged_units={merged}")
+    overflow = _safe_int(stats.get("overflow_units", 0))
+    if overflow:
+        lines.append(f"P{safe_slide}: overflow_to_notes={overflow}")
+    trimmed = _safe_int(stats.get("trimmed_units", 0))
+    if trimmed:
+        lines.append(f"P{safe_slide}: trimmed_to_notes={trimmed}")
+    return lines
+
+
+def semantic_warning_lines(slide_index: int, stats: Mapping[str, Any]) -> list[str]:
+    """脱敏的结构化语义警告（仅页号/固定码/计数，不含源正文）。"""
+    return _semantic_warning_lines(slide_index, stats)
+
+
+__all__ = [
+    "SEMANTIC_SCHEMA_VERSION",
+    "SEMANTIC_ENGINE_VERSION",
+    "MAX_BULLETS",
+    "MAX_ITEM_CHARS",
+    "MAX_CALLOUT_CHARS",
+    "MAX_ARCHIVE_LINES",
+    "MAX_ARCHIVE_CHARS",
+    "SemanticUnit",
+    "NoiseProfile",
+    "CleanedSlide",
+    "build_noise_profile",
+    "clean_slide_units",
+    "CARD_LABEL_UNITS",
+    "CALLOUT_UNITS",
+    "TIMELINE_VALUE_UNITS",
+    "STAT_LABEL_UNITS",
+    "STAT_NOTE_UNITS",
+    "STAT_TEXT_UNITS",
+    "archive_lines_from_raw",
+    "semantic_warning_lines",
+]
