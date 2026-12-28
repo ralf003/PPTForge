@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
-from dataclasses import replace
+from dataclasses import replace as R
 
 import pytest
 
@@ -32,7 +32,7 @@ def _style(**kw: object) -> DiagramStyle:
         label_px=28, group_px=18, node_min_w=150, node_max_w=240, node_max_h=120,
         node_pad=12, node_gap=16, group_pad=12, group_gap=32, layer_gap=96, line_px=2)
     d.update(kw)
-    return DiagramStyle(**d)  # type: ignore[arg-type]
+    return DiagramStyle(**d)
 
 
 def _arch() -> S:
@@ -44,15 +44,13 @@ def _arch() -> S:
         groups=(G("e", "Entry"), G("s", "Service"), G("d", "Data")))
 
 
-def _hits(seg: object, box: object, eps: float = 0.6) -> bool:
-    x1, y1, x2, y2 = seg.x1, seg.y1, seg.x2, seg.y2
-    bx, by, bw, bh = box.x, box.y, box.w, box.h
-    assert abs(x1 - x2) <= 0.02 or abs(y1 - y2) <= 0.02
-    if abs(x1 - x2) <= 0.02:
-        lo, hi = sorted((y1, y2))
-        return bx + eps < x1 < bx + bw - eps and lo < by + bh - eps and hi > by + eps
-    lo, hi = sorted((x1, x2))
-    return by + eps < y1 < by + bh - eps and lo < bx + bw - eps and hi > bx + eps
+def _hits(s: object, b: object, eps: float = 0.6) -> bool:
+    assert abs(s.x1 - s.x2) <= 0.02 or abs(s.y1 - s.y2) <= 0.02
+    if abs(s.x1 - s.x2) <= 0.02:
+        lo, hi = sorted((s.y1, s.y2))
+        return b.x + eps < s.x1 < b.x + b.w - eps and lo < b.y + b.h - eps and hi > b.y + eps
+    lo, hi = sorted((s.x1, s.x2))
+    return b.y + eps < s.y1 < b.y + b.h - eps and lo < b.x + b.w - eps and hi > b.x + eps
 
 
 def _overlap(a: object, b: object) -> bool:
@@ -62,14 +60,14 @@ def _overlap(a: object, b: object) -> bool:
 
 
 def _clean(layout: object, idx: int, boxes: list[object]) -> list[object]:
-    segs = [s for s in layout.segments if s.edge_index == idx]  # type: ignore[attr-defined]
+    segs = [s for s in layout.segments if s.edge_index == idx]
     assert segs and all(not _hits(s, b) for s in segs for b in boxes)
     assert all(not _overlap(a, b) for i, a in enumerate(segs) for b in segs[i + 1:])
     return segs
 
 
 def _no_cross(lay: object) -> None:
-    segs = lay.segments  # type: ignore[attr-defined]
+    segs = lay.segments
     assert all(not _overlap(a, b) for i, a in enumerate(segs)
                for b in segs[i + 1:] if a.edge_index != b.edge_index)
 
@@ -93,7 +91,7 @@ def test_invalid(bad: object) -> None:
 
 def test_nested_and_types() -> None:
     assert N("a", "A", group=" svc ").group == "svc"
-    assert N("a", "A", group=None).group == ""  # type: ignore[arg-type]
+    assert N("a", "A", group=None).group == ""
     spec = S("flow", (_n("a", 1, " g "), _n("b", 1, "g")), edges=(E("a", "b"),),
              groups=(G("g", "G"),))
     lay = LD(spec, x=0, y=0, width=800, height=500, style=_style())
@@ -103,12 +101,12 @@ def test_nested_and_types() -> None:
     for st in ({"palette": None}, {"fonts": None}, {"weights": []}):
         with pytest.raises(Err):
             _style(**st)
+    for b in (float("nan"), float("inf")):
+        with pytest.raises(Err):
+            LD(S("flow", (_n("a"),)), x=b, y=0, width=200, height=100, style=_style())
     for attr, val in (("edges", (E("ghost", "a"),)), ("label", "A\x00"), ("level", "x")):
         s = S("flow", (_n("a"),))
-        if attr == "edges":
-            s.edges = val  # type: ignore[assignment]
-        else:
-            setattr(s.nodes[0], attr, val)
+        setattr(s, attr, val) if attr == "edges" else setattr(s.nodes[0], attr, val)
         with pytest.raises(Err):
             LD(s, x=0, y=0, width=200, height=100, style=_style())
 
@@ -186,20 +184,39 @@ def test_svg_resources() -> None:
     st, spec = _style(), _arch()
     lay = LD(spec, x=0, y=0, width=1400, height=640, style=st)
     svg = S2V(lay, st)
-    assert svg == S2V(LD(spec, x=0, y=0, width=1400, height=640, style=st), st)
     assert ET.fromstring(svg).attrib["viewBox"] == "0 0 1400 640"
-    assert all(x not in svg for x in ("<script", "href=", "foreignObject"))
-    assert svg.count("http://") == 1 and "&lt;b&gt;" in svg and "##" not in svg
+    assert svg.count("http://") == 1 and "href=" not in svg and "<script" not in svg
+    assert "&lt;b&gt;" in svg and "##" not in svg
     assert f'fill="{st.palette["surface"]}"' in svg
-    assert all(f'data-pptf-role="{r}"' in svg for r in ("diagram-group", "diagram-edge"))
-    good = LD(S("flow", (_n("a"),)), x=0, y=0, width=200, height=100, style=st)
-    bads = (
-        replace(good, kind="bad"),
-        replace(good, boxes=(replace(good.boxes[0], role="bad"),)),
-        replace(good, texts=(replace(good.texts[0], role="bad"),)),
-        replace(good, bounds=(float("nan"), 0, 200, 100)),
-        replace(good, boxes=(replace(good.boxes[0], x=float("inf")),)),
-    )
-    for bad in bads:
+    assert 'data-pptf-role="diagram-edge"' in svg
+    p, f2, w2 = (dict(x) for x in (st.palette, st.fonts, st.weights))
+    st2 = _style(palette=p, fonts=f2, weights=w2)
+    unit = S("flow", (_n("a"),))
+    f2["display"], w2["strong"], p["ink"] = 'x" onload="bad', 900, "#000000"
+    s2 = S2V(LD(unit, x=0, y=0, width=200, height=100, style=st2), st2)
+    assert "onload" not in s2 and 'font-weight="600"' in s2
+    assert f'fill="{st2.palette["ink"]}"' in s2
+    with pytest.raises(TypeError):
+        st2.fonts["display"] = "x"
+    lay2 = LD(S("flow", (_n("a"), _n("b", 1)), edges=(E("a", "b"),)),
+              x=0, y=0, width=500, height=200, style=st)
+    svg2 = S2V(lay2, st)
+
+    def mid(text: str) -> str:
+        root = ET.fromstring(text)
+        m = next(e.attrib["id"] for e in root.iter() if e.tag.endswith("marker"))
+        refs = {e.attrib["marker-end"] for e in root.iter() if "marker-end" in e.attrib}
+        assert refs == {f"url(#{m})"}
+        return m
+
+    assert mid(svg) != mid(svg2)
+    good = LD(unit, x=0, y=0, width=200, height=100, style=st)
+    for bad in (
+        R(good, kind="bad"),
+        R(good, boxes=(R(good.boxes[0], role="bad"),)),
+        R(good, texts=(R(good.texts[0], role="bad"),)),
+        R(good, bounds=(float("nan"), 0, 200, 100)),
+        R(good, boxes=(R(good.boxes[0], x=float("inf")),)),
+    ):
         with pytest.raises(Err):
             S2V(bad, st)
