@@ -405,6 +405,10 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
     assert _split_long_text(" " * 400, 300) == []
     assert _safe_int(float("inf")) == 0
     assert len(_split_long_text("甲" * 700, 300)) == 3
+    from pptforge.design.content_semantics import _expand_complete_units
+
+    literal_placeholder = "U00xxxxxxxxx https://x.co"
+    assert _expand_complete_units(literal_placeholder, 100) == [literal_placeholder]
 
     from types import SimpleNamespace
 

@@ -759,8 +759,11 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
     normalized = text
     urls = re.findall(r"https?://[A-Za-z0-9._~:/?#@!$&*+;=%-]+", normalized)
     placeholders: dict[str, str] = {}
+    nonce = "U"
+    while nonce in normalized:
+        nonce += "Z"
     for idx, url in enumerate(urls):
-        placeholder = f"U{idx:02d}" + ("x" * max(0, len(url) - 3))
+        placeholder = f"{nonce}{idx:02d}" + ("x" * max(0, len(url) - len(nonce) - 2))
         placeholders[placeholder] = url
         normalized = normalized.replace(url, placeholder, 1)
 
