@@ -193,50 +193,50 @@ class DiagramSpec(DesignModel):
             _fail("nodes count", "nodes")
         nodes: list[DiagramNode] = []
         ids: set[str] = set()
-        for i, it in enumerate(raw):
+        for it in raw:
             if not isinstance(it, DiagramNode):
-                _fail("bad node", f"nodes[{i}]")
+                _fail("bad node", "nodes")
             it.validate()
             if it.id in ids:
-                _fail("dup node", f"nodes[{i}]")
+                _fail("dup node", "nodes")
             ids.add(it.id)
             nodes.append(it)
         object.__setattr__(self, "nodes", tuple(nodes))
         gl: list[DiagramGroup] = []
         gids: set[str] = set()
-        for i, it in enumerate(ensure_sequence(self.groups, "groups")):
+        for it in ensure_sequence(self.groups, "groups"):
             if not isinstance(it, DiagramGroup):
-                _fail("bad group", f"groups[{i}]")
+                _fail("bad group", "groups")
             it.validate()
             if it.id in gids:
-                _fail("dup group", f"groups[{i}]")
+                _fail("dup group", "groups")
             gids.add(it.id)
             gl.append(it)
         object.__setattr__(self, "groups", tuple(gl))
         by = {g.id: g for g in gl}
         used = {g.id: 0 for g in gl}
-        for i, n in enumerate(nodes):
+        for n in nodes:
             if n.group:
                 g = by.get(n.group)
                 if g is None:
-                    _fail("unknown group", f"nodes[{i}]")
+                    _fail("unknown group", "nodes")
                 used[g.id] += 1
                 if n.level is not None and g.level is not None and n.level != g.level:
-                    _fail("level conflict", f"nodes[{i}]")
+                    _fail("level conflict", "nodes")
         if 0 in used.values():
             _fail("empty group", "groups")
         raw = ensure_sequence(self.edges, "edges")
         el: list[DiagramEdge] = []
         seen: set[tuple[str, str]] = set()
-        for i, it in enumerate(raw):
+        for it in raw:
             if not isinstance(it, DiagramEdge):
-                _fail("bad edge", f"edges[{i}]")
+                _fail("bad edge", "edges")
             it.validate()
             if it.source not in ids or it.target not in ids:
-                _fail("bad edge/node", f"edges[{i}]")
+                _fail("bad edge/node", "edges")
             pair = (it.source, it.target)
             if it.source == it.target or pair in seen:
-                _fail("self/dup edge", f"edges[{i}]")
+                _fail("self/dup edge", "edges")
             seen.add(pair)
             el.append(it)
         object.__setattr__(self, "edges", tuple(el))
@@ -273,19 +273,19 @@ class DiagramStyle:
         if not isinstance(self.fonts, Mapping) or not isinstance(self.weights, Mapping):
             _fail("bad mappings", "style")
         object.__setattr__(self, "fonts", MappingProxyType({
-            r: ensure_str(self.fonts.get(r, ""), f"style.fonts.{r}")
+            r: ensure_str(self.fonts.get(r, ""), "style.fonts")
             for r in ("display", "body", "mono")}))
         object.__setattr__(self, "weights", MappingProxyType({
             k: ensure_int(self.weights.get(k), f"style.weights.{k}", minimum=100, maximum=900)
             for k in ("body", "strong", "label", "display")}))
         for key in ("label_px", "group_px", "node_min_w", "node_max_w", "node_max_h",
                     "node_pad", "line_px"):
-            ensure_int(getattr(self, key), f"style.{key}", minimum=1)
+            ensure_int(getattr(self, key), "style", minimum=1)
         for key in ("node_gap", "group_pad", "group_gap", "layer_gap"):
-            ensure_int(getattr(self, key), f"style.{key}", minimum=0)
+            ensure_int(getattr(self, key), "style", minimum=0)
         band = _group_band(self.group_px, self.line_px)
         if (self.node_min_w > self.node_max_w or self.node_pad * 2 >= self.node_min_w
-                or self.layer_gap < 2 * self.group_pad + band + 2 * self.line_px):
+                or self.layer_gap < 2 * self.group_pad + band + 4 * self.line_px):
             _fail("style constraints", "style")
 
 
@@ -337,8 +337,8 @@ class DiagramLayout:
 def _assign_levels(spec: DiagramSpec) -> dict[str, int]:
     nodes = list(spec.nodes)
     groups = {g.id: g for g in spec.groups}
-    explicit = {n.id: n.level if n.level is not None
-                else groups[n.group].level if n.group else None for n in nodes}
+    explicit = {n.id: n.level if n.level is not None else groups[n.group].level
+                if n.group else None for n in nodes}
     back = _cycle_edges(nodes, spec.edges)
     incoming: dict[str, list[str]] = {n.id: [] for n in nodes}
     for idx, edge in enumerate(spec.edges):
@@ -356,10 +356,6 @@ def _assign_levels(spec: DiagramSpec) -> dict[str, int]:
 
     for node in nodes:
         level(node.id)
-    for group in spec.groups:
-        used = {levels[n.id] for n in spec.nodes if n.group == group.id}
-        if len(used) > 1:
-            _fail(f"分组 {group.id!r} 成员须在同一层级：{sorted(used)}", "groups")
     return levels
 
 
@@ -524,9 +520,6 @@ def layout_diagram(
             lo = hi = (lo + hi) / 2
         return lo, hi
 
-    def to_xy(m: float, c: float) -> tuple[float, float]:
-        return (m, c) if right else (c, m)
-
     def anchor(b: DiagramBox, end: bool) -> tuple[float, float]:
         if right:
             return (b.x + b.w if end else b.x, b.y + b.h / 2)
@@ -587,7 +580,8 @@ def layout_diagram(
                 ch = slot[(ei, ck)]
                 pts = [(ss, sc), (g1, sc), (g1, ch), (g2, ch), (g2, tc), (te, tc)]
         else:
-            if abs(pos[e.source] - pos[e.target]) == 1 and abs(sc - tc) > 0.01:
+            if (s.group_id == t.group_id and abs(pos[e.source] - pos[e.target]) == 1
+                    and abs(sc - tc) > 0.01):
                 m1 = s.x + s.w / 2 if right else s.y + s.h / 2
                 m2 = t.x + t.w / 2 if right else t.y + t.h / 2
                 lo1, hi1 = (s.y, s.y + s.h) if right else (s.x, s.x + s.w)
@@ -602,7 +596,7 @@ def layout_diagram(
                 gk = slot[(ei, key)]
                 f1, f2 = (se, te) if end else (ss, ts)
                 pts = [(f1, sc), (gk, sc), (gk, tc), (f2, tc)]
-        xy = [to_xy(m, c) for m, c in _simplify(pts)]
+        xy = [(m, c) if right else (c, m) for m, c in _simplify(pts)]
         for i in range(1, len(xy)):
             (x1, y1), (x2, y2) = xy[i - 1], xy[i]
             if abs(x1 - x2) <= 0.01 and abs(y1 - y2) <= 0.01:
@@ -663,6 +657,11 @@ def layout_to_svg(layout: DiagramLayout, style: DiagramStyle) -> str:
         for k in ("x", "y", "w", "h", "x1", "y1", "x2", "y2"):
             if hasattr(o, k):
                 _num(getattr(o, k))
+    for t in layout.texts:
+        ensure_int(t.size_px, "layout.text.size_px", minimum=1)
+        _check_label(t.text, "layout.text", 10000)
+    if not isinstance(layout.bounds, (tuple, list)) or len(layout.bounds) != 4:
+        _fail("bad bounds", "layout.bounds")
     x, y, w, h = layout.bounds
     pal = {k: "#" + normalize_hex_color(v, f"style.palette.{k}").lstrip("#")
            for k, v in style.palette.items()}
@@ -697,7 +696,7 @@ def layout_to_svg(layout: DiagramLayout, style: DiagramStyle) -> str:
 
 
 __all__ = [
-    "DIAGRAM_DIRECTIONS", "DIAGRAM_KINDS", "MAX_NODES",
+    "DIAGRAM_KINDS", "MAX_NODES",
     "DiagramBox", "DiagramEdge", "DiagramGroup", "DiagramLayout", "DiagramNode",
     "DiagramSegment", "DiagramSpec", "DiagramStyle", "DiagramText",
     "layout_diagram", "layout_to_svg",
