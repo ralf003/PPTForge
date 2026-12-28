@@ -197,8 +197,12 @@ class DiagramGroup(DesignModel):
         return cls(id=m["id"], label=m["label"], level=m.get("level"))
 
 
-def _group_band(group_px: int, line_px: int) -> int:
+def group_band_px(group_px: int, line_px: int) -> int:
     return int(math.ceil(group_px * 2.4 + 2 * max(2.0, float(line_px * 2))))
+
+
+def min_layer_gap(group_pad: int, group_px: int, line_px: int) -> int:
+    return 2 * group_pad + group_band_px(group_px, line_px) + 4 * line_px
 
 
 def _cycle_edges(nodes: Sequence[DiagramNode], edges: Sequence[DiagramEdge]) -> set[int]:
@@ -354,9 +358,8 @@ class DiagramStyle:
             ensure_int(getattr(self, key), "style", minimum=1)
         for key in ("node_gap", "group_pad", "group_gap", "layer_gap"):
             ensure_int(getattr(self, key), "style", minimum=0)
-        band = _group_band(self.group_px, self.line_px)
         if (self.node_min_w > self.node_max_w or self.node_pad * 2 >= self.node_min_w
-                or self.layer_gap < 2 * self.group_pad + band + 4 * self.line_px):
+                or self.layer_gap < min_layer_gap(self.group_pad, self.group_px, self.line_px)):
             _fail("style constraints", "style")
 
 
@@ -498,7 +501,7 @@ def layout_diagram(
     layer_ids = tuple(tuple(n.id for n in layer) for layer in layers)
     has_groups = bool(spec.groups)
     channel = max(2.0, float(st.line_px * 2))
-    band = _group_band(st.group_px, st.line_px)
+    band = group_band_px(st.group_px, st.line_px)
     outer = (st.group_pad + band if has_groups else 0) + channel
     ax, ay, aw, ah = x + outer, y + outer, width - 2 * outer, height - 2 * outer
     if aw <= 1 or ah <= 1:
@@ -769,6 +772,7 @@ def layout_to_svg(layout: DiagramLayout, style: DiagramStyle) -> str:
 __all__ = [
     "DIAGRAM_KINDS", "MAX_NODES",
     "DiagramBox", "DiagramEdge", "DiagramGroup", "DiagramLayout", "DiagramNode",
+    "group_band_px", "min_layer_gap",
     "DiagramSegment", "DiagramSpec", "DiagramStyle", "DiagramText",
     "layout_diagram", "layout_to_svg",
 ]

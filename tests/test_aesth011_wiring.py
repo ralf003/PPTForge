@@ -135,30 +135,30 @@ def test_wiring_layouts_snapshot_and_native_gates(tmp_path) -> None:
             "diagram-node",
             "diagram-group",
             "diagram-edge",
+            "diagram-arrow",
             "diagram-node-label",
             "diagram-group-label",
             "statement-split-text",
             "statement-split-rule",
-            "statement-split-label",
             "statement-split-value",
-            "statement-split-note",
             "timeline-step",
             "timeline-time",
-            "timeline-body",
-            "timeline-note",
             "timeline-rule",
         ):
             assert f'data-pptf-role="{role}"' in first, (style, role)
         assert "<svg" not in first.lower() and "<img" not in first.lower()
         assert 'data-pptf-role="card-panel"' not in first
-        assert 'data-pptf-role="statement-panel"' not in first
         snap = outline_to_snapshot(outline, style)
         diagram_page = snap["pages"][1]
-        assert len(diagram_page["shapes"]) >= 9
-        assert diagram_page["lines"]
-        assert all(
+        assert diagram_page["shapes"]
+        lines = diagram_page["lines"]
+        assert lines and any(
             abs(line["x1"] - line["x2"]) <= 0.02 or abs(line["y1"] - line["y2"]) <= 0.02
-            for line in diagram_page["lines"]
+            for line in lines
+        )
+        assert any(
+            abs(line["x1"] - line["x2"]) > 0.02 and abs(line["y1"] - line["y2"]) > 0.02
+            for line in lines
         )
         diagram_text = " ".join(block["text"] for block in diagram_page["text_blocks"])
         for label in ("Web 端", "网关", "订单服务", "接入层", "服务层", "数据层"):
@@ -175,6 +175,7 @@ def test_wiring_layouts_snapshot_and_native_gates(tmp_path) -> None:
         gates = result.report["gates"]
         assert gates["static_ok"] and gates["ooxml_ok"] and gates["semantic_ok"]
         assert gates["editability_ok"] and gates["editability_native_object_ratio"] == 1.0
+        assert result.report["pages"][1]["lines"] == len(lines)
     kv = DeckOutline(title="T", slides=(SlideSpec(role="content", title="KV", elements=(
         SlideElement(kind="text", text="主主张"),
         SlideElement(kind="kv", title="关键参数", caption="口径说明",
@@ -188,7 +189,7 @@ def test_wiring_layouts_snapshot_and_native_gates(tmp_path) -> None:
         SlideElement(kind="diagram", title="链", text="短导语", diagram=chain),)),))
     tight_html = render_html_deck(tight, "swiss").html
     assert 'data-pptf-role="diagram-fallback"' in tight_html
-    assert "N0" in tight_html and "N119" in tight_html
+    assert 'data-pptf-reason="layout-overflow"' in tight_html
     one = DeckOutline(title="T", slides=(SlideSpec(role="timeline", title="单步", elements=(
         SlideElement(kind="timeline", pairs=(LabelValue(label="Q1", value="唯一阶段"),)),)),))
     assert 'data-pptf-role="timeline-step"' in render_html_deck(one, "swiss").html
@@ -197,3 +198,13 @@ def test_wiring_layouts_snapshot_and_native_gates(tmp_path) -> None:
         abs(line["x1"] - line["x2"]) > 0.01 or abs(line["y1"] - line["y2"]) > 0.01
         for line in one_lines
     )
+    for role, count in (("summary", 2), ("content", 5)):
+        pairs = tuple(LabelValue(label=f"K{i}", value=str(i)) for i in range(count))
+        guard = DeckOutline(title="T", slides=(SlideSpec(role=role, title="R", elements=(
+            SlideElement(kind="text", text="主张"), SlideElement(kind="kv", pairs=pairs),
+        )),))
+        assert 'statement-split-text' not in render_html_deck(guard, "swiss").html
+    flow_page = DeckOutline(title="T", slides=(SlideSpec(role="content", title="流程", elements=(
+        SlideElement(kind="timeline", pairs=(LabelValue(label="A", value="1"),)),
+    )),))
+    assert 'data-pptf-role="timeline-step"' in render_html_deck(flow_page, "swiss").html

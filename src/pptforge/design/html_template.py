@@ -30,7 +30,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
-from pptforge.design.diagram import DiagramSpec, DiagramStyle, layout_diagram
+from pptforge.design.diagram import (
+    DiagramSpec,
+    DiagramStyle,
+    layout_diagram,
+    min_layer_gap,
+)
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.html_templates import (
     HtmlTemplate,
@@ -829,6 +834,7 @@ class _Text:
     letter_spacing: float
     pre: bool
     role: str
+    reason: str = ""
 
 
 @dataclass
@@ -981,6 +987,7 @@ class _SlideCanvas:
         letter_spacing: float = 0.0,
         pre: bool = False,
         role: str = "body",
+        reason: str = "",
     ) -> None:
         if not text.strip():
             return
@@ -1006,6 +1013,7 @@ class _SlideCanvas:
                 letter_spacing=_round2(letter_spacing),
                 pre=pre,
                 role=role,
+                reason=reason,
             )
         )
 
@@ -1255,7 +1263,7 @@ def _summarize_slide(slide: SlideSpec) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _diagram_style(ctx: _Context, *, compact: bool = False) -> DiagramStyle:
+def _diagram_style(ctx: _Context, spec: DiagramSpec, *, compact: bool = False) -> DiagramStyle:
     caption = ctx.type_px["caption"]
     footnote = ctx.type_px["footnote"]
     line_px = max(1, ctx.hairline_px)
@@ -1273,8 +1281,8 @@ def _diagram_style(ctx: _Context, *, compact: bool = False) -> DiagramStyle:
         group_pad = max(1, ctx.spx("xs"))
         node_gap = max(1, ctx.spx("sm"))
         group_gap = ctx.layout_gap("row_gap_px")
-    band = math.ceil(group_px * 2.4 + 2 * max(2.0, float(line_px * 2)))
-    min_gap = 2 * group_pad + band + 4 * line_px
+    min_gap = min_layer_gap(group_pad, group_px, line_px)
+    gap_key = "row_gap_px" if spec.resolved_direction() == "down" else "column_gap_px"
     return DiagramStyle(
         palette=ctx.palette,
         fonts={role: ", ".join(ctx.fonts[role]) for role in ("display", "body", "mono")},
@@ -1288,7 +1296,7 @@ def _diagram_style(ctx: _Context, *, compact: bool = False) -> DiagramStyle:
         node_gap=node_gap,
         group_pad=group_pad,
         group_gap=group_gap,
-        layer_gap=max(ctx.layout_gap("column_gap_px"), min_gap),
+        layer_gap=max(ctx.layout_gap(gap_key), min_gap),
         line_px=line_px,
     )
 
@@ -1595,15 +1603,15 @@ class _BaseStyle:
             ),
             None,
         )
-        if statement is not None and support is not None and len(elements) == 2:
+        if (
+            slide.role == "content"
+            and statement is not None
+            and support is not None
+            and len(elements) == 2
+            and len(support.pairs) <= 4
+        ):
             self.statement_split(
                 s, statement, support, self.ctx.mx, content_top, self.ctx.content_w, height
-            )
-            self.footer(s, slide, index, total)
-            return
-        if len(elements) == 1 and elements[0].kind == "timeline" and elements[0].pairs:
-            self.process_timeline(
-                s, elements[0], self.ctx.mx, content_top, self.ctx.content_w, height
             )
             self.footer(s, slide, index, total)
             return
@@ -1692,390 +1700,51 @@ class _BaseStyle:
     ) -> None:
         gap = float(self.ctx.layout_gap("column_gap_px"))
         left_w = max(160.0, (w - gap) * 0.58)
-        right_x = x + left_w + gap
-        right_w = max(120.0, w - left_w - gap)
-        line_px = max(1.0, float(self.ctx.hairline_px))
-        s.vline(
-            x + left_w + gap / 2.0,
-            y,
-            h,
-            "rule",
-            line_px,
-            role="statement-split-rule",
-        )
-        line_height = 1.24
-        size = self.fit(
-            statement_el.text,
-            left_w,
-            h,
-            self.type["page_title"],
-            self.type["body"],
-            line_height,
-        )
-        text_h = self.fit_height(statement_el.text, left_w, size, line_height, max_h=h)
+        rx = x + left_w + gap
+        rw = max(120.0, w - left_w - gap)
+        lw = max(1.0, float(self.ctx.hairline_px))
+        T, W = self.type, self.weights
+        s.vline(x + left_w + gap / 2.0, y, h, "rule", lw, role="statement-split-rule")
+        lh = 1.24
+        size = self.fit(statement_el.text, left_w, h, T["page_title"], T["body"], lh)
+        th = self.fit_height(statement_el.text, left_w, size, lh, max_h=h)
         s.text(
-            x,
-            y + max(0.0, (h - text_h) / 2.0),
-            left_w,
-            text_h,
-            statement_el.text,
-            font="display",
-            size=size,
-            color="ink",
-            weight=self.weights["heading"],
-            line_height=line_height,
-            valign="middle",
-            role="statement-split-text",
+            x, y + max(0.0, (h - th) / 2.0), left_w, th, statement_el.text,
+            font="display", size=size, color="ink", weight=W["heading"],
+            line_height=lh, valign="middle", role="statement-split-text",
         )
         pairs = support_el.pairs
         row_h = h / max(1, len(pairs))
         pad = self.d(12)
-        label_size = self.type["caption"]
-        label_h = round(label_size * 1.25)
-        note_size = self.type["footnote"]
+        label_h = round(T["caption"] * 1.25)
         for idx, pair in enumerate(pairs):
-            row_y = y + idx * row_h
+            ry = y + idx * row_h
             s.hline(
-                right_x,
-                row_y,
-                right_w,
-                "accent" if idx == 0 else "rule",
-                max(2.0, line_px) if idx == 0 else 1.0,
-                role="statement-split-rule",
+                rx, ry, rw, "accent" if idx == 0 else "rule",
+                max(2.0, lw) if idx == 0 else 1.0, role="statement-split-rule",
             )
             s.text(
-                right_x,
-                row_y + pad,
-                right_w,
-                label_h,
-                pair.label,
-                font="mono",
-                size=label_size,
-                color="accent",
-                weight=self.weights["label"],
-                line_height=1.2,
+                rx, ry + pad, rw, label_h, pair.label, font="mono", size=T["caption"],
+                color="accent", weight=W["label"], line_height=1.2,
                 role="statement-split-label",
             )
-            value_top = row_y + pad + label_h + self.d(4)
-            note_h = 0.0
-            if pair.note:
-                note_h = min(
-                    row_h * 0.28,
-                    self.est(pair.note, right_w, note_size, 1.3) + 2,
-                )
-            value_avail = max(
-                1.0,
-                row_y
-                + row_h
-                - value_top
-                - pad
-                - (note_h + self.d(4) if pair.note else 0.0),
+            vtop = ry + pad + label_h + self.d(4)
+            nh = (
+                min(row_h * 0.28, self.est(pair.note, rw, T["footnote"], 1.3) + 2)
+                if pair.note else 0.0
             )
-            value_size = self.fit(
-                pair.value,
-                right_w,
-                value_avail,
-                self.type["item_name"],
-                self.type["footnote"],
-                1.28,
-            )
-            value_h = min(
-                value_avail,
-                self.fit_height(pair.value, right_w, value_size, 1.28, max_h=value_avail),
-            )
+            avail = max(1.0, ry + row_h - vtop - pad - (nh + self.d(4) if pair.note else 0.0))
+            vs = self.fit(pair.value, rw, avail, T["item_name"], T["footnote"], 1.28)
+            vh = min(avail, self.fit_height(pair.value, rw, vs, 1.28, max_h=avail))
             s.text(
-                right_x,
-                value_top,
-                right_w,
-                value_h,
-                pair.value,
-                font="body",
-                size=value_size,
-                color="ink",
-                weight=self.weights["strong"],
-                line_height=1.28,
-                role="statement-split-value",
+                rx, vtop, rw, vh, pair.value, font="body", size=vs, color="ink",
+                weight=W["strong"], line_height=1.28, role="statement-split-value",
             )
             if pair.note:
                 s.text(
-                    right_x,
-                    row_y + row_h - pad - note_h,
-                    right_w,
-                    note_h,
-                    pair.note,
-                    font="mono",
-                    size=note_size,
-                    color="muted",
-                    weight=self.weights["body"],
-                    line_height=1.3,
-                    role="statement-split-note",
-                )
-
-    def process_timeline(
-        self,
-        s: _SlideCanvas,
-        element: SlideElement,
-        x: float,
-        y: float,
-        w: float,
-        h: float,
-    ) -> None:
-        y, h = self._with_caption(s, element, x, y, w, h)
-        if element.title:
-            y, h = self._reserve_element_heading(s, element, x, y, w, h, max_height=84.0)
-        if element.text.strip():
-            y, h = self._draw_intro(s, element, x, y, w, h)
-        pairs = element.pairs
-        if not pairs or h <= 1:
-            return
-        n = len(pairs)
-        line_px = max(1.0, float(self.ctx.hairline_px))
-        if n <= 4:
-            mark = min(
-                max(self.type["caption"] * 1.8, h * 0.16),
-                self.type["item_name"] * 1.6,
-            )
-            col_w = w / n
-            label_h = round(self.type["caption"] * 1.25)
-            track_y = y + label_h + self.d(12) + mark / 2.0
-            if n > 1:
-                s.hline(
-                    x + col_w / 2.0,
-                    track_y,
-                    w - col_w,
-                    "rule",
-                    max(2.0, line_px),
-                    role="timeline-rule",
-                )
-            for idx, pair in enumerate(pairs):
-                cx = x + col_w * (idx + 0.5)
-                first = idx == 0
-                s.shape(
-                    cx - mark / 2.0,
-                    track_y - mark / 2.0,
-                    mark,
-                    mark,
-                    fill="accent" if first else "surface",
-                    stroke="accent" if first else "rule",
-                    stroke_px=line_px,
-                    role="timeline-step-marker",
-                )
-                num_size = min(
-                    self.type["caption"],
-                    max(self.type["footnote"], _round_int(mark * 0.5)),
-                )
-                s.text(
-                    cx - mark / 2.0,
-                    track_y - mark / 2.0,
-                    mark,
-                    mark,
-                    f"{idx + 1:02d}",
-                    font="mono",
-                    size=num_size,
-                    color="on_accent" if first else "accent",
-                    weight=self.weights["label"],
-                    align="center",
-                    valign="middle",
-                    line_height=1.1,
-                    role="timeline-step",
-                )
-                cell_w = max(60.0, col_w - self.d(16))
-                lx = cx - cell_w / 2.0
-                l_size = self.fit(
-                    pair.label,
-                    cell_w,
-                    label_h,
-                    self.type["caption"],
-                    self.type["footnote"],
-                    1.2,
-                    single_line=True,
-                )
-                s.text(
-                    lx,
-                    y,
-                    cell_w,
-                    label_h,
-                    pair.label,
-                    font="mono",
-                    size=l_size,
-                    color="accent",
-                    weight=self.weights["label"],
-                    align="center",
-                    line_height=1.2,
-                    role="timeline-time",
-                )
-                body_top = track_y + mark / 2.0 + self.d(16)
-                body_h = max(1.0, y + h - body_top)
-                note_h = 0.0
-                if pair.note:
-                    note_h = min(
-                        body_h * 0.32,
-                        self.est(pair.note, cell_w, self.type["footnote"], 1.3) + 2,
-                    )
-                value_h = max(
-                    1.0,
-                    body_h - (note_h + self.d(8) if pair.note else 0.0),
-                )
-                v_size = self.fit(
-                    pair.value,
-                    cell_w,
-                    value_h,
-                    self.type["body"],
-                    self.type["footnote"],
-                    1.35,
-                )
-                v_h = min(
-                    value_h,
-                    self.fit_height(pair.value, cell_w, v_size, 1.35, max_h=value_h),
-                )
-                s.text(
-                    lx,
-                    body_top,
-                    cell_w,
-                    v_h,
-                    pair.value,
-                    font="body",
-                    size=v_size,
-                    color="ink",
-                    weight=self.weights["body"],
-                    align="center",
-                    line_height=1.35,
-                    role="timeline-body",
-                )
-                if pair.note:
-                    s.text(
-                        lx,
-                        body_top + v_h + self.d(8),
-                        cell_w,
-                        note_h,
-                        pair.note,
-                        font="mono",
-                        size=self.type["footnote"],
-                        color="muted",
-                        weight=self.weights["body"],
-                        align="center",
-                        line_height=1.3,
-                        role="timeline-note",
-                    )
-            return
-        row_h = h / n
-        mark = min(self.type["caption"] * 1.8, row_h * 0.55)
-        rail_x = x + mark / 2.0
-        s.vline(
-            rail_x,
-            y + row_h / 2.0,
-            h - row_h,
-            "rule",
-            max(2.0, line_px),
-            role="timeline-rule",
-        )
-        tx = x + mark + self.d(20)
-        tw = max(60.0, x + w - tx)
-        label_h = round(self.type["caption"] * 1.25)
-        for idx, pair in enumerate(pairs):
-            cy = y + row_h * (idx + 0.5)
-            first = idx == 0
-            s.shape(
-                rail_x - mark / 2.0,
-                cy - mark / 2.0,
-                mark,
-                mark,
-                fill="accent" if first else "surface",
-                stroke="accent" if first else "rule",
-                stroke_px=line_px,
-                role="timeline-step-marker",
-            )
-            num_size = min(
-                self.type["caption"],
-                max(self.type["footnote"], _round_int(mark * 0.5)),
-            )
-            s.text(
-                rail_x - mark / 2.0,
-                cy - mark / 2.0,
-                mark,
-                mark,
-                f"{idx + 1:02d}",
-                font="mono",
-                size=num_size,
-                color="on_accent" if first else "accent",
-                weight=self.weights["label"],
-                align="center",
-                valign="middle",
-                line_height=1.1,
-                role="timeline-step",
-            )
-            note_h = 0.0
-            if pair.note:
-                note_h = min(
-                    row_h * 0.28,
-                    self.est(pair.note, tw, self.type["footnote"], 1.3) + 2,
-                )
-            value_h = max(
-                1.0,
-                row_h - label_h - self.d(4) - (note_h + self.d(4) if pair.note else 0.0),
-            )
-            v_size = self.fit(
-                pair.value,
-                tw,
-                value_h,
-                self.type["body"],
-                self.type["footnote"],
-                1.32,
-            )
-            v_h = min(
-                value_h,
-                self.fit_height(pair.value, tw, v_size, 1.32, max_h=value_h),
-            )
-            block_h = label_h + self.d(4) + v_h + (note_h + self.d(4) if pair.note else 0.0)
-            top = cy - block_h / 2.0
-            l_size = self.fit(
-                pair.label,
-                tw,
-                label_h,
-                self.type["caption"],
-                self.type["footnote"],
-                1.2,
-                single_line=True,
-            )
-            s.text(
-                tx,
-                top,
-                tw,
-                label_h,
-                pair.label,
-                font="mono",
-                size=l_size,
-                color="accent",
-                weight=self.weights["label"],
-                line_height=1.2,
-                role="timeline-time",
-            )
-            s.text(
-                tx,
-                top + label_h + self.d(4),
-                tw,
-                v_h,
-                pair.value,
-                font="body",
-                size=v_size,
-                color="ink",
-                weight=self.weights["body"],
-                line_height=1.32,
-                role="timeline-body",
-            )
-            if pair.note:
-                s.text(
-                    tx,
-                    top + label_h + self.d(4) + v_h + self.d(4),
-                    tw,
-                    note_h,
-                    pair.note,
-                    font="mono",
-                    size=self.type["footnote"],
-                    color="muted",
-                    weight=self.weights["body"],
-                    line_height=1.3,
-                    role="timeline-note",
+                    rx, ry + row_h - pad - nh, rw, nh, pair.note, font="mono",
+                    size=T["footnote"], color="muted", weight=W["body"],
+                    line_height=1.3, role="statement-split-note",
                 )
 
     def _as_timeline_element(self, element: SlideElement) -> SlideElement:
@@ -2331,104 +2000,69 @@ class _BaseStyle:
         spec = element.diagram
         if not isinstance(spec, DiagramSpec) or h <= 1:
             return
+        spec.validate()
         try:
             layout = layout_diagram(
-                spec, x=x, y=y, width=w, height=h, style=_diagram_style(self.ctx)
+                spec, x=x, y=y, width=w, height=h, style=_diagram_style(self.ctx, spec)
             )
         except DesignValidationError:
             try:
                 layout = layout_diagram(
-                    spec,
-                    x=x,
-                    y=y,
-                    width=w,
-                    height=h,
-                    style=_diagram_style(self.ctx, compact=True),
+                    spec, x=x, y=y, width=w, height=h,
+                    style=_diagram_style(self.ctx, spec, compact=True),
                 )
             except DesignValidationError:
                 outline = " · ".join(node.label for node in spec.nodes)
-                size = self.fit(
-                    outline, w, h, self.type["body"], self.type["footnote"], 1.4
-                )
+                size = self.fit(outline, w, h, self.type["body"], self.type["footnote"], 1.4)
                 height = self.fit_height(outline, w, size, 1.4, max_h=h)
                 s.text(
-                    x,
-                    y,
-                    w,
-                    height,
-                    outline,
-                    font="body",
-                    size=size,
-                    color="ink",
-                    weight=self.weights["body"],
-                    line_height=1.4,
-                    role="diagram-fallback",
+                    x, y, w, height, outline, font="body", size=size, color="ink",
+                    weight=self.weights["body"], line_height=1.4,
+                    role="diagram-fallback", reason="layout-overflow",
                 )
                 return
         hair = float(self.ctx.hairline_px)
         for box in layout.boxes:
             if box.role == "diagram-group":
                 s.shape(
-                    box.x,
-                    box.y,
-                    box.w,
-                    box.h,
-                    stroke="rule",
-                    stroke_px=hair,
-                    dashed=True,
-                    role="diagram-group",
+                    box.x, box.y, box.w, box.h, stroke="rule", stroke_px=hair,
+                    dashed=True, role="diagram-group",
                 )
             else:
                 s.shape(
-                    box.x,
-                    box.y,
-                    box.w,
-                    box.h,
-                    fill="surface",
-                    stroke="rule",
-                    stroke_px=hair,
-                    role="diagram-node",
+                    box.x, box.y, box.w, box.h, fill="surface", stroke="rule",
+                    stroke_px=hair, role="diagram-node",
                 )
         for seg in layout.segments:
             s.line(
-                seg.x1,
-                seg.y1,
-                seg.x2,
-                seg.y2,
-                "muted",
-                width_px=max(1.0, hair),
-                role="diagram-edge",
+                seg.x1, seg.y1, seg.x2, seg.y2, "muted",
+                width_px=max(1.0, hair), role="diagram-edge",
             )
+            if seg.arrow_end:
+                dx, dy = seg.x2 - seg.x1, seg.y2 - seg.y1
+                dist = math.hypot(dx, dy)
+                if dist > 0.01:
+                    ux, uy = dx / dist, dy / dist
+                    alen = max(6.0, hair * 4.0)
+                    bx, by = seg.x2 - ux * alen, seg.y2 - uy * alen
+                    px, py = -uy * alen * 0.5, ux * alen * 0.5
+                    for sign in (1.0, -1.0):
+                        s.line(
+                            seg.x2, seg.y2, bx + sign * px, by + sign * py,
+                            "muted", width_px=max(1.0, hair), role="diagram-arrow",
+                        )
         for text in layout.texts:
             if text.role == "diagram-node-label":
                 s.text(
-                    text.x,
-                    text.y,
-                    text.w,
-                    text.h,
-                    text.text,
-                    font="display",
-                    size=text.size_px,
-                    color="ink",
-                    weight=self.weights["strong"],
-                    line_height=1.22,
-                    valign="middle",
-                    role="diagram-node-label",
+                    text.x, text.y, text.w, text.h, text.text, font="display",
+                    size=text.size_px, color="ink", weight=self.weights["strong"],
+                    line_height=1.22, valign="middle", role="diagram-node-label",
                 )
             else:
                 s.text(
-                    text.x,
-                    text.y,
-                    text.w,
-                    text.h,
-                    text.text,
-                    font="mono",
-                    size=text.size_px,
-                    color="accent",
-                    weight=self.weights["label"],
-                    line_height=1.2,
-                    valign="top",
-                    role="diagram-group-label",
+                    text.x, text.y, text.w, text.h, text.text, font="mono",
+                    size=text.size_px, color="accent", weight=self.weights["label"],
+                    line_height=1.2, valign="top", role="diagram-group-label",
                 )
 
     def el_image(
@@ -2997,19 +2631,121 @@ class _BaseStyle:
             y, h = self._reserve_element_heading(s, element, x, y, w, h, max_height=84.0)
         if element.text.strip():
             y, h = self._draw_intro(s, element, x, y, w, h)
-        n = len(element.pairs)
-        cols = n if n <= 6 else 4
-        rows = math.ceil(n / cols)
-        gap_x = self.ctx.layout_gap("column_gap_px")
-        gap_y = self.ctx.layout_gap("row_gap_px")
-        cell_w = (w - gap_x * (cols - 1)) / cols
-        cell_h = (h - gap_y * (rows - 1)) / rows
-        for idx, pair in enumerate(element.pairs):
-            col = idx % cols
-            row = idx // cols
-            cx = x + col * (cell_w + gap_x)
-            cy = y + row * (cell_h + gap_y)
-            self._timeline_cell(s, pair, idx, cx, cy, cell_w, cell_h)
+        pairs = element.pairs
+        if not pairs or h <= 1:
+            return
+        n = len(pairs)
+        lw = max(1.0, float(self.ctx.hairline_px))
+        W, T = self.weights, self.type
+        if n <= 4:
+            mark = min(max(T["caption"] * 1.8, h * 0.16), T["item_name"] * 1.6)
+            ns = min(T["caption"], max(T["footnote"], _round_int(mark * 0.5)))
+            col_w = w / n
+            lh = round(T["caption"] * 1.25)
+            track_y = y + lh + self.d(12) + mark / 2.0
+            if n > 1:
+                s.hline(
+                    x + col_w / 2.0, track_y, w - col_w, "rule", max(2.0, lw),
+                    role="timeline-rule",
+                )
+            for i, pair in enumerate(pairs):
+                cx = x + col_w * (i + 0.5)
+                first = i == 0
+                s.shape(
+                    cx - mark / 2.0, track_y - mark / 2.0, mark, mark,
+                    fill="accent" if first else "surface",
+                    stroke="accent" if first else "rule", stroke_px=lw,
+                    role="timeline-step-marker",
+                )
+                s.text(
+                    cx - mark / 2.0, track_y - mark / 2.0, mark, mark, f"{i + 1:02d}",
+                    font="mono",
+                    size=ns,
+                    color="on_accent" if first else "accent", weight=W["label"],
+                    align="center", valign="middle", line_height=1.1, role="timeline-step",
+                )
+                cw = max(60.0, col_w - self.d(16))
+                lx = cx - cw / 2.0
+                s.text(
+                    lx, y, cw, lh, pair.label, font="mono",
+                    size=self.fit(
+                        pair.label, cw, lh, T["caption"], T["footnote"], 1.2,
+                        single_line=True,
+                    ),
+                    color="accent", weight=W["label"], align="center", line_height=1.2,
+                    role="timeline-time",
+                )
+                body_top = track_y + mark / 2.0 + self.d(16)
+                body_h = max(1.0, y + h - body_top)
+                nh = (
+                    min(body_h * 0.32, self.est(pair.note, cw, T["footnote"], 1.3) + 2)
+                    if pair.note else 0.0
+                )
+                vh = max(1.0, body_h - (nh + self.d(8) if pair.note else 0.0))
+                vs = self.fit(pair.value, cw, vh, T["body"], T["footnote"], 1.35)
+                va = min(vh, self.fit_height(pair.value, cw, vs, 1.35, max_h=vh))
+                s.text(
+                    lx, body_top, cw, va, pair.value, font="body", size=vs, color="ink",
+                    weight=W["body"], align="center", line_height=1.35, role="timeline-body",
+                )
+                if pair.note:
+                    s.text(
+                        lx, body_top + va + self.d(8), cw, nh, pair.note, font="mono",
+                        size=T["footnote"], color="muted", weight=W["body"], align="center",
+                        line_height=1.3, role="timeline-note",
+                    )
+            return
+        row_h = h / n
+        mark = min(T["caption"] * 1.8, row_h * 0.55)
+        ns = min(T["caption"], max(T["footnote"], _round_int(mark * 0.5)))
+        rail_x = x + mark / 2.0
+        s.vline(rail_x, y + row_h / 2.0, h - row_h, "rule", max(2.0, lw), role="timeline-rule")
+        tx = x + mark + self.d(20)
+        tw = max(60.0, x + w - tx)
+        lh = round(T["caption"] * 1.25)
+        for i, pair in enumerate(pairs):
+            cy = y + row_h * (i + 0.5)
+            first = i == 0
+            s.shape(
+                rail_x - mark / 2.0, cy - mark / 2.0, mark, mark,
+                fill="accent" if first else "surface",
+                stroke="accent" if first else "rule", stroke_px=lw,
+                role="timeline-step-marker",
+            )
+            s.text(
+                rail_x - mark / 2.0, cy - mark / 2.0, mark, mark, f"{i + 1:02d}",
+                font="mono",
+                size=ns,
+                color="on_accent" if first else "accent", weight=W["label"],
+                align="center", valign="middle", line_height=1.1, role="timeline-step",
+            )
+            nh = (
+                min(row_h * 0.28, self.est(pair.note, tw, T["footnote"], 1.3) + 2)
+                if pair.note else 0.0
+            )
+            vh = max(1.0, row_h - lh - self.d(4) - (nh + self.d(4) if pair.note else 0.0))
+            vs = self.fit(pair.value, tw, vh, T["body"], T["footnote"], 1.32)
+            va = min(vh, self.fit_height(pair.value, tw, vs, 1.32, max_h=vh))
+            block_h = lh + self.d(4) + va + (nh + self.d(4) if pair.note else 0.0)
+            top = cy - block_h / 2.0
+            s.text(
+                tx, top, tw, lh, pair.label, font="mono",
+                size=self.fit(
+                    pair.label, tw, lh, T["caption"], T["footnote"], 1.2,
+                    single_line=True,
+                ),
+                color="accent", weight=W["label"], line_height=1.2, role="timeline-time",
+            )
+            s.text(
+                tx, top + lh + self.d(4), tw, va, pair.value, font="body", size=vs,
+                color="ink", weight=W["body"], line_height=1.32, role="timeline-body",
+            )
+            if pair.note:
+                s.text(
+                    tx, top + lh + self.d(4) + va + self.d(4), tw, nh, pair.note,
+                    font="mono", size=T["footnote"], color="muted", weight=W["body"],
+                    line_height=1.3, role="timeline-note",
+                )
 
     def _timeline_cell(
         self,
@@ -7417,7 +7153,17 @@ def _render_line_html(line: _Line) -> str:
             f"border-left:{_fmt_px(line.width_px)} {border_style} {color};"
         )
     else:
-        raise DesignValidationError("内部布局只支持水平/垂直线条", field="line")
+        dx = line.x2 - line.x1
+        dy = line.y2 - line.y1
+        length = math.hypot(dx, dy)
+        angle = math.degrees(math.atan2(dy, dx))
+        orientation = "diagonal"
+        styles = (
+            f"left:{_fmt_px(line.x1)};top:{_fmt_px(line.y1 - line.width_px / 2.0)};"
+            f"width:{_fmt_px(length)};height:{_fmt_px(line.width_px)};"
+            f"transform:rotate({angle:.3f}deg);transform-origin:0 0;"
+            f"border-top:{_fmt_px(line.width_px)} {border_style} {color};"
+        )
     attrs = [
         f'class="pptf-rule pptf-rule-{orientation}"',
         'data-pptf-node="line"',
@@ -7453,8 +7199,10 @@ def _render_text_html(text: _Text) -> str:
         f'class="pptf-text pptf-font-{text.font}"',
         'data-pptf-node="text"',
         f'data-pptf-role="{_html.escape(text.role, quote=True)}"',
-        f'style="{";".join(styles)};"',
     ]
+    if text.reason:
+        attrs.append(f'data-pptf-reason="{_html.escape(text.reason, quote=True)}"')
+    attrs.append(f'style="{";".join(styles)};"')
     return "<div " + " ".join(attrs) + ">" + _html.escape(text.text, quote=False) + "</div>"
 
 
