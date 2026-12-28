@@ -327,11 +327,7 @@ def test_note_prefix_bullet_tails_and_archive() -> None:
     ]
     notes: list[str] = []
     fitted, trimmed = _fit_card_pairs(
-        pairs,
-        label_limit=18,
-        value_limit=26,
-        max_value_lines=2,
-        trimmed_notes=notes,
+        pairs, label_limit=18, value_limit=26, max_value_lines=2, trimmed_notes=notes
     )
     assert trimmed >= 1
     assert fitted[0].note and "现在" in fitted[0].note
@@ -342,9 +338,7 @@ def test_note_prefix_bullet_tails_and_archive() -> None:
     budget_notes: list[str] = []
     budget_pairs, budget_trimmed = _trim_pair_budget(
         [LabelValue(label="统计", value="12%", note="现在；" + "说明" * 20)],
-        label_limit=70,
-        value_limit=60,
-        trimmed_notes=budget_notes,
+        label_limit=70, value_limit=60, trimmed_notes=budget_notes,
     )
     assert budget_trimmed >= 1
     assert budget_pairs[0].note.startswith("现在")
@@ -418,11 +412,7 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
 
     one_sided = SimpleNamespace(label="", value="12%", note="")
     fitted_one, trimmed_one = _fit_card_pairs(
-        [one_sided],
-        label_limit=18,
-        value_limit=60,
-        max_value_lines=2,
-        trimmed_notes=None,
+        [one_sided], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=None
     )
     assert fitted_one == [one_sided] and trimmed_one == 0
     budget_one, budget_trimmed_one = _trim_pair_budget(
@@ -430,35 +420,29 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
     )
     assert budget_one == [one_sided] and budget_trimmed_one == 0
     pair_notes: list[str] = []
-    one_long = SimpleNamespace(label="", value="12%", note="注" * 30)
-    fitted_long, trimmed_long = _fit_card_pairs(
-        [one_long], label_limit=18, value_limit=60, max_value_lines=2,
-        trimmed_notes=pair_notes,
-    )
-    budget_long, budget_trimmed_long = _trim_pair_budget(
-        [one_long], value_limit=60, trimmed_notes=pair_notes
-    )
-    assert fitted_long[0].value == budget_long[0].value == "12%"
-    assert trimmed_long and budget_trimmed_long and "12%" not in "".join(pair_notes)
+    real_one = LabelValue(label="A", value="12%", note="注" * 30)
+    real_one.label = ""
+    for one_long in (SimpleNamespace(label="", value="12%", note="注" * 30), real_one):
+        fitted_long, trimmed_long = _fit_card_pairs(
+            [one_long], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=pair_notes
+        )
+        budget_long, budget_trimmed_long = _trim_pair_budget(
+            [one_long], value_limit=60, trimmed_notes=pair_notes
+        )
+        assert fitted_long[0].value == budget_long[0].value == "12%"
+        assert trimmed_long and budget_trimmed_long and "12%" not in "".join(pair_notes)
+    assert isinstance(fitted_long[0], LabelValue) and isinstance(budget_long[0], LabelValue)
+    assert real_one.note == "注" * 30
     fitted_trimmed, trimmed_count = _fit_card_pairs(
-        [LabelValue(label="A", value="甲")],
-        label_limit=1,
-        value_limit=1,
-        max_value_lines=1,
+        [LabelValue(label="A", value="甲")], label_limit=1, value_limit=1, max_value_lines=1,
         trimmed_notes=None,
     )
     assert trimmed_count >= 1 and fitted_trimmed == []
     fitted_valid, trimmed_valid = _fit_card_pairs(
-        [LabelValue(label="A", value="B")],
-        label_limit=18,
-        value_limit=60,
-        max_value_lines=2,
+        [LabelValue(label="A", value="B")], label_limit=18, value_limit=60, max_value_lines=2
     )
     assert isinstance(fitted_valid[0], LabelValue) and trimmed_valid == 0
-
-    quoted_visible, quoted_remainder = _fit_card_value(
-        "“甲。乙”丙丁戊己庚辛", 10, 1
-    )
+    quoted_visible, quoted_remainder = _fit_card_value("“甲。乙”丙丁戊己庚辛", 10, 1)
     assert "“甲。乙”" in quoted_visible
     assert quoted_visible.count("“") == quoted_visible.count("”") == 1
     assert "”" not in quoted_remainder
@@ -543,11 +527,8 @@ def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
     assert _fit_card_value("甲", 1, 1) == ("", "甲")
     notes: list[str] = []
     fitted_pairs, trimmed_pairs = _fit_card_pairs(
-        [LabelValue(label="甲", value="乙")],
-        label_limit=1,
-        value_limit=1,
-        max_value_lines=1,
-        trimmed_notes=notes,
+        [LabelValue(label="甲", value="乙")], label_limit=1, value_limit=1,
+        max_value_lines=1, trimmed_notes=notes,
     )
     assert fitted_pairs == [] and trimmed_pairs >= 1 and notes
     notes2: list[str] = []
@@ -677,8 +658,13 @@ def test_card_fit_contract_invariants_and_regressions() -> None:
     assert _fit_card_value("“甲甲甲甲甲甲”", 6, 1) == ("", "“甲甲甲甲甲甲”")
     assert _fit_card_value("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
     assert "".join(_fit_card_value(" 甲 ", 26, 1)) == " 甲 "
-    qv, qt = _fit_card_value('15"屏幕显示效果非常出色', 10, 1)
-    assert qv and _display_width(qv) <= 10 and qv + qt == '15"屏幕显示效果非常出色'
+    for bad, limit, ml in (
+        ('15"屏幕显示效果非常出色', 10, 1),
+        ('15"屏\n17"屏', 3, 2),
+        ("说明（含税条款非常长", 10, 1),
+    ):
+        v, r = _fit_card_value(bad, limit, ml)
+        assert v and _display_width(v) <= limit and v + r == bad
     slash_visible, slash_remainder = _fit_card_value("甲" * 12 + "/" + "  乙", 25, 2)
     assert slash_visible == "甲" * 12 + "\n/  乙" and slash_remainder == ""
     assert slash_visible.replace("\n", "") + slash_remainder == "甲" * 12 + "/  乙"

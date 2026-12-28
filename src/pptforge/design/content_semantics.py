@@ -13,7 +13,6 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from copy import copy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -904,6 +903,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         return "", text
     if max_lines <= 0:
         return "", text
+    source_balanced = _spans_balanced(text)
     lines: list[str] = [""]
     soft_breaks: list[bool] = []
     remainder_parts: list[str] = []
@@ -953,11 +953,11 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             placed = False
             for target, space in options:
                 bounded, tail = _bounded_grapheme_prefix(unit, space)
-                if (
-                    not bounded
-                    or not _spans_balanced(bounded, text)
-                    or not _spans_balanced(tail, text)
-                ):
+                balanced = not source_balanced or (
+                    _spans_balanced(bounded, unit)
+                    and _spans_balanced(tail, unit)
+                )
+                if not bounded or not balanced:
                     continue
                 if target is None:
                     lines.append(bounded)
@@ -980,7 +980,9 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             sentence_end = sentence_matches[-1].end()
             prefix = last_line[:sentence_end]
             suffix = last_line[sentence_end:]
-            if _spans_balanced(prefix, text) and _spans_balanced(suffix, text):
+            if not source_balanced or (
+                _spans_balanced(prefix, last_line) and _spans_balanced(suffix, last_line)
+            ):
                 remainder = suffix + remainder
                 lines[-1] = prefix
     for index in range(len(lines) - 1):
@@ -1007,11 +1009,25 @@ def _new_label_value(label: str, value: str, note: str = "") -> Any:
 
 
 def _rebuild_pair(pair: Any, label: str, value: str, note: str) -> Any:
+    from pptforge.design.html_template import LabelValue as PairValue
+
     if label and value:
         return _new_label_value(label=label, value=value, note=note)
-    rebuilt = copy(pair)
-    rebuilt.label, rebuilt.value, rebuilt.note = label, value, note
-    return rebuilt
+    if isinstance(pair, PairValue):
+        fresh = object.__new__(PairValue)
+        for key, val in (("label", label), ("value", value), ("note", note)):
+            object.__setattr__(fresh, key, val)
+        return fresh
+    return type(pair)(label=label, value=value, note=note)
+
+
+def _double_quote_delims(text: str) -> int:
+    count, opened = 0, False
+    for i, ch in enumerate(text):
+        if ch == '"' and (opened or not (i and text[i - 1].isdigit())):
+            opened = not opened
+            count += 1
+    return count
 
 
 def _spans_balanced(text: str, source: str | None = None) -> bool:
@@ -1031,7 +1047,7 @@ def _spans_balanced(text: str, source: str | None = None) -> bool:
         return False
     if "‘" in ref and "’" in ref and text.count("‘") != text.count("’"):
         return False
-    if ref.count('"') >= 2 and text.count('"') % 2:
+    if _double_quote_delims(ref) >= 2 and _double_quote_delims(text) % 2:
         return False
     return True
 
