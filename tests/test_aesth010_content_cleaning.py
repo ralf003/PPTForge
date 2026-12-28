@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pptforge.design.content_semantics import (
     MAX_ARCHIVE_LINES,
-    LabelValue,
     NoiseProfile,
     SemanticUnit,
     _complete_prefix,
@@ -18,6 +17,7 @@ from pptforge.design.content_semantics import (
     build_noise_profile,
     clean_slide_units,
 )
+from pptforge.design.html_template import LabelValue
 
 
 def _unit(
@@ -106,7 +106,9 @@ def test_edge_band_noise_profile_and_archive() -> None:
     assert "现在" in kept
     assert "页脚固定文案" in kept  # non-edge duplicate kept
     assert cleaned.skipped_counts == {"repeated_header_footer": 1}
-    assert cleaned.raw_lines.count("页脚固定文案") == 2
+    assert cleaned.raw_lines == ["页脚固定文案"]
+    assert "重复正文段落" not in cleaned.raw_lines
+    assert "现在" not in cleaned.raw_lines
 
 
 def test_shape_local_dedupe_and_numeric_kpi_rules() -> None:
@@ -121,6 +123,8 @@ def test_shape_local_dedupe_and_numeric_kpi_rules() -> None:
         _unit("pagenum", 7, "2", size=9.0, left=11.8, top=7.1, width=0.6, height=0.26),
         _unit("frac", 8, "2/14", size=9.0, left=11.8, top=7.1, width=0.6, height=0.26),
         _unit("chapter", 9, "03", size=14.0, left=0.3, top=4.2, width=0.5, height=0.4),
+        _unit("pagenum45", 10, "45", size=9.0, left=11.8, top=7.1, width=0.6, height=0.26),
+        _unit("mid45", 11, "45", size=12.0, left=4.0, top=4.2, width=0.6, height=0.3),
     ]
     cleaned = clean_slide_units(
         units,
@@ -136,9 +140,11 @@ def test_shape_local_dedupe_and_numeric_kpi_rules() -> None:
     assert "2/14" not in kept
     assert "03" not in kept
     assert cleaned.duplicate_count == 1
-    assert cleaned.skipped_counts == {"isolated_number": 1, "page_number": 2}
-    for expected in ("2", "2/14", "03"):
+    assert cleaned.skipped_counts == {"isolated_number": 1, "page_number": 3}
+    assert "45" in kept
+    for expected in ("2", "2/14", "03", "45"):
         assert expected in cleaned.raw_lines
+    assert cleaned.raw_lines.count("45") == 1
 
 
 def test_width_budget_prefix_card_lines_and_slash_guard() -> None:
@@ -154,6 +160,16 @@ def test_width_budget_prefix_card_lines_and_slash_guard() -> None:
     assert lines.startswith("不要")
     assert "不发布" not in lines and "不发布" in remainder
     assert "…" not in lines
+
+    punct_visible, punct_remainder = _complete_prefix("；；；甲乙", 4)
+    assert _display_width(punct_visible) <= 4
+    assert punct_visible and punct_remainder
+    assert punct_visible + punct_remainder == "；；；甲乙"
+
+    fill_visible, fill_remainder = _fit_card_value("甲乙丙；" + "丁" * 20, 10, 2)
+    assert fill_visible == "甲乙丙；丁"
+    assert fill_remainder == "丁" * 19
+    assert "\n" not in fill_visible
 
     slash_visible, slash_remainder = _fit_card_value(
         "甲" * 11 + "/；" + "乙" * 13, 26, 2
@@ -245,3 +261,19 @@ def test_fit_card_value_overlong_fills_last_line_and_stops_prefix_order() -> Non
     assert "短句" in remainder2
     assert _display_width(visible2) <= 26
     assert "…" not in visible2
+
+
+def test_split_long_text_keeps_grapheme_clusters() -> None:
+    from pptforge.design.content_semantics import _split_long_text
+
+    family = "👨‍👩‍👧‍👦"
+    pieces = _split_long_text(family * 2, 8)
+    assert len(pieces) == 2
+    assert "".join(pieces) == family * 2
+    assert all(piece == family for piece in pieces)
+
+    combining = "e\u0301" * 5
+    pieces2 = _split_long_text(combining, 3)
+    assert "".join(pieces2) == combining
+    assert all(piece.count("e") == piece.count("\u0301") for piece in pieces2)
+    assert all(not piece.startswith("\u0301") for piece in pieces2)

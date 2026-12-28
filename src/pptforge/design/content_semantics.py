@@ -46,7 +46,7 @@ _NOISE_PAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
-_SHORT_NUMBER_RE = re.compile(r"^(?:[0-3]?\d|0\d{1,3})$")
+_SHORT_NUMBER_RE = re.compile(r"^\d{1,3}$")
 
 
 _PAGE_NUMBER_FULL_RE = re.compile(r"^\d{1,3}\s*[/／]\s*\d{1,3}$")
@@ -157,10 +157,10 @@ def _is_isolated_number(unit: SemanticUnit, slide_index: int, slide_height: floa
     candidate = unit.text.strip()
     if not re.fullmatch(r"\d{1,3}", candidate):
         return False
+    del slide_index
     edge = _is_edge_band(unit, slide_height)
     leading_zero = candidate.startswith("0") and len(candidate) > 1
-    matches_page = candidate == str(slide_index)
-    return edge or leading_zero or (matches_page and edge)
+    return edge or leading_zero
 
 
 def clean_slide_units(
@@ -219,7 +219,6 @@ def clean_slide_units(
             raw_lines.append(text)
             continue
         seen_shape_text.add(dedupe_key)
-        raw_lines.append(text)
         kept.append(
             SemanticUnit(
                 element_id=unit.element_id,
@@ -302,8 +301,16 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
                 if buffer:
                     pieces.append(buffer)
                     buffer = ""
-                for start in range(0, len(segment), limit):
-                    pieces.append(segment[start : start + limit])
+                rest = segment
+                while rest:
+                    chunk, tail = _bounded_grapheme_prefix(
+                        rest, limit, char_mode=True
+                    )
+                    if not chunk:
+                        pieces.append(rest)
+                        break
+                    pieces.append(chunk)
+                    rest = tail
                 continue
             if buffer and len(buffer) + len(segment) > limit:
                 pieces.append(buffer)
@@ -396,11 +403,27 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
     if not text or limit <= 0:
         return "", text
     clusters: list[str] = []
+    join_next = False
     for ch in text:
-        if clusters and (unicodedata.combining(ch) or ch in ("\ufe0e", "\ufe0f")):
+        codepoint = ord(ch)
+        regional_pair = (
+            bool(clusters)
+            and len(clusters[-1]) == 1
+            and 0x1F1E6 <= ord(clusters[-1]) <= 0x1F1FF
+            and 0x1F1E6 <= codepoint <= 0x1F1FF
+        )
+        if clusters and (
+            join_next
+            or ch == "\u200d"
+            or unicodedata.combining(ch)
+            or ch in ("\ufe0e", "\ufe0f")
+            or 0x1F3FB <= codepoint <= 0x1F3FF
+            or regional_pair
+        ):
             clusters[-1] += ch
         else:
             clusters.append(ch)
+        join_next = ch == "\u200d"
     result = ""
     for cluster in clusters:
         candidate = result + cluster
@@ -455,8 +478,15 @@ def _complete_prefix(
             visible = first
             remainder = "".join(pieces[1:]).strip()
     if remainder:
-        visible = visible.rstrip().rstrip("，,、；;：:|｜")
-    return visible or cleaned, remainder
+        stripped = visible.rstrip().rstrip("，,、；;：:|｜")
+        if stripped:
+            visible = stripped
+    if not visible:
+        prefix, tail = _bounded_grapheme_prefix(cleaned, limit, char_mode=char_mode)
+        if prefix:
+            return prefix.strip() or prefix, (tail + " " + remainder).strip()
+        return "", cleaned
+    return visible, remainder
 
 
 def _trim_to_width(
@@ -654,9 +684,16 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 if tail:
                     remainder_parts.append(tail)
                     stopped = True
-                elif max_lines <= 1:
-                    stopped = True
                 continue
+            remaining = limit - _display_width(lines[-1])
+            if remaining > 0:
+                bounded, tail = _bounded_grapheme_prefix(stripped_unit, remaining)
+                if bounded:
+                    lines[-1] += bounded
+                    if tail:
+                        remainder_parts.append(tail)
+                        stopped = True
+                    continue
             if len(lines) < max_lines:
                 bounded, tail = _bounded_grapheme_prefix(stripped_unit, limit)
                 if not bounded:
@@ -667,20 +704,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 if tail:
                     remainder_parts.append(tail)
                     stopped = True
-                elif len(lines) >= max_lines:
-                    stopped = True
                 continue
-            remaining = limit - _display_width(lines[-1])
-            if remaining > 0:
-                bounded, tail = _bounded_grapheme_prefix(stripped_unit, remaining)
-                if bounded:
-                    lines[-1] += bounded
-                    if tail:
-                        remainder_parts.append(tail)
-                    else:
-                        remainder_parts.append(stripped_unit[len(bounded) :])
-                    stopped = True
-                    continue
             stopped = True
             remainder_parts.append(unit)
             continue
