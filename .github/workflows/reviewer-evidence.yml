@@ -1,4 +1,4 @@
-# Adapted from change-harness templates/hosts/reviewers/github-reviewer.yml@078f26e268a2f0991a4887aa847f979d34712016
+# Adapted from change-harness templates/hosts/reviewers/github-reviewer.yml@83e35bb65f31efac88f084267e5167d001dac64c
 # for ralf003/PPTForge: two seats (primary=kilo-cloud, adversarial=workbuddy-code-cli),
 # matching root/seat-roster.json. CHANGE_HARNESS_REPO/REF are pinned repo variables.
 
@@ -134,7 +134,7 @@ jobs:
               paths.append(path)
           if not paths or paths != sorted(set(paths)):
               fail("subject evidence paths must be sorted and unique")
-          # change-harness-enforce (pinned 078f26e2) recomputes this exact
+          # change-harness-enforce (pinned 83e35bb6) recomputes this exact
           # projection from its own authoritative subject evidence and rejects
           # any other evidence_bundle_digest as BINDING_MISMATCH. The
           # projection commits the repository, PR, base/head commits, head tree
@@ -313,7 +313,9 @@ jobs:
           {
             echo "### Reviewer ${REVIEWER_SEAT}: ${VERDICT}"
             echo ""
-            jq -r '.findings[]? | "- [\(.severity // "info")] \(.rule_id // "finding") \(.path // ""): \(.message // "")"' "$FINDINGS" || true
+            if ! jq -r '.findings[]? | "- [\(.severity // "info")] \(.rule_id // "finding") \(.path // ""): \(.message // "")"' "$FINDINGS"; then
+              echo "::warning title=Reviewer findings summary failed::${REVIEWER_SEAT} findings summary jq failed" >&2
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$VERDICT" = "REJECT" ]; then
             echo "::warning title=Reviewer ${REVIEWER_SEAT} rejected this change::Signed reviewer verdict is REJECT; see summary/findings artifact."
@@ -469,7 +471,9 @@ jobs:
           {
             echo "### Reviewer ${REVIEWER_SEAT}: ${VERDICT}"
             echo ""
-            jq -r '.findings[]? | "- [\(.severity // "info")] \(.rule_id // "finding") \(.path // ""): \(.message // "")"' "$FINDINGS" || true
+            if ! jq -r '.findings[]? | "- [\(.severity // "info")] \(.rule_id // "finding") \(.path // ""): \(.message // "")"' "$FINDINGS"; then
+              echo "::warning title=Reviewer findings summary failed::${REVIEWER_SEAT} findings summary jq failed" >&2
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$VERDICT" = "REJECT" ]; then
             echo "::warning title=Reviewer ${REVIEWER_SEAT} rejected this change::Signed reviewer verdict is REJECT; see summary/findings artifact."
