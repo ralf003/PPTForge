@@ -6,12 +6,16 @@ from pptforge.design.content_semantics import (
     MAX_ARCHIVE_LINES,
     NoiseProfile,
     SemanticUnit,
+    _can_join_boundary,
     _complete_prefix,
     _display_width,
+    _expand_complete_units,
     _extract_archive_lines,
     _fallback_bullet_items,
     _fit_card_pairs,
     _fit_card_value,
+    _spans_balanced,
+    _split_brackets,
     _trim_items_budget,
     _trim_pair_budget,
     build_noise_profile,
@@ -629,3 +633,55 @@ def test_archive_early_exit_newline_conservation_and_constants_runtime() -> None
     )
     assert trimmed >= 1 and pairs and _display_width(pairs[0].note) <= 24
     assert "A" in _pair_bullet_text(LabelValue(label="A", value="B", note="N"))
+
+
+def test_card_fit_contract_invariants_and_regressions() -> None:
+    cases = [
+        ("甲\n乙\n丙", 26, 2),
+        ("甲\n乙\n丙", 26, 1),
+        ("甲\n\n乙", 26, 2),
+        ("甲\n  \n乙", 26, 2),
+        ("“甲甲甲甲甲甲”", 6, 1),
+        ("（甲甲甲甲甲甲）", 6, 1),
+        ("前“甲甲甲甲”后", 6, 1),
+        ("“甲 乙” 后", 6, 2),
+        ("前缀 “甲 乙” 后", 8, 2),
+        ("甲" * 12 + "/" + "  乙", 25, 2),
+        ("甲" * 12 + "/\n  乙", 25, 2),
+        ("甲" * 14 + "  乙" * 6, 10, 2),
+        ("甲" * 11 + "/；" + "乙" * 13, 26, 2),
+        ("“甲。乙”丙丁戊己庚辛", 10, 1),
+    ]
+    for text, limit, max_lines in cases:
+        visible, remainder = _fit_card_value(text, limit, max_lines)
+        rendered = visible.split("\n") if visible else []
+        assert len(rendered) <= max_lines
+        assert all(_display_width(line) <= limit for line in rendered)
+        assert "…" not in visible
+        assert visible + remainder == text or visible.replace("\n", "") + remainder == text
+        assert _spans_balanced(visible) and _spans_balanced(remainder)
+    assert _fit_card_value("甲\n乙\n丙", 26, 2) == ("甲\n乙", "\n丙")
+    assert _fit_card_value("甲\n乙\n丙", 26, 1) == ("甲", "\n乙\n丙")
+    assert _fit_card_value("甲\n\n乙", 26, 2) == ("甲\n", "\n乙")
+    assert _fit_card_value("“甲甲甲甲甲甲”", 6, 1) == ("", "“甲甲甲甲甲甲”")
+    assert _fit_card_value("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
+    slash_visible, slash_remainder = _fit_card_value("甲" * 12 + "/" + "  乙", 25, 2)
+    assert slash_visible == "甲" * 12 + "\n/  乙" and slash_remainder == ""
+    assert slash_visible.replace("\n", "") + slash_remainder == "甲" * 12 + "/  乙"
+    hard_slash, hard_tail = _fit_card_value("甲" * 12 + "/\n  乙", 25, 2)
+    assert hard_slash + hard_tail == "甲" * 12 + "/\n  乙"
+    assert _split_brackets("  （乙）") == ["  ", "（乙）"]
+    assert _can_join_boundary("🇨", "🇳") and _can_join_boundary("👩", "\u200d")
+    assert _complete_prefix("🇨🇳🇺🇸", 2) == ("🇨🇳", "🇺🇸")
+    urls = [f"https://e.co/{index}" for index in range(101)]
+    many = " ".join(urls)
+    assert _expand_complete_units(many, _display_width(many)) == [many]
+    notes: list[str] = []
+    items, trimmed = _trim_items_budget(["   ", "", "正常"], trimmed_notes=notes)
+    assert items == ["正常"] and trimmed == 2 and notes == ["   "]
+    fallback_notes: list[str] = []
+    fallback, overflow, fallback_trimmed = _fallback_bullet_items(
+        [], overflow_notes=fallback_notes, extra_items=["   ", "", "正常"]
+    )
+    assert fallback == ["正常"] and overflow == 0 and fallback_trimmed == 2
+    assert fallback_notes == ["   "]

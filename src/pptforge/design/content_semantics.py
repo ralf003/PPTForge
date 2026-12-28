@@ -320,6 +320,8 @@ def _join_fragments(left: str, right: str) -> str:
 
 
 def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
+    if not text.strip():
+        return []
     if len(text) <= limit:
         return [text]
     pieces: list[str] = []
@@ -382,7 +384,7 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
 def _split_items(items: Sequence[str]) -> list[str]:
     out: list[str] = []
     for item in items:
-        out.extend(_split_long_text(item, MAX_ITEM_CHARS))
+        out += [item] if not item.strip() else _split_long_text(item, MAX_ITEM_CHARS)
     return out
 
 
@@ -525,6 +527,21 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
     return "".join(parts), text[consumed:]
 
 
+def _can_join_boundary(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    a, b = left[-1], right[0]
+    return (
+        a == "\u200d"
+        or b == "\u200d"
+        or unicodedata.combining(b) != 0
+        or unicodedata.category(b) in ("Mn", "Me")
+        or b in ("\ufe0e", "\ufe0f")
+        or 0x1F3FB <= ord(b) <= 0x1F3FF
+        or (0x1F1E6 <= ord(a) <= 0x1F1FF and 0x1F1E6 <= ord(b) <= 0x1F1FF)
+    )
+
+
 def _complete_prefix(
     text: str, limit: int, *, char_mode: bool = False, split_colon: bool = True
 ) -> tuple[str, str]:
@@ -559,11 +576,20 @@ def _complete_prefix(
     rest: list[str] = []
     for piece in pieces:
         piece_width = size(piece)
-        if not rest and visible_width + piece_width <= limit:
-            visible_parts.append(piece)
-            visible_width += piece_width
-        else:
-            rest.append(piece)
+        if not rest:
+            joined = "".join(visible_parts)
+            if _can_join_boundary(joined, piece):
+                candidate = joined + piece
+                candidate_width = size(candidate)
+                fits = candidate_width <= limit
+            else:
+                candidate_width = visible_width + piece_width
+                fits = candidate_width <= limit
+            if fits:
+                visible_parts.append(piece)
+                visible_width = candidate_width
+                continue
+        rest.append(piece)
     visible = "".join(visible_parts)
     remainder = "".join(rest)
     if not visible and pieces:
@@ -710,13 +736,50 @@ def _split_brackets(text: str) -> list[str]:
                 buffer = []
     if buffer:
         pieces.append("".join(buffer))
-    return [piece for piece in pieces if piece.strip()]
+    return [piece for piece in pieces if piece]
 
 
 def _split_ws_chunks(text: str, limit: int) -> list[str]:
-    tokens = re.findall(r"\s*\S+|\s+$", text)
-    if not tokens:
-        return [text] if text.strip() else []
+    tokens: list[str] = []
+    buf = pend = quote = ""
+    depth, qmap = 0, {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    for i, ch in enumerate(text):
+        if quote:
+            buf += pend + ch
+            pend = ""
+            if ch == quote:
+                quote = ""
+            continue
+        close = qmap.get(ch, "")
+        if close:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (
+                ch == "'"
+                and ((prev and (prev.isalnum() or prev == "_")) or not nxt or nxt.isspace())
+            ) or text.rfind(close) <= i:
+                close = ""
+            if close:
+                quote = close
+                buf += pend + ch
+                pend = ""
+                continue
+        if ch in "（(【[《":
+            depth += 1
+        elif ch in "）)】]》":
+            depth = max(0, depth - 1)
+        if depth == 0 and ch.isspace():
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            pend += ch
+        else:
+            buf += pend + ch
+            pend = ""
+    if buf:
+        tokens.append(buf)
+    if pend:
+        tokens.append(pend)
     merged_tokens: list[str] = []
     index = 0
     while index < len(tokens):
@@ -754,16 +817,16 @@ def _split_ws_chunks(text: str, limit: int) -> list[str]:
 
 def _expand_complete_units(text: str, limit: int) -> list[str]:
     units: list[str] = []
-    openers = "（(【[《"
-    closers = "）)】]》"
     normalized = text
     urls = re.findall(r"https?://[A-Za-z0-9._~:/?#@!$&*+;=%-]+", normalized)
     placeholders: dict[str, str] = {}
     nonce = "U"
     while nonce in normalized:
         nonce += "Z"
+    idx_width = max(2, len(str(max(len(urls) - 1, 0))))
     for idx, url in enumerate(urls):
-        placeholder = f"{nonce}{idx:02d}" + ("x" * max(0, len(url) - len(nonce) - 2))
+        base = f"{nonce}{idx:0{idx_width}d}"
+        placeholder = base + ("x" * max(0, len(url) - len(base)))
         placeholders[placeholder] = url
         normalized = normalized.replace(url, placeholder, 1)
 
@@ -773,29 +836,22 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
                 value = value.replace(placeholder, url)
         return value
 
-    for unit in _split_top_level(normalized, "\n。！？!?；;|｜"):
-        if _display_width(unit) <= limit:
+    for unit in _split_top_level(normalized, "\n。！？!?；;|｜", keep_whitespace=True):
+        if not unit.strip() or _display_width(unit) <= limit:
             units.append(unit)
             continue
         expanded: list[str] = []
-        for part in _split_top_level(unit, "，,：:、"):
-            if _display_width(part) <= limit:
-                expanded.append(part)
-            elif part[:1] in openers and part[-1:] in closers:
+        for part in _split_top_level(unit, "，,：:、", keep_whitespace=True):
+            if not part.strip() or _display_width(part) <= limit or _is_protected_span(part):
                 expanded.append(part)
             else:
                 for piece in _split_brackets(part):
-                    if _display_width(piece) <= limit:
-                        expanded.append(piece)
-                    elif piece[:1] in openers and piece[-1:] in closers:
+                    if _display_width(piece) <= limit or _is_protected_span(piece):
                         expanded.append(piece)
                     else:
                         expanded.extend(_split_ws_chunks(piece, limit))
         for piece in expanded:
-            if (
-                _display_width(piece) <= limit
-                or (piece[:1] in openers and piece[-1:] in closers)
-            ):
+            if _display_width(piece) <= limit or _is_protected_span(piece):
                 units.append(piece)
             else:
                 units.extend(_split_ws_chunks(piece, limit))
@@ -828,72 +884,97 @@ def _bullet_limit(count: int) -> int:
     return 86 if count >= 2 else 150
 
 
+_SPAN_PAIRS = {
+    "（": "）", "(": ")", "【": "】", "[": "]", "《": "》",
+    "“": "”", "‘": "’", '"': '"',
+}
+
+
+def _is_protected_span(text: str) -> bool:
+    s = text.strip()
+    return len(s) >= 2 and s[0] in _SPAN_PAIRS and s[-1] == _SPAN_PAIRS[s[0]]
+
+
 def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
-    """把卡片值排成 ≤max_lines 个完整分句行（每行≤limit 显示宽度），不生成省略号。"""
+    """排成 ≤max_lines 行，保留换行/边界空白；span 不拆且两侧平衡。"""
     cleaned = text.strip()
     if not cleaned:
         return "", ""
     if max_lines <= 0:
         return "", cleaned
-    units = _expand_complete_units(cleaned, limit)
     lines: list[str] = []
+    soft_breaks: list[bool] = []
     remainder_parts: list[str] = []
     stopped = False
-    for unit in units:
+    for hard_index, hard_line in enumerate(cleaned.split("\n")):
+        if hard_index:
+            if stopped:
+                remainder_parts.append("\n")
+            elif len(lines) < max_lines:
+                lines.append("")
+                soft_breaks.append(False)
+            else:
+                remainder_parts.append("\n")
+                stopped = True
         if stopped:
-            remainder_parts.append(unit)
+            remainder_parts.append(hard_line)
             continue
-        width = _display_width(unit)
-        if width > limit:
-            if not lines:
-                bounded, tail = _bounded_grapheme_prefix(unit, limit)
-                if not bounded:
+        units = (
+            [hard_line]
+            if hard_line and not hard_line.strip()
+            else _expand_complete_units(hard_line, limit)
+        )
+        for unit in units:
+            if stopped:
+                remainder_parts.append(unit)
+                continue
+            width = _display_width(unit)
+            if width <= limit:
+                if not lines:
+                    lines.append(unit)
+                elif _display_width(lines[-1] + unit) <= limit:
+                    lines[-1] += unit
+                elif len(lines) < max_lines:
+                    lines.append(unit)
+                    soft_breaks.append(True)
+                else:
                     remainder_parts.append(unit)
                     stopped = True
+                continue
+            if _is_protected_span(unit):
+                remainder_parts.append(unit)
+                stopped = True
+                continue
+            options: list[tuple[int | None, int]] = []
+            if lines and (space := limit - _display_width(lines[-1])) > 0:
+                options.append((len(lines) - 1, space))
+            if not lines or len(lines) < max_lines:
+                options.append((None, limit))
+            placed = False
+            for target, space in options:
+                bounded, tail = _bounded_grapheme_prefix(unit, space)
+                if not bounded or not _spans_balanced(bounded) or not _spans_balanced(tail):
                     continue
-                lines.append(bounded)
+                if target is None:
+                    was_empty = not lines
+                    lines.append(bounded)
+                    if not was_empty:
+                        soft_breaks.append(True)
+                else:
+                    lines[target] += bounded
                 if tail:
                     remainder_parts.append(tail)
                     stopped = True
-                continue
-            remaining = limit - _display_width(lines[-1])
-            if remaining > 0:
-                bounded, tail = _bounded_grapheme_prefix(unit, remaining)
-                if bounded:
-                    lines[-1] += bounded
-                    if tail:
-                        remainder_parts.append(tail)
-                        stopped = True
-                    continue
-            if len(lines) < max_lines:
-                bounded, tail = _bounded_grapheme_prefix(unit, limit)
-                if not bounded:
-                    remainder_parts.append(unit)
-                    stopped = True
-                    continue
-                lines.append(bounded)
-                if tail:
-                    remainder_parts.append(tail)
-                    stopped = True
-                continue
-            stopped = True
-            remainder_parts.append(unit)
-            continue
-        if not lines:
-            lines = [unit]
-        elif _display_width(lines[-1] + unit) <= limit:
-            lines[-1] += unit
-        elif len(lines) < max_lines:
-            lines.append(unit)
-        else:
-            stopped = True
-            remainder_parts.append(unit)
+                placed = True
+                break
+            if not placed:
+                remainder_parts.append(unit)
+                stopped = True
     if not lines:
         return "", cleaned
     remainder = "".join(remainder_parts)
-    normalized_lines = [line for line in lines if line]
-    if remainder and normalized_lines:
-        last_line = normalized_lines[-1]
+    if remainder:
+        last_line = lines[-1]
         sentence_matches = list(re.finditer(r"[。！？!?]", last_line))
         if sentence_matches and sentence_matches[-1].end() < len(last_line):
             sentence_end = sentence_matches[-1].end()
@@ -901,24 +982,22 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             suffix = last_line[sentence_end:]
             if _spans_balanced(prefix) and _spans_balanced(suffix):
                 remainder = suffix + remainder
-                normalized_lines[-1] = prefix
-    for index in range(len(normalized_lines) - 1):
-        line = normalized_lines[index]
-        if line.endswith("/"):
-            nxt = normalized_lines[index + 1].lstrip()
-            candidate = "/" + nxt if nxt else "/"
-            if _display_width(candidate) <= limit:
-                normalized_lines[index] = line[:-1].rstrip()
-                normalized_lines[index + 1] = candidate
-    normalized_lines = [line for line in normalized_lines if line]
-    if remainder and normalized_lines:
-        last_line = normalized_lines[-1]
+                lines[-1] = prefix
+    for index in range(len(lines) - 1):
+        line = lines[index]
+        if line.endswith("/") and line != "/" and soft_breaks[index]:
+            moved = "/" + lines[index + 1]
+            if _display_width(moved) <= limit:
+                lines[index] = line[:-1]
+                lines[index + 1] = moved
+    if remainder:
+        last_line = lines[-1]
         stripped_line = last_line.rstrip("，,、；;：:|｜")
         suffix = last_line[len(stripped_line) :]
         if stripped_line and suffix:
-            normalized_lines[-1] = stripped_line
+            lines[-1] = stripped_line
             remainder = suffix + remainder
-    return "\n".join(normalized_lines), remainder
+    return "\n".join(lines), remainder
 
 
 def _new_label_value(label: str, value: str, note: str = "") -> Any:
@@ -1031,6 +1110,11 @@ def _trim_items_budget(
     out: list[str] = []
     trimmed = 0
     for item in items:
+        if not item.strip():
+            trimmed += 1
+            if trimmed_notes is not None and item:
+                trimmed_notes.append(item)
+            continue
         visible, tail = _fit_card_value(item, limit, 1)
         if tail:
             trimmed += 1
@@ -1056,6 +1140,7 @@ def _fallback_bullet_items(
     overflow_notes: list[str],
     extra_items: Sequence[str] = (),
 ) -> tuple[list[str], int, int]:
+    blank_extras = [item for item in extra_items if not item.strip()]
     items = [item for item in extra_items if item.strip()] + [
         _pair_bullet_text(pair) for pair in pairs
     ]
@@ -1066,6 +1151,9 @@ def _fallback_bullet_items(
         overflow_notes.extend(items[MAX_BULLETS:])
         items = items[:MAX_BULLETS]
     items, trimmed = _trim_items_budget(items, trimmed_notes=overflow_notes)
+    if blank_extras:
+        overflow_notes.extend(item for item in blank_extras if item)
+        trimmed += len(blank_extras)
     return items, overflow, trimmed
 
 __all__ = [
