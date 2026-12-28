@@ -79,7 +79,7 @@ jobs:
             --baseline merge-base \
             --out "$SUBJECT_EVIDENCE_JSON"
           DIFF_PATH="$RUNNER_TEMP/review-request/change.diff"
-          git -C "$CONSUMER" diff --binary --no-ext-diff \
+          git -C "$CONSUMER" diff --binary --no-ext-diff --no-textconv \
             "$MERGE_BASE_SHA" "$HEAD_SHA" > "$DIFF_PATH"
           export MERGE_BASE_SHA TREE_SHA POLICY_DIGEST SUBJECT_EVIDENCE_JSON DIFF_PATH
           python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
@@ -116,26 +116,24 @@ jobs:
           files = subject.get("files")
           if not isinstance(files, list) or not files:
               fail("subject evidence files must be a non-empty list")
-          status_pattern = re.compile(r"^[ACDMRTUXB](?:[0-9]+)?$")
+          status_pattern = re.compile(r"^[ADMTUXB](?:[0-9]+)?$")
           paths = []
           for item in files:
               if not isinstance(item, dict):
                   fail("subject evidence file entry must be an object")
+              if set(item) != {"path", "status"}:
+                  fail("subject evidence file entries must contain only path and status")
               status = item.get("status")
-              if not isinstance(status, str) or not status_pattern.fullmatch(status):
+              if not isinstance(status, str) or status.startswith(("R", "C")):
+                  fail(f"rename/copy entries are not supported by the pinned enforce digest contract: {status!r}")
+              if not status_pattern.fullmatch(status):
                   fail(f"invalid subject evidence status: {status!r}")
-              for key in ("path", "previous_filename"):
-                  if key == "previous_filename" and key not in item:
-                      continue
-                  value = item.get(key)
-                  if not isinstance(value, str) or not value:
-                      fail(f"invalid subject evidence {key}: {value!r}")
-                  paths.append(value)
+              path = item.get("path")
+              if not isinstance(path, str) or not path:
+                  fail(f"invalid subject evidence path: {path!r}")
+              paths.append(path)
           if not paths or paths != sorted(set(paths)):
-              fail(
-                  "subject evidence paths must be sorted and unique; "
-                  "rename/copy entries are not supported by the pinned enforce digest contract"
-              )
+              fail("subject evidence paths must be sorted and unique")
           # change-harness-enforce (pinned 078f26e2) recomputes this exact
           # projection from its own authoritative subject evidence and rejects
           # any other evidence_bundle_digest as BINDING_MISMATCH. The
