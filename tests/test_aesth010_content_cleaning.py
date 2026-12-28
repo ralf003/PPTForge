@@ -406,6 +406,56 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
     assert _safe_int(float("inf")) == 0
     assert len(_split_long_text("甲" * 700, 300)) == 3
 
+    from types import SimpleNamespace
+
+    one_sided = SimpleNamespace(label="", value="12%", note="")
+    fitted_one, trimmed_one = _fit_card_pairs(
+        [one_sided],
+        label_limit=18,
+        value_limit=60,
+        max_value_lines=2,
+        trimmed_notes=None,
+    )
+    assert fitted_one == [one_sided] and trimmed_one == 0
+    budget_one, budget_trimmed_one = _trim_pair_budget(
+        [one_sided], value_limit=60, trimmed_notes=None
+    )
+    assert budget_one == [one_sided] and budget_trimmed_one == 0
+    fitted_trimmed, trimmed_count = _fit_card_pairs(
+        [LabelValue(label="A", value="甲")],
+        label_limit=1,
+        value_limit=1,
+        max_value_lines=1,
+        trimmed_notes=None,
+    )
+    assert trimmed_count >= 1
+    assert fitted_trimmed and fitted_trimmed[0].label == "A"
+
+    quoted_visible, quoted_remainder = _fit_card_value(
+        "“甲。乙”丙丁戊己庚辛", 10, 1
+    )
+    assert "“甲。乙”" in quoted_visible
+    assert quoted_visible.count("“") == quoted_visible.count("”") == 1
+    assert "”" not in quoted_remainder
+    assert quoted_visible + quoted_remainder == "“甲。乙”丙丁戊己庚辛"
+    space_visible, space_remainder = _fit_card_value("甲" * 13 + " 乙", 26, 1)
+    assert space_visible + space_remainder == "甲" * 13 + " 乙"
+    assert space_remainder == " 乙"
+
+    import ast
+    import inspect
+
+    from pptforge.design import content_semantics as cs
+
+    tree = ast.parse(inspect.getsource(cs))
+    top_imports = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        and "html_template" in ast.unparse(node)
+    ]
+    assert top_imports == []
+
 
 def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
     from pptforge.design.content_semantics import _split_top_level
