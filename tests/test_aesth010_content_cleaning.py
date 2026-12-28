@@ -444,7 +444,7 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
 def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
     from pptforge.design.content_semantics import _split_top_level
 
-    assert _display_width("e\u0301") == 1 and _display_width("👍🏽") == 2
+    assert _display_width("e\u0301") == 1
     family = "👨‍👩‍👧‍👦"
     assert _display_width(family) == 2 and _display_width(family * 2) == 4
 
@@ -496,7 +496,6 @@ def test_grapheme_flags_archive_prefix_and_pair_surviving_side() -> None:
 
     assert _display_width("🇨🇳") == 2 and _display_width("1️⃣") == 2
     assert _display_width("❤️") == 2 and _display_width("👍🏽") == 2
-    assert _display_width("e\u0301") == 1
     archived = _extract_archive_lines([], extra=["超" * 7000])
     assert len(archived) == 1 and archived[0].startswith("超")
     assert len(archived[0]) + 1 <= MAX_ARCHIVE_CHARS
@@ -578,9 +577,7 @@ def test_card_fit_contract_invariants_and_regressions() -> None:
     assert _fit_card_value("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
     assert "".join(_fit_card_value(" 甲 ", 26, 1)) == " 甲 "
     for bad, limit, ml in (
-        ('15"屏幕显示效果非常出色', 10, 1),
-        ('15"屏\n17"屏', 3, 2),
-        ("说明（含税条款非常长", 10, 1),
+        ('15"屏幕显示效果非常出色', 10, 1), ('15"屏\n17"屏', 3, 2), ("说明（含税条款非常长", 10, 1)
     ):
         v, r = _fit_card_value(bad, limit, ml)
         assert v and _display_width(v) <= limit and v + r == bad
