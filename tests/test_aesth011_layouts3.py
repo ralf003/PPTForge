@@ -1,0 +1,98 @@
+"""AESTH-011 第三片非卡片版式回归。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pptforge.design.html_template as ht
+from pptforge.design.html_native import convert_html_to_native
+from pptforge.design.html_template import (
+    DeckOutline,
+    LabelValue,
+    SlideElement,
+    SlideSpec,
+    outline_to_snapshot,
+    render_html_deck,
+)
+from pptforge.design.html_templates import load_html_template
+from pptforge.design.stylepacks import STYLEPACKS_DIR, get_stylepack
+
+_FIXTURE = Path(__file__).parent / "fixtures" / "aesth011_demo_outline.json"
+
+
+def _cols(layouts, key):
+    return {s["slot"]: s["color_token"] for s in layouts[key]["slots"]}
+
+
+def _ctx_style():
+    ctx = ht._build_context(
+        "swiss", load_html_template("swiss"), density="standard", cover_density="standard"
+    )
+    return ht._STYLE_RENDERERS["swiss"](ctx, DeckOutline(
+        title="T", slides=(SlideSpec(role="cover", title="C"),)))
+
+
+def _cv():
+    return ht._SlideCanvas("content", "content", "")
+
+
+def test_layouts3_metadata_and_tokens() -> None:
+    kv = {"editorial": "accent", "swiss": "muted", "technical": "accent_alt"}
+    new = ("diagram", "timeline", "statement-split", "kv", "metric-band", "matrix", "pull-quote")
+    def nodup(pairs):
+        keys = [k for k, _ in pairs]
+        assert len(keys) == len(set(keys))
+        return dict(pairs)
+    for style in ("editorial", "swiss", "technical"):
+        json.loads((STYLEPACKS_DIR / f"{style}.json").read_text(encoding="utf-8"),
+                   object_pairs_hook=nodup)
+        ly = get_stylepack(style).layouts
+        for key in new:
+            assert len(ly[key]["purpose"]) >= 4 and ly[key]["rules"] != ["x"]
+        assert _cols(ly, "diagram") == {"group": "on_accent", "node": "ink"}
+        assert _cols(ly, "timeline") == {"time": "ink", "step": "ink"}
+        assert _cols(ly, "statement-split") == {"label": "ink", "note": "ink"}
+        assert _cols(ly, "kv") == {"label": kv[style], "value": "ink"}
+
+
+def test_layouts3_render_native_and_guards(tmp_path) -> None:
+    outline = DeckOutline.from_dict(json.loads(_FIXTURE.read_text(encoding="utf-8")))
+    for style in ("editorial", "swiss", "technical"):
+        html = render_html_deck(outline, style).html
+        assert 'data-pptf-role="diagram-node"' in html and "timeline-step" in html
+        assert "<svg" not in html.lower() and "<img" not in html.lower()
+        snap = outline_to_snapshot(outline, style)
+        gates = convert_html_to_native(snap, tmp_path / style, canvas="wide").report["gates"]
+        assert gates["static_ok"] and gates["ooxml_ok"] and gates["semantic_ok"]
+        assert gates["editability_ok"] and gates["editability_native_object_ratio"] == 1.0
+    style = _ctx_style()
+    canvas = _cv()
+    style.el_pull_quote(canvas, SlideElement(
+        kind="pull-quote", title="很长的窄栏标题需要拟合",
+        text="引语正文必须保留", caption="— 设计系统团队与协作方联合评审记录及备注"),
+        100.0, 100.0, 220.0, 400.0)
+    label = next(t for t in canvas.texts if t.role == "pull-quote-label")
+    quote = next(t for t in canvas.texts if t.role == "pull-quote-text")
+    attr = next(t for t in canvas.texts if t.role == "pull-quote-attribution")
+    assert label.y + label.h < quote.y and quote.y + quote.h < attr.y + 0.5
+    assert label.x + label.w <= 320.5 and quote.x + quote.w <= 320.5
+    assert attr.y + attr.h <= 500.5 and attr.x + attr.w <= 320.5
+    rcv = _cv()
+    style.el_pull_quote(rcv, SlideElement(
+        kind="pull-quote", title="栏", text="引语", caption="— 出处"), 100.0, 100.0, 800.0, 400.0)
+    rail = next(s for s in rcv.shapes if s.fill == "rule")
+    rattr = next(t for t in rcv.texts if t.role == "pull-quote-attribution")
+    assert rattr.x + rattr.w <= rail.x + rail.w - 5
+    empty = _cv()
+    style.el_metric_band(empty, SlideElement(
+        kind="metric-band", text="说明", pairs=(LabelValue(label="A", value="1"),)),
+        100.0, 100.0, 300.0, 40.0)
+    assert not empty.texts and not empty.shapes
+    tl = _cv()
+    style.el_timeline(tl, SlideElement(kind="timeline", pairs=tuple(
+        LabelValue(label=f"P{i}", value="说明") for i in range(3))),
+        100.0, 100.0, 500.0, 80.0)
+    assert any(s.role == "timeline-band" for s in tl.shapes)
+    assert all(100 <= o.x and o.x + o.w <= 600.5 and 100 <= o.y and o.y + o.h <= 180.5
+               for o in (*tl.texts, *tl.shapes))
