@@ -79,7 +79,7 @@ jobs:
             --baseline merge-base \
             --out "$SUBJECT_EVIDENCE_JSON"
           DIFF_PATH="$RUNNER_TEMP/review-request/change.diff"
-          git -C "$CONSUMER" diff --binary --no-ext-diff \
+          git -C "$CONSUMER" diff --binary --no-ext-diff --no-textconv \
             "$MERGE_BASE_SHA" "$HEAD_SHA" > "$DIFF_PATH"
           export MERGE_BASE_SHA TREE_SHA POLICY_DIGEST SUBJECT_EVIDENCE_JSON DIFF_PATH
           python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
@@ -116,26 +116,24 @@ jobs:
           files = subject.get("files")
           if not isinstance(files, list) or not files:
               fail("subject evidence files must be a non-empty list")
-          status_pattern = re.compile(r"^[ACDMRTUXB](?:[0-9]+)?$")
+          status_pattern = re.compile(r"^[ADMTUXB](?:[0-9]+)?$")
           paths = []
           for item in files:
               if not isinstance(item, dict):
                   fail("subject evidence file entry must be an object")
+              if set(item) != {"path", "status"}:
+                  fail("subject evidence file entries must contain only path and status")
               status = item.get("status")
-              if not isinstance(status, str) or not status_pattern.fullmatch(status):
+              if not isinstance(status, str) or status.startswith(("R", "C")):
+                  fail(f"rename/copy entries are not supported by the pinned enforce digest contract: {status!r}")
+              if not status_pattern.fullmatch(status):
                   fail(f"invalid subject evidence status: {status!r}")
-              for key in ("path", "previous_filename"):
-                  if key == "previous_filename" and key not in item:
-                      continue
-                  value = item.get(key)
-                  if not isinstance(value, str) or not value:
-                      fail(f"invalid subject evidence {key}: {value!r}")
-                  paths.append(value)
+              path = item.get("path")
+              if not isinstance(path, str) or not path:
+                  fail(f"invalid subject evidence path: {path!r}")
+              paths.append(path)
           if not paths or paths != sorted(set(paths)):
-              fail(
-                  "subject evidence paths must be sorted and unique; "
-                  "rename/copy entries are not supported by the pinned enforce digest contract"
-              )
+              fail("subject evidence paths must be sorted and unique")
           # change-harness-enforce (pinned 078f26e2) recomputes this exact
           # projection from its own authoritative subject evidence and rejects
           # any other evidence_bundle_digest as BINDING_MISMATCH. The
@@ -247,6 +245,49 @@ jobs:
             --retry-delay 5 \
             --cosign /tmp/cosign \
             --signing-backend node
+
+      - name: Normalize signed reviewer attestation
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/reviewer-output/attestation.json" <<'PY'
+          import base64
+          import json
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          raw = json.loads(path.read_text(encoding="utf-8"))
+          if "payloadType" in raw or "payload" in raw:
+              if raw.get("payloadType") != "application/vnd.in-toto+json":
+                  raise SystemExit("reviewer attestation payloadType is not supported")
+              payload = raw.get("payload")
+              signatures = raw.get("signatures")
+              if not isinstance(payload, str):
+                  raise SystemExit("reviewer attestation payload is missing")
+              if not isinstance(signatures, list) or len(signatures) != 1:
+                  raise SystemExit("reviewer attestation must carry exactly one signature")
+              signature = signatures[0]
+              if not isinstance(signature, dict):
+                  raise SystemExit("reviewer attestation signature is invalid")
+              sig = signature.get("sig")
+              keyid = signature.get("keyid")
+              if not isinstance(sig, str) or not sig:
+                  raise SystemExit("reviewer attestation signature is empty")
+              decoded = json.loads(base64.b64decode(payload, validate=True))
+              if not isinstance(decoded, dict):
+                  raise SystemExit("reviewer attestation payload must be an object")
+              document = dict(decoded)
+              document["signature"] = sig
+              if isinstance(keyid, str) and keyid:
+                  document["key_id"] = keyid
+          elif "signature" in raw:
+              document = raw
+          else:
+              raise SystemExit("reviewer attestation has unsupported shape")
+          path.write_text(
+              json.dumps([document], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
 
       - name: Upload signed reviewer evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -360,6 +401,49 @@ jobs:
             --retry-delay 5 \
             --cosign /tmp/cosign \
             --signing-backend node
+
+      - name: Normalize signed reviewer attestation
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/reviewer-output/attestation.json" <<'PY'
+          import base64
+          import json
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          raw = json.loads(path.read_text(encoding="utf-8"))
+          if "payloadType" in raw or "payload" in raw:
+              if raw.get("payloadType") != "application/vnd.in-toto+json":
+                  raise SystemExit("reviewer attestation payloadType is not supported")
+              payload = raw.get("payload")
+              signatures = raw.get("signatures")
+              if not isinstance(payload, str):
+                  raise SystemExit("reviewer attestation payload is missing")
+              if not isinstance(signatures, list) or len(signatures) != 1:
+                  raise SystemExit("reviewer attestation must carry exactly one signature")
+              signature = signatures[0]
+              if not isinstance(signature, dict):
+                  raise SystemExit("reviewer attestation signature is invalid")
+              sig = signature.get("sig")
+              keyid = signature.get("keyid")
+              if not isinstance(sig, str) or not sig:
+                  raise SystemExit("reviewer attestation signature is empty")
+              decoded = json.loads(base64.b64decode(payload, validate=True))
+              if not isinstance(decoded, dict):
+                  raise SystemExit("reviewer attestation payload must be an object")
+              document = dict(decoded)
+              document["signature"] = sig
+              if isinstance(keyid, str) and keyid:
+                  document["key_id"] = keyid
+          elif "signature" in raw:
+              document = raw
+          else:
+              raise SystemExit("reviewer attestation has unsupported shape")
+          path.write_text(
+              json.dumps([document], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
 
       - name: Upload signed reviewer evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
