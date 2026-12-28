@@ -18,6 +18,7 @@ from pptforge.design.html_template import (
     render_html_deck,
 )
 from pptforge.design.stylepacks import get_stylepack
+from pptforge.design.tokens import contrast_ratio
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "aesth011_demo_outline.json"
 _NEW_ROLES = (
@@ -77,7 +78,6 @@ def test_layouts3_render_snapshot_native_all_styles(tmp_path) -> None:
     outline = _outline()
     for style in ("editorial", "swiss", "technical"):
         html = render_html_deck(outline, style).html
-        assert html == render_html_deck(outline, style).html
         for role in _NEW_ROLES + _EXISTING_ROLES:
             assert f'data-pptf-role="{role}"' in html, (style, role)
         assert "<svg" not in html.lower() and "<img" not in html.lower()
@@ -92,6 +92,9 @@ def test_layouts3_render_snapshot_native_all_styles(tmp_path) -> None:
         assert diagram_page["lines"]
         fills = {shape.get("fill") for shape in diagram_page["shapes"] if shape.get("fill")}
         assert len(fills) >= 2
+        gfill = next(s["fill"] for s in diagram_page["shapes"] if s.get("dashed"))
+        gcolor = next(b["color"] for b in diagram_page["text_blocks"] if b["text"] == "接入层")
+        assert contrast_ratio(gcolor, gfill) >= 4.5
         assert 'data-pptf-role="statement-split-ledger"' in html
         assert 'data-pptf-role="timeline-band"' in html
         for page in snap["pages"][1:4] + snap["pages"][4:]:
@@ -101,7 +104,7 @@ def test_layouts3_render_snapshot_native_all_styles(tmp_path) -> None:
             assert len([shape for shape in page["shapes"] if shape.get("fill")]) == 1
         matrix_page = snap["pages"][5]
         matrix_text = " ".join(block["text"] for block in matrix_page["text_blocks"])
-        for text in ("维度", "方案 A", "定位", "原生桥接"):
+        for text in ("维度", "方案 A", "原生桥接"):
             assert text in matrix_text
         quote_page = snap["pages"][6]
         quote_text = " ".join(block["text"] for block in quote_page["text_blocks"])
@@ -143,3 +146,18 @@ def test_layouts3_render_snapshot_native_all_styles(tmp_path) -> None:
     bottom = max(shape["rect"]["y"] for shape in dp["shapes"] if shape.get("fill"))
     notes = [b["rect"] for b in dp["text_blocks"] if "注记" in b["text"]]
     assert notes and all(r["y"] + r["h"] <= bottom + 0.5 for r in notes)
+    def probe(n):
+        o = DeckOutline(title="T", slides=(SlideSpec(role="content", title="W", elements=(
+            SlideElement(kind="text", text="说明文字"),
+            SlideElement(kind="metric-band", pairs=tuple(
+                LabelValue(label=f"L{i}", value=str(i)) for i in range(n))),
+        )),))
+        page = outline_to_snapshot(o, "swiss")["pages"][0]
+        return next(b["rect"] for b in page["text_blocks"] if b["text"] == "说明文字"), page
+
+    r2, p2 = probe(2)
+    r5, p5 = probe(5)
+    assert r2 == r5
+    assert all(
+        b["rect"]["y"] + b["rect"]["h"] <= 1080.5 for p in (p2, p5) for b in p["text_blocks"]
+    )

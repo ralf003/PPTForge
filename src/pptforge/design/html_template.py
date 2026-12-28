@@ -1793,7 +1793,9 @@ class _BaseStyle:
             cols = min(int(self.layout["cards_columns"]), max(1, len(element.pairs)))
             rows = math.ceil(len(element.pairs) / cols)
             return max(1.0, rows * 0.8)
-        if element.kind in ("stat", "kv", "timeline", "metric-band"):
+        if element.kind == "metric-band":
+            return 1.0
+        if element.kind in ("stat", "kv", "timeline"):
             return max(1.0, math.ceil(len(element.pairs) / 2) * 0.8)
         if element.kind in ("table", "comparison", "matrix"):
             return 1.5
@@ -2042,7 +2044,7 @@ class _BaseStyle:
         for box in layout.boxes:
             if box.role == "diagram-group":
                 s.shape(
-                    box.x, box.y, box.w, box.h, fill="accent_alt", stroke="ink",
+                    box.x, box.y, box.w, box.h, fill="accent", stroke="ink",
                     stroke_px=hair, dashed=True, role="diagram-group",
                 )
             else:
