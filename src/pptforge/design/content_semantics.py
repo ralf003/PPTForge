@@ -1,8 +1,8 @@
-"""AESTH-010a 内容层语义重构基础库（Part A：清洗 / 文本宽度 / 拟合预算 / 归档）。
+"""AESTH-010a Part A 基础原语。
 
-纯离线确定性原语，供后续 Part B/C 聚类/重建与 content_outline 集成复用：
+纯离线确定性原语，供 Part B/C 复用：
 - 去噪清污：严格边缘带页眉页脚、页码、孤立编号、装饰符号、同 shape 去重；
-- 文本处理：grapheme 宽度、完整分句/有界 grapheme 前缀、长文本切分、卡片/要点拟合预算；
+- 文本处理：grapheme 宽度/分句/有界前缀/长文本/卡片拟合预算；
 - 归档：skipped/trimmed/overflow 原文按行/字符预算归档（extra 优先）。
 """
 
@@ -715,7 +715,7 @@ def semantic_warning_lines(slide_index: int, stats: Mapping[str, Any]) -> list[s
 
 
 def _split_brackets(text: str) -> list[str]:
-    """在顶层括号边界切分（括号内容保持完整；类型不匹配 closer 按普通字符）。"""
+    """顶层括号切分；不匹配 closer 按普通字符。"""
     pieces: list[str] = []
     buffer: list[str] = []
     pairs = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
@@ -898,10 +898,8 @@ def _is_protected_span(text: str) -> bool:
 
 
 def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
-    """排成 ≤max_lines 行，保留换行/边界空白；span 不拆且两侧平衡。"""
-    if not text.strip():
-        return "", text
-    if max_lines <= 0:
+    """≤max_lines 行，保留边界空白；源平衡时 span 不拆。"""
+    if not text.strip() or max_lines <= 0:
         return "", text
     source_balanced = _spans_balanced(text)
     lines: list[str] = [""]
@@ -921,11 +919,8 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         if stopped:
             remainder_parts.append(hard_line)
             continue
-        units = (
-            [hard_line]
-            if hard_line and not hard_line.strip()
-            else _expand_complete_units(hard_line, limit)
-        )
+        blank = hard_line and not hard_line.strip()
+        units = [hard_line] if blank else _expand_complete_units(hard_line, limit)
         for unit in units:
             if stopped:
                 remainder_parts.append(unit)
@@ -954,8 +949,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             for target, space in options:
                 bounded, tail = _bounded_grapheme_prefix(unit, space)
                 balanced = not source_balanced or (
-                    _spans_balanced(bounded, unit)
-                    and _spans_balanced(tail, unit)
+                    _spans_balanced(bounded, unit) and _spans_balanced(tail, unit)
                 )
                 if not bounded or not balanced:
                     continue
@@ -1043,10 +1037,9 @@ def _spans_balanced(text: str, source: str | None = None) -> bool:
                 return False
     if stack:
         return False
-    if "“" in ref and "”" in ref and text.count("“") != text.count("”"):
-        return False
-    if "‘" in ref and "’" in ref and text.count("‘") != text.count("’"):
-        return False
+    for lo, hi in (("“", "”"), ("‘", "’")):
+        if lo in ref and hi in ref and text.count(lo) != text.count(hi):
+            return False
     if _double_quote_delims(ref) >= 2 and _double_quote_delims(text) % 2:
         return False
     return True
@@ -1078,10 +1071,8 @@ def _fit_card_pairs(
         if label == pair.label and value == pair.value and note == pair.note:
             out.append(pair)
             continue
-        if (
-            not (pair.label or pair.value)
-            or (pair.label and not label)
-            or (pair.value and not value)
+        if not (pair.label or pair.value) or (
+            (pair.label and not label) or (pair.value and not value)
         ):
             if not (label_tail or value_tail or note_tail):
                 trimmed += 1
@@ -1119,10 +1110,8 @@ def _trim_pair_budget(
         if label == pair.label and value == pair.value and note == pair.note:
             out.append(pair)
             continue
-        if (
-            not (pair.label or pair.value)
-            or (pair.label and not label)
-            or (pair.value and not value)
+        if not (pair.label or pair.value) or (
+            (pair.label and not label) or (pair.value and not value)
         ):
             if not (label_tail or value_tail or note_tail):
                 trimmed += 1
