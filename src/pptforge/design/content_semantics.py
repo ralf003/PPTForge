@@ -17,8 +17,6 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from pptforge.design.errors import DesignValidationError
-
 if TYPE_CHECKING:
     from pptforge.design.html_template import LabelValue
 
@@ -801,11 +799,6 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
     return [restore(unit) for unit in units if unit.strip()]
 
 
-def _card_value_limit(count: int) -> int:
-    del count
-    return 26
-
-
 def _bullet_limit(count: int) -> int:
     if count >= 5:
         return 52
@@ -829,9 +822,8 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             continue
         width = _display_width(unit)
         if width > limit:
-            stripped_unit = unit
             if not lines:
-                bounded, tail = _bounded_grapheme_prefix(stripped_unit, limit)
+                bounded, tail = _bounded_grapheme_prefix(unit, limit)
                 if not bounded:
                     remainder_parts.append(unit)
                     stopped = True
@@ -843,7 +835,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 continue
             remaining = limit - _display_width(lines[-1])
             if remaining > 0:
-                bounded, tail = _bounded_grapheme_prefix(stripped_unit, remaining)
+                bounded, tail = _bounded_grapheme_prefix(unit, remaining)
                 if bounded:
                     lines[-1] += bounded
                     if tail:
@@ -851,7 +843,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                         stopped = True
                     continue
             if len(lines) < max_lines:
-                bounded, tail = _bounded_grapheme_prefix(stripped_unit, limit)
+                bounded, tail = _bounded_grapheme_prefix(unit, limit)
                 if not bounded:
                     remainder_parts.append(unit)
                     stopped = True
@@ -906,20 +898,10 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
     return "\n".join(normalized_lines), remainder
 
 
-@dataclass
-class _LoosePair:
-    label: str
-    value: str
-    note: str = ""
-
-
 def _new_label_value(label: str, value: str, note: str = "") -> Any:
     from pptforge.design.html_template import LabelValue as PairValue
 
-    try:
-        return PairValue(label=label, value=value, note=note)
-    except DesignValidationError:
-        return _LoosePair(label=label, value=value, note=note)
+    return PairValue(label=label, value=value, note=note)
 
 
 def _spans_balanced(text: str) -> bool:
@@ -952,36 +934,30 @@ def _fit_card_pairs(
     out: list[LabelValue] = []
     trimmed = 0
     for pair in pairs:
-        had_label = bool(pair.label.strip())
-        had_value = bool(pair.value.strip())
         label, label_tail = _fit_card_value(pair.label, label_limit, 1)
         value, value_tail = _fit_card_value(pair.value, value_limit, max_value_lines)
         note = pair.note
         note_tail = ""
         if note and _display_width(note) > STAT_NOTE_UNITS:
             note, note_tail = _trim_to_width(note, STAT_NOTE_UNITS)
-        changed = bool(label_tail or value_tail or note_tail)
-        if changed:
+        if label_tail or value_tail or note_tail:
             trimmed += 1
             if trimmed_notes is not None:
                 for tail in (label_tail, value_tail, note_tail):
                     if tail:
                         trimmed_notes.append(tail)
-        lost_side = (had_label and not label) or (had_value and not value)
-        if lost_side:
-            if not changed:
+        if label == pair.label and value == pair.value and note == pair.note:
+            out.append(pair)
+            continue
+        if not label or not value:
+            if not (label_tail or value_tail or note_tail):
                 trimmed += 1
             if trimmed_notes is not None:
                 for part in (label, value, note):
                     if part:
                         trimmed_notes.append(part)
-            elif label or value:
-                out.append(_new_label_value(label=label, value=value, note=note))
             continue
-        if label == pair.label and value == pair.value and note == pair.note:
-            out.append(pair)
-        else:
-            out.append(_new_label_value(label=label, value=value, note=note))
+        out.append(_new_label_value(label=label, value=value, note=note))
     return out, trimmed
 
 
@@ -995,36 +971,30 @@ def _trim_pair_budget(
     out: list[LabelValue] = []
     trimmed = 0
     for pair in pairs:
-        had_label = bool(pair.label.strip())
-        had_value = bool(pair.value.strip())
         label, label_tail = _trim_to_width(pair.label, label_limit, split_colon=True)
         value, value_tail = _trim_to_width(pair.value, value_limit, split_colon=False)
         note = pair.note
         note_tail = ""
         if note and _display_width(note) > STAT_NOTE_UNITS:
             note, note_tail = _trim_to_width(note, STAT_NOTE_UNITS)
-        changed = bool(label_tail or value_tail or note_tail)
-        if changed:
+        if label_tail or value_tail or note_tail:
             trimmed += 1
             if trimmed_notes is not None:
                 for tail in (label_tail, value_tail, note_tail):
                     if tail:
                         trimmed_notes.append(tail)
-        lost_side = (had_label and not label) or (had_value and not value)
-        if lost_side:
-            if not changed:
+        if label == pair.label and value == pair.value and note == pair.note:
+            out.append(pair)
+            continue
+        if not label or not value:
+            if not (label_tail or value_tail or note_tail):
                 trimmed += 1
             if trimmed_notes is not None:
                 for part in (label, value, note):
                     if part:
                         trimmed_notes.append(part)
-            elif label or value:
-                out.append(_new_label_value(label=label, value=value, note=note))
             continue
-        if label == pair.label and value == pair.value and note == pair.note:
-            out.append(pair)
-        else:
-            out.append(_new_label_value(label=label, value=value, note=note))
+        out.append(_new_label_value(label=label, value=value, note=note))
     return out, trimmed
 
 

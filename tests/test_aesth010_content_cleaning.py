@@ -428,8 +428,14 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
         max_value_lines=1,
         trimmed_notes=None,
     )
-    assert trimmed_count >= 1
-    assert fitted_trimmed and fitted_trimmed[0].label == "A"
+    assert trimmed_count >= 1 and fitted_trimmed == []
+    fitted_valid, trimmed_valid = _fit_card_pairs(
+        [LabelValue(label="A", value="B")],
+        label_limit=18,
+        value_limit=60,
+        max_value_lines=2,
+    )
+    assert isinstance(fitted_valid[0], LabelValue) and trimmed_valid == 0
 
     quoted_visible, quoted_remainder = _fit_card_value(
         "“甲。乙”丙丁戊己庚辛", 10, 1
