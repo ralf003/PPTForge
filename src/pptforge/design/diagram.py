@@ -9,12 +9,18 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import NoReturn
+from typing import Any, NoReturn, Self
 
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.models import DesignModel
 from pptforge.design.tokens import PALETTE_KEYS, normalize_hex_color
-from pptforge.design.validation import ensure_int, ensure_sequence, ensure_str
+from pptforge.design.validation import (
+    ensure_int,
+    ensure_keys,
+    ensure_mapping,
+    ensure_sequence,
+    ensure_str,
+)
 
 DIAGRAM_KINDS: tuple[str, ...] = ("architecture", "flow", "hierarchy")
 DIAGRAM_DIRECTIONS: tuple[str, ...] = ("right", "down")
@@ -128,6 +134,22 @@ class DiagramNode(DesignModel):
         if self.level is not None:
             ensure_int(self.level, "node.level", minimum=0, maximum=20)
 
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "label": self.label}
+        if self.group:
+            out["group"] = self.group
+        if self.level is not None:
+            out["level"] = self.level
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram.node")
+        ensure_keys(m, "diagram.node", required=("id", "label"),
+                    allowed=("id", "label", "group", "level"))
+        return cls(id=m["id"], label=m["label"], group=m.get("group", ""),
+                   level=m.get("level"))
+
 
 @dataclass
 class DiagramEdge(DesignModel):
@@ -137,6 +159,16 @@ class DiagramEdge(DesignModel):
     def validate(self) -> None:
         object.__setattr__(self, "source", _req_id(self.source, "edge.source"))
         object.__setattr__(self, "target", _req_id(self.target, "edge.target"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"source": self.source, "target": self.target}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram.edge")
+        ensure_keys(m, "diagram.edge", required=("source", "target"),
+                    allowed=("source", "target"))
+        return cls(source=m["source"], target=m["target"])
 
 
 @dataclass
@@ -150,6 +182,19 @@ class DiagramGroup(DesignModel):
         object.__setattr__(self, "label", _check_label(self.label, "group.label", 40))
         if self.level is not None:
             ensure_int(self.level, "group.level", minimum=0, maximum=20)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "label": self.label}
+        if self.level is not None:
+            out["level"] = self.level
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram.group")
+        ensure_keys(m, "diagram.group", required=("id", "label"),
+                    allowed=("id", "label", "level"))
+        return cls(id=m["id"], label=m["label"], level=m.get("level"))
 
 
 def _group_band(group_px: int, line_px: int) -> int:
@@ -245,6 +290,32 @@ class DiagramSpec(DesignModel):
 
     def resolved_direction(self) -> str:
         return self.direction or ("down" if self.kind == "hierarchy" else "right")
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind, "nodes": [n.to_dict() for n in self.nodes]}
+        if self.edges:
+            out["edges"] = [e.to_dict() for e in self.edges]
+        if self.groups:
+            out["groups"] = [g.to_dict() for g in self.groups]
+        if self.direction:
+            out["direction"] = self.direction
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram")
+        ensure_keys(m, "diagram", required=("kind", "nodes"),
+                    allowed=("kind", "nodes", "edges", "groups", "direction"))
+        return cls(
+            kind=m["kind"],
+            nodes=tuple(DiagramNode.from_dict(x)
+                        for x in ensure_sequence(m["nodes"], "diagram.nodes")),
+            edges=tuple(DiagramEdge.from_dict(x)
+                        for x in ensure_sequence(m.get("edges", ()), "diagram.edges")),
+            groups=tuple(DiagramGroup.from_dict(x)
+                         for x in ensure_sequence(m.get("groups", ()), "diagram.groups")),
+            direction=m.get("direction", ""),
+        )
 
 
 @dataclass(frozen=True)
