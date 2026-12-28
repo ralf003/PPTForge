@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
+from types import SimpleNamespace
+
 from pptforge.design.content_semantics import (
+    CARD_LABEL_UNITS,
+    MAX_ARCHIVE_CHARS,
     MAX_ARCHIVE_LINES,
+    STAT_NOTE_UNITS,
     NoiseProfile,
     SemanticUnit,
     _can_join_boundary,
@@ -14,10 +21,16 @@ from pptforge.design.content_semantics import (
     _fallback_bullet_items,
     _fit_card_pairs,
     _fit_card_value,
+    _pair_bullet_text,
+    _safe_int,
     _spans_balanced,
     _split_brackets,
+    _split_long_text,
+    _split_top_level,
     _trim_items_budget,
     _trim_pair_budget,
+    _trim_to_width,
+    archive_lines_from_raw,
     build_noise_profile,
     clean_slide_units,
 )
@@ -283,175 +296,103 @@ def test_keycap_grapheme_newline_width_and_prefix_conservation() -> None:
     assert _display_width("a\nb") == _display_width("a") + 2 + _display_width("b")
 
 
+fc, fp, tp, cp = _fit_card_value, _fit_card_pairs, _trim_pair_budget, _complete_prefix
+dw, LV, ec = _display_width, LabelValue, _expand_complete_units
+ea, st = _extract_archive_lines, _split_top_level
+fbi, ti = _fallback_bullet_items, _trim_items_budget
+
+
 def test_width_budget_prefix_card_lines_and_slash_guard() -> None:
-    visible, tail = _complete_prefix("超" * 80, 26)
-    assert visible and tail and _display_width(visible) <= 26
-    assert "…" not in visible
-    assert len(visible) + len(tail) == 80
-
-    visible_char, tail_char = _complete_prefix("A" * 80, 18, char_mode=True)
-    assert len(visible_char) <= 18 and visible_char and tail_char == "A" * 62
-
-    lines, remainder = _fit_card_value("不要。不发布。", 10, 1)
-    assert lines.startswith("不要")
-    assert "不发布" not in lines and "不发布" in remainder
-    assert "…" not in lines
-
-    punct_visible, punct_remainder = _complete_prefix("；；；甲乙", 4)
-    assert _display_width(punct_visible) <= 4 and punct_visible and punct_remainder
-    assert punct_visible + punct_remainder == "；；；甲乙"
-
-    fill_visible, fill_remainder = _fit_card_value("甲乙丙；" + "丁" * 20, 10, 2)
-    assert fill_visible == "甲乙丙；丁" and "\n" not in fill_visible
-    assert fill_remainder == "丁" * 19
-
-    slash_visible, slash_remainder = _fit_card_value("甲" * 11 + "/；" + "乙" * 13, 26, 2)
-    slash_lines = slash_visible.split("\n")
-    assert len(slash_lines) == 2 and slash_lines[1] == "乙" * 13
-    assert all(_display_width(line) <= 26 for line in slash_lines)
-    assert slash_visible.replace("\n", "") + slash_remainder == "甲" * 11 + "/；" + "乙" * 13
+    v, t = cp("超" * 80, 26)
+    assert v and t and dw(v) <= 26 and "…" not in v and len(v) + len(t) == 80
+    vc, tc = cp("A" * 80, 18, char_mode=True)
+    assert len(vc) <= 18 and vc and tc == "A" * 62
+    ln, rs = fc("不要。不发布。", 10, 1)
+    assert ln.startswith("不要") and "不发布" not in ln and "不发布" in rs and "…" not in ln
+    pv, pr = cp("；；；甲乙", 4)
+    assert dw(pv) <= 4 and pv and pr and pv + pr == "；；；甲乙"
+    fv, fr = fc("甲乙丙；" + "丁" * 20, 10, 2)
+    assert fv == "甲乙丙；丁" and "\n" not in fv and fr == "丁" * 19
+    sv, sr = fc("甲" * 11 + "/；" + "乙" * 13, 26, 2)
+    sl = sv.split("\n")
+    assert len(sl) == 2 and sl[1] == "乙" * 13 and all(dw(x) <= 26 for x in sl)
+    assert sv.replace("\n", "") + sr == "甲" * 11 + "/；" + "乙" * 13
 
 
 def test_note_prefix_bullet_tails_and_archive() -> None:
-    pairs = [LabelValue(
-        label="标题", value="甲" * 12 + "；" + "乙" * 12 + "；尾注",
-        note="现在；关掉 18 个插件后仍有 400MB",
-    )]
+    pairs = [LV("标题", "甲" * 12 + "；" + "乙" * 12 + "；尾注",
+                "现在；关掉 18 个插件后仍有 400MB")]
     notes: list[str] = []
-    fitted, trimmed = _fit_card_pairs(
-        pairs, label_limit=18, value_limit=26, max_value_lines=2, trimmed_notes=notes
-    )
-    assert trimmed >= 1 and fitted[0].note and "现在" in fitted[0].note
-    assert _display_width(fitted[0].note) <= 24
-    assert any("400MB" in item for item in notes) and any("尾注" in item for item in notes)
-
-    budget_notes: list[str] = []
-    budget_pairs, budget_trimmed = _trim_pair_budget(
-        [LabelValue(label="统计", value="12%", note="现在；" + "说明" * 20)],
-        label_limit=70, value_limit=60, trimmed_notes=budget_notes,
-    )
-    assert budget_trimmed >= 1 and budget_notes and budget_pairs[0].note.startswith("现在")
-
-    item_notes: list[str] = []
-    items, item_trimmed = _trim_items_budget(["甲" * 76 + "要点尾部标记"], trimmed_notes=item_notes)
-    assert item_trimmed == 1 and item_notes and "要点尾部标记" in item_notes[0]
-    assert _display_width(items[0]) <= 150
-
-    fallback_notes: list[str] = []
-    fallback_items, overflow, fallback_trimmed = _fallback_bullet_items(
-        [LabelValue(label="长项", value="乙" * 120 + "兜底尾部标记", note="备注保留")],
-        overflow_notes=fallback_notes,
-    )
-    assert fallback_items and overflow == 0 and fallback_trimmed >= 1
-    assert any("兜底尾部标记" in note for note in fallback_notes)
-    assert any("备注保留" in text for text in [*fallback_items, *fallback_notes])
+    f, tr = fp(pairs, label_limit=18, value_limit=26, max_value_lines=2, trimmed_notes=notes)
+    assert tr >= 1 and f[0].note and "现在" in f[0].note and dw(f[0].note) <= 24
+    assert any("400MB" in x for x in notes) and any("尾注" in x for x in notes)
+    bnotes: list[str] = []
+    bp, bt = tp([LV("统计", "12%", "现在；" + "说明" * 20)],
+                label_limit=70, value_limit=60, trimmed_notes=bnotes)
+    assert bt >= 1 and bnotes and bp[0].note.startswith("现在")
+    inotes: list[str] = []
+    items, it = ti(["甲" * 76 + "要点尾部标记"], trimmed_notes=inotes)
+    assert it == 1 and inotes and "要点尾部标记" in inotes[0] and dw(items[0]) <= 150
+    fn: list[str] = []
+    fi, ov, ft = fbi([LV("长项", "乙" * 120 + "兜底尾部标记", "备注保留")], overflow_notes=fn)
+    assert fi and ov == 0 and ft >= 1 and any("兜底尾部标记" in x for x in fn)
+    assert any("备注保留" in x for x in [*fi, *fn])
 
 
 def test_fit_card_value_overlong_fills_last_line_and_stops_prefix_order() -> None:
-    visible, remainder = _fit_card_value("长项：" + "乙" * 120, 26, 1)
-    assert visible.startswith("长项：") and visible.endswith("乙")
-    assert _display_width(visible) <= 26 and "…" not in visible
-    assert visible.count("乙") > 0
-    assert visible.count("乙") + remainder.count("乙") == 120
-    assert set(remainder) <= {"乙"}
-    visible2, remainder2 = _fit_card_value("甲" * 80 + "。短句。", 26, 2)
-    assert "短句" not in visible2 and "短句" in remainder2
-    assert _display_width(visible2) <= 26 and "…" not in visible2
+    v, r = fc("长项：" + "乙" * 120, 26, 1)
+    assert v.startswith("长项：") and v.endswith("乙") and dw(v) <= 26 and "…" not in v
+    assert v.count("乙") > 0 and v.count("乙") + r.count("乙") == 120 and set(r) <= {"乙"}
+    v2, r2 = fc("甲" * 80 + "。短句。", 26, 2)
+    assert "短句" not in v2 and "短句" in r2 and dw(v2) <= 26 and "…" not in v2
 
 
 def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
-    from pptforge.design.content_semantics import _split_top_level, _trim_to_width
-
-    visible, remainder = _fit_card_value("C++；" + "甲" * 12, 26, 2)
-    assert "C++" in visible
-    assert visible.replace("\n", "") + remainder == "C++；" + "甲" * 12
-
-    plus_visible, plus_remainder = _fit_card_value("甲乙丙；＋&·", 12, 1)
-    assert plus_visible.replace("\n", "") + plus_remainder == "甲乙丙；＋&·"
-
-    trimmed_visible, trimmed_remainder = _trim_to_width("甲乙；丙", 6)
-    assert trimmed_visible == "甲乙" and trimmed_remainder == "；丙"
-    assert trimmed_visible + trimmed_remainder == "甲乙；丙"
-
-    pieces = _split_top_level("Don't；甲；乙", "；;")
-    assert pieces == ["Don't；", "甲；", "乙"]
-    assert _split_top_level("'甲；乙'；丙", "；;") == ["'甲；乙'；", "丙"]
-
-    from pptforge.design.content_semantics import _safe_int, _split_long_text
-
-    assert _split_long_text(" " * 400, 300) == []
-    assert _safe_int(float("inf")) == 0
+    v, r = fc("C++；" + "甲" * 12, 26, 2)
+    assert "C++" in v and v.replace("\n", "") + r == "C++；" + "甲" * 12
+    pv, pr = fc("甲乙丙；＋&·", 12, 1)
+    assert pv.replace("\n", "") + pr == "甲乙丙；＋&·"
+    tv, tr = _trim_to_width("甲乙；丙", 6)
+    assert tv == "甲乙" and tr == "；丙" and tv + tr == "甲乙；丙"
+    assert st("Don't；甲；乙", "；;") == ["Don't；", "甲；", "乙"]
+    assert st("'甲；乙'；丙", "；;") == ["'甲；乙'；", "丙"]
+    assert _split_long_text(" " * 400, 300) == [] and _safe_int(float("inf")) == 0
     assert len(_split_long_text("甲" * 700, 300)) == 3
-    from pptforge.design.content_semantics import _expand_complete_units
-
-    literal_placeholder = "U00xxxxxxxxx https://x.co"
-    assert _expand_complete_units(literal_placeholder, 100) == [literal_placeholder]
-
-    from types import SimpleNamespace
-
-    one_sided = SimpleNamespace(label="", value="12%", note="")
-    fitted_one, trimmed_one = _fit_card_pairs(
-        [one_sided], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=None
-    )
-    assert fitted_one == [one_sided] and trimmed_one == 0
-    budget_one, budget_trimmed_one = _trim_pair_budget(
-        [one_sided], value_limit=60, trimmed_notes=None
-    )
-    assert budget_one == [one_sided] and budget_trimmed_one == 0
-    pair_notes: list[str] = []
-    real_one = LabelValue(label="A", value="12%", note="注" * 30)
-    real_one.label = ""
-    for one_long in (SimpleNamespace(label="", value="12%", note="注" * 30), real_one):
-        fitted_long, trimmed_long = _fit_card_pairs(
-            [one_long], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=pair_notes
-        )
-        budget_long, budget_trimmed_long = _trim_pair_budget(
-            [one_long], value_limit=60, trimmed_notes=pair_notes
-        )
-        assert fitted_long[0].value == budget_long[0].value == "12%"
-        assert trimmed_long and budget_trimmed_long and "12%" not in "".join(pair_notes)
-    assert isinstance(fitted_long[0], LabelValue) and isinstance(budget_long[0], LabelValue)
-    assert real_one.note == "注" * 30
-    fitted_trimmed, trimmed_count = _fit_card_pairs(
-        [LabelValue(label="A", value="甲")], label_limit=1, value_limit=1, max_value_lines=1,
-        trimmed_notes=None,
-    )
-    assert trimmed_count >= 1 and fitted_trimmed == []
-    fitted_valid, trimmed_valid = _fit_card_pairs(
-        [LabelValue(label="A", value="B")], label_limit=18, value_limit=60, max_value_lines=2
-    )
-    assert isinstance(fitted_valid[0], LabelValue) and trimmed_valid == 0
-    quoted_visible, quoted_remainder = _fit_card_value("“甲。乙”丙丁戊己庚辛", 10, 1)
-    assert quoted_visible == "“甲。乙”丙" and quoted_remainder == "丁戊己庚辛"
-    space_visible, space_remainder = _fit_card_value("甲" * 13 + " 乙", 26, 1)
-    assert space_visible + space_remainder == "甲" * 13 + " 乙" and space_remainder == " 乙"
-
-    import ast
-    import inspect
-
+    assert ec("U00xxxxxxxxx https://x.co", 100) == ["U00xxxxxxxxx https://x.co"]
+    one = SimpleNamespace(label="", value="12%", note="")
+    fo, to = fp([one], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=None)
+    bo, bto = tp([one], value_limit=60, trimmed_notes=None)
+    assert fo == [one] and to == 0 and bo == [one] and bto == 0
+    pnotes: list[str] = []
+    real = LV("A", "12%", "注" * 30)
+    real.label = ""
+    for p in (SimpleNamespace(label="", value="12%", note="注" * 30), real):
+        xfl, xtl = fp([p], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=pnotes)
+        xbl, xtb = tp([p], value_limit=60, trimmed_notes=pnotes)
+        assert xfl[0].value == xbl[0].value == "12%"
+        assert xtl and xtb and "12%" not in "".join(pnotes)
+    assert isinstance(xfl[0], LV) and isinstance(xbl[0], LV) and real.note == "注" * 30
+    ft, tc = fp([LV("A", "甲")], label_limit=1, value_limit=1,
+                max_value_lines=1, trimmed_notes=None)
+    fv, tv2 = fp([LV("A", "B")], label_limit=18, value_limit=60, max_value_lines=2)
+    assert tc >= 1 and ft == [] and isinstance(fv[0], LV) and tv2 == 0
+    qv, qr = fc("“甲。乙”丙丁戊己庚辛", 10, 1)
+    sv, sr = fc("甲" * 13 + " 乙", 26, 1)
+    assert qv == "“甲。乙”丙" and qr == "丁戊己庚辛"
+    assert sv + sr == "甲" * 13 + " 乙" and sr == " 乙"
     from pptforge.design import content_semantics as cs
-
-    tree = ast.parse(inspect.getsource(cs))
-    top_imports = [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        and "html_template" in ast.unparse(node)
-    ]
-    assert top_imports == []
+    body = ast.parse(inspect.getsource(cs)).body
+    imps = [n for n in body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert not [n for n in imps if "html_template" in ast.unparse(n)]
 
 
 def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
-    from pptforge.design.content_semantics import _split_top_level
-
-    assert _display_width("e\u0301") == 1
+    assert dw("e\u0301") == 1
     family = "👨‍👩‍👧‍👦"
-    assert _display_width(family) == 2 and _display_width(family * 2) == 4
-
-    assert _split_top_level('15"；甲；乙', "；;") == ['15"；', "甲；", "乙"]
-    assert _split_top_level("“未闭合；甲", "；;") == ["“未闭合；", "甲"]
-    assert _split_top_level('"甲；乙"；丙', "；;") == ['"甲；乙"；', "丙"]
-
+    assert dw(family) == 2 and dw(family * 2) == 4
+    assert st('15"；甲；乙', "；;") == ['15"；', "甲；", "乙"]
+    assert st("“未闭合；甲", "；;") == ["“未闭合；", "甲"]
+    assert st('"甲；乙"；丙', "；;") == ['"甲；乙"；', "丙"]
     units = [
         _unit("page", 0, "• 12", size=9.0, left=11.8, top=7.1, width=0.8, height=0.26),
         _unit("chapter", 1, "· 03", size=12.0, left=0.5, top=4.2, width=0.8, height=0.3),
@@ -461,144 +402,103 @@ def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
     )
     assert cleaned.kept == [] and cleaned.skipped_counts == {"isolated_number": 1, "page_number": 1}
     assert cleaned.raw_lines == ["• 12", "· 03"]
-
-    slides = []
-    for index in range(3):
-        slides.append([
-            _unit(
-                f"s{index}", 0, "CONFIDENTIAL" if index % 2 == 0 else "Confidential",
-                size=9.0, left=1.0, top=7.2, width=4.0, height=0.26,
-            )
-        ])
+    slides = [[_unit(f"s{i}", 0, "CONFIDENTIAL" if i % 2 == 0 else "Confidential",
+                     size=9.0, left=1.0, top=7.2, width=4.0, height=0.26)] for i in range(3)]
     profile = build_noise_profile(slides, slide_width=13.333, slide_height=7.5)
     assert profile.repeated_texts == frozenset({"confidential"})
-    cleaned_norm = clean_slide_units(
-        slides[1], slide_index=2, profile=profile, slide_width=13.333, slide_height=7.5
-    )
-    assert cleaned_norm.kept == [] and cleaned_norm.skipped_counts == {"repeated_header_footer": 1}
-    assert cleaned_norm.raw_lines == ["Confidential"]
-    assert _complete_prefix("abc", 0) == ("", "abc") and _fit_card_value("甲", 1, 1) == ("", "甲")
+    cn = clean_slide_units(slides[1], slide_index=2, profile=profile,
+                           slide_width=13.333, slide_height=7.5)
+    assert cn.kept == [] and cn.skipped_counts == {"repeated_header_footer": 1}
+    assert cn.raw_lines == ["Confidential"]
+    assert cp("abc", 0) == ("", "abc") and fc("甲", 1, 1) == ("", "甲")
     notes: list[str] = []
-    fitted_pairs, trimmed_pairs = _fit_card_pairs(
-        [LabelValue(label="甲", value="乙")], label_limit=1, value_limit=1,
-        max_value_lines=1, trimmed_notes=notes,
-    )
-    assert fitted_pairs == [] and trimmed_pairs >= 1 and notes
+    fpts, tr = fp([LV("甲", "乙")], label_limit=1, value_limit=1,
+                  max_value_lines=1, trimmed_notes=notes)
+    assert fpts == [] and tr >= 1 and notes
     notes2: list[str] = []
-    budget_pairs, trimmed_budget = _trim_pair_budget(
-        [LabelValue(label="丙", value="丁")], label_limit=1, value_limit=1, trimmed_notes=notes2
-    )
-    assert budget_pairs == [] and trimmed_budget >= 1 and notes2
+    bpts, bt = tp([LV("丙", "丁")], label_limit=1, value_limit=1, trimmed_notes=notes2)
+    assert bpts == [] and bt >= 1 and notes2
 
 
 def test_grapheme_flags_archive_prefix_and_pair_surviving_side() -> None:
-    from pptforge.design.content_semantics import MAX_ARCHIVE_CHARS
-
-    assert _display_width("🇨🇳") == 2 and _display_width("1️⃣") == 2
-    assert _display_width("❤️") == 2 and _display_width("👍🏽") == 2
-    archived = _extract_archive_lines([], extra=["超" * 7000])
+    assert dw("🇨🇳") == 2 and dw("1️⃣") == 2 and dw("❤️") == 2 and dw("👍🏽") == 2
+    archived = ea([], extra=["超" * 7000])
     assert len(archived) == 1 and archived[0].startswith("超")
     assert len(archived[0]) + 1 <= MAX_ARCHIVE_CHARS
-
-    archived_priority = _extract_archive_lines(["甲" * 100 for _ in range(80)], extra=["乙" * 7000])
-    assert archived_priority and archived_priority[0].startswith("乙")
-    assert sum(len(line) + 1 for line in archived_priority) <= MAX_ARCHIVE_CHARS
-
+    ap = ea(["甲" * 100 for _ in range(80)], extra=["乙" * 7000])
+    assert ap and ap[0].startswith("乙") and sum(len(x) + 1 for x in ap) <= MAX_ARCHIVE_CHARS
     notes: list[str] = []
-    fitted, trimmed = _fit_card_pairs(
-        [LabelValue(label="A", value="甲")], label_limit=1, value_limit=1,
-        max_value_lines=1, trimmed_notes=notes,
-    )
-    assert fitted == [] and trimmed >= 1 and "A" in notes and "甲" in notes
+    f, tr = fp([LV("A", "甲")], label_limit=1, value_limit=1,
+               max_value_lines=1, trimmed_notes=notes)
+    assert f == [] and tr >= 1 and "A" in notes and "甲" in notes
     notes2: list[str] = []
-    budget_pairs, trimmed_budget = _trim_pair_budget(
-        [LabelValue(label="A", value="乙")], label_limit=1, value_limit=1, trimmed_notes=notes2
-    )
-    assert budget_pairs == [] and trimmed_budget >= 1 and "A" in notes2 and "乙" in notes2
+    b, bt = tp([LV("A", "乙")], label_limit=1, value_limit=1, trimmed_notes=notes2)
+    assert b == [] and bt >= 1 and "A" in notes2 and "乙" in notes2
 
 
 def test_archive_early_exit_newline_conservation_and_constants_runtime() -> None:
-    from pptforge.design.content_semantics import (
-        CARD_LABEL_UNITS,
-        STAT_NOTE_UNITS,
-        _fit_card_value,
-        _pair_bullet_text,
-        _trim_pair_budget,
-        archive_lines_from_raw,
-    )
-
-    exhausted = _extract_archive_lines(["raw-line"], extra=["x" * 5998, "y" * 600, "z"])
-    assert isinstance(exhausted, tuple) and exhausted == ("x" * 5998,)
+    ex = ea(["raw-line"], extra=["x" * 5998, "y" * 600, "z"])
+    assert isinstance(ex, tuple) and ex == ("x" * 5998,)
     assert isinstance(archive_lines_from_raw(["raw"]), tuple)
-    capped = _extract_archive_lines(["raw"], extra=["x" * 5999, "y"])
-    assert isinstance(capped, tuple) and capped == ("x" * 5999,)
-    assert _extract_archive_lines(["raw"], extra=["x" * 6000]) == ("x" * 5999,)
-
-    visible, remainder = _fit_card_value("甲\n乙", 26, 2)
-    assert visible + remainder == "甲\n乙" and "\n" in visible
-    spaces_visible, spaces_remainder = _fit_card_value("甲  乙", 26, 2)
-    assert spaces_visible + spaces_remainder == "甲  乙"
-    long_spaces = "甲" * 14 + "  乙" * 6
-    lines_visible, lines_remainder = _fit_card_value(long_spaces, 10, 2)
-    assert lines_visible.replace("\n", "") + lines_remainder == long_spaces
-    newline_visible, newline_remainder = _fit_card_value("甲" * 13 + "\n乙", 26, 1)
-    assert newline_visible + newline_remainder == "甲" * 13 + "\n乙"
-    lead_visible, lead_remainder = _fit_card_value("甲" * 12 + "。" + "  乙丙", 26, 2)
-    assert lead_visible.replace("\n", "") + lead_remainder == "甲" * 12 + "。" + "  乙丙"
-    assert _fit_card_value("甲", 10, 0) == ("", "甲")
-
-    assert CARD_LABEL_UNITS == 18 and STAT_NOTE_UNITS == 24
-    pairs, trimmed = _trim_pair_budget(
-        [LabelValue(label="A", value="B", note="N" * 30)], value_limit=60
-    )
-    assert trimmed >= 1 and pairs and _display_width(pairs[0].note) <= 24
-    assert "A" in _pair_bullet_text(LabelValue(label="A", value="B", note="N"))
+    cap = ea(["raw"], extra=["x" * 5999, "y"])
+    assert isinstance(cap, tuple) and cap == ("x" * 5999,)
+    assert ea(["raw"], extra=["x" * 6000]) == ("x" * 5999,)
+    v, r = fc("甲\n乙", 26, 2)
+    sv, sr = fc("甲  乙", 26, 2)
+    ls = "甲" * 14 + "  乙" * 6
+    lv, lr = fc(ls, 10, 2)
+    nv, nr = fc("甲" * 13 + "\n乙", 26, 1)
+    lv2, lr2 = fc("甲" * 12 + "。" + "  乙丙", 26, 2)
+    assert v + r == "甲\n乙" and "\n" in v and sv + sr == "甲  乙"
+    assert lv.replace("\n", "") + lr == ls
+    assert nv + nr == "甲" * 13 + "\n乙"
+    assert lv2.replace("\n", "") + lr2 == "甲" * 12 + "。" + "  乙丙"
+    assert fc("甲", 10, 0) == ("", "甲") and CARD_LABEL_UNITS == 18 and STAT_NOTE_UNITS == 24
+    ps, tr = tp([LV("A", "B", "N" * 30)], value_limit=60)
+    assert tr >= 1 and ps and dw(ps[0].note) <= 24
+    assert "A" in _pair_bullet_text(LV("A", "B", "N"))
 
 
 def test_card_fit_contract_invariants_and_regressions() -> None:
     cases = [
         ("甲\n乙\n丙", 26, 2), ("甲\n乙\n丙", 26, 1), ("甲\n\n乙", 26, 2),
         ("甲\n  \n乙", 26, 2), ("“甲甲甲甲甲甲”", 6, 1), ("（甲甲甲甲甲甲）", 6, 1),
+        ("“甲。乙”丙丁戊己庚辛", 10, 1),
         ("前“甲甲甲甲”后", 6, 1), ("“甲 乙” 后", 6, 2), ("前缀 “甲 乙” 后", 8, 2),
         ("甲" * 12 + "/" + "  乙", 25, 2), ("甲" * 12 + "/\n  乙", 25, 2),
         ("甲" * 14 + "  乙" * 6, 10, 2), ("甲" * 11 + "/；" + "乙" * 13, 26, 2),
-        ("“甲。乙”丙丁戊己庚辛", 10, 1),
     ]
-    for text, limit, max_lines in cases:
-        visible, remainder = _fit_card_value(text, limit, max_lines)
-        rendered = visible.split("\n") if visible else []
-        assert len(rendered) <= max_lines and all(_display_width(x) <= limit for x in rendered)
-        assert "…" not in visible and _spans_balanced(visible) and _spans_balanced(remainder)
-        assert visible + remainder == text or visible.replace("\n", "") + remainder == text
-    assert _fit_card_value("甲\n乙\n丙", 26, 2) == ("甲\n乙", "\n丙")
-    assert _fit_card_value("甲\n乙\n丙", 26, 1) == ("甲", "\n乙\n丙")
-    assert _fit_card_value("甲\n\n乙", 26, 2) == ("甲\n", "\n乙")
-    assert _fit_card_value("“甲甲甲甲甲甲”", 6, 1) == ("", "“甲甲甲甲甲甲”")
-    assert _fit_card_value("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
-    assert "".join(_fit_card_value(" 甲 ", 26, 1)) == " 甲 "
+    for text, limit, ml in cases:
+        v, r = fc(text, limit, ml)
+        lines = v.split("\n") if v else []
+        assert len(lines) <= ml and all(dw(x) <= limit for x in lines)
+        assert "…" not in v and _spans_balanced(v) and _spans_balanced(r)
+        assert v + r == text or v.replace("\n", "") + r == text
+    assert fc("甲\n乙\n丙", 26, 2) == ("甲\n乙", "\n丙")
+    assert fc("甲\n乙\n丙", 26, 1) == ("甲", "\n乙\n丙")
+    assert fc("甲\n\n乙", 26, 2) == ("甲\n", "\n乙")
+    assert fc("“甲甲甲甲甲甲”", 6, 1) == ("", "“甲甲甲甲甲甲”")
+    assert fc("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
+    assert "".join(fc(" 甲 ", 26, 1)) == " 甲 "
     for bad, limit, ml in (
         ('15"屏幕显示效果非常出色', 10, 1), ('15"屏\n17"屏', 3, 2), ("说明（含税条款非常长", 10, 1)
     ):
-        v, r = _fit_card_value(bad, limit, ml)
-        assert v and _display_width(v) <= limit and v + r == bad
-    slash_visible, slash_remainder = _fit_card_value("甲" * 12 + "/" + "  乙", 25, 2)
-    assert slash_visible == "甲" * 12 + "\n/  乙" and slash_remainder == ""
-    assert slash_visible.replace("\n", "") + slash_remainder == "甲" * 12 + "/  乙"
-    hard_slash, hard_tail = _fit_card_value("甲" * 12 + "/\n  乙", 25, 2)
-    assert hard_slash + hard_tail == "甲" * 12 + "/\n  乙"
+        v, r = fc(bad, limit, ml)
+        assert v and dw(v) <= limit and v + r == bad
+    sv, sr = fc("甲" * 12 + "/" + "  乙", 25, 2)
+    hsv, hsr = fc("甲" * 12 + "/\n  乙", 25, 2)
+    assert sv == "甲" * 12 + "\n/  乙" and sr == ""
+    assert sv.replace("\n", "") + sr == "甲" * 12 + "/  乙" and hsv + hsr == "甲" * 12 + "/\n  乙"
     assert _split_brackets("  （乙）") == ["  ", "（乙）"]
     assert _split_brackets("（甲]乙") == ["（甲]乙"]
     assert _split_brackets("【甲）乙") == ["【甲）乙"]
     assert _can_join_boundary("🇨", "🇳") and _can_join_boundary("👩", "\u200d")
-    assert _complete_prefix("🇨🇳🇺🇸", 2) == ("🇨🇳", "🇺🇸")
-    many = " ".join(f"https://e.co/{index}" for index in range(101))
-    assert _expand_complete_units(many, _display_width(many)) == [many]
-    notes: list[str] = []
-    items, trimmed = _trim_items_budget(["   ", "", "正常"], trimmed_notes=notes)
-    assert items == ["正常"] and trimmed == 2 and notes == ["   "]
-    fallback_notes: list[str] = []
-    fallback, overflow, fallback_trimmed = _fallback_bullet_items(
-        [], overflow_notes=fallback_notes, extra_items=["   ", "", "正常"]
-    )
-    assert fallback == ["正常"] and overflow == 0 and fallback_trimmed == 2
-    assert fallback_notes == ["   "]
+    assert cp("🇨🇳🇺🇸", 2) == ("🇨🇳", "🇺🇸")
+    many = " ".join(f"https://e.co/{i}" for i in range(101))
+    assert ec(many, dw(many)) == [many]
+    nts: list[str] = []
+    items, tr = ti(["   ", "", "正常"], trimmed_notes=nts)
+    assert items == ["正常"] and tr == 2 and nts == ["   "]
+    fns: list[str] = []
+    fb, ov, ft = fbi([], overflow_notes=fns, extra_items=["   ", "", "正常"])
+    assert fb == ["正常"] and ov == 0 and ft == 2 and fns == ["   "]

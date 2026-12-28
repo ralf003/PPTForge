@@ -1,8 +1,8 @@
 """AESTH-010a Part A 基础原语。
 
-纯离线确定性原语，供 Part B/C 复用：
+纯离线确定性原语，供 B/C 复用：
 - 去噪清污：严格边缘带页眉页脚、页码、孤立编号、装饰符号、同 shape 去重；
-- 文本处理：grapheme 宽度/分句/有界前缀/长文本/卡片拟合预算；
+- 文本处理：宽度/分句/前缀/长文本/卡片拟合；
 - 归档：skipped/trimmed/overflow 原文按行/字符预算归档（extra 优先）。
 """
 
@@ -715,7 +715,7 @@ def semantic_warning_lines(slide_index: int, stats: Mapping[str, Any]) -> list[s
 
 
 def _split_brackets(text: str) -> list[str]:
-    """顶层括号切分；不匹配 closer 按普通字符。"""
+    """顶层括号切分；不匹配 closer 按字面。"""
     pieces: list[str] = []
     buffer: list[str] = []
     pairs = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
