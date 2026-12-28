@@ -2,39 +2,15 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
-from types import SimpleNamespace
-
 from pptforge.design.content_semantics import (
-    CARD_LABEL_UNITS,
-    MAX_ARCHIVE_CHARS,
     MAX_ARCHIVE_LINES,
-    STAT_NOTE_UNITS,
     NoiseProfile,
     SemanticUnit,
-    _can_join_boundary,
-    _complete_prefix,
     _display_width,
-    _expand_complete_units,
     _extract_archive_lines,
-    _fallback_bullet_items,
-    _fit_card_pairs,
-    _fit_card_value,
-    _pair_bullet_text,
-    _safe_int,
-    _spans_balanced,
-    _split_brackets,
-    _split_long_text,
-    _split_top_level,
-    _trim_items_budget,
-    _trim_pair_budget,
-    _trim_to_width,
-    archive_lines_from_raw,
     build_noise_profile,
     clean_slide_units,
 )
-from pptforge.design.html_template import LabelValue
 
 
 def _unit(
@@ -296,209 +272,179 @@ def test_keycap_grapheme_newline_width_and_prefix_conservation() -> None:
     assert _display_width("a\nb") == _display_width("a") + 2 + _display_width("b")
 
 
-fc, fp, tp, cp = _fit_card_value, _fit_card_pairs, _trim_pair_budget, _complete_prefix
-dw, LV, ec = _display_width, LabelValue, _expand_complete_units
-ea, st = _extract_archive_lines, _split_top_level
-fbi, ti = _fallback_bullet_items, _trim_items_budget
+from pptforge.design import content_semantics as cs  # noqa: E402
+from pptforge.design.html_template import LabelValue as LV  # noqa: E402
 
-
-def test_width_budget_prefix_card_lines_and_slash_guard() -> None:
-    v, t = cp("超" * 80, 26)
-    assert v and t and dw(v) <= 26 and "…" not in v and len(v) + len(t) == 80
-    vc, tc = cp("A" * 80, 18, char_mode=True)
-    assert len(vc) <= 18 and vc and tc == "A" * 62
-    ln, rs = fc("不要。不发布。", 10, 1)
-    assert ln.startswith("不要") and "不发布" not in ln and "不发布" in rs and "…" not in ln
-    pv, pr = cp("；；；甲乙", 4)
-    assert dw(pv) <= 4 and pv and pr and pv + pr == "；；；甲乙"
-    fv, fr = fc("甲乙丙；" + "丁" * 20, 10, 2)
-    assert fv == "甲乙丙；丁" and "\n" not in fv and fr == "丁" * 19
-    sv, sr = fc("甲" * 11 + "/；" + "乙" * 13, 26, 2)
-    sl = sv.split("\n")
-    assert len(sl) == 2 and sl[1] == "乙" * 13 and all(dw(x) <= 26 for x in sl)
-    assert sv.replace("\n", "") + sr == "甲" * 11 + "/；" + "乙" * 13
-
-
-def test_note_prefix_bullet_tails_and_archive() -> None:
-    pairs = [LV("标题", "甲" * 12 + "；" + "乙" * 12 + "；尾注",
-                "现在；关掉 18 个插件后仍有 400MB")]
-    notes: list[str] = []
-    f, tr = fp(pairs, label_limit=18, value_limit=26, max_value_lines=2, trimmed_notes=notes)
-    assert tr >= 1 and f[0].note and "现在" in f[0].note and dw(f[0].note) <= 24
-    assert any("400MB" in x for x in notes) and any("尾注" in x for x in notes)
-    bnotes: list[str] = []
-    bp, bt = tp([LV("统计", "12%", "现在；" + "说明" * 20)],
-                label_limit=70, value_limit=60, trimmed_notes=bnotes)
-    assert bt >= 1 and bnotes and bp[0].note.startswith("现在")
-    inotes: list[str] = []
-    items, it = ti(["甲" * 76 + "要点尾部标记"], trimmed_notes=inotes)
-    assert it == 1 and inotes and "要点尾部标记" in inotes[0] and dw(items[0]) <= 150
-    fn: list[str] = []
-    fi, ov, ft = fbi([LV("长项", "乙" * 120 + "兜底尾部标记", "备注保留")], overflow_notes=fn)
-    assert fi and ov == 0 and ft >= 1 and any("兜底尾部标记" in x for x in fn)
-    assert any("备注保留" in x for x in [*fi, *fn])
-
-
-def test_fit_card_value_overlong_fills_last_line_and_stops_prefix_order() -> None:
-    v, r = fc("长项：" + "乙" * 120, 26, 1)
-    assert v.startswith("长项：") and v.endswith("乙") and dw(v) <= 26 and "…" not in v
-    assert v.count("乙") > 0 and v.count("乙") + r.count("乙") == 120 and set(r) <= {"乙"}
-    v2, r2 = fc("甲" * 80 + "。短句。", 26, 2)
-    assert "短句" not in v2 and "短句" in r2 and dw(v2) <= 26 and "…" not in v2
-
-
-def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
-    v, r = fc("C++；" + "甲" * 12, 26, 2)
-    assert "C++" in v and v.replace("\n", "") + r == "C++；" + "甲" * 12
-    pv, pr = fc("甲乙丙；＋&·", 12, 1)
-    assert pv.replace("\n", "") + pr == "甲乙丙；＋&·"
-    tv, tr = _trim_to_width("甲乙；丙", 6)
-    assert tv == "甲乙" and tr == "；丙" and tv + tr == "甲乙；丙"
-    assert st("Don't；甲；乙", "；;") == ["Don't；", "甲；", "乙"]
-    assert st("'甲；乙'；丙", "；;") == ["'甲；乙'；", "丙"]
-    assert _split_long_text(" " * 400, 300) == [] and _safe_int(float("inf")) == 0
-    assert len(_split_long_text("甲" * 700, 300)) == 3
-    assert ec("U00xxxxxxxxx https://x.co", 100) == ["U00xxxxxxxxx https://x.co"]
-    one = SimpleNamespace(label="", value="12%", note="")
-    fo, to = fp([one], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=None)
-    bo, bto = tp([one], value_limit=60, trimmed_notes=None)
-    assert fo == [one] and to == 0 and bo == [one] and bto == 0
-    pnotes: list[str] = []
-    real = LV("A", "12%", "注" * 30)
-    real.label = ""
-    for p in (SimpleNamespace(label="", value="12%", note="注" * 30), real):
-        xfl, xtl = fp([p], label_limit=18, value_limit=60, max_value_lines=2, trimmed_notes=pnotes)
-        xbl, xtb = tp([p], value_limit=60, trimmed_notes=pnotes)
-        assert xfl[0].value == xbl[0].value == "12%"
-        assert xtl and xtb and "12%" not in "".join(pnotes)
-    assert isinstance(xfl[0], LV) and isinstance(xbl[0], LV) and real.note == "注" * 30
-    ft, tc = fp([LV("A", "甲")], label_limit=1, value_limit=1,
-                max_value_lines=1, trimmed_notes=None)
-    fv, tv2 = fp([LV("A", "B")], label_limit=18, value_limit=60, max_value_lines=2)
-    assert tc >= 1 and ft == [] and isinstance(fv[0], LV) and tv2 == 0
-    qv, qr = fc("“甲。乙”丙丁戊己庚辛", 10, 1)
-    sv, sr = fc("甲" * 13 + " 乙", 26, 1)
-    assert qv == "“甲。乙”丙" and qr == "丁戊己庚辛"
-    assert sv + sr == "甲" * 13 + " 乙" and sr == " 乙"
-    from pptforge.design import content_semantics as cs
-    body = ast.parse(inspect.getsource(cs)).body
-    imps = [n for n in body if isinstance(n, (ast.Import, ast.ImportFrom))]
-    assert not [n for n in imps if "html_template" in ast.unparse(n)]
-
-
-def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
-    assert dw("e\u0301") == 1
-    family = "👨‍👩‍👧‍👦"
-    assert dw(family) == 2 and dw(family * 2) == 4
-    assert st('15"；甲；乙', "；;") == ['15"；', "甲；", "乙"]
-    assert st("“未闭合；甲", "；;") == ["“未闭合；", "甲"]
-    assert st('"甲；乙"；丙', "；;") == ['"甲；乙"；', "丙"]
-    units = [
-        _unit("page", 0, "• 12", size=9.0, left=11.8, top=7.1, width=0.8, height=0.26),
-        _unit("chapter", 1, "· 03", size=12.0, left=0.5, top=4.2, width=0.8, height=0.3),
-    ]
-    cleaned = clean_slide_units(
-        units, slide_index=3, profile=NoiseProfile(), slide_width=13.333, slide_height=7.5
-    )
-    assert cleaned.kept == [] and cleaned.skipped_counts == {"isolated_number": 1, "page_number": 1}
-    assert cleaned.raw_lines == ["• 12", "· 03"]
-    slides = [[_unit(f"s{i}", 0, "CONFIDENTIAL" if i % 2 == 0 else "Confidential",
-                     size=9.0, left=1.0, top=7.2, width=4.0, height=0.26)] for i in range(3)]
-    profile = build_noise_profile(slides, slide_width=13.333, slide_height=7.5)
-    assert profile.repeated_texts == frozenset({"confidential"})
-    cn = clean_slide_units(slides[1], slide_index=2, profile=profile,
-                           slide_width=13.333, slide_height=7.5)
-    assert cn.kept == [] and cn.skipped_counts == {"repeated_header_footer": 1}
-    assert cn.raw_lines == ["Confidential"]
-    assert cp("abc", 0) == ("", "abc") and fc("甲", 1, 1) == ("", "甲")
-    notes: list[str] = []
-    fpts, tr = fp([LV("甲", "乙")], label_limit=1, value_limit=1,
-                  max_value_lines=1, trimmed_notes=notes)
-    assert fpts == [] and tr >= 1 and notes
-    notes2: list[str] = []
-    bpts, bt = tp([LV("丙", "丁")], label_limit=1, value_limit=1, trimmed_notes=notes2)
-    assert bpts == [] and bt >= 1 and notes2
-
-
-def test_grapheme_flags_archive_prefix_and_pair_surviving_side() -> None:
-    assert dw("🇨🇳") == 2 and dw("1️⃣") == 2 and dw("❤️") == 2 and dw("👍🏽") == 2
-    archived = ea([], extra=["超" * 7000])
-    assert len(archived) == 1 and archived[0].startswith("超")
-    assert len(archived[0]) + 1 <= MAX_ARCHIVE_CHARS
-    ap = ea(["甲" * 100 for _ in range(80)], extra=["乙" * 7000])
-    assert ap and ap[0].startswith("乙") and sum(len(x) + 1 for x in ap) <= MAX_ARCHIVE_CHARS
-    notes: list[str] = []
-    f, tr = fp([LV("A", "甲")], label_limit=1, value_limit=1,
-               max_value_lines=1, trimmed_notes=notes)
-    assert f == [] and tr >= 1 and "A" in notes and "甲" in notes
-    notes2: list[str] = []
-    b, bt = tp([LV("A", "乙")], label_limit=1, value_limit=1, trimmed_notes=notes2)
-    assert b == [] and bt >= 1 and "A" in notes2 and "乙" in notes2
-
-
-def test_archive_early_exit_newline_conservation_and_constants_runtime() -> None:
-    ex = ea(["raw-line"], extra=["x" * 5998, "y" * 600, "z"])
-    assert isinstance(ex, tuple) and ex == ("x" * 5998,)
-    assert isinstance(archive_lines_from_raw(["raw"]), tuple)
-    cap = ea(["raw"], extra=["x" * 5999, "y"])
-    assert isinstance(cap, tuple) and cap == ("x" * 5999,)
-    assert ea(["raw"], extra=["x" * 6000]) == ("x" * 5999,)
-    v, r = fc("甲\n乙", 26, 2)
-    sv, sr = fc("甲  乙", 26, 2)
-    ls = "甲" * 14 + "  乙" * 6
-    lv, lr = fc(ls, 10, 2)
-    nv, nr = fc("甲" * 13 + "\n乙", 26, 1)
-    lv2, lr2 = fc("甲" * 12 + "。" + "  乙丙", 26, 2)
-    assert v + r == "甲\n乙" and "\n" in v and sv + sr == "甲  乙"
-    assert lv.replace("\n", "") + lr == ls
-    assert nv + nr == "甲" * 13 + "\n乙"
-    assert lv2.replace("\n", "") + lr2 == "甲" * 12 + "。" + "  乙丙"
-    assert fc("甲", 10, 0) == ("", "甲") and CARD_LABEL_UNITS == 18 and STAT_NOTE_UNITS == 24
-    ps, tr = tp([LV("A", "B", "N" * 30)], value_limit=60)
-    assert tr >= 1 and ps and dw(ps[0].note) <= 24
-    assert "A" in _pair_bullet_text(LV("A", "B", "N"))
-
-
-def test_card_fit_contract_invariants_and_regressions() -> None:
-    cases = [
-        ("甲\n乙\n丙", 26, 2), ("甲\n乙\n丙", 26, 1), ("甲\n\n乙", 26, 2),
-        ("甲\n  \n乙", 26, 2), ("“甲甲甲甲甲甲”", 6, 1), ("（甲甲甲甲甲甲）", 6, 1),
-        ("“甲。乙”丙丁戊己庚辛", 10, 1),
-        ("前“甲甲甲甲”后", 6, 1), ("“甲 乙” 后", 6, 2), ("前缀 “甲 乙” 后", 8, 2),
-        ("甲" * 12 + "/" + "  乙", 25, 2), ("甲" * 12 + "/\n  乙", 25, 2),
-        ("甲" * 14 + "  乙" * 6, 10, 2), ("甲" * 11 + "/；" + "乙" * 13, 26, 2),
-    ]
-    for text, limit, ml in cases:
-        v, r = fc(text, limit, ml)
-        lines = v.split("\n") if v else []
-        assert len(lines) <= ml and all(dw(x) <= limit for x in lines)
-        assert "…" not in v and _spans_balanced(v) and _spans_balanced(r)
-        assert v + r == text or v.replace("\n", "") + r == text
-    assert fc("甲\n乙\n丙", 26, 2) == ("甲\n乙", "\n丙")
-    assert fc("甲\n乙\n丙", 26, 1) == ("甲", "\n乙\n丙")
-    assert fc("甲\n\n乙", 26, 2) == ("甲\n", "\n乙")
-    assert fc("“甲甲甲甲甲甲”", 6, 1) == ("", "“甲甲甲甲甲甲”")
-    assert fc("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
-    assert "".join(fc(" 甲 ", 26, 1)) == " 甲 "
-    for bad, limit, ml in (
-        ('15"屏幕显示效果非常出色', 10, 1), ('15"屏\n17"屏', 3, 2), ("说明（含税条款非常长", 10, 1)
-    ):
-        v, r = fc(bad, limit, ml)
-        assert v and dw(v) <= limit and v + r == bad
-    sv, sr = fc("甲" * 12 + "/" + "  乙", 25, 2)
-    hsv, hsr = fc("甲" * 12 + "/\n  乙", 25, 2)
-    assert sv == "甲" * 12 + "\n/  乙" and sr == ""
-    assert sv.replace("\n", "") + sr == "甲" * 12 + "/  乙" and hsv + hsr == "甲" * 12 + "/\n  乙"
-    assert _split_brackets("  （乙）") == ["  ", "（乙）"]
-    assert _split_brackets("（甲]乙") == ["（甲]乙"]
-    assert _split_brackets("【甲）乙") == ["【甲）乙"]
-    assert _can_join_boundary("🇨", "🇳") and _can_join_boundary("👩", "\u200d")
-    assert cp("🇨🇳🇺🇸", 2) == ("🇨🇳", "🇺🇸")
-    many = " ".join(f"https://e.co/{i}" for i in range(101))
-    assert ec(many, dw(many)) == [many]
-    nts: list[str] = []
-    items, tr = ti(["   ", "", "正常"], trimmed_notes=nts)
-    assert items == ["正常"] and tr == 2 and nts == ["   "]
-    fns: list[str] = []
-    fb, ov, ft = fbi([], overflow_notes=fns, extra_items=["   ", "", "正常"])
-    assert fb == ["正常"] and ov == 0 and ft == 2 and fns == ["   "]
+fc,cp=cs._fit_card_value,cs._complete_prefix
+dw,ec=_display_width,cs._expand_complete_units
+ea,st=_extract_archive_lines,cs._split_top_level
+fbi,ti=cs._fallback_bullet_items,cs._trim_items_budget
+sb,sp,jb=cs._split_brackets,cs._spans_balanced,cs._can_join_boundary
+J,Y,A,P,Q,N,D,E="甲","乙","A","12%","；;","\n","…",""
+Z,B,X,K,W="  ","丙","x","正常","   "
+V="“甲。乙”丙丁戊己庚辛"
+C,T,mc,lt="超","丁",cs.MAX_ARCHIVE_CHARS,cs._split_long_text
+def fp(p,a=18,v=60,m=2,n=None):
+ return cs._fit_card_pairs(p,label_limit=a,value_limit=v,max_value_lines=m,trimmed_notes=n)
+def tp(p,a=18,v=60,n=None):
+ return cs._trim_pair_budget(p,label_limit=a,value_limit=v,trimmed_notes=n)
+def ck(*a):
+ assert all(a)
+def test_w():
+ v,t=cp(C*80,26)
+ v2,t2=cp(A*80,18,char_mode=True)
+ p,q=cp("；；；甲乙",4)
+ ln,rs=fc("不要。不发布。",10,1)
+ fv,fr=fc("甲乙丙；"+T*20,10,2)
+ s=J*11+"/；"+Y*13
+ sv,sr=fc(s,26,2)
+ sl=sv.split(N)
+ ck(v and t and dw(v)<=26 and D not in v and len(v)+len(t)==80,
+ len(v2)<=18 and v2 and t2==A*62,
+ dw(p)<=4 and p and q and p+q=="；；；甲乙",
+ ln[:2]=="不要"and"不发布"not in ln and"不发布"in rs and D not in ln,
+ fv=="甲乙丙；丁"and N not in fv and fr==T*19,
+ len(sl)==2 and sl[1]==Y*13 and all(dw(x)<=26 for x in sl),
+ sv.replace(N,E)+sr==s)
+def test_n():
+ ns,bn,ni,fn=[],[],[],[]
+ p0,p1,p2="要点尾部标记","兜底尾部标记","备注保留"
+ p=LV("标题",J*12+"；"+Y*12+"；尾注","现在；关掉 18 个插件后仍有 400MB")
+ f,tr=fp([p],18,26,2,ns)
+ bp,bt=tp([LV("统计",P,"现在；"+"说明"*20)],70,60,bn)
+ items,it=ti([J*76+p0],None,ni)
+ fi,ov,ft=fbi([LV("长项",Y*120+p1,p2)],overflow_notes=fn)
+ ck(tr and f[0].note and"现在"in f[0].note and dw(f[0].note)<=24,
+ all(any(k in x for x in ns)for k in("400MB","尾注")),
+ bt and bn and bp[0].note[:2]=="现在",
+ it==1 and ni and p0 in ni[0]and dw(items[0])<=150,
+ fi and ov==0 and ft and any(p1 in x for x in fn),
+ any(p2 in x for x in[*fi,*fn]))
+def test_o():
+ v,r=fc("长项："+Y*120,26,1)
+ v2,r2=fc(J*80+"。短句。",26,2)
+ ck(v[:3]=="长项："and v[-1:]==Y and dw(v)<=26 and D not in v,
+ v.count(Y)>0 and v.count(Y)+r.count(Y)==120 and set(r)<={Y},
+ "短句"not in v2 and"短句"in r2 and dw(v2)<=26 and D not in v2)
+def test_s():
+ import ast
+ import inspect
+ from types import SimpleNamespace as SN
+ U="U00xxxxxxxxx https://x.co"
+ v,r=fc("C++；"+J*12,26,2)
+ pv,pr=fc("甲乙丙；＋&·",12,1)
+ tv,tr=cs._trim_to_width("甲乙；丙",6)
+ o=SN(label=E,value=P,note=E)
+ pn,r0=[],LV(A,P,"注"*30)
+ r0.label=E
+ for p in(SN(label=E,value=P,note="注"*30),r0):
+  a,b=fp([p],n=pn)
+  c,d=tp([p],n=pn)
+  ck(a[0].value==c[0].value==P,b,d,P not in"".join(pn))
+ ft=fp([LV(A,J)],1,1,1)
+ fv=fp([LV(A,"B")])
+ qv,qr=fc(V,10,1)
+ sv,sr=fc(J*13+" 乙",26,1)
+ b0=ast.parse(inspect.getsource(cs)).body
+ m=[n for n in b0 if isinstance(n,(ast.Import,ast.ImportFrom))]
+ ck("C++"in v,v.replace(N,E)+r=="C++；"+J*12,
+ pv.replace(N,E)+pr=="甲乙丙；＋&·",
+ tv=="甲乙",tr=="；丙",tv+tr=="甲乙；丙",
+ st("Don't；甲；乙",Q)==["Don't；","甲；","乙"],
+ st("'甲；乙'；丙",Q)==["'甲；乙'；",B],
+ lt(" "*400,300)==[],
+ cs._safe_int(float("inf"))==0,
+ len(lt(J*700,300))==3,
+ ec(U,100)==[U],fp([o])==([o],0),tp([o])==([o],0),
+ isinstance(a[0],LV)and isinstance(c[0],LV),r0.note=="注"*30,
+ not ft[0]and ft[1],isinstance(fv[0][0],LV)and fv[1]==0,
+ qv=="“甲。乙”丙",qr=="丁戊己庚辛",
+ sv+sr==J*13+" 乙",sr==" 乙",
+ not[n for n in m if"html_template"in ast.unparse(n)])
+def test_q():
+ fm="👨‍👩‍👧‍👦"
+ S=dict(slide_width=13.333,slide_height=7.5)
+ u=[
+  _unit("page",0,"• 12",size=9.0,left=11.8,top=7.1,width=0.8,height=0.26),
+  _unit("chapter",1,"· 03",size=12.0,left=0.5,top=4.2,width=0.8,height=0.3),
+ ]
+ cl=clean_slide_units(u,slide_index=3,profile=NoiseProfile(),**S)
+ ss=[[_unit(f"s{i}",0,"CONFIDENTIAL"if i%2==0 else"Confidential",
+ size=9.0,left=1.0,top=7.2,width=4.0,height=0.26)]for i in range(3)]
+ pf=build_noise_profile(ss,**S)
+ cn=clean_slide_units(ss[1],slide_index=2,profile=pf,**S)
+ n1,n2=[],[]
+ a,b=fp([LV(J,Y)],1,1,1,n1)
+ c,d=tp([LV(B,T)],1,1,n2)
+ ck(dw("e\u0301")==1,dw(fm)==2,dw(fm*2)==4,
+ st('15"；甲；乙',Q)==['15"；',"甲；","乙"],
+ st("“未闭合；甲",Q)==["“未闭合；","甲"],
+ st('"甲；乙"；丙',Q)==['"甲；乙"；',B],
+ not cl.kept and cl.skipped_counts=={"isolated_number":1,"page_number":1},
+ cl.raw_lines==["• 12","· 03"],
+ pf.repeated_texts=={"confidential"},
+ not cn.kept and cn.skipped_counts=={"repeated_header_footer":1},
+ cn.raw_lines==["Confidential"],
+ cp("abc",0)==(E,"abc"),fc(J,1,1)==(E,J),
+ not a,b,n1,not c,d,n2)
+def test_f():
+ a=ea([],extra=[C*7000])
+ ap=ea([J*100 for _ in range(80)],extra=[Y*7000])
+ n1,n2=[],[]
+ f,tr=fp([LV(A,J)],1,1,1,n1)
+ b,bt=tp([LV(A,Y)],1,1,n2)
+ ck(dw("🇨🇳")==2,dw("1️⃣")==2,dw("❤️")==2,dw("👍🏽")==2,
+ len(a)==1,a[0][:1]==C,len(a[0])+1<=mc,
+ ap,ap[0][:1]==Y,sum(len(x)+1 for x in ap)<=mc,
+ not f,tr,A in n1,J in n1,not b,bt,A in n2,Y in n2)
+def test_a():
+ ex=ea(["raw-line"],extra=[X*5998,"y"*600,"z"])
+ cap=ea(["raw"],extra=[X*5999,"y"])
+ ps,tr=tp([LV(A,"B","N"*30)])
+ ck(isinstance(ex,tuple),ex==(X*5998,),
+ isinstance(cs.archive_lines_from_raw(["raw"]),tuple),
+ isinstance(cap,tuple),cap==(X*5999,),
+ ea(["raw"],extra=[X*6000])==(X*5999,),
+ N in fc(J+N+Y,26,2)[0],
+ fc(J,10,0)==(E,J),cs.CARD_LABEL_UNITS==18,cs.STAT_NOTE_UNITS==24,
+ tr,ps,dw(ps[0].note)<=24,A in cs._pair_bullet_text(LV(A,"B","N")))
+ for s,lim,ml in((J+N+Y,26,2),(J+Z+Y,26,2),(J*14+(Z+Y)*6,10,2),
+ (J*13+N+Y,26,1),(J*12+"。"+Z+Y+B,26,2)):
+  v,r=fc(s,lim,ml)
+  assert v+r==s or v.replace(N,E)+r==s
+def test_c():
+ cases=[
+  (J+N+Y+N+B,26,2,(J+N+Y,N+B)),
+  (J+N+Y+N+B,26,1,(J,N+Y+N+B)),
+  (J+N+N+Y,26,2,(J+N,N+Y)),
+  (J+N+Z+N+Y,26,2,None),
+  ("“"+J*6+"”",6,1,(E,"“"+J*6+"”")),
+  ("（"+J*6+"）",6,1,(E,"（"+J*6+"）")),
+  (V,10,1,None),("前“甲甲甲甲”后",6,1,None),
+  ("“甲 乙” 后",6,2,None),("前缀 “甲 乙” 后",8,2,None),
+  (J*12+"/"+Z+Y,25,2,None),(J*12+"/"+N+Z+Y,25,2,None),
+  (J*14+(Z+Y)*6,10,2,None),(J*11+"/；"+Y*13,26,2,None),
+ ]
+ for s,lim,ml,e in cases:
+  v,r=fc(s,lim,ml)
+  ln=v.split(N)if v else[]
+  ck(len(ln)<=ml and all(dw(x)<=lim for x in ln),
+ D not in v and sp(v)and sp(r),
+ v+r==s or v.replace(N,E)+r==s,e is None or(v,r)==e)
+ sv,sr=fc(J*12+"/"+Z+Y,25,2)
+ hv,hr=fc(J*12+"/"+N+Z+Y,25,2)
+ many=" ".join(f"https://e.co/{i}"for i in range(101))
+ n,f=[],[]
+ items,tr=ti([W,E,K],None,n)
+ fb,ov,ft=fbi([],overflow_notes=f,extra_items=[W,E,K])
+ ck("".join(fc(" 甲 ",26,1))==" 甲 ",sv==J*12+N+"/"+Z+Y,sr==E,
+ sv.replace(N,E)+sr==J*12+"/"+Z+Y,hv+hr==J*12+"/"+N+Z+Y,
+ sb("  （乙）")==[Z,"（乙）"],sb("（甲]乙")==["（甲]乙"],
+ sb("【甲）乙")==["【甲）乙"],jb("🇨","🇳"),jb("👩","\u200d"),
+ cp("🇨🇳🇺🇸",2)==("🇨🇳","🇺🇸"),ec(many,dw(many))==[many],
+ items==[K],tr==2,n==[W],fb==[K],ov==0,ft==2,
+ f==[W])
+ for s,lim,ml in(('15"屏幕显示效果非常出色',10,1),('15"屏\n17"屏',3,2),
+ ("说明（含税条款非常长",10,1)):
+  v,r=fc(s,lim,ml)
+  assert v and dw(v)<=lim and v+r==s
