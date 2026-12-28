@@ -412,9 +412,9 @@
         "不使用引号贴纸、装饰线或 emoji。"
       ]
     },
-    "metric-band": {"purpose": "指标带：核心指标横排，规则线分隔，无卡片。", "density": "medium", "slots": [{"slot": "value", "kind": "number", "required": true, "color_token": "on_accent", "size_token": "stat", "font_token": "display"}, {"slot": "label", "kind": "label", "required": true, "color_token": "on_accent", "font_token": "body"}, {"slot": "context", "kind": "text", "required": false, "color_token": "muted"}], "rules": ["2–5 个指标横排成带，禁止卡片面板。"]},
-    "matrix": {"purpose": "矩阵页：行标签 + 多列对比，规则线分隔。", "density": "medium", "slots": [{"slot": "dimension", "kind": "label", "required": true, "color_token": "ink", "font_token": "mono"}, {"slot": "headers", "kind": "table", "required": true, "color_token": "ink", "font_token": "display"}], "rules": ["规则线矩阵，行标签与列头齐全。"]},
-    "pull-quote": {"purpose": "拉引分栏：左引语 + 竖线 + 右出处，无卡片。", "density": "low", "slots": [{"slot": "quote", "kind": "quote", "required": true, "color_token": "ink", "size_token": "section", "font_token": "display"}, {"slot": "attribution", "kind": "label", "required": true, "color_token": "ink", "font_token": "mono"}], "rules": ["引语与出处分栏，禁止面板。"]},
+    "metric-band": {"purpose": "指标带：核心指标横排，规则线分隔。", "density": "medium", "slots": [{"slot": "value", "kind": "number", "required": true, "color_token": "on_accent", "size_token": "stat", "font_token": "display"}, {"slot": "label", "kind": "label", "required": true, "color_token": "on_accent", "font_token": "body"}], "rules": ["2–5 个指标成带，无卡片。"]},
+    "matrix": {"purpose": "矩阵页：行标签 + 多列对比。", "density": "medium", "slots": [{"slot": "dimension", "kind": "label", "required": true, "color_token": "ink", "font_token": "mono"}, {"slot": "headers", "kind": "table", "required": true, "color_token": "ink", "font_token": "display"}], "rules": ["规则线矩阵，标签与列头齐全。"]},
+    "pull-quote": {"purpose": "拉引分栏：左引语 + 右出处。", "density": "low", "slots": [{"slot": "quote", "kind": "quote", "required": true, "color_token": "ink", "size_token": "section", "font_token": "display"}, {"slot": "attribution", "kind": "label", "required": true, "color_token": "ink", "font_token": "mono"}], "rules": ["引语与出处分栏，无面板。"]},
     "summary": {
       "purpose": "结论页：结论带反白群青 + 行动项，收束全稿并明确下一步。",
       "density": "medium",
