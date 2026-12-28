@@ -1,0 +1,230 @@
+"""AESTH-010a Part A：内容清洗 / 文本宽度 / 归档基础原语单元测试（无 skip）。"""
+
+from __future__ import annotations
+
+from pptforge.design.content_semantics import (
+    MAX_ARCHIVE_LINES,
+    LabelValue,
+    NoiseProfile,
+    SemanticUnit,
+    _complete_prefix,
+    _display_width,
+    _extract_archive_lines,
+    _fallback_bullet_items,
+    _fit_card_pairs,
+    _fit_card_value,
+    _trim_items_budget,
+    _trim_pair_budget,
+    build_noise_profile,
+    clean_slide_units,
+)
+
+
+def _unit(
+    eid: str,
+    order: int,
+    text: str,
+    *,
+    size: float = 10.0,
+    left: float = 1.0,
+    top: float = 3.0,
+    width: float = 3.0,
+    height: float = 0.3,
+    paragraph_index: int = 0,
+) -> SemanticUnit:
+    return SemanticUnit(
+        eid,
+        "text",
+        order,
+        paragraph_index,
+        text,
+        size,
+        left,
+        top,
+        width,
+        height,
+    )
+
+
+def test_edge_band_noise_profile_and_archive() -> None:
+    slides = []
+    for slide_index in (1, 2, 3):
+        slides.append(
+            [
+                _unit(f"p{slide_index}:s0", 0, "重复小字正文", top=3.0),
+                _unit(
+                    f"p{slide_index}:s1",
+                    1,
+                    "重复正文段落",
+                    top=0.8,
+                    height=5.0,
+                    size=12.0,
+                    width=6.0,
+                ),
+                _unit(
+                    f"p{slide_index}:s2",
+                    2,
+                    "页脚固定文案",
+                    top=7.2,
+                    height=0.26,
+                    size=9.0,
+                ),
+                _unit(
+                    f"p{slide_index}:s3",
+                    3,
+                    "现在",
+                    top=1.4,
+                    height=0.5,
+                    size=11.0,
+                    left=2.0,
+                ),
+                _unit(
+                    f"p{slide_index}:s4",
+                    4,
+                    "页脚固定文案",
+                    top=1.4,
+                    height=0.5,
+                    size=11.0,
+                    left=6.0,
+                ),
+            ]
+        )
+    profile = build_noise_profile(slides, slide_width=13.333, slide_height=7.5)
+    assert profile.repeated_texts == frozenset({"页脚固定文案"})
+    assert "重复正文段落" not in profile.repeated_texts
+
+    cleaned = clean_slide_units(
+        slides[0],
+        slide_index=1,
+        profile=profile,
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    kept = [unit.text for unit in cleaned.kept]
+    assert "重复小字正文" in kept
+    assert "重复正文段落" in kept
+    assert "现在" in kept
+    assert "页脚固定文案" in kept  # non-edge duplicate kept
+    assert cleaned.skipped_counts == {"repeated_header_footer": 1}
+    assert cleaned.raw_lines.count("页脚固定文案") == 2
+
+
+def test_shape_local_dedupe_and_numeric_kpi_rules() -> None:
+    units = [
+        _unit("s1", 0, "指标", size=14.0, top=1.0, height=0.5),
+        _unit("s1", 1, "指标", size=14.0, top=1.0, height=0.5, paragraph_index=1),
+        _unit("s2", 2, "指标", size=14.0, left=5.0, top=1.0, height=0.5),
+        _unit("kpi8", 3, "8", size=12.0, left=6.0, top=4.2, width=0.5, height=0.3),
+        _unit("ratio", 4, "12/14", size=12.0, left=7.0, top=4.2, width=1.0, height=0.3),
+        _unit("pagekpi", 5, "2", size=12.0, left=8.0, top=4.0, width=0.5, height=0.5),
+        _unit("edgekpi", 6, "36", size=12.0, left=9.0, top=6.3, width=0.8, height=1.0),
+        _unit("pagenum", 7, "2", size=9.0, left=11.8, top=7.1, width=0.6, height=0.26),
+        _unit("frac", 8, "2/14", size=9.0, left=11.8, top=7.1, width=0.6, height=0.26),
+        _unit("chapter", 9, "03", size=14.0, left=0.3, top=4.2, width=0.5, height=0.4),
+    ]
+    cleaned = clean_slide_units(
+        units,
+        slide_index=2,
+        profile=NoiseProfile(),
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    kept = [unit.text for unit in cleaned.kept]
+    assert kept.count("指标") == 2
+    assert {"8", "12/14", "2", "36"} <= set(kept)
+    assert kept.count("2") == 1
+    assert "2/14" not in kept
+    assert "03" not in kept
+    assert cleaned.duplicate_count == 1
+    assert cleaned.skipped_counts == {"isolated_number": 1, "page_number": 2}
+    for expected in ("2", "2/14", "03"):
+        assert expected in cleaned.raw_lines
+
+
+def test_width_budget_prefix_card_lines_and_slash_guard() -> None:
+    visible, tail = _complete_prefix("超" * 80, 26)
+    assert visible and tail and _display_width(visible) <= 26
+    assert "…" not in visible
+    assert len(visible) + len(tail) == 80
+
+    visible_char, tail_char = _complete_prefix("A" * 80, 18, char_mode=True)
+    assert len(visible_char) <= 18 and visible_char and tail_char == "A" * 62
+
+    lines, remainder = _fit_card_value("不要。不发布。", 10, 1)
+    assert lines.startswith("不要")
+    assert "不发布" not in lines and "不发布" in remainder
+    assert "…" not in lines
+
+    slash_visible, slash_remainder = _fit_card_value(
+        "甲" * 11 + "/；" + "乙" * 13, 26, 2
+    )
+    slash_lines = slash_visible.split("\n")
+    assert len(slash_lines) == 2
+    assert all(_display_width(line) <= 26 for line in slash_lines)
+    assert slash_lines[0].endswith("/")
+    assert slash_lines[1] == "乙" * 13
+    assert slash_remainder == ""
+
+
+def test_note_prefix_bullet_tails_and_archive() -> None:
+    pairs = [
+        LabelValue(
+            label="标题",
+            value="甲" * 12 + "；" + "乙" * 12 + "；尾注",
+            note="现在；关掉 18 个插件后仍有 400MB",
+        )
+    ]
+    notes: list[str] = []
+    fitted, trimmed = _fit_card_pairs(
+        pairs,
+        label_limit=18,
+        value_limit=26,
+        max_value_lines=2,
+        trimmed_notes=notes,
+    )
+    assert trimmed >= 1
+    assert fitted[0].note and "现在" in fitted[0].note
+    assert _display_width(fitted[0].note) <= 24
+    assert any("400MB" in item for item in notes)
+    assert any("尾注" in item for item in notes)
+
+    budget_notes: list[str] = []
+    budget_pairs, budget_trimmed = _trim_pair_budget(
+        [LabelValue(label="统计", value="12%", note="现在；" + "说明" * 20)],
+        label_limit=70,
+        value_limit=60,
+        trimmed_notes=budget_notes,
+    )
+    assert budget_trimmed >= 1
+    assert budget_pairs[0].note.startswith("现在")
+    assert budget_notes
+
+    item_notes: list[str] = []
+    items, item_trimmed = _trim_items_budget(
+        ["甲" * 76 + "要点尾部标记"], trimmed_notes=item_notes
+    )
+    assert item_trimmed == 1 and item_notes
+    assert "要点尾部标记" in item_notes[0]
+    assert _display_width(items[0]) <= 150
+
+    fallback_notes: list[str] = []
+    fallback_items, overflow, fallback_trimmed = _fallback_bullet_items(
+        [LabelValue(label="长项", value="乙" * 120 + "兜底尾部标记", note="备注保留")],
+        overflow_notes=fallback_notes,
+    )
+    assert fallback_items and overflow == 0 and fallback_trimmed >= 1
+    assert any("兜底尾部标记" in note for note in fallback_notes)
+    assert any("备注保留" in text for text in [*fallback_items, *fallback_notes])
+
+
+def test_archive_extra_priority_line_and_char_budgets() -> None:
+    raw_lines = [f"原始行{i:03d}" for i in range(130)]
+    archived = _extract_archive_lines(raw_lines, extra=["尾部归档标记"])
+    assert len(archived) <= MAX_ARCHIVE_LINES
+    assert "尾部归档标记" in archived
+    assert "原始行000" in archived
+
+    long_raw = ["甲" * 250 + f"{i:02d}" for i in range(40)]
+    archived_chars = _extract_archive_lines(long_raw, extra=["字符预算尾部标记"])
+    assert "字符预算尾部标记" in archived_chars
+    assert sum(len(line) + 1 for line in archived_chars) <= 6000
