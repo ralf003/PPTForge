@@ -228,3 +228,20 @@ def test_archive_extra_priority_line_and_char_budgets() -> None:
     archived_chars = _extract_archive_lines(long_raw, extra=["字符预算尾部标记"])
     assert "字符预算尾部标记" in archived_chars
     assert sum(len(line) + 1 for line in archived_chars) <= 6000
+
+
+def test_fit_card_value_overlong_fills_last_line_and_stops_prefix_order() -> None:
+    visible, remainder = _fit_card_value("长项：" + "乙" * 120, 26, 1)
+    assert visible.startswith("长项：")
+    assert visible.endswith("乙")
+    assert _display_width(visible) <= 26
+    assert "…" not in visible
+    assert visible.count("乙") > 0
+    assert visible.count("乙") + remainder.count("乙") == 120
+    assert set(remainder) <= {"乙"}
+
+    visible2, remainder2 = _fit_card_value("甲" * 80 + "。短句。", 26, 2)
+    assert "短句" not in visible2
+    assert "短句" in remainder2
+    assert _display_width(visible2) <= 26
+    assert "…" not in visible2

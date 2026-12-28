@@ -11,7 +11,7 @@
   - 列表标记 `·`/`•`/`- ` 归一剥离；任何 skipped unit 原文无条件入 `raw_lines`（供后续 notes 归档）。
 - 文本宽度/预算 `_display_width` / `_complete_prefix` / `_fit_card_value` / `_fit_card_pairs` / `_trim_pair_budget` / `_trim_items_budget`：
   - CJK/全角=2、ASCII=1；完整分句/短语优先，括号/引号内不切分；行尾 `/` 仅当下一行前插后 ≤limit 才迁移；不可断超长单元用 `_bounded_grapheme_prefix` 有界前缀（余下返回归档，不生成机械 `…`）；保持前缀顺序，不用后续 clause 替换已选前缀。
-  - 常量：`MAX_BULLETS=4`、`MAX_ITEM_CHARS=300`、`MAX_CALLOUT_CHARS=360`；卡片值每行 ≤26（≥5 卡 2 行、≤4 卡 3 行）、label ≤18、要点按数量 ≤52–86、时间线值 ≤60、stat label ≤70/text ≤80/note >24 用 `_trim_to_width` 保留 ≤24 前缀可见、尾入归档、callout ≤60。
+  - 常量：`MAX_BULLETS=4`、`MAX_ITEM_CHARS=300`、`MAX_CALLOUT_CHARS=360`；卡片值每行 ≤26（≥5 卡 2 行、≤4 卡 3 行）、label ≤18、要点按数量 ≤52–86、时间线值 ≤60、stat label ≤70/text ≤80/note >24 用 `_trim_to_width` 保留 ≤24 前缀可见、尾入归档、callout ≤60；超长单元优先填满当前行剩余宽度（有界 grapheme 前缀），产生 tail 即停止后续可见追加并保持前缀阅读顺序。
   - 所有 tail（note/value/label/item）与 `_fallback_bullet_items` 均通过 `trimmed_notes`/`overflow_notes` 返回，便于后续 notes 归档。
 - 归档 `_extract_archive_lines` / `archive_lines_from_raw`：先消费 `extra`（溢出/截断 tail）再补 `raw_lines`，行数 ≤120、字符 ≤6000，避免 raw_lines 接近上限时挤掉最该保留的 extra；`_semantic_warning_lines` 只输出页号/固定 code/计数（无源正文/路径）。
 

@@ -405,11 +405,9 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
     for cluster in clusters:
         candidate = result + cluster
         size = len(candidate) if char_mode else _display_width(candidate)
-        if result and size > limit:
+        if size > limit:
             break
         result = candidate
-        if size > limit and result:
-            break
     return result, text[len(result) :]
 
 
@@ -645,21 +643,44 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             continue
         width = _display_width(unit)
         if width > limit:
-            bounded, tail = _bounded_grapheme_prefix(unit.strip(), limit)
+            stripped_unit = unit.strip()
             if not lines:
+                bounded, tail = _bounded_grapheme_prefix(stripped_unit, limit)
+                if not bounded:
+                    remainder_parts.append(unit)
+                    stopped = True
+                    continue
                 lines.append(bounded)
                 if tail:
                     remainder_parts.append(tail)
-                if max_lines <= 1:
+                    stopped = True
+                elif max_lines <= 1:
                     stopped = True
                 continue
             if len(lines) < max_lines:
+                bounded, tail = _bounded_grapheme_prefix(stripped_unit, limit)
+                if not bounded:
+                    remainder_parts.append(unit)
+                    stopped = True
+                    continue
                 lines.append(bounded)
                 if tail:
                     remainder_parts.append(tail)
-                if len(lines) >= max_lines:
+                    stopped = True
+                elif len(lines) >= max_lines:
                     stopped = True
                 continue
+            remaining = limit - _display_width(lines[-1])
+            if remaining > 0:
+                bounded, tail = _bounded_grapheme_prefix(stripped_unit, remaining)
+                if bounded:
+                    lines[-1] += bounded
+                    if tail:
+                        remainder_parts.append(tail)
+                    else:
+                        remainder_parts.append(stripped_unit[len(bounded) :])
+                    stopped = True
+                    continue
             stopped = True
             remainder_parts.append(unit)
             continue
