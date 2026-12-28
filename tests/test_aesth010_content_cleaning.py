@@ -374,3 +374,122 @@ def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
         trimmed_notes=notes2,
     )
     assert budget_pairs == [] and trimmed_budget >= 1 and notes2
+
+
+def test_marker_norm_narrative_dash_noise_immutation_and_warning_safety() -> None:
+    from pptforge.design.content_semantics import (
+        _semantic_warning_lines,
+        _strip_list_markers,
+    )
+
+    slides = []
+    for index in range(3):
+        slides.append(
+            [
+                _unit(
+                    f"s{index}",
+                    0,
+                    "• Confidential" if index % 2 == 0 else "· CONFIDENTIAL",
+                    size=9.0,
+                    left=1.0,
+                    top=7.2,
+                    width=4.0,
+                    height=0.26,
+                )
+            ]
+        )
+    profile = build_noise_profile(slides, slide_width=13.333, slide_height=7.5)
+    assert profile.repeated_texts == frozenset({"confidential"})
+    assert profile.repeated_counts["confidential"] == 3
+    try:
+        profile.repeated_counts["x"] = 1
+        raise AssertionError("repeated_counts must be immutable")
+    except TypeError:
+        pass
+    cleaned = clean_slide_units(
+        slides[0],
+        slide_index=1,
+        profile=profile,
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    assert cleaned.kept == []
+    assert cleaned.skipped_counts == {"repeated_header_footer": 1}
+    assert cleaned.raw_lines == ["• Confidential"]
+
+    assert _strip_list_markers("— 2024 年度目标") == ("— 2024 年度目标", False)
+    assert _strip_list_markers("— 40% 增长") == ("— 40% 增长", False)
+    assert _strip_list_markers("- 40% 增长") == ("- 40% 增长", False)
+    assert _strip_list_markers("- 枚举项") == ("枚举项", True)
+    dash_units = [
+        _unit("d1", 0, "— 2024 年度目标", top=2.0, left=1.0),
+        _unit("d2", 1, "— 40% 增长", top=2.5, left=1.0),
+    ]
+    dash_cleaned = clean_slide_units(
+        dash_units,
+        slide_index=1,
+        profile=NoiseProfile(),
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    assert [unit.text for unit in dash_cleaned.kept] == ["— 2024 年度目标", "— 40% 增长"]
+    assert all(not unit.bullet_marked for unit in dash_cleaned.kept)
+
+    warnings = _semantic_warning_lines(
+        7,
+        {
+            "skipped": {"bad\ncode]": "2", "x]": "oops", "page_number": "1"},
+            "duplicate_units": "oops",
+        },
+    )
+    assert len(warnings) == 1
+    assert "\n" not in warnings[0]
+    assert "bad_code_=2" in warnings[0]
+    assert "page_number=1" in warnings[0]
+    assert "P7" in warnings[0]
+    assert _semantic_warning_lines("oops", {"duplicate_units": "2"}) == [
+        "P0: duplicate_units=2"
+    ]
+
+
+def test_grapheme_flags_archive_prefix_and_pair_surviving_side() -> None:
+    from pptforge.design.content_semantics import MAX_ARCHIVE_CHARS
+
+    assert _display_width("🇨🇳") == 2
+    assert _display_width("1️⃣") == 2
+    assert _display_width("❤️") == 2
+    assert _display_width("👍🏽") == 2
+    assert _display_width("e\u0301") == 1
+
+    archived = _extract_archive_lines([], extra=["超" * 7000])
+    assert len(archived) == 1
+    assert archived[0].startswith("超")
+    assert len(archived[0]) + 1 <= MAX_ARCHIVE_CHARS
+
+    archived_priority = _extract_archive_lines(
+        ["甲" * 100 for _ in range(80)], extra=["乙" * 7000]
+    )
+    assert archived_priority
+    assert archived_priority[0].startswith("乙")
+    assert sum(len(line) + 1 for line in archived_priority) <= MAX_ARCHIVE_CHARS
+
+    notes: list[str] = []
+    fitted, trimmed = _fit_card_pairs(
+        [LabelValue(label="A", value="甲")],
+        label_limit=1,
+        value_limit=1,
+        max_value_lines=1,
+        trimmed_notes=notes,
+    )
+    assert fitted == [] and trimmed >= 1
+    assert "A" in notes and "甲" in notes
+
+    notes2: list[str] = []
+    budget_pairs, trimmed_budget = _trim_pair_budget(
+        [LabelValue(label="A", value="乙")],
+        label_limit=1,
+        value_limit=1,
+        trimmed_notes=notes2,
+    )
+    assert budget_pairs == [] and trimmed_budget >= 1
+    assert "A" in notes2 and "乙" in notes2

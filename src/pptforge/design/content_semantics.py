@@ -14,6 +14,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 from pptforge.design.html_template import LabelValue
@@ -52,7 +53,9 @@ _SHORT_NUMBER_RE = re.compile(r"^\d{1,3}$")
 _PAGE_NUMBER_FULL_RE = re.compile(r"^\d{1,3}\s*[/／]\s*\d{1,3}$")
 
 
-_LIST_MARKER_RE = re.compile(r"^\s*(?:[·•●▪◦‣]+|[-–—*]\s+)\s*")
+_LIST_MARKER_RE = re.compile(r"^\s*[·•●▪◦‣]+\s*")
+
+_DASH_MARKER_RE = re.compile(r"^\s*([-–—*])\s+(.+)$")
 
 
 _SENTENCE_END_RE = re.compile(r"[。！？!?]$")
@@ -77,10 +80,12 @@ class SemanticUnit:
 
 @dataclass(frozen=True)
 class NoiseProfile:
-    """整稿重复页眉/页脚文本（规范化后）集合。"""
+    """整稿重复页眉/页脚文本（规范化后）集合；repeated_counts 为只读 mapping（实例不可哈希）。"""
 
     repeated_texts: frozenset[str] = frozenset()
-    repeated_counts: Mapping[str, int] = field(default_factory=dict)
+    repeated_counts: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
 
 @dataclass
@@ -95,6 +100,27 @@ class CleanedSlide:
 
 def _compact(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
+
+
+def _strip_list_markers(text: str) -> tuple[str, bool]:
+    """剥离列表标记；保留叙事破折号（—/– 及数字/百分比开头的 dash）。"""
+    cleaned = text.strip()
+    marked = False
+    while True:
+        match = _LIST_MARKER_RE.match(cleaned)
+        if match:
+            cleaned = cleaned[match.end() :].strip()
+            marked = True
+            continue
+        dash_match = _DASH_MARKER_RE.match(cleaned)
+        if dash_match:
+            dash, rest = dash_match.group(1), dash_match.group(2).strip()
+            if dash in "-*" and rest and not re.match(r"^[\d%％¥$€£]", rest):
+                cleaned = rest
+                marked = True
+                continue
+        break
+    return cleaned, marked
 
 
 def _is_edge_band(unit: SemanticUnit, slide_height: float) -> bool:
@@ -125,7 +151,7 @@ def build_noise_profile(
         for unit in units:
             if not _is_edge_band(unit, slide_height):
                 continue
-            key = _compact(unit.text)
+            key = _compact(_strip_list_markers(unit.text)[0])
             if len(key) < 2 or key in seen:
                 continue
             seen.add(key)
@@ -134,7 +160,9 @@ def build_noise_profile(
     repeated = frozenset(key for key, count in counts.items() if count >= threshold)
     return NoiseProfile(
         repeated_texts=repeated,
-        repeated_counts={key: counts[key] for key in sorted(repeated)},
+        repeated_counts=MappingProxyType(
+            {key: counts[key] for key in sorted(repeated)}
+        ),
     )
 
 
@@ -178,10 +206,8 @@ def clean_slide_units(
         text = unit.text.strip()
         if not text:
             continue
-        cleaned = text
-        bullet_marked = unit.bullet_marked or bool(_LIST_MARKER_RE.match(cleaned))
-        while _LIST_MARKER_RE.match(cleaned):
-            cleaned = _LIST_MARKER_RE.sub("", cleaned, count=1).strip()
+        cleaned, marker_removed = _strip_list_markers(text)
+        bullet_marked = unit.bullet_marked or marker_removed
         if not cleaned:
             skipped["decorative_symbol"] += 1
             raw_lines.append(text)
@@ -412,6 +438,12 @@ def _cluster_width(cluster: str) -> int:
         or 0x1F3FB <= codepoint <= 0x1F3FF
     ):
         return 0
+    if 0x1F1E6 <= codepoint <= 0x1F1FF:
+        return 2
+    if 0x1F000 <= codepoint <= 0x1FAFF:
+        return 2
+    if "\ufe0f" in cluster or "\u200d" in cluster or "\u20e3" in cluster:
+        return 2
     if unicodedata.east_asian_width(first) in ("W", "F"):
         return 2
     return 1
@@ -539,44 +571,6 @@ def _trim_to_width(
     text: str, limit: int, *, split_colon: bool = True
 ) -> tuple[str, str]:
     return _complete_prefix(text, limit, char_mode=False, split_colon=split_colon)
-
-
-def _compact_code_value(value: str, limit: int) -> str:
-    lines = [line.strip() for line in value.split("\n") if line.strip()]
-    if not lines:
-        return ""
-    candidates = [line for line in lines if not line.startswith(("//", "#"))] or lines
-
-    def score(line: str) -> int:
-        points = 0
-        if re.search(r"\d", line):
-            points += 3
-        if re.search(
-            r"https?://|127\.0\.0\.1|baseurl|providers?|apikey|models|endpoint", line, re.I
-        ):
-            points += 4
-        if any(
-            token in line
-            for token in ("pub trait", "fn ", "PluginManifest", ".provides", ".requires", "struct ")
-        ):
-            points += 3
-        if re.search(r"[:=]", line):
-            points += 1
-        return points
-
-    ranked = sorted(candidates, key=lambda line: (-score(line), candidates.index(line)))
-    picked: list[str] = []
-    for line in ranked:
-        if picked and score(line) <= 0:
-            continue
-        trial = "；".join([*picked, line])
-        if _display_width(trial) <= limit or not picked:
-            picked.append(line)
-        if len(picked) >= 2:
-            break
-    compact = "；".join(picked) if picked else candidates[0]
-    visible, _ = _trim_to_width(compact, limit)
-    return visible or compact
 
 
 def _card_value_limit(count: int) -> int:
@@ -817,6 +811,10 @@ def _fit_card_pairs(
                     if tail:
                         trimmed_notes.append(tail)
         if not label or not value:
+            if trimmed_notes is not None:
+                for part in (label, value, note):
+                    if part:
+                        trimmed_notes.append(part)
             continue
         out.append(LabelValue(label=label, value=value, note=note))
     return out, trimmed
@@ -845,6 +843,10 @@ def _trim_pair_budget(
                     if tail:
                         trimmed_notes.append(tail)
         if not label or not value:
+            if trimmed_notes is not None:
+                for part in (label, value, note):
+                    if part:
+                        trimmed_notes.append(part)
             continue
         out.append(LabelValue(label=label, value=value, note=note))
     return out, trimmed
@@ -919,7 +921,15 @@ def _extract_archive_lines(
             if key in seen:
                 continue
             if total_chars + len(cleaned) + 1 > MAX_ARCHIVE_CHARS:
-                continue
+                remaining = MAX_ARCHIVE_CHARS - total_chars - 1
+                if remaining <= 0:
+                    continue
+                prefix, _ = _bounded_grapheme_prefix(
+                    cleaned, remaining, char_mode=True
+                )
+                if not prefix:
+                    continue
+                cleaned = prefix
             seen.add(key)
             target.append(cleaned)
             total_lines += 1
@@ -934,26 +944,40 @@ def archive_lines_from_raw(raw_lines: Sequence[str]) -> tuple[str, ...]:
     return _extract_archive_lines(raw_lines)
 
 
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _semantic_warning_lines(
     slide_index: int, stats: Mapping[str, Any]
 ) -> list[str]:
     lines: list[str] = []
+    safe_slide = _safe_int(slide_index)
     skipped = stats.get("skipped") or {}
     if isinstance(skipped, Mapping) and skipped:
-        parts = ",".join(f"{code}={int(count)}" for code, count in sorted(skipped.items()))
-        lines.append(f"P{slide_index}: noise_skipped[{parts}]")
-    duplicate_count = int(stats.get("duplicate_units", 0) or 0)
+        parts: list[str] = []
+        for code, count in sorted(skipped.items(), key=lambda item: str(item[0])):
+            safe_code = re.sub(r"[^A-Za-z0-9_]", "_", str(code))
+            safe_count = _safe_int(count)
+            if safe_count:
+                parts.append(f"{safe_code}={safe_count}")
+        if parts:
+            lines.append(f"P{safe_slide}: noise_skipped[{','.join(parts)}]")
+    duplicate_count = _safe_int(stats.get("duplicate_units", 0))
     if duplicate_count:
-        lines.append(f"P{slide_index}: duplicate_units={duplicate_count}")
-    merged = int(stats.get("merged_units", 0) or 0)
+        lines.append(f"P{safe_slide}: duplicate_units={duplicate_count}")
+    merged = _safe_int(stats.get("merged_units", 0))
     if merged:
-        lines.append(f"P{slide_index}: merged_units={merged}")
-    overflow = int(stats.get("overflow_units", 0) or 0)
+        lines.append(f"P{safe_slide}: merged_units={merged}")
+    overflow = _safe_int(stats.get("overflow_units", 0))
     if overflow:
-        lines.append(f"P{slide_index}: overflow_to_notes={overflow}")
-    trimmed = int(stats.get("trimmed_units", 0) or 0)
+        lines.append(f"P{safe_slide}: overflow_to_notes={overflow}")
+    trimmed = _safe_int(stats.get("trimmed_units", 0))
     if trimmed:
-        lines.append(f"P{slide_index}: trimmed_to_notes={trimmed}")
+        lines.append(f"P{safe_slide}: trimmed_to_notes={trimmed}")
     return lines
 
 
