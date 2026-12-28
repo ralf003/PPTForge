@@ -58,22 +58,103 @@ jobs:
           CONSUMER="$GITHUB_WORKSPACE/consumer"
           git -C "$CONSUMER" fetch --no-tags origin "$HEAD_SHA"
           git -C "$CONSUMER" cat-file -e "$HEAD_SHA^{commit}"
+          MERGE_BASE_SHA="$(git -C "$CONSUMER" merge-base "$BASE_SHA" "$HEAD_SHA")"
+          case "$MERGE_BASE_SHA" in (*[!0-9a-f]*|'') echo "invalid merge-base sha" >&2; exit 1;; esac
+          test "${#MERGE_BASE_SHA}" -eq 40
           TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
+          case "$TREE_SHA" in (*[!0-9a-f]*|'') echo "invalid tree sha" >&2; exit 1;; esac
+          test "${#TREE_SHA}" -eq 40
           POLICY_PATH="${CHANGE_HARNESS_POLICY_PATH:-policies/consumer.policy.json}"
           if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then
             echo "missing policy file: $POLICY_PATH (set vars.CHANGE_HARNESS_POLICY_PATH)" >&2
             exit 1
           fi
           POLICY_DIGEST=$(PYTHONPATH="$GITHUB_WORKSPACE/change-harness-tools/src" python3 -c 'import sys; from change_harness.policy import load_policy; from change_harness.verification.verify import digest; print(digest(load_policy(sys.argv[1])))' "$CONSUMER/$POLICY_PATH")
-          export TREE_SHA POLICY_DIGEST
           mkdir -p "$RUNNER_TEMP/review-request"
-          git -C "$CONSUMER" diff --no-ext-diff --no-textconv --binary \
-            "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/review-request/change.diff"
+          SUBJECT_EVIDENCE_JSON="$RUNNER_TEMP/subject-evidence.json"
+          python3 "$GITHUB_WORKSPACE/change-harness-tools/scripts/subject_evidence.py" \
+            --repo "$CONSUMER" \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --baseline merge-base \
+            --out "$SUBJECT_EVIDENCE_JSON"
+          DIFF_PATH="$RUNNER_TEMP/review-request/change.diff"
+          git -C "$CONSUMER" diff --binary --no-ext-diff \
+            "$MERGE_BASE_SHA" "$HEAD_SHA" > "$DIFF_PATH"
+          export MERGE_BASE_SHA TREE_SHA POLICY_DIGEST SUBJECT_EVIDENCE_JSON DIFF_PATH
           python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
+          import hashlib
           import json
           import os
+          import re
           import sys
 
+          def fail(message: str) -> None:
+              raise SystemExit("reviewer-evidence: " + message)
+
+          with open(os.environ["SUBJECT_EVIDENCE_JSON"], encoding="utf-8") as handle:
+              subject = json.load(handle)
+          if not isinstance(subject, dict):
+              fail("subject evidence must be a JSON object")
+          expected = {
+              "schema": "change-harness/subject-evidence/v0.1",
+              "baseline": "merge-base",
+              "base_input_sha": os.environ["BASE_SHA"],
+              "base_sha": os.environ["MERGE_BASE_SHA"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "tree_sha": os.environ["TREE_SHA"],
+          }
+          for key, expected_value in expected.items():
+              if subject.get(key) != expected_value:
+                  fail(f"subject evidence {key} mismatch: {subject.get(key)!r} != {expected_value!r}")
+          with open(os.environ["DIFF_PATH"], "rb") as handle:
+              diff = handle.read()
+          if not diff:
+              fail("change.diff is empty")
+          if subject.get("patch_digest") != "sha256:" + hashlib.sha256(diff).hexdigest():
+              fail("change.diff does not match subject evidence patch_digest")
+          files = subject.get("files")
+          if not isinstance(files, list) or not files:
+              fail("subject evidence files must be a non-empty list")
+          status_pattern = re.compile(r"^[ACDMRTUXB](?:[0-9]+)?$")
+          paths = []
+          for item in files:
+              if not isinstance(item, dict):
+                  fail("subject evidence file entry must be an object")
+              status = item.get("status")
+              if not isinstance(status, str) or not status_pattern.fullmatch(status):
+                  fail(f"invalid subject evidence status: {status!r}")
+              for key in ("path", "previous_filename"):
+                  if key == "previous_filename" and key not in item:
+                      continue
+                  value = item.get(key)
+                  if not isinstance(value, str) or not value:
+                      fail(f"invalid subject evidence {key}: {value!r}")
+                  paths.append(value)
+          if not paths or paths != sorted(set(paths)):
+              fail(
+                  "subject evidence paths must be sorted and unique; "
+                  "rename/copy entries are not supported by the pinned enforce digest contract"
+              )
+          # change-harness-enforce (pinned 078f26e2) recomputes this exact
+          # projection from its own authoritative subject evidence and rejects
+          # any other evidence_bundle_digest as BINDING_MISMATCH. The
+          # projection commits the repository, PR, base/head commits, head tree
+          # and canonical changed paths; the validated diff matches
+          # subject.patch_digest and policy_digest is signed separately in the
+          # same reviewer attestation. Regenerate both sides if the upstream
+          # digest contract changes.
+          binding = {
+              "repo": os.environ["REPO"],
+              "change_id": os.environ["PR_NUMBER"],
+              "base_sha": os.environ["BASE_SHA"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "tree_sha": os.environ["TREE_SHA"],
+              "paths": paths,
+          }
+          canonical = json.dumps(
+              binding, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+          ).encode("utf-8")
           document = {
               "schema": "change-harness/reviewer-request/v0.1",
               "repo": os.environ["REPO"],
@@ -82,6 +163,7 @@ jobs:
               "head_sha": os.environ["HEAD_SHA"],
               "tree_sha": os.environ["TREE_SHA"],
               "policy_digest": os.environ["POLICY_DIGEST"],
+              "evidence_bundle_digest": "sha256:" + hashlib.sha256(canonical).hexdigest(),
           }
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump(document, handle, indent=2, sort_keys=True)
