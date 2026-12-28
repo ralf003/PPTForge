@@ -429,6 +429,17 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
         [one_sided], value_limit=60, trimmed_notes=None
     )
     assert budget_one == [one_sided] and budget_trimmed_one == 0
+    pair_notes: list[str] = []
+    one_long = SimpleNamespace(label="", value="12%", note="注" * 30)
+    fitted_long, trimmed_long = _fit_card_pairs(
+        [one_long], label_limit=18, value_limit=60, max_value_lines=2,
+        trimmed_notes=pair_notes,
+    )
+    budget_long, budget_trimmed_long = _trim_pair_budget(
+        [one_long], value_limit=60, trimmed_notes=pair_notes
+    )
+    assert fitted_long[0].value == budget_long[0].value == "12%"
+    assert trimmed_long and budget_trimmed_long and "12%" not in "".join(pair_notes)
     fitted_trimmed, trimmed_count = _fit_card_pairs(
         [LabelValue(label="A", value="甲")],
         label_limit=1,
@@ -665,12 +676,17 @@ def test_card_fit_contract_invariants_and_regressions() -> None:
     assert _fit_card_value("甲\n\n乙", 26, 2) == ("甲\n", "\n乙")
     assert _fit_card_value("“甲甲甲甲甲甲”", 6, 1) == ("", "“甲甲甲甲甲甲”")
     assert _fit_card_value("（甲甲甲甲甲甲）", 6, 1) == ("", "（甲甲甲甲甲甲）")
+    assert "".join(_fit_card_value(" 甲 ", 26, 1)) == " 甲 "
+    qv, qt = _fit_card_value('15"屏幕显示效果非常出色', 10, 1)
+    assert qv and _display_width(qv) <= 10 and qv + qt == '15"屏幕显示效果非常出色'
     slash_visible, slash_remainder = _fit_card_value("甲" * 12 + "/" + "  乙", 25, 2)
     assert slash_visible == "甲" * 12 + "\n/  乙" and slash_remainder == ""
     assert slash_visible.replace("\n", "") + slash_remainder == "甲" * 12 + "/  乙"
     hard_slash, hard_tail = _fit_card_value("甲" * 12 + "/\n  乙", 25, 2)
     assert hard_slash + hard_tail == "甲" * 12 + "/\n  乙"
     assert _split_brackets("  （乙）") == ["  ", "（乙）"]
+    assert _split_brackets("（甲]乙") == ["（甲]乙"]
+    assert _split_brackets("【甲）乙") == ["【甲）乙"]
     assert _can_join_boundary("🇨", "🇳") and _can_join_boundary("👩", "\u200d")
     assert _complete_prefix("🇨🇳🇺🇸", 2) == ("🇨🇳", "🇺🇸")
     urls = [f"https://e.co/{index}" for index in range(101)]

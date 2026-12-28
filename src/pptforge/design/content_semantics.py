@@ -13,6 +13,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -470,8 +471,9 @@ def _split_top_level(
     """按顶层分隔符切分（忽略括号/成对引号内分隔符），保留分隔符。"""
     pieces: list[str] = []
     buffer: list[str] = []
-    depth = 0
+    stack: list[str] = []
     quote_close = ""
+    brackets = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
     closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
     last_occurrence = {
         closing: text.rfind(closing) for closing in set(closer_map.values())
@@ -482,10 +484,10 @@ def _split_top_level(
             if ch == quote_close:
                 quote_close = ""
             continue
-        if ch in ("（", "(", "【", "[", "《"):
-            depth += 1
-        elif ch in ("）", ")", "】", "]", "》"):
-            depth = max(0, depth - 1)
+        if ch in brackets:
+            stack.append(brackets[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
         elif ch in closer_map:
             closing = closer_map[ch]
             if ch == "'":
@@ -497,7 +499,7 @@ def _split_top_level(
                     continue
             if last_occurrence.get(closing, -1) > index:
                 quote_close = closing
-        if depth == 0 and not quote_close and ch in delimiters:
+        if not stack and not quote_close and ch in delimiters:
             pieces.append("".join(buffer))
             buffer = []
     if buffer:
@@ -714,24 +716,23 @@ def semantic_warning_lines(slide_index: int, stats: Mapping[str, Any]) -> list[s
 
 
 def _split_brackets(text: str) -> list[str]:
-    """在顶层括号边界切分（括号内容保持完整）。"""
+    """在顶层括号边界切分（括号内容保持完整；类型不匹配 closer 按普通字符）。"""
     pieces: list[str] = []
     buffer: list[str] = []
-    depth = 0
-    opens = "（(【[《"
-    closes = "）)】]》"
+    pairs = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
+    stack: list[str] = []
     for ch in text:
-        if depth == 0 and ch in opens and buffer:
+        if not stack and ch in pairs and buffer:
             pieces.append("".join(buffer))
             buffer = [ch]
-            depth = 1
+            stack.append(pairs[ch])
             continue
         buffer.append(ch)
-        if ch in opens:
-            depth += 1
-        elif ch in closes:
-            depth = max(0, depth - 1)
-            if depth == 0:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+            if not stack:
                 pieces.append("".join(buffer))
                 buffer = []
     if buffer:
@@ -742,7 +743,9 @@ def _split_brackets(text: str) -> list[str]:
 def _split_ws_chunks(text: str, limit: int) -> list[str]:
     tokens: list[str] = []
     buf = pend = quote = ""
-    depth, qmap = 0, {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    brackets = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
+    qmap = {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    stack: list[str] = []
     for i, ch in enumerate(text):
         if quote:
             buf += pend + ch
@@ -764,11 +767,11 @@ def _split_ws_chunks(text: str, limit: int) -> list[str]:
                 buf += pend + ch
                 pend = ""
                 continue
-        if ch in "（(【[《":
-            depth += 1
-        elif ch in "）)】]》":
-            depth = max(0, depth - 1)
-        if depth == 0 and ch.isspace():
+        if ch in brackets:
+            stack.append(brackets[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+        if not stack and ch.isspace():
             if buf:
                 tokens.append(buf)
                 buf = ""
@@ -897,16 +900,15 @@ def _is_protected_span(text: str) -> bool:
 
 def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
     """排成 ≤max_lines 行，保留换行/边界空白；span 不拆且两侧平衡。"""
-    cleaned = text.strip()
-    if not cleaned:
-        return "", ""
+    if not text.strip():
+        return "", text
     if max_lines <= 0:
-        return "", cleaned
-    lines: list[str] = []
+        return "", text
+    lines: list[str] = [""]
     soft_breaks: list[bool] = []
     remainder_parts: list[str] = []
     stopped = False
-    for hard_index, hard_line in enumerate(cleaned.split("\n")):
+    for hard_index, hard_line in enumerate(text.split("\n")):
         if hard_index:
             if stopped:
                 remainder_parts.append("\n")
@@ -930,9 +932,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 continue
             width = _display_width(unit)
             if width <= limit:
-                if not lines:
-                    lines.append(unit)
-                elif _display_width(lines[-1] + unit) <= limit:
+                if _display_width(lines[-1] + unit) <= limit:
                     lines[-1] += unit
                 elif len(lines) < max_lines:
                     lines.append(unit)
@@ -946,20 +946,22 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 stopped = True
                 continue
             options: list[tuple[int | None, int]] = []
-            if lines and (space := limit - _display_width(lines[-1])) > 0:
+            if (space := limit - _display_width(lines[-1])) > 0:
                 options.append((len(lines) - 1, space))
-            if not lines or len(lines) < max_lines:
+            if len(lines) < max_lines:
                 options.append((None, limit))
             placed = False
             for target, space in options:
                 bounded, tail = _bounded_grapheme_prefix(unit, space)
-                if not bounded or not _spans_balanced(bounded) or not _spans_balanced(tail):
+                if (
+                    not bounded
+                    or not _spans_balanced(bounded, text)
+                    or not _spans_balanced(tail, text)
+                ):
                     continue
                 if target is None:
-                    was_empty = not lines
                     lines.append(bounded)
-                    if not was_empty:
-                        soft_breaks.append(True)
+                    soft_breaks.append(True)
                 else:
                     lines[target] += bounded
                 if tail:
@@ -970,8 +972,6 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             if not placed:
                 remainder_parts.append(unit)
                 stopped = True
-    if not lines:
-        return "", cleaned
     remainder = "".join(remainder_parts)
     if remainder:
         last_line = lines[-1]
@@ -980,7 +980,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             sentence_end = sentence_matches[-1].end()
             prefix = last_line[:sentence_end]
             suffix = last_line[sentence_end:]
-            if _spans_balanced(prefix) and _spans_balanced(suffix):
+            if _spans_balanced(prefix, text) and _spans_balanced(suffix, text):
                 remainder = suffix + remainder
                 lines[-1] = prefix
     for index in range(len(lines) - 1):
@@ -1006,7 +1006,16 @@ def _new_label_value(label: str, value: str, note: str = "") -> Any:
     return PairValue(label=label, value=value, note=note)
 
 
-def _spans_balanced(text: str) -> bool:
+def _rebuild_pair(pair: Any, label: str, value: str, note: str) -> Any:
+    if label and value:
+        return _new_label_value(label=label, value=value, note=note)
+    rebuilt = copy(pair)
+    rebuilt.label, rebuilt.value, rebuilt.note = label, value, note
+    return rebuilt
+
+
+def _spans_balanced(text: str, source: str | None = None) -> bool:
+    ref = text if source is None else source
     stack: list[str] = []
     pairs = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
     closing = set(pairs.values())
@@ -1018,11 +1027,13 @@ def _spans_balanced(text: str) -> bool:
                 return False
     if stack:
         return False
-    if text.count("“") != text.count("”"):
+    if "“" in ref and "”" in ref and text.count("“") != text.count("”"):
         return False
-    if text.count("‘") != text.count("’"):
+    if "‘" in ref and "’" in ref and text.count("‘") != text.count("’"):
         return False
-    return text.count('"') % 2 == 0
+    if ref.count('"') >= 2 and text.count('"') % 2:
+        return False
+    return True
 
 
 def _fit_card_pairs(
@@ -1051,7 +1062,11 @@ def _fit_card_pairs(
         if label == pair.label and value == pair.value and note == pair.note:
             out.append(pair)
             continue
-        if not label or not value:
+        if (
+            not (pair.label or pair.value)
+            or (pair.label and not label)
+            or (pair.value and not value)
+        ):
             if not (label_tail or value_tail or note_tail):
                 trimmed += 1
             if trimmed_notes is not None:
@@ -1059,7 +1074,7 @@ def _fit_card_pairs(
                     if part:
                         trimmed_notes.append(part)
             continue
-        out.append(_new_label_value(label=label, value=value, note=note))
+        out.append(_rebuild_pair(pair, label, value, note))
     return out, trimmed
 
 
@@ -1088,7 +1103,11 @@ def _trim_pair_budget(
         if label == pair.label and value == pair.value and note == pair.note:
             out.append(pair)
             continue
-        if not label or not value:
+        if (
+            not (pair.label or pair.value)
+            or (pair.label and not label)
+            or (pair.value and not value)
+        ):
             if not (label_tail or value_tail or note_tail):
                 trimmed += 1
             if trimmed_notes is not None:
@@ -1096,7 +1115,7 @@ def _trim_pair_budget(
                     if part:
                         trimmed_notes.append(part)
             continue
-        out.append(_new_label_value(label=label, value=value, note=note))
+        out.append(_rebuild_pair(pair, label, value, note))
     return out, trimmed
 
 
