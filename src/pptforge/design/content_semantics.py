@@ -379,7 +379,7 @@ def _split_top_level(text: str, delimiters: str) -> list[str]:
     depth = 0
     quote_close = ""
     closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
-    for ch in text:
+    for index, ch in enumerate(text):
         buffer.append(ch)
         if quote_close:
             if ch == quote_close:
@@ -390,7 +390,20 @@ def _split_top_level(text: str, delimiters: str) -> list[str]:
         elif ch in ("）", ")", "】", "]", "》"):
             depth = max(0, depth - 1)
         elif ch in closer_map:
-            quote_close = closer_map[ch]
+            if ch == "'":
+                previous = text[index - 1] if index > 0 else ""
+                following = text[index + 1] if index + 1 < len(text) else ""
+                if (
+                    previous
+                    and (previous.isalnum() or previous == "_")
+                    or not following
+                    or following.isspace()
+                ):
+                    pass
+                else:
+                    quote_close = "'"
+            else:
+                quote_close = closer_map[ch]
         if depth == 0 and not quote_close and ch in delimiters:
             pieces.append("".join(buffer))
             buffer = []
@@ -480,7 +493,10 @@ def _complete_prefix(
     if remainder:
         stripped = visible.rstrip().rstrip("，,、；;：:|｜")
         if stripped:
+            suffix = visible[len(stripped) :]
             visible = stripped
+            if suffix:
+                remainder = suffix + remainder
     if not visible:
         prefix, tail = _bounded_grapheme_prefix(cleaned, limit, char_mode=char_mode)
         if prefix:
@@ -722,10 +738,6 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         remainder_parts = units[1:]
     remainder = "".join(remainder_parts).strip()
     normalized_lines = [line.strip() for line in lines if line.strip()]
-    if len(normalized_lines) > 1 or remainder:
-        normalized_lines = [
-            line.rstrip("，,、；;：:|｜+＋&·") for line in normalized_lines
-        ]
     if remainder and normalized_lines:
         last_line = normalized_lines[-1]
         sentence_matches = list(re.finditer(r"[。！？!?]", last_line))
@@ -743,7 +755,12 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 normalized_lines[index + 1] = candidate
     normalized_lines = [line.strip() for line in normalized_lines if line.strip()]
     if remainder and normalized_lines:
-        normalized_lines[-1] = normalized_lines[-1].rstrip("，,、；;：:|｜+＋&·")
+        last_line = normalized_lines[-1]
+        stripped_line = last_line.rstrip("，,、；;：:|｜")
+        suffix = last_line[len(stripped_line) :]
+        if stripped_line and suffix:
+            normalized_lines[-1] = stripped_line
+            remainder = suffix + remainder
     return "\n".join(normalized_lines), remainder
 
 

@@ -177,9 +177,8 @@ def test_width_budget_prefix_card_lines_and_slash_guard() -> None:
     slash_lines = slash_visible.split("\n")
     assert len(slash_lines) == 2
     assert all(_display_width(line) <= 26 for line in slash_lines)
-    assert slash_lines[0].endswith("/")
     assert slash_lines[1] == "乙" * 13
-    assert slash_remainder == ""
+    assert slash_visible.replace("\n", "") + slash_remainder == "甲" * 11 + "/；" + "乙" * 13
 
 
 def test_note_prefix_bullet_tails_and_archive() -> None:
@@ -277,3 +276,23 @@ def test_split_long_text_keeps_grapheme_clusters() -> None:
     assert "".join(pieces2) == combining
     assert all(piece.count("e") == piece.count("\u0301") for piece in pieces2)
     assert all(not piece.startswith("\u0301") for piece in pieces2)
+
+
+def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
+    from pptforge.design.content_semantics import _split_top_level, _trim_to_width
+
+    visible, remainder = _fit_card_value("C++；" + "甲" * 12, 26, 2)
+    assert "C++" in visible
+    assert visible.replace("\n", "") + remainder == "C++；" + "甲" * 12
+
+    plus_visible, plus_remainder = _fit_card_value("甲乙丙；＋&·", 12, 1)
+    assert plus_visible.replace("\n", "") + plus_remainder == "甲乙丙；＋&·"
+
+    trimmed_visible, trimmed_remainder = _trim_to_width("甲乙；丙", 6)
+    assert trimmed_visible == "甲乙"
+    assert trimmed_visible + trimmed_remainder == "甲乙；丙"
+    assert trimmed_remainder == "；丙"
+
+    pieces = _split_top_level("Don't；甲；乙", "；;")
+    assert pieces == ["Don't；", "甲；", "乙"]
+    assert _split_top_level("'甲；乙'；丙", "；;") == ["'甲；乙'；", "丙"]
