@@ -9,12 +9,18 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import NoReturn
+from typing import Any, NoReturn, Self
 
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.models import DesignModel
 from pptforge.design.tokens import PALETTE_KEYS, normalize_hex_color
-from pptforge.design.validation import ensure_int, ensure_sequence, ensure_str
+from pptforge.design.validation import (
+    ensure_int,
+    ensure_keys,
+    ensure_mapping,
+    ensure_sequence,
+    ensure_str,
+)
 
 DIAGRAM_KINDS: tuple[str, ...] = ("architecture", "flow", "hierarchy")
 DIAGRAM_DIRECTIONS: tuple[str, ...] = ("right", "down")
@@ -128,6 +134,22 @@ class DiagramNode(DesignModel):
         if self.level is not None:
             ensure_int(self.level, "node.level", minimum=0, maximum=20)
 
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "label": self.label}
+        if self.group:
+            out["group"] = self.group
+        if self.level is not None:
+            out["level"] = self.level
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram.node")
+        ensure_keys(m, "diagram.node", required=("id", "label"),
+                    allowed=("id", "label", "group", "level"))
+        return cls(id=m["id"], label=m["label"], group=m.get("group", ""),
+                   level=m.get("level"))
+
 
 @dataclass
 class DiagramEdge(DesignModel):
@@ -137,6 +159,16 @@ class DiagramEdge(DesignModel):
     def validate(self) -> None:
         object.__setattr__(self, "source", _req_id(self.source, "edge.source"))
         object.__setattr__(self, "target", _req_id(self.target, "edge.target"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"source": self.source, "target": self.target}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram.edge")
+        ensure_keys(m, "diagram.edge", required=("source", "target"),
+                    allowed=("source", "target"))
+        return cls(source=m["source"], target=m["target"])
 
 
 @dataclass
@@ -151,9 +183,26 @@ class DiagramGroup(DesignModel):
         if self.level is not None:
             ensure_int(self.level, "group.level", minimum=0, maximum=20)
 
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "label": self.label}
+        if self.level is not None:
+            out["level"] = self.level
+        return out
 
-def _group_band(group_px: int, line_px: int) -> int:
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram.group")
+        ensure_keys(m, "diagram.group", required=("id", "label"),
+                    allowed=("id", "label", "level"))
+        return cls(id=m["id"], label=m["label"], level=m.get("level"))
+
+
+def group_band_px(group_px: int, line_px: int) -> int:
     return int(math.ceil(group_px * 2.4 + 2 * max(2.0, float(line_px * 2))))
+
+
+def min_layer_gap(group_pad: int, group_px: int, line_px: int) -> int:
+    return 2 * group_pad + group_band_px(group_px, line_px) + 4 * line_px
 
 
 def _cycle_edges(nodes: Sequence[DiagramNode], edges: Sequence[DiagramEdge]) -> set[int]:
@@ -246,6 +295,32 @@ class DiagramSpec(DesignModel):
     def resolved_direction(self) -> str:
         return self.direction or ("down" if self.kind == "hierarchy" else "right")
 
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind, "nodes": [n.to_dict() for n in self.nodes]}
+        if self.edges:
+            out["edges"] = [e.to_dict() for e in self.edges]
+        if self.groups:
+            out["groups"] = [g.to_dict() for g in self.groups]
+        if self.direction:
+            out["direction"] = self.direction
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        m = ensure_mapping(data, "diagram")
+        ensure_keys(m, "diagram", required=("kind", "nodes"),
+                    allowed=("kind", "nodes", "edges", "groups", "direction"))
+        return cls(
+            kind=m["kind"],
+            nodes=tuple(DiagramNode.from_dict(x)
+                        for x in ensure_sequence(m["nodes"], "diagram.nodes")),
+            edges=tuple(DiagramEdge.from_dict(x)
+                        for x in ensure_sequence(m.get("edges", ()), "diagram.edges")),
+            groups=tuple(DiagramGroup.from_dict(x)
+                         for x in ensure_sequence(m.get("groups", ()), "diagram.groups")),
+            direction=m.get("direction", ""),
+        )
+
 
 @dataclass(frozen=True)
 class DiagramStyle:
@@ -283,9 +358,8 @@ class DiagramStyle:
             ensure_int(getattr(self, key), "style", minimum=1)
         for key in ("node_gap", "group_pad", "group_gap", "layer_gap"):
             ensure_int(getattr(self, key), "style", minimum=0)
-        band = _group_band(self.group_px, self.line_px)
         if (self.node_min_w > self.node_max_w or self.node_pad * 2 >= self.node_min_w
-                or self.layer_gap < 2 * self.group_pad + band + 4 * self.line_px):
+                or self.layer_gap < min_layer_gap(self.group_pad, self.group_px, self.line_px)):
             _fail("style constraints", "style")
 
 
@@ -427,7 +501,7 @@ def layout_diagram(
     layer_ids = tuple(tuple(n.id for n in layer) for layer in layers)
     has_groups = bool(spec.groups)
     channel = max(2.0, float(st.line_px * 2))
-    band = _group_band(st.group_px, st.line_px)
+    band = group_band_px(st.group_px, st.line_px)
     outer = (st.group_pad + band if has_groups else 0) + channel
     ax, ay, aw, ah = x + outer, y + outer, width - 2 * outer, height - 2 * outer
     if aw <= 1 or ah <= 1:
@@ -698,6 +772,7 @@ def layout_to_svg(layout: DiagramLayout, style: DiagramStyle) -> str:
 __all__ = [
     "DIAGRAM_KINDS", "MAX_NODES",
     "DiagramBox", "DiagramEdge", "DiagramGroup", "DiagramLayout", "DiagramNode",
+    "group_band_px", "min_layer_gap",
     "DiagramSegment", "DiagramSpec", "DiagramStyle", "DiagramText",
     "layout_diagram", "layout_to_svg",
 ]

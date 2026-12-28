@@ -2,6 +2,10 @@
 
 `src/pptforge/design/diagram.py` + `tests/test_aesth011_diagram.py`（15 项）。
 
-`DiagramSpec` 校验节点/边/分组/层级（嵌套校验、非法字符、group strip、禁环、上限、空/自环）；`layout_diagram` 确定性分层、分组带/标签（长标签省略 …）、`node_min_w`、组带与正交边子通道（不穿节点/组框），临界通道报错；`layout_to_svg` 白名单 kind/role、有限坐标/转义、唯一 marker id；`DiagramStyle` 冻结 mappings 校验。
+`DiagramSpec`/`layout_diagram` 提供确定性分层、分组带与正交子通道；`layout_to_svg` 白名单与坐标校验。
 
-未实现：`html_template` 接线、非卡片版式与视觉门。
+## 第二片（已接线）
+
+- `SlideElement(kind="diagram")` → 原生 shapes/lines/texts（含边终点箭头，不嵌 SVG/图片）；单 diagram 内容页即 architecture canvas。
+- 非卡片版式：statement split（content role + 无 title/caption/text 的 kv≤4）；process timeline（`el_timeline` 单一实现，≤4 步横轨 / >4 步竖轨）。
+- 回归：`tests/test_aesth011_wiring.py`（2 项）；未实现：stylepack 目录与视觉门。
