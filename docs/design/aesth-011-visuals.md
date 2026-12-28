@@ -6,12 +6,12 @@
 
 ## 第二片（已接线）
 
-- `SlideElement(kind="diagram")` → 原生 shapes/lines/texts（含边终点箭头，不嵌 SVG/图片）；单 diagram 内容页即 architecture canvas。
-- 非卡片版式：statement split（content role + 无 title/caption/text 的 kv≤4）；process timeline（`el_timeline` 单一实现，≤4 步横轨 / >4 步竖轨）。
-- 回归：`tests/test_aesth011_wiring.py`（2 项）；未实现：stylepack 目录与视觉门。
+- `SlideElement(kind="diagram")` → 原生 shapes/lines/texts（含边终点箭头，不嵌 SVG/图片）；单 diagram 内容页即 architecture canvas；分组带 accent_alt 填充、节点 rule 填充可区分。
+- 非卡片版式：statement split（content role + 无 title/caption/text 的 kv≤4；右侧单条 rule 台账带 + 竖分隔线）；process timeline（`el_timeline` 单一实现，≤4 步横轨与 phase band / >4 步竖轨）。
+- 回归：`tests/test_aesth011_wiring.py`（2 项）。
 
 ## 第三片（新增非卡片版式）
 
-- 新增显式元素 kind：`metric-band`（横向指标带）、`matrix`（行标签导轨 + 多列矩阵）、`pull-quote`（左引语 + 竖分隔线 + 右侧出处栏）；无卡片面板（允许单条语义色带/边栏以过视觉门），均映射为原生 shapes/lines/texts，不嵌图片/SVG。
-- 三类 stylepack（editorial/swiss/technical）layout 目录登记 `metric-band`/`matrix`/`pull-quote`；demo fixture `tests/fixtures/aesth011_demo_outline.json` 覆盖以上版式 + 已有 diagram/statement split/timeline。
-- 回归：`tests/test_aesth011_layouts3.py`（2 项：fixture/校验/stylepack 目录 + 三风格 render/snapshot/native gates、单语义带非卡片断言）；三风格 demo 均通过渲染视觉门。
+- 新增显式元素 kind：`metric-band`（accent 指标带）、`matrix`（行标签导轨 + 多列矩阵 + 表头色带）、`pull-quote`（左引语 + 竖分隔线 + 右侧出处栏，caption 仅作 attribution 且必填）；无卡片面板（允许单条语义色带/边栏以过视觉门），均映射为原生 shapes/lines/texts，不嵌图片/SVG；窄宽时 pull-quote 自动退化为单栏不越框。
+- 三风格 stylepack 登记这些 layout；demo fixture `tests/fixtures/aesth011_demo_outline.json` 覆盖新旧全部版式。
+- 回归：`tests/test_aesth011_layouts3.py`（2 项：fixture/校验/token + 三风格 render/snapshot/native gates/非卡片）；三风格 demo 通过渲染视觉门。

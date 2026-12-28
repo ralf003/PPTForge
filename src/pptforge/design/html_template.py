@@ -440,6 +440,7 @@ class SlideElement(DesignModel):
             allowed_extra = ("headers", "rows", "title", "text", "caption")
         elif kind == "pull-quote":
             self._require("text", self.text)
+            self._require("caption", self.caption)
             allowed_extra = ("text", "title", "caption")
         else:  # pragma: no cover
             allowed_extra = ()
@@ -2041,8 +2042,8 @@ class _BaseStyle:
         for box in layout.boxes:
             if box.role == "diagram-group":
                 s.shape(
-                    box.x, box.y, box.w, box.h, fill="rule", stroke="rule", stroke_px=hair,
-                    dashed=True, role="diagram-group",
+                    box.x, box.y, box.w, box.h, fill="accent_alt", stroke="ink",
+                    stroke_px=hair, dashed=True, role="diagram-group",
                 )
             else:
                 s.shape(
@@ -2077,7 +2078,7 @@ class _BaseStyle:
             else:
                 s.text(
                     text.x, text.y, text.w, text.h, text.text, font="mono",
-                    size=text.size_px, color="ink", weight=self.weights["label"],
+                    size=text.size_px, color="on_accent", weight=self.weights["label"],
                     line_height=1.2, valign="top", role="diagram-group-label",
                 )
 
@@ -2226,20 +2227,46 @@ class _BaseStyle:
     def el_pull_quote(
         self, s: _SlideCanvas, element: SlideElement, x: float, y: float, w: float, h: float
     ) -> None:
-        y, h = self._with_caption(s, element, x, y, w, h)
         if h <= 1:
             return
         T, W = self.type, self.weights
         lw = max(1.0, float(self.ctx.hairline_px))
-        rail_w = min(max(220.0, w * 0.24), self.ctx.col(4))
         gap = float(self.ctx.layout_gap("column_gap_px"))
-        quote_w = max(160.0, w - rail_w - gap)
-        rx = x + quote_w + gap
-        s.shape(rx, y, rail_w, h, fill="rule", role="pull-quote-rail")
-        s.vline(rx - gap / 2.0, y, h, "accent", max(2.0, lw + 1.0), role="pull-quote-rule")
-        s.hline(x, y, quote_w, "ink", max(3.0, lw + 1.0), role="pull-quote-rule")
-        quote_top = y + self.d(22)
-        quote_h = max(1.0, h - self.d(22))
+        rail_w = min(max(220.0, w * 0.24), self.ctx.col(4), max(0.0, w - gap - 160.0))
+        if rail_w < 80.0:
+            rail_w = 0.0
+        quote_w = max(1.0, w - (rail_w + gap if rail_w else 0.0))
+        rx = x + quote_w + (gap if rail_w else 0.0)
+        label = element.title.strip() or "QUOTE"
+        label_h = round(T["caption"] * 1.25)
+        attr = element.caption.strip()
+        if rail_w > 0:
+            s.shape(rx, y, rail_w, h, fill="rule", role="pull-quote-rail")
+            s.vline(rx - gap / 2.0, y, h, "accent", max(2.0, lw + 1.0), role="pull-quote-rule")
+            s.hline(x, y, quote_w, "ink", max(3.0, lw + 1.0), role="pull-quote-rule")
+            quote_top = y + self.d(22)
+            quote_h = max(1.0, h - self.d(22))
+            pad = self.d(14)
+            px, pw = rx + pad, max(40.0, rail_w - pad)
+        else:
+            s.hline(x, y, w, "ink", max(3.0, lw + 1.0), role="pull-quote-rule")
+            pad = self.d(8)
+            px, pw = x, max(1.0, w)
+        s.text(
+            px, y, pw, label_h, label, font="mono", size=T["caption"], color="ink",
+            weight=W["label"], letter_spacing=1.2, line_height=1.2,
+            role="pull-quote-label",
+        )
+        a_avail = max(1.0, h - label_h - self.d(16))
+        size_a = self.fit(attr, pw, a_avail, T["body"], T["footnote"], 1.35)
+        actual = min(a_avail, self.fit_height(attr, pw, size_a, 1.35, max_h=a_avail))
+        s.text(
+            px, y + h - actual, pw, actual, attr, font="mono", size=size_a, color="ink",
+            weight=W["body"], line_height=1.35, role="pull-quote-attribution",
+        )
+        if rail_w == 0:
+            quote_top = y + label_h + self.d(10)
+            quote_h = max(1.0, y + h - actual - self.d(10) - quote_top)
         lh = 1.2
         size = self.fit(element.text, quote_w, quote_h, T["section"], T["item_name"], lh)
         th = min(quote_h, self.fit_height(element.text, quote_w, size, lh, max_h=quote_h))
@@ -2248,23 +2275,6 @@ class _BaseStyle:
             font="display", size=size, color="ink", weight=W["heading"],
             line_height=lh, valign="middle", role="pull-quote-text",
         )
-        label = element.title.strip() or "QUOTE"
-        label_h = round(T["caption"] * 1.25)
-        s.text(
-            rx + self.d(14), y, max(40.0, rail_w - self.d(14)), label_h, label, font="mono",
-            size=T["caption"], color="ink", weight=W["label"], letter_spacing=1.2,
-            line_height=1.2, role="pull-quote-label",
-        )
-        attr = element.caption.strip()
-        if attr:
-            ah = max(1.0, h - label_h - self.d(16))
-            size_a = self.fit(attr, rail_w, ah, T["body"], T["footnote"], 1.35)
-            actual = min(ah, self.fit_height(attr, rail_w, size_a, 1.35, max_h=ah))
-            s.text(
-                rx + self.d(14), y + h - actual, max(40.0, rail_w - self.d(14)), actual, attr,
-                font="mono", size=size_a, color="ink", weight=W["body"],
-                line_height=1.35, role="pull-quote-attribution",
-            )
         s.hline(x, y + h, quote_w, "rule", lw, role="pull-quote-rule")
 
     def el_image(
@@ -2881,19 +2891,20 @@ class _BaseStyle:
                     role="timeline-time",
                 )
                 nh = (
-                    min(body_h * 0.32, self.est(pair.note, cw, T["footnote"], 1.3) + 2)
+                    min(body_h * 0.32, self.est(pair.note, cw, T["footnote"], 1.3) + 2,
+                        max(0.0, body_h - self.d(8) - 1.0))
                     if pair.note else 0.0
                 )
-                vh = max(1.0, min(body_h, max(T["body"] * 1.35 * 2, body_h - nh - self.d(8))))
+                vh = max(1.0, body_h - (nh + self.d(8) if nh > 0 else 0.0))
                 vs = self.fit(pair.value, cw, vh, T["body"], T["footnote"], 1.35)
                 va = min(vh, self.fit_height(pair.value, cw, vs, 1.35, max_h=vh))
-                block = va + (self.d(8) + nh if pair.note else 0.0)
+                block = va + (self.d(8) + nh if nh > 0 else 0.0)
                 top = body_top + max(0.0, (body_h - block) / 2.0)
                 s.text(
                     lx, top, cw, va, pair.value, font="body", size=vs, color="ink",
                     weight=W["body"], align="center", line_height=1.35, role="timeline-body",
                 )
-                if pair.note:
+                if pair.note and nh > 0:
                     s.text(
                         lx, top + va + self.d(8), cw, nh, pair.note, font="mono",
                         size=T["footnote"], color="muted", weight=W["body"],
