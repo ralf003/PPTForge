@@ -83,10 +83,12 @@ def _no_cross(lay: object) -> None:
     lambda: G("g", "G\x1b"),
     lambda: G("g", "G\ud800"),
     lambda: S("flow", tuple(N(f"n{i}", "x") for i in range(121))),
+    lambda: S("flow", ()),
+    lambda: S("flow", (N("a", "A"),), edges=(E("a", "a"),)),
 ])
 def test_invalid(bad: object) -> None:
     with pytest.raises(Err):
-        bad()  # type: ignore[operator]
+        bad()
 
 
 def test_nested_and_types() -> None:
