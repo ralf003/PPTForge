@@ -2047,7 +2047,8 @@ class _BaseStyle:
                     box.x, box.y, box.w, box.h, fill="accent", stroke="ink",
                     stroke_px=hair, dashed=True, role="diagram-group",
                 )
-            else:
+        for box in layout.boxes:
+            if box.role != "diagram-group":
                 s.shape(
                     box.x, box.y, box.w, box.h, fill="rule", stroke="ink",
                     stroke_px=hair, role="diagram-node",
@@ -2182,9 +2183,11 @@ class _BaseStyle:
         s.hline(x, y, w, "ink", max(3.0, lw + 1.0), role="matrix-rule")
         lw_text = label_w - pad_x
         if lw_text > 1.0:
+            h_text = header_h - self.d(8)
+            c_size = self.fit(headers[0], lw_text, h_text, T["caption"], T["footnote"], 1.2)
             s.text(
-                x, y + self.d(8), lw_text, header_h - self.d(8),
-                headers[0], font="mono", size=T["caption"], color="ink", weight=W["label"],
+                x, y + self.d(8), lw_text, h_text,
+                headers[0], font="mono", size=c_size, color="ink", weight=W["label"],
                 valign="middle", line_height=1.2, role="matrix-header",
             )
         cw_text = col_w - 2 * pad_x
@@ -2253,24 +2256,30 @@ class _BaseStyle:
         label = element.title.strip() or "QUOTE"
         label_h = round(T["caption"] * 1.25)
         attr = element.caption.strip()
+        rule_t = max(3.0, lw + 1.0)
         if rail_w > 0:
             s.shape(rx, y, rail_w, h, fill="rule", role="pull-quote-rail")
             s.vline(rx - gap / 2.0, y, h, "accent", max(2.0, lw + 1.0), role="pull-quote-rule")
-            s.hline(x, y, quote_w, "ink", max(3.0, lw + 1.0), role="pull-quote-rule")
+            s.hline(x, y, quote_w, "ink", rule_t, role="pull-quote-rule")
             quote_top = y + self.d(22)
             quote_h = max(1.0, h - self.d(22))
             pad = self.d(14)
             px, pw = rx + pad, max(40.0, rail_w - pad)
+            label_y = y
         else:
-            s.hline(x, y, w, "ink", max(3.0, lw + 1.0), role="pull-quote-rule")
+            s.hline(x, y, w, "ink", rule_t, role="pull-quote-rule")
             pad = self.d(8)
             px, pw = x, max(1.0, w)
+            label_y = y + rule_t + self.d(8)
+        label_size = self.fit(
+            label, pw, label_h, T["caption"], T["footnote"], 1.2, single_line=True
+        )
         s.text(
-            px, y, pw, label_h, label, font="mono", size=T["caption"], color="ink",
+            px, label_y, pw, label_h, label, font="mono", size=label_size, color="ink",
             weight=W["label"], letter_spacing=1.2, line_height=1.2,
             role="pull-quote-label",
         )
-        a_avail = max(1.0, h - label_h - self.d(16))
+        a_avail = max(1.0, y + h - (label_y + label_h) - self.d(16))
         size_a = self.fit(attr, pw, a_avail, T["body"], T["footnote"], 1.35)
         actual = min(a_avail, self.fit_height(attr, pw, size_a, 1.35, max_h=a_avail))
         s.text(
@@ -2278,16 +2287,17 @@ class _BaseStyle:
             weight=W["body"], line_height=1.35, role="pull-quote-attribution",
         )
         if rail_w == 0:
-            quote_top = y + label_h + self.d(10)
-            quote_h = max(1.0, y + h - actual - self.d(10) - quote_top)
-        lh = 1.2
-        size = self.fit(element.text, quote_w, quote_h, T["section"], T["item_name"], lh)
-        th = min(quote_h, self.fit_height(element.text, quote_w, size, lh, max_h=quote_h))
-        s.text(
-            x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th, element.text,
-            font="display", size=size, color="ink", weight=W["heading"],
-            line_height=lh, valign="middle", role="pull-quote-text",
-        )
+            quote_top = label_y + label_h + self.d(10)
+            quote_h = max(0.0, y + h - actual - self.d(10) - quote_top)
+        if quote_h > 1.0:
+            lh = 1.2
+            size = self.fit(element.text, quote_w, quote_h, T["section"], T["item_name"], lh)
+            th = min(quote_h, self.fit_height(element.text, quote_w, size, lh, max_h=quote_h))
+            s.text(
+                x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th, element.text,
+                font="display", size=size, color="ink", weight=W["heading"],
+                line_height=lh, valign="middle", role="pull-quote-text",
+            )
         s.hline(x, y + h, quote_w, "rule", lw, role="pull-quote-rule")
 
     def el_image(

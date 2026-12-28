@@ -412,9 +412,13 @@
         "不使用引号贴纸、装饰线或 emoji。"
       ]
     },
-    "metric-band": {"purpose": "指标带：核心指标横排，规则线分隔。", "density": "medium", "slots": [{"slot": "value", "kind": "number", "required": true, "color_token": "on_accent", "size_token": "stat", "font_token": "display"}, {"slot": "label", "kind": "label", "required": true, "color_token": "on_accent", "font_token": "body"}], "rules": ["2–5 个指标成带，无卡片。"]},
-    "matrix": {"purpose": "矩阵页：行标签 + 多列对比。", "density": "medium", "slots": [{"slot": "dimension", "kind": "label", "required": true, "color_token": "ink", "font_token": "mono"}, {"slot": "headers", "kind": "table", "required": true, "color_token": "ink", "font_token": "display"}], "rules": ["规则线矩阵，标签与列头齐全。"]},
-    "pull-quote": {"purpose": "拉引分栏：左引语 + 右出处。", "density": "low", "slots": [{"slot": "quote", "kind": "quote", "required": true, "color_token": "ink", "size_token": "section", "font_token": "display"}, {"slot": "attribution", "kind": "label", "required": true, "color_token": "ink", "font_token": "mono"}], "rules": ["引语与出处分栏，无面板。"]},
+    "metric-band":{"purpose":"m","density":"low","slots":[{"slot":"value","kind":"number","color_token":"on_accent","font_token":"display"},{"slot":"label","kind":"label","color_token":"on_accent","font_token":"body"}],"rules":["x"]},
+    "matrix":{"purpose":"x","density":"low","slots":[{"slot":"dimension","kind":"label","color_token":"ink","font_token":"mono"},{"slot":"headers","kind":"table","color_token":"ink","font_token":"display"}],"rules":["x"]},
+    "pull-quote":{"purpose":"p","density":"low","slots":[{"slot":"quote","kind":"quote","color_token":"ink","font_token":"display"},{"slot":"attribution","kind":"label","color_token":"ink","font_token":"mono"}],"rules":["x"]},
+    "diagram":{"purpose":"d","density":"low","slots":[{"slot":"group","kind":"panel","color_token":"on_accent","surface_token":"accent"},{"slot":"node","kind":"label","color_token":"ink","surface_token":"rule"}],"rules":["x"]},
+    "timeline":{"purpose":"t","density":"low","slots":[{"slot":"time","kind":"label","color_token":"ink"},{"slot":"step","kind":"label","color_token":"ink"}],"rules":["x"]},
+    "statement-split":{"purpose":"s","density":"low","slots":[{"slot":"label","kind":"label","color_token":"ink"},{"slot":"note","kind":"text","color_token":"ink"}],"rules":["x"]},
+    "kv":{"purpose":"k","density":"low","slots":[{"slot":"label","kind":"label","color_token":"muted"},{"slot":"value","kind":"text","color_token":"ink"}],"rules":["x"]},
     "summary": {
       "purpose": "结论页：结论带反白群青 + 行动项，收束全稿并明确下一步。",
       "density": "medium",
