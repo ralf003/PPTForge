@@ -13,19 +13,10 @@ from typing import NoReturn
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.models import DesignModel
 from pptforge.design.tokens import PALETTE_KEYS, normalize_hex_color
-from pptforge.design.validation import (
-    ensure_bool,
-    ensure_int,
-    ensure_sequence,
-    ensure_str,
-)
+from pptforge.design.validation import ensure_int, ensure_sequence, ensure_str
 
-DIAGRAM_SCHEMA_VERSION = 1
 DIAGRAM_KINDS: tuple[str, ...] = ("architecture", "flow", "hierarchy")
 DIAGRAM_DIRECTIONS: tuple[str, ...] = ("right", "down")
-MAX_DIAGRAM_NODES = 24
-MAX_DIAGRAM_EDGES = 48
-MAX_DIAGRAM_GROUPS = 12
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\Z")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:+-]+|\s+|.")
 
@@ -81,21 +72,28 @@ def _fit_lines(
     line_h: float = 1.22, truncate: bool = False,
 ) -> tuple[list[str], int]:
     base, lo = max(1, int(base_px)), max(1, min(int(base_px), int(min_px)))
+
+    def ok(lines: list[str], size: int) -> bool:
+        return (len(lines) * size * line_h <= max_h + 0.01
+                and all(_width(line, size) <= max_w + 0.01 for line in lines))
+
     for size in range(base, lo - 1, -1):
         lines = _wrap_text(text, max_w, size)
-        if len(lines) * size * line_h <= max_h + 0.01:
+        if ok(lines, size):
             return lines, size
-    size = lo
-    lines = _wrap_text(text, max_w, size)
+    size, lines = lo, _wrap_text(text, max_w, lo)
     if not truncate:
         return lines, size
+    if not ok(lines, size):
+        size = max(1, min(size, int(max_w)))
+        lines = _wrap_text(text, max_w, size)
     max_lines = max(1, int((max_h + 0.01) / (size * line_h)))
     if len(lines) > max_lines:
         lines = lines[:max_lines]
         tail = lines[-1]
-        while tail and _width(tail + "…", size) > max_w:
+        while tail and _width(tail + "…", size) > max_w + 0.01:
             tail = tail[:-1]
-        lines[-1] = (tail or "…") + "…"
+        lines[-1] = (tail + "…") if tail else "…"
     return lines, size
 
 
@@ -111,17 +109,23 @@ def _req_id(value: object, field: str) -> str:
     return text
 
 
+def _check_label(value: object, field: str, max_length: int) -> str:
+    text = ensure_str(value, field, max_length=max_length)
+    if any((ord(ch) < 32 and ch not in "\n\t") or ord(ch) == 127 for ch in text):
+        _fail("control char in label", field=field)
+    return text
+
+
 @dataclass
 class DiagramNode(DesignModel):
     id: str
     label: str
     group: str = ""
     level: int | None = None
-    emphasis: bool = False
 
     def validate(self) -> None:
         object.__setattr__(self, "id", _req_id(self.id, "node.id"))
-        ensure_str(self.label, "node.label", max_length=80)
+        _check_label(self.label, "node.label", 80)
         raw_group = self.group
         if raw_group is None:
             group = ""
@@ -135,19 +139,16 @@ class DiagramNode(DesignModel):
         object.__setattr__(self, "group", group)
         if self.level is not None:
             ensure_int(self.level, "node.level", minimum=0, maximum=20)
-        ensure_bool(self.emphasis, "node.emphasis")
 
 
 @dataclass
 class DiagramEdge(DesignModel):
     source: str
     target: str
-    dashed: bool = False
 
     def validate(self) -> None:
         object.__setattr__(self, "source", _req_id(self.source, "edge.source"))
         object.__setattr__(self, "target", _req_id(self.target, "edge.target"))
-        ensure_bool(self.dashed, "edge.dashed")
 
 
 @dataclass
@@ -158,7 +159,7 @@ class DiagramGroup(DesignModel):
 
     def validate(self) -> None:
         object.__setattr__(self, "id", _req_id(self.id, "group.id"))
-        ensure_str(self.label, "group.label", max_length=40)
+        object.__setattr__(self, "label", _check_label(self.label, "group.label", 40))
         if self.level is not None:
             ensure_int(self.level, "group.level", minimum=0, maximum=20)
 
@@ -202,8 +203,8 @@ class DiagramSpec(DesignModel):
         if self.direction not in ("", *DIAGRAM_DIRECTIONS):
             _fail("bad direction", field="direction")
         raw_nodes = ensure_sequence(self.nodes, "nodes")
-        if not 1 <= len(raw_nodes) <= MAX_DIAGRAM_NODES:
-            _fail(f"nodes 1..{MAX_DIAGRAM_NODES}", field="nodes")
+        if not raw_nodes:
+            _fail("nodes empty", field="nodes")
         nodes, ids = [], set()
         for idx, item in enumerate(raw_nodes):
             if not isinstance(item, DiagramNode) or item.id in ids:
@@ -212,8 +213,6 @@ class DiagramSpec(DesignModel):
             nodes.append(item)
         object.__setattr__(self, "nodes", tuple(nodes))
         raw_groups = ensure_sequence(self.groups, "groups")
-        if len(raw_groups) > MAX_DIAGRAM_GROUPS:
-            _fail(f"groups>{MAX_DIAGRAM_GROUPS}", field="groups")
         groups, gids = [], set()
         for idx, item in enumerate(raw_groups):
             if not isinstance(item, DiagramGroup) or item.id in gids:
@@ -235,8 +234,6 @@ class DiagramSpec(DesignModel):
         if any(count == 0 for count in used.values()):
             _fail("empty group", field="groups")
         raw_edges = ensure_sequence(self.edges, "edges")
-        if len(raw_edges) > MAX_DIAGRAM_EDGES:
-            _fail(f"edges>{MAX_DIAGRAM_EDGES}", field="edges")
         edges, pairs = [], set()
         for idx, item in enumerate(raw_edges):
             if (not isinstance(item, DiagramEdge) or item.source not in ids
@@ -272,14 +269,18 @@ class DiagramStyle:
     line_px: int
 
     def __post_init__(self) -> None:
-        if set(self.palette) != set(PALETTE_KEYS):
+        if not isinstance(self.palette, Mapping) or set(self.palette) != set(PALETTE_KEYS):
             _fail("palette keys", field="style.palette")
         object.__setattr__(self, "palette", {
             k: "#" + normalize_hex_color(self.palette[k], f"style.palette.{k}")
             for k in PALETTE_KEYS
         })
+        if not isinstance(self.fonts, Mapping):
+            _fail("bad fonts", field="style.fonts")
         for role in ("display", "body", "mono"):
             ensure_str(self.fonts.get(role, ""), f"style.fonts.{role}")
+        if not isinstance(self.weights, Mapping):
+            _fail("bad weights", field="style.weights")
         for key in ("body", "strong", "label", "display"):
             weight = self.weights.get(key)
             if (not isinstance(weight, int) or isinstance(weight, bool)
@@ -317,7 +318,6 @@ class DiagramSegment:
     y1: float
     x2: float
     y2: float
-    dashed: bool = False
     arrow_end: bool = False
     edge_index: int = -1
 
@@ -336,7 +336,6 @@ class DiagramText:
     align: str = "left"
     valign: str = "middle"
     line_height: float = 1.22
-    emphasis: bool = False
     node_id: str = ""
     group_id: str = ""
 
@@ -396,14 +395,6 @@ def _runs(nodes: Sequence[DiagramNode]) -> list[list[DiagramNode]]:
     return runs
 
 
-def _req_height(node: DiagramNode, w: float, style: DiagramStyle) -> tuple[float, float]:
-    pad2 = 2 * style.node_pad
-    lo = max(1, style.label_px * 3 // 4)
-    base = len(_wrap_text(node.label, w, style.label_px)) * style.label_px * 1.22
-    low = len(_wrap_text(node.label, w, lo)) * lo * 1.22
-    return base + pad2, low + pad2
-
-
 def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> DiagramText:
     pad = float(style.node_pad)
     cw, ch = box.w - 2 * pad, box.h - 2 * pad
@@ -413,13 +404,12 @@ def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> Diagra
         node.label, cw, ch, style.label_px, max(1, style.label_px * 3 // 4)
     )
     label_h = len(lines) * size * 1.22
-    if label_h > ch + 0.51:
+    if label_h > ch + 0.51 or any(_width(line, size) > cw + 0.01 for line in lines):
         _fail("label overflow", field="nodes")
     top = box.y + (box.h - label_h) / 2.0
     return DiagramText(
         _r2(box.x + pad), _r2(top), _r2(cw), _r2(label_h), "\n".join(lines),
-        "diagram-node-label", size, "display", "strong", emphasis=node.emphasis,
-        node_id=node.id,
+        "diagram-node-label", size, "display", "strong", node_id=node.id,
     )
 
 
@@ -444,6 +434,7 @@ def layout_diagram(
 ) -> DiagramLayout:
     if not isinstance(spec, DiagramSpec) or not isinstance(style, DiagramStyle):
         _fail("bad spec/style", field="spec")
+    spec.validate()
     x, y, width, height = float(x), float(y), float(width), float(height)
     if width <= 0 or height <= 0:
         _fail("bad bounds", field="bounds")
@@ -516,11 +507,6 @@ def layout_diagram(
             _fail("too short", field="bounds")
     if content_w < 4:
         _fail("too narrow", field="bounds")
-    req = [_req_height(n, content_w, style) for n in spec.nodes]
-    if right:
-        node_h = min(node_h, max(r[0] for r in req))
-    if node_h < max(r[1] for r in req) - 0.01:
-        _fail("text overflow", field="bounds")
 
     size_main, size_cross = (node_w, node_h) if right else (node_h, node_w)
     main_slots = [main_start + ri * (cell + gap) for ri in range(count)]
@@ -537,8 +523,7 @@ def layout_diagram(
                 else:
                     bx, by, bw, bh = cursor, main_pos, size_cross, size_main
                 box = DiagramBox(
-                    "diagram-node-emphasis" if node.emphasis else "diagram-node",
-                    _r2(bx), _r2(by), _r2(bw), _r2(bh),
+                    "diagram-node", _r2(bx), _r2(by), _r2(bw), _r2(bh),
                     node.id, node.group, levels[node.id], False,
                 )
                 boxes.append(box)
@@ -561,10 +546,18 @@ def layout_diagram(
         ))
 
     def gap_after(i: int) -> float:
-        return main_slots[i] + cell + gap / 2 if i < count - 1 else end_ch
+        if i >= count - 1:
+            return end_ch
+        if has_groups and not right:
+            return main_slots[i] + cell + style.group_pad + style.line_px
+        return main_slots[i] + cell + gap / 2
 
     def gap_before(i: int) -> float:
-        return main_slots[i] - gap / 2 if i > 0 else start_ch
+        if i <= 0:
+            return start_ch
+        if has_groups and not right:
+            return main_slots[i] - style.group_pad - band - style.line_px
+        return main_slots[i] - gap / 2
 
     def to_xy(main_pos: float, cross_pos: float) -> tuple[float, float]:
         return (main_pos, cross_pos) if right else (cross_pos, main_pos)
@@ -575,13 +568,6 @@ def layout_diagram(
         return (box.y + box.h if end else box.y, box.x + box.w / 2)
 
     layer_pos = {nid: idx for layer in layer_ids for idx, nid in enumerate(layer)}
-
-    def corridor_after(li: int) -> float:
-        if li < count - 1:
-            if has_groups and not right:
-                return main_slots[li] + cell + style.group_pad + style.line_px
-            return main_slots[li] + cell + gap / 2
-        return end_ch
 
     segments: list[DiagramSegment] = []
     for edge_idx, edge in enumerate(spec.edges):
@@ -616,7 +602,7 @@ def layout_diagram(
                 if abs(sm - tm) > 0.01:
                     points = [points[0], (points[0][0], points[1][1]), points[1]]
             else:
-                corr = corridor_after(ls)
+                corr = gap_after(ls)
                 points = [(s_end, sc), (corr, sc), (corr, tc), (t_end, tc)]
         xy = [to_xy(m, c) for m, c in _simplify(points)]
         for i in range(1, len(xy)):
@@ -624,7 +610,7 @@ def layout_diagram(
             if abs(x1 - x2) <= 0.01 and abs(y1 - y2) <= 0.01:
                 continue
             segments.append(DiagramSegment(
-                _r2(x1), _r2(y1), _r2(x2), _r2(y2), edge.dashed, i == len(xy) - 1, edge_idx,
+                _r2(x1), _r2(y1), _r2(x2), _r2(y2), i == len(xy) - 1, edge_idx,
             ))
 
     texts: list[DiagramText] = []
@@ -653,10 +639,8 @@ def _fmt(value: float) -> str:
 
 def _svg_text(text: DiagramText, style: DiagramStyle) -> str:
     pal = style.palette
-    color = {
-        "diagram-node-label": pal["on_accent"] if text.emphasis else pal["ink"],
-        "diagram-group-label": pal["accent"],
-    }.get(text.role, pal["muted"])
+    color = {"diagram-node-label": pal["ink"], "diagram-group-label": pal["accent"]}.get(
+        text.role, pal["muted"])
     lines = text.text.split("\n")
     step = text.size_px * text.line_height
     first = (text.y + step / 2 if text.valign == "top"
@@ -687,19 +671,16 @@ def layout_to_svg(layout: DiagramLayout, style: DiagramStyle) -> str:
     dash = f' stroke-dasharray="{lw * 3} {lw * 2}"'
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{_fmt(x)} {_fmt(y)} {_fmt(w)} '
-        f'{_fmt(h)}" width="{_fmt(w)}" height="{_fmt(h)}" role="img" '
-        f'data-pptf-diagram-kind="{layout.kind}" data-pptf-diagram-direction="{layout.direction}">',
+        f'{_fmt(h)}" width="{_fmt(w)}" height="{_fmt(h)}" data-pptf-diagram-kind="{layout.kind}">',
         '<defs><marker id="pptf-diagram-arrow" viewBox="0 0 10 10" refX="9" refY="5" '
         f'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
         f'<path d="M 0 0 L 10 5 L 0 10 z" fill="{pal["muted"]}"/></marker></defs>',
         f'<rect x="{_fmt(x)}" y="{_fmt(y)}" width="{_fmt(w)}" height="{_fmt(h)}" '
-        f'fill="{pal["background"]}" data-pptf-role="diagram-background"/>',
+        f'fill="{pal["background"]}"/>',
     ]
     for b in layout.boxes:
         if b.role == "diagram-group":
             fill, stroke = "none", pal["rule"]
-        elif b.role == "diagram-node-emphasis":
-            fill, stroke = pal["accent"], pal["accent"]
         else:
             fill, stroke = pal["surface"], pal["rule"]
         parts.append(
@@ -712,8 +693,7 @@ def layout_to_svg(layout: DiagramLayout, style: DiagramStyle) -> str:
         parts.append(
             f'<line x1="{_fmt(seg.x1)}" y1="{_fmt(seg.y1)}" x2="{_fmt(seg.x2)}" '
             f'y2="{_fmt(seg.y2)}" stroke="{pal["muted"]}" stroke-width="{lw}" '
-            f'stroke-linecap="square"{dash if seg.dashed else ""}{arrow} '
-            f'data-pptf-role="diagram-edge"/>'
+            f'{arrow} data-pptf-role="diagram-edge"/>'
         )
     parts.extend(_svg_text(t, style) for t in layout.texts)
     parts.append("</svg>")
@@ -730,8 +710,7 @@ def render_diagram_svg(
 
 
 __all__ = [
-    "DIAGRAM_DIRECTIONS", "DIAGRAM_KINDS", "DIAGRAM_SCHEMA_VERSION",
-    "MAX_DIAGRAM_EDGES", "MAX_DIAGRAM_GROUPS", "MAX_DIAGRAM_NODES",
+    "DIAGRAM_DIRECTIONS", "DIAGRAM_KINDS",
     "DiagramBox", "DiagramEdge", "DiagramGroup", "DiagramLayout", "DiagramNode",
     "DiagramSegment", "DiagramSpec", "DiagramStyle", "DiagramText",
     "layout_diagram", "layout_to_svg", "render_diagram_svg",
