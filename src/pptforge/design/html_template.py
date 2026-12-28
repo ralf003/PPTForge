@@ -2085,27 +2085,34 @@ class _BaseStyle:
                     line_height=1.2, valign="top", role="diagram-group-label",
                 )
 
+    def _put_txt(
+        self, s: _SlideCanvas, x: float, y: float, w: float, h: float, text: str, role: str,
+        size: int, *, font: str = "body", color: str = "ink", weight: str = "body",
+        valign: str = "top", lh: float = 1.3,
+    ) -> None:
+        s.text(
+            x, y, w, h, text, font=font, size=size, color=color,
+            weight=self.weights[weight], valign=valign, line_height=lh, role=role,
+        )
+
     def el_metric_band(
         self, s: _SlideCanvas, element: SlideElement, x: float, y: float, w: float, h: float
     ) -> None:
         y, h = self._with_caption(s, element, x, y, w, h)
         if element.title:
             y, h = self._reserve_element_heading(s, element, x, y, w, h, max_height=80.0)
-        T, W = self.type, self.weights
+        T = self.type
         min_band = self.d(36) + self.d(18) + self.d(8) + T["footnote"]
         if h <= min_band:
             return
+        ctx_note: tuple[float, float, int] | None = None
         if element.text.strip():
             note_h = min(h * 0.18, T["body"] * 2.0)
             n_size = self.fit(element.text, w, note_h, T["body"], T["footnote"], 1.35)
             note_h = min(
                 note_h, max(T["footnote"] * 1.3, self.est(element.text, w, n_size, 1.35) + 2)
             )
-            s.text(
-                x, y + h - note_h, w, note_h, element.text, font="body", size=n_size,
-                color="muted", weight=W["body"], line_height=1.35,
-                role="metric-band-context",
-            )
+            ctx_note = (y + h - note_h, note_h, n_size)
             h = max(1.0, h - note_h - self.d(12))
         pairs = element.pairs
         if not pairs or h <= min_band:
@@ -2131,11 +2138,8 @@ class _BaseStyle:
             vs = self.fit(
                 pair.value, iw, vh, T["stat"], T["item_name"], 0.98, single_line=True
             )
-            s.text(
-                ix, top, iw, vh, pair.value, font="display", size=vs,
-                color="on_accent", weight=W["display"],
-                line_height=1.0, role="metric-band-value",
-            )
+            self._put_txt(s, ix, top, iw, vh, pair.value, "metric-band-value", vs,
+                          font="display", color="on_accent", weight="display", lh=1.0)
             lab_top = top + vh + self.d(8)
             avail = max(0.0, top + band_h - lab_top)
             na = max(0.0, min(avail * 0.34, T["footnote"] * 1.5)) if pair.note else 0.0
@@ -2143,16 +2147,16 @@ class _BaseStyle:
             if lh <= 0:
                 continue
             ls = self.fit(pair.label, iw, lh, T["body"], T["footnote"], 1.3)
-            s.text(
-                ix, lab_top, iw, lh, pair.label, font="body", size=ls, color="on_accent",
-                weight=W["strong"], line_height=1.3, role="metric-band-label",
-            )
+            self._put_txt(s, ix, lab_top, iw, lh, pair.label, "metric-band-label", ls,
+                          color="on_accent", weight="strong")
             if pair.note and na > 0:
-                s.text(
-                    ix, lab_top + lh + self.d(4), iw, na, pair.note, font="mono",
-                    size=T["footnote"], color="on_accent", weight=W["body"],
-                    line_height=1.3, role="metric-band-note",
-                )
+                self._put_txt(s, ix, lab_top + lh + self.d(4), iw, na, pair.note,
+                              "metric-band-note", T["footnote"], font="mono",
+                              color="on_accent")
+        if ctx_note is not None:
+            ny, nh, n_size = ctx_note
+            self._put_txt(s, x, ny, w, nh, element.text, "metric-band-context", n_size,
+                          color="muted", lh=1.35)
 
     def el_matrix(
         self, s: _SlideCanvas, element: SlideElement, x: float, y: float, w: float, h: float
@@ -2165,7 +2169,7 @@ class _BaseStyle:
         headers, rows = element.headers, element.rows
         if len(headers) < 2 or not rows or h <= 1:
             return
-        T, W = self.type, self.weights
+        T = self.type
         lw = max(1.0, float(self.ctx.hairline_px))
         label_w = min(
             min(max(180.0, w * 0.20), self.ctx.col(3)), max(0.0, w * 0.45)
@@ -2174,10 +2178,13 @@ class _BaseStyle:
         col_w = max(0.0, (w - label_w) / data_cols)
         header_h = min(max(T["caption"] * 1.6, h * 0.16), T["item_name"] * 2.2)
         header_h = min(header_h, max(0.0, h * 0.35))
-        min_row = T["footnote"] * 1.1
+        min_row = max(T["footnote"] * 1.1, self.d(8) + 2.0)
         if col_w <= 1.0 or header_h <= self.d(8) + 1.0 or h - header_h < len(rows) * min_row:
             return
         row_h = (h - header_h) / len(rows)
+        cell_h = row_h - self.d(8)
+        if cell_h <= 1.0:
+            return
         pad_x = self.d(12)
         s.shape(x, y, w, header_h, fill="rule", role="matrix-header-band")
         s.hline(x, y, w, "ink", max(3.0, lw + 1.0), role="matrix-rule")
@@ -2185,11 +2192,8 @@ class _BaseStyle:
         if lw_text > 1.0:
             h_text = header_h - self.d(8)
             c_size = self.fit(headers[0], lw_text, h_text, T["caption"], T["footnote"], 1.2)
-            s.text(
-                x, y + self.d(8), lw_text, h_text,
-                headers[0], font="mono", size=c_size, color="ink", weight=W["label"],
-                valign="middle", line_height=1.2, role="matrix-header",
-            )
+            self._put_txt(s, x, y + self.d(8), lw_text, h_text, headers[0], "matrix-header",
+                          c_size, font="mono", weight="label", valign="middle", lh=1.2)
         cw_text = col_w - 2 * pad_x
         for ci, title in enumerate(headers[1:]):
             if cw_text <= 1.0:
@@ -2199,11 +2203,9 @@ class _BaseStyle:
                 title, cw_text, header_h - self.d(8),
                 T["item_name"], T["caption"], 1.15,
             )
-            s.text(
-                cx + pad_x, y + self.d(8), cw_text, header_h - self.d(8), title,
-                font="display", size=sz, color="ink", weight=W["strong"],
-                valign="middle", line_height=1.15, role="matrix-header",
-            )
+            self._put_txt(s, cx + pad_x, y + self.d(8), cw_text, header_h - self.d(8),
+                          title, "matrix-header", sz, font="display", weight="strong",
+                          valign="middle", lh=1.15)
         header_bottom = y + header_h
         s.hline(x, header_bottom, w, "accent", max(2.0, lw + 0.5), role="matrix-rule")
         s.vline(x + label_w, y, h, "ink", max(2.0, lw), role="matrix-divider")
@@ -2213,7 +2215,6 @@ class _BaseStyle:
                 lw, role="matrix-divider",
             )
         label_avail = label_w - pad_x * 1.5
-        cell_h = row_h - self.d(8)
         for ri, row in enumerate(rows):
             ry = header_bottom + ri * row_h
             if ri > 0:
@@ -2221,11 +2222,9 @@ class _BaseStyle:
             label = row[0] if row else ""
             if label.strip() and label_avail > 1.0:
                 sz = self.fit(label, label_avail, cell_h, T["body"], T["footnote"], 1.28)
-                s.text(
-                    x, ry + self.d(4), label_avail, cell_h, label, font="mono", size=sz,
-                    color="ink", weight=W["strong"], valign="middle", line_height=1.28,
-                    role="matrix-row-label",
-                )
+                self._put_txt(s, x, ry + self.d(4), label_avail, cell_h, label,
+                              "matrix-row-label", sz, font="mono", weight="strong",
+                              valign="middle", lh=1.28)
             if cw_text <= 1.0:
                 continue
             for ci, value in enumerate(row[1:]):
@@ -2233,11 +2232,9 @@ class _BaseStyle:
                     continue
                 cx = x + label_w + ci * col_w
                 sz = self.fit(value, cw_text, cell_h, T["body"], T["footnote"], 1.28)
-                s.text(
-                    cx + pad_x, ry + self.d(4), cw_text, cell_h, value, font="body",
-                    size=sz, color="ink", weight=W["strong"] if ci == 0 else W["body"],
-                    valign="middle", line_height=1.28, role="matrix-cell",
-                )
+                self._put_txt(s, cx + pad_x, ry + self.d(4), cw_text, cell_h, value,
+                              "matrix-cell", sz, weight="strong" if ci == 0 else "body",
+                              valign="middle", lh=1.28)
         s.hline(x, y + h, w, "ink", max(2.0, lw), role="matrix-rule")
 
     def el_pull_quote(
@@ -2245,11 +2242,12 @@ class _BaseStyle:
     ) -> None:
         if h <= 1:
             return
-        T, W = self.type, self.weights
+        T = self.type
         lw = max(1.0, float(self.ctx.hairline_px))
         gap = float(self.ctx.layout_gap("column_gap_px"))
         rail_w = min(max(220.0, w * 0.24), self.ctx.col(4), max(0.0, w - gap - 160.0))
-        if rail_w < 80.0:
+        pad_rail = self.d(14)
+        if rail_w < max(80.0, 2 * pad_rail + 2.0):
             rail_w = 0.0
         quote_w = max(1.0, w - (rail_w + gap if rail_w else 0.0))
         rx = x + quote_w + (gap if rail_w else 0.0)
@@ -2263,8 +2261,8 @@ class _BaseStyle:
             s.hline(x, y, quote_w, "ink", rule_t, role="pull-quote-rule")
             quote_top = y + self.d(22)
             quote_h = max(1.0, h - self.d(22))
-            pad = self.d(14)
-            px, pw = rx + pad, max(40.0, rail_w - pad)
+            pad = pad_rail
+            px, pw = rx + pad, max(1.0, rail_w - 2 * pad)
             label_y = y
         else:
             s.hline(x, y, w, "ink", rule_t, role="pull-quote-rule")
@@ -2274,30 +2272,26 @@ class _BaseStyle:
         label_size = self.fit(
             label, pw, label_h, T["caption"], T["footnote"], 1.2, single_line=True
         )
-        s.text(
-            px, label_y, pw, label_h, label, font="mono", size=label_size, color="ink",
-            weight=W["label"], letter_spacing=1.2, line_height=1.2,
-            role="pull-quote-label",
-        )
-        a_avail = max(1.0, y + h - (label_y + label_h) - self.d(16))
-        size_a = self.fit(attr, pw, a_avail, T["body"], T["footnote"], 1.35)
-        actual = min(a_avail, self.fit_height(attr, pw, size_a, 1.35, max_h=a_avail))
-        s.text(
-            px, y + h - actual, pw, actual, attr, font="mono", size=size_a, color="ink",
-            weight=W["body"], line_height=1.35, role="pull-quote-attribution",
-        )
+        self._put_txt(s, px, label_y, pw, label_h, label, "pull-quote-label", label_size,
+                      font="mono", weight="label", lh=1.2)
+        below = max(0.0, y + h - (label_y + label_h) - self.d(16))
+        a_avail = below if rail_w > 0 else below * 0.32
+        actual = 0.0
+        if attr and a_avail >= 1.0:
+            size_a = self.fit(attr, pw, a_avail, T["body"], T["footnote"], 1.35)
+            actual = min(a_avail, self.fit_height(attr, pw, size_a, 1.35, max_h=a_avail))
+            self._put_txt(s, px, y + h - actual, pw, actual, attr, "pull-quote-attribution",
+                          size_a, font="mono", lh=1.35)
         if rail_w == 0:
             quote_top = label_y + label_h + self.d(10)
-            quote_h = max(0.0, y + h - actual - self.d(10) - quote_top)
+            quote_h = max(0.0, y + h - actual - (self.d(10) if actual > 0 else 0.0) - quote_top)
         if quote_h > 1.0:
             lh = 1.2
             size = self.fit(element.text, quote_w, quote_h, T["section"], T["item_name"], lh)
             th = min(quote_h, self.fit_height(element.text, quote_w, size, lh, max_h=quote_h))
-            s.text(
-                x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th, element.text,
-                font="display", size=size, color="ink", weight=W["heading"],
-                line_height=lh, valign="middle", role="pull-quote-text",
-            )
+            self._put_txt(s, x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th,
+                          element.text, "pull-quote-text", size, font="display",
+                          weight="heading", valign="middle", lh=lh)
         s.hline(x, y + h, quote_w, "rule", lw, role="pull-quote-rule")
 
     def el_image(
@@ -2873,11 +2867,16 @@ class _BaseStyle:
         lw = max(1.0, float(self.ctx.hairline_px))
         W, T = self.weights, self.type
         if n <= 4:
+            base = self.d(12) + self.d(16)
+            if h <= base + 2.0:
+                return
             mark = min(max(T["caption"] * 2.2, h * 0.20), T["item_name"] * 2.2)
-            ns = min(T["caption"], max(T["footnote"], _round_int(mark * 0.5)))
+            mark = min(mark, max(1.0, h - base - 2.0))
+            lh: float = round(T["caption"] * 1.25)
+            lh = min(lh, max(1.0, h - base - mark))
+            band_h = min(lh + base + mark, max(1.0, h))
+            ns = max(1, min(T["caption"], _round_int(mark * 0.8)))
             col_w = w / n
-            lh = round(T["caption"] * 1.25)
-            band_h = lh + self.d(12) + mark + self.d(16)
             track_y = y + lh + self.d(12) + mark / 2.0
             s.shape(x, y, w, band_h, fill="rule", role="timeline-band")
             if n > 1:
@@ -2886,7 +2885,7 @@ class _BaseStyle:
                     role="timeline-rule",
                 )
             body_top = y + band_h + self.d(12)
-            body_h = max(1.0, y + h - body_top)
+            body_h = y + h - body_top
             for i, pair in enumerate(pairs):
                 cx = x + col_w * (i + 0.5)
                 first = i == 0
@@ -2913,26 +2912,28 @@ class _BaseStyle:
                     color="ink", weight=W["label"], align="center", line_height=1.2,
                     role="timeline-time",
                 )
-                nh = (
-                    min(body_h * 0.32, self.est(pair.note, cw, T["footnote"], 1.3) + 2,
-                        max(0.0, body_h - self.d(8) - 1.0))
-                    if pair.note else 0.0
-                )
-                vh = max(1.0, body_h - (nh + self.d(8) if nh > 0 else 0.0))
-                vs = self.fit(pair.value, cw, vh, T["body"], T["footnote"], 1.35)
-                va = min(vh, self.fit_height(pair.value, cw, vs, 1.35, max_h=vh))
-                block = va + (self.d(8) + nh if nh > 0 else 0.0)
-                top = body_top + max(0.0, (body_h - block) / 2.0)
-                s.text(
-                    lx, top, cw, va, pair.value, font="body", size=vs, color="ink",
-                    weight=W["body"], align="center", line_height=1.35, role="timeline-body",
-                )
-                if pair.note and nh > 0:
-                    s.text(
-                        lx, top + va + self.d(8), cw, nh, pair.note, font="mono",
-                        size=T["footnote"], color="muted", weight=W["body"],
-                        align="center", line_height=1.3, role="timeline-note",
+                if body_h > 1.0:
+                    nh = (
+                        min(body_h * 0.32, self.est(pair.note, cw, T["footnote"], 1.3) + 2,
+                            max(0.0, body_h - self.d(8) - 1.0))
+                        if pair.note else 0.0
                     )
+                    vh = max(1.0, body_h - (nh + self.d(8) if nh > 0 else 0.0))
+                    vs = self.fit(pair.value, cw, vh, T["body"], T["footnote"], 1.35)
+                    va = min(vh, self.fit_height(pair.value, cw, vs, 1.35, max_h=vh))
+                    block = va + (self.d(8) + nh if nh > 0 else 0.0)
+                    top = body_top + max(0.0, (body_h - block) / 2.0)
+                    s.text(
+                        lx, top, cw, va, pair.value, font="body", size=vs, color="ink",
+                        weight=W["body"], align="center", line_height=1.35,
+                        role="timeline-body",
+                    )
+                    if pair.note and nh > 0:
+                        s.text(
+                            lx, top + va + self.d(8), cw, nh, pair.note, font="mono",
+                            size=T["footnote"], color="muted", weight=W["body"],
+                            align="center", line_height=1.3, role="timeline-note",
+                        )
             return
         row_h = h / n
         mark = min(T["caption"] * 1.8, row_h * 0.55)
@@ -2942,7 +2943,7 @@ class _BaseStyle:
         s.vline(rail_x, y + row_h / 2.0, h - row_h, "ink", max(2.0, lw), role="timeline-rule")
         tx = x + mark + self.d(20)
         tw = max(60.0, x + w - tx)
-        lh = round(T["caption"] * 1.25)
+        lh = float(round(T["caption"] * 1.25))
         for i, pair in enumerate(pairs):
             cy = y + row_h * (i + 0.5)
             first = i == 0
