@@ -296,3 +296,81 @@ def test_content_symbols_prefix_conservation_and_apostrophe_split() -> None:
     pieces = _split_top_level("Don't；甲；乙", "；;")
     assert pieces == ["Don't；", "甲；", "乙"]
     assert _split_top_level("'甲；乙'；丙", "；;") == ["'甲；乙'；", "丙"]
+
+
+def test_grapheme_width_quotes_markers_norm_and_budget_guards() -> None:
+    from pptforge.design.content_semantics import _split_top_level
+
+    assert _display_width("e\u0301") == 1
+    family = "👨‍👩‍👧‍👦"
+    assert _display_width(family) == 2
+    assert _display_width(family * 2) == 4
+    assert _display_width("👍🏽") == 2
+
+    assert _split_top_level('15"；甲；乙', "；;") == ['15"；', "甲；", "乙"]
+    assert _split_top_level("“未闭合；甲", "；;") == ["“未闭合；", "甲"]
+    assert _split_top_level('"甲；乙"；丙', "；;") == ['"甲；乙"；', "丙"]
+
+    units = [
+        _unit("page", 0, "• 12", size=9.0, left=11.8, top=7.1, width=0.8, height=0.26),
+        _unit("chapter", 1, "· 03", size=12.0, left=0.5, top=4.2, width=0.8, height=0.3),
+    ]
+    cleaned = clean_slide_units(
+        units,
+        slide_index=3,
+        profile=NoiseProfile(),
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    assert cleaned.kept == []
+    assert cleaned.skipped_counts == {"isolated_number": 1, "page_number": 1}
+    assert cleaned.raw_lines == ["• 12", "· 03"]
+
+    slides = []
+    for index in range(3):
+        slides.append(
+            [
+                _unit(
+                    f"s{index}",
+                    0,
+                    "CONFIDENTIAL" if index % 2 == 0 else "Confidential",
+                    size=9.0,
+                    left=1.0,
+                    top=7.2,
+                    width=4.0,
+                    height=0.26,
+                )
+            ]
+        )
+    profile = build_noise_profile(slides, slide_width=13.333, slide_height=7.5)
+    assert profile.repeated_texts == frozenset({"confidential"})
+    cleaned_norm = clean_slide_units(
+        slides[1],
+        slide_index=2,
+        profile=profile,
+        slide_width=13.333,
+        slide_height=7.5,
+    )
+    assert cleaned_norm.kept == []
+    assert cleaned_norm.skipped_counts == {"repeated_header_footer": 1}
+    assert cleaned_norm.raw_lines == ["Confidential"]
+
+    assert _complete_prefix("abc", 0) == ("", "abc")
+    assert _fit_card_value("甲", 1, 1) == ("", "甲")
+    notes: list[str] = []
+    fitted_pairs, trimmed_pairs = _fit_card_pairs(
+        [LabelValue(label="甲", value="乙")],
+        label_limit=1,
+        value_limit=1,
+        max_value_lines=1,
+        trimmed_notes=notes,
+    )
+    assert fitted_pairs == [] and trimmed_pairs >= 1 and notes
+    notes2: list[str] = []
+    budget_pairs, trimmed_budget = _trim_pair_budget(
+        [LabelValue(label="丙", value="丁")],
+        label_limit=1,
+        value_limit=1,
+        trimmed_notes=notes2,
+    )
+    assert budget_pairs == [] and trimmed_budget >= 1 and notes2

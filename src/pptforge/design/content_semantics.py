@@ -93,10 +93,6 @@ class CleanedSlide:
     raw_lines: list[str] = field(default_factory=list)
 
 
-def _norm_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
-
-
 def _compact(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
 
@@ -129,7 +125,7 @@ def build_noise_profile(
         for unit in units:
             if not _is_edge_band(unit, slide_height):
                 continue
-            key = _norm_text(unit.text)
+            key = _compact(unit.text)
             if len(key) < 2 or key in seen:
                 continue
             seen.add(key)
@@ -182,25 +178,6 @@ def clean_slide_units(
         text = unit.text.strip()
         if not text:
             continue
-        normalized_key = _norm_text(text)
-        if normalized_key in profile.repeated_texts and _is_edge_band(unit, slide_height):
-            skipped["repeated_header_footer"] += 1
-            raw_lines.append(text)
-            continue
-        if _is_page_number(text) and _is_edge_band(unit, slide_height):
-            skipped["page_number"] += 1
-            raw_lines.append(text)
-            continue
-        if _is_isolated_number(unit, slide_index, slide_height):
-            skipped["isolated_number"] += 1
-            raw_lines.append(text)
-            continue
-        has_word = bool(re.search(r"[\w\u4e00-\u9fff]", text))
-        has_code_punct = bool(re.search(r"[{}\[\]();=<>]", text))
-        if not has_word and not has_code_punct:
-            skipped["decorative_symbol"] += 1
-            raw_lines.append(text)
-            continue
         cleaned = text
         bullet_marked = unit.bullet_marked or bool(_LIST_MARKER_RE.match(cleaned))
         while _LIST_MARKER_RE.match(cleaned):
@@ -209,11 +186,45 @@ def clean_slide_units(
             skipped["decorative_symbol"] += 1
             raw_lines.append(text)
             continue
-        dedupe_key = (unit.element_id, _compact(cleaned))
-        if not dedupe_key[1]:
+        compact_text = _compact(cleaned)
+        if not compact_text:
             skipped["decorative_symbol"] += 1
             raw_lines.append(text)
             continue
+        if compact_text in profile.repeated_texts and _is_edge_band(unit, slide_height):
+            skipped["repeated_header_footer"] += 1
+            raw_lines.append(text)
+            continue
+        if _is_page_number(cleaned) and _is_edge_band(unit, slide_height):
+            skipped["page_number"] += 1
+            raw_lines.append(text)
+            continue
+        probe_unit = unit
+        if cleaned != text:
+            probe_unit = SemanticUnit(
+                element_id=unit.element_id,
+                source_kind=unit.source_kind,
+                order=unit.order,
+                paragraph_index=unit.paragraph_index,
+                text=cleaned,
+                size=unit.size,
+                left=unit.left,
+                top=unit.top,
+                width=unit.width,
+                height=unit.height,
+                bullet_marked=bullet_marked,
+            )
+        if _is_isolated_number(probe_unit, slide_index, slide_height):
+            skipped["isolated_number"] += 1
+            raw_lines.append(text)
+            continue
+        has_word = bool(re.search(r"[\w\u4e00-\u9fff]", cleaned))
+        has_code_punct = bool(re.search(r"[{}\[\]();=<>]", cleaned))
+        if not has_word and not has_code_punct:
+            skipped["decorative_symbol"] += 1
+            raw_lines.append(text)
+            continue
+        dedupe_key = (unit.element_id, compact_text)
         if dedupe_key in seen_shape_text:
             duplicate_count += 1
             raw_lines.append(text)
@@ -301,16 +312,19 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
                 if buffer:
                     pieces.append(buffer)
                     buffer = ""
-                rest = segment
-                while rest:
-                    chunk, tail = _bounded_grapheme_prefix(
-                        rest, limit, char_mode=True
-                    )
-                    if not chunk:
-                        pieces.append(rest)
-                        break
-                    pieces.append(chunk)
-                    rest = tail
+                clusters = _grapheme_clusters(segment)
+                chunk: list[str] = []
+                chunk_chars = 0
+                for cluster in clusters:
+                    cluster_len = len(cluster)
+                    if chunk and chunk_chars + cluster_len > limit:
+                        pieces.append("".join(chunk))
+                        chunk = []
+                        chunk_chars = 0
+                    chunk.append(cluster)
+                    chunk_chars += cluster_len
+                if chunk:
+                    pieces.append("".join(chunk))
                 continue
             if buffer and len(buffer) + len(segment) > limit:
                 pieces.append(buffer)
@@ -333,7 +347,6 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
     if current:
         chunks.append(current)
     return chunks or [text[:limit]]
-
 
 def _split_items(items: Sequence[str]) -> list[str]:
     out: list[str] = []
@@ -360,61 +373,7 @@ STAT_NOTE_UNITS = 24
 STAT_TEXT_UNITS = 80
 
 
-def _display_width(text: str) -> int:
-    total = 0
-    for ch in text:
-        if ch == "\n":
-            total += 10
-        elif unicodedata.east_asian_width(ch) in ("W", "F"):
-            total += 2
-        else:
-            total += 1
-    return total
-
-
-def _split_top_level(text: str, delimiters: str) -> list[str]:
-    """按顶层分隔符切分（忽略括号/引号内分隔符），保留分隔符。"""
-    pieces: list[str] = []
-    buffer: list[str] = []
-    depth = 0
-    quote_close = ""
-    closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
-    for index, ch in enumerate(text):
-        buffer.append(ch)
-        if quote_close:
-            if ch == quote_close:
-                quote_close = ""
-            continue
-        if ch in ("（", "(", "【", "[", "《"):
-            depth += 1
-        elif ch in ("）", ")", "】", "]", "》"):
-            depth = max(0, depth - 1)
-        elif ch in closer_map:
-            if ch == "'":
-                previous = text[index - 1] if index > 0 else ""
-                following = text[index + 1] if index + 1 < len(text) else ""
-                if (
-                    previous
-                    and (previous.isalnum() or previous == "_")
-                    or not following
-                    or following.isspace()
-                ):
-                    pass
-                else:
-                    quote_close = "'"
-            else:
-                quote_close = closer_map[ch]
-        if depth == 0 and not quote_close and ch in delimiters:
-            pieces.append("".join(buffer))
-            buffer = []
-    if buffer:
-        pieces.append("".join(buffer))
-    return [piece for piece in pieces if piece.strip()]
-
-
-def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) -> tuple[str, str]:
-    if not text or limit <= 0:
-        return "", text
+def _grapheme_clusters(text: str) -> list[str]:
     clusters: list[str] = []
     join_next = False
     for ch in text:
@@ -437,15 +396,82 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
         else:
             clusters.append(ch)
         join_next = ch == "\u200d"
-    result = ""
-    for cluster in clusters:
-        candidate = result + cluster
-        size = len(candidate) if char_mode else _display_width(candidate)
-        if size > limit:
-            break
-        result = candidate
-    return result, text[len(result) :]
+    return clusters
 
+
+def _cluster_width(cluster: str) -> int:
+    if not cluster:
+        return 0
+    first = cluster[0]
+    if first == "\n":
+        return 10
+    codepoint = ord(first)
+    if (
+        unicodedata.category(first) in ("Mn", "Me", "Cf")
+        or first in ("\ufe0e", "\ufe0f")
+        or 0x1F3FB <= codepoint <= 0x1F3FF
+    ):
+        return 0
+    if unicodedata.east_asian_width(first) in ("W", "F"):
+        return 2
+    return 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_cluster_width(cluster) for cluster in _grapheme_clusters(text))
+
+
+def _split_top_level(text: str, delimiters: str) -> list[str]:
+    """按顶层分隔符切分（忽略括号/成对引号内分隔符），保留分隔符。"""
+    pieces: list[str] = []
+    buffer: list[str] = []
+    depth = 0
+    quote_close = ""
+    closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    for index, ch in enumerate(text):
+        buffer.append(ch)
+        if quote_close:
+            if ch == quote_close:
+                quote_close = ""
+            continue
+        if ch in ("（", "(", "【", "[", "《"):
+            depth += 1
+        elif ch in ("）", ")", "】", "]", "》"):
+            depth = max(0, depth - 1)
+        elif ch in closer_map:
+            closing = closer_map[ch]
+            if ch == "'":
+                previous = text[index - 1] if index > 0 else ""
+                following = text[index + 1] if index + 1 < len(text) else ""
+                if previous and (previous.isalnum() or previous == "_"):
+                    continue
+                if not following or following.isspace():
+                    continue
+            if closing in text[index + 1 :]:
+                quote_close = closing
+        if depth == 0 and not quote_close and ch in delimiters:
+            pieces.append("".join(buffer))
+            buffer = []
+    if buffer:
+        pieces.append("".join(buffer))
+    return [piece for piece in pieces if piece.strip()]
+
+
+def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) -> tuple[str, str]:
+    if not text or limit <= 0:
+        return "", text
+    clusters = _grapheme_clusters(text)
+    parts: list[str] = []
+    total = 0
+    consumed = 0
+    for cluster in clusters:
+        width = len(cluster) if char_mode else _cluster_width(cluster)
+        if total + width > limit:
+            break
+        parts.append(cluster)
+        total += width
+        consumed += len(cluster)
+    return "".join(parts), text[consumed:]
 
 def _complete_prefix(
     text: str, limit: int, *, char_mode: bool = False, split_colon: bool = True
@@ -456,7 +482,11 @@ def _complete_prefix(
     def size(value: str) -> int:
         return len(value) if char_mode else _display_width(value)
 
-    if not cleaned or limit <= 0 or size(cleaned) <= limit:
+    if not cleaned:
+        return "", ""
+    if limit <= 0:
+        return "", cleaned
+    if size(cleaned) <= limit:
         return cleaned, ""
     units = _split_top_level(cleaned, "\n。！？!?；;|｜")
     pieces: list[str] = []
@@ -733,9 +763,8 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         else:
             stopped = True
             remainder_parts.append(unit)
-    if not lines and units:
-        lines = [units[0]]
-        remainder_parts = units[1:]
+    if not lines:
+        return "", cleaned
     remainder = "".join(remainder_parts).strip()
     normalized_lines = [line.strip() for line in lines if line.strip()]
     if remainder and normalized_lines:
@@ -787,13 +816,9 @@ def _fit_card_pairs(
                 for tail in (label_tail, value_tail, note_tail):
                     if tail:
                         trimmed_notes.append(tail)
-        out.append(
-            LabelValue(
-                label=label or pair.label,
-                value=value or pair.value,
-                note=note,
-            )
-        )
+        if not label or not value:
+            continue
+        out.append(LabelValue(label=label, value=value, note=note))
     return out, trimmed
 
 
@@ -819,13 +844,9 @@ def _trim_pair_budget(
                 for tail in (label_tail, value_tail, note_tail):
                     if tail:
                         trimmed_notes.append(tail)
-        out.append(
-            LabelValue(
-                label=label or pair.label,
-                value=value or pair.value,
-                note=note,
-            )
-        )
+        if not label or not value:
+            continue
+        out.append(LabelValue(label=label, value=value, note=note))
     return out, trimmed
 
 
@@ -844,7 +865,8 @@ def _trim_items_budget(
             trimmed += 1
             if trimmed_notes is not None:
                 trimmed_notes.append(tail)
-        out.append(visible or item)
+        if visible:
+            out.append(visible)
     return out, trimmed
 
 
