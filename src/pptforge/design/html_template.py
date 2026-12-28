@@ -1255,16 +1255,24 @@ def _summarize_slide(slide: SlideSpec) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _diagram_style(ctx: _Context) -> DiagramStyle:
+def _diagram_style(ctx: _Context, *, compact: bool = False) -> DiagramStyle:
     caption = ctx.type_px["caption"]
     footnote = ctx.type_px["footnote"]
     line_px = max(1, ctx.hairline_px)
     group_px = max(1, footnote)
-    node_min_w = max(ctx.col(1), caption * 4)
-    node_max_w = max(node_min_w, ctx.col(3))
-    node_max_h = max(ctx.type_px["body"] * 3, caption * 3)
-    node_pad = max(1, ctx.spx("xs"))
-    group_pad = max(1, ctx.spx("xs"))
+    if compact:
+        node_pad = group_pad = node_gap = group_gap = 1
+        node_min_w = max(3, caption * 2)
+        node_max_w = max(node_min_w, ctx.col(2))
+        node_max_h = max(ctx.type_px["body"] * 2, caption * 2)
+    else:
+        node_min_w = max(ctx.col(1), caption * 4)
+        node_max_w = max(node_min_w, ctx.col(3))
+        node_max_h = max(ctx.type_px["body"] * 3, caption * 3)
+        node_pad = max(1, ctx.spx("xs"))
+        group_pad = max(1, ctx.spx("xs"))
+        node_gap = max(1, ctx.spx("sm"))
+        group_gap = ctx.layout_gap("row_gap_px")
     band = math.ceil(group_px * 2.4 + 2 * max(2.0, float(line_px * 2)))
     min_gap = 2 * group_pad + band + 4 * line_px
     return DiagramStyle(
@@ -1277,9 +1285,9 @@ def _diagram_style(ctx: _Context) -> DiagramStyle:
         node_max_w=node_max_w,
         node_max_h=node_max_h,
         node_pad=node_pad,
-        node_gap=max(1, ctx.spx("sm")),
+        node_gap=node_gap,
         group_pad=group_pad,
-        group_gap=ctx.layout_gap("row_gap_px"),
+        group_gap=group_gap,
         layer_gap=max(ctx.layout_gap("column_gap_px"), min_gap),
         line_px=line_px,
     )
@@ -1575,7 +1583,18 @@ class _BaseStyle:
             ),
             None,
         )
-        support = next((e for e in elements if e.kind == "kv" and e.pairs), None)
+        support = next(
+            (
+                e
+                for e in elements
+                if e.kind == "kv"
+                and e.pairs
+                and not e.title.strip()
+                and not e.caption.strip()
+                and not e.text.strip()
+            ),
+            None,
+        )
         if statement is not None and support is not None and len(elements) == 2:
             self.statement_split(
                 s, statement, support, self.ctx.mx, content_top, self.ctx.content_w, height
@@ -1819,14 +1838,15 @@ class _BaseStyle:
             col_w = w / n
             label_h = round(self.type["caption"] * 1.25)
             track_y = y + label_h + self.d(12) + mark / 2.0
-            s.hline(
-                x + col_w / 2.0,
-                track_y,
-                w - col_w,
-                "rule",
-                max(2.0, line_px),
-                role="timeline-rule",
-            )
+            if n > 1:
+                s.hline(
+                    x + col_w / 2.0,
+                    track_y,
+                    w - col_w,
+                    "rule",
+                    max(2.0, line_px),
+                    role="timeline-rule",
+                )
             for idx, pair in enumerate(pairs):
                 cx = x + col_w * (idx + 0.5)
                 first = idx == 0
@@ -2311,9 +2331,40 @@ class _BaseStyle:
         spec = element.diagram
         if not isinstance(spec, DiagramSpec) or h <= 1:
             return
-        layout = layout_diagram(
-            spec, x=x, y=y, width=w, height=h, style=_diagram_style(self.ctx)
-        )
+        try:
+            layout = layout_diagram(
+                spec, x=x, y=y, width=w, height=h, style=_diagram_style(self.ctx)
+            )
+        except DesignValidationError:
+            try:
+                layout = layout_diagram(
+                    spec,
+                    x=x,
+                    y=y,
+                    width=w,
+                    height=h,
+                    style=_diagram_style(self.ctx, compact=True),
+                )
+            except DesignValidationError:
+                outline = " · ".join(node.label for node in spec.nodes)
+                size = self.fit(
+                    outline, w, h, self.type["body"], self.type["footnote"], 1.4
+                )
+                height = self.fit_height(outline, w, size, 1.4, max_h=h)
+                s.text(
+                    x,
+                    y,
+                    w,
+                    height,
+                    outline,
+                    font="body",
+                    size=size,
+                    color="ink",
+                    weight=self.weights["body"],
+                    line_height=1.4,
+                    role="diagram-fallback",
+                )
+                return
         hair = float(self.ctx.hairline_px)
         for box in layout.boxes:
             if box.role == "diagram-group":

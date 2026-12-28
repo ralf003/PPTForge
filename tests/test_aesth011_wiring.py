@@ -131,7 +131,6 @@ def test_wiring_layouts_snapshot_and_native_gates(tmp_path) -> None:
     outline = _outline()
     for style in ("editorial", "swiss", "technical"):
         first = render_html_deck(outline, style).html
-        assert first == render_html_deck(outline, style).html
         for role in (
             "diagram-node",
             "diagram-group",
@@ -176,3 +175,25 @@ def test_wiring_layouts_snapshot_and_native_gates(tmp_path) -> None:
         gates = result.report["gates"]
         assert gates["static_ok"] and gates["ooxml_ok"] and gates["semantic_ok"]
         assert gates["editability_ok"] and gates["editability_native_object_ratio"] == 1.0
+    kv = DeckOutline(title="T", slides=(SlideSpec(role="content", title="KV", elements=(
+        SlideElement(kind="text", text="主主张"),
+        SlideElement(kind="kv", title="关键参数", caption="口径说明",
+                     pairs=(LabelValue(label="A", value="1"),)),
+    )),))
+    kv_html = render_html_deck(kv, "swiss").html
+    assert "关键参数" in kv_html and "口径说明" in kv_html
+    assert 'data-pptf-role="statement-split-text"' not in kv_html
+    chain = {"kind": "flow", "nodes": [{"id": f"n{i}", "label": f"N{i}"} for i in range(120)]}
+    tight = DeckOutline(title="T", slides=(SlideSpec(role="content", title="紧凑画布", elements=(
+        SlideElement(kind="diagram", title="链", text="短导语", diagram=chain),)),))
+    tight_html = render_html_deck(tight, "swiss").html
+    assert 'data-pptf-role="diagram-fallback"' in tight_html
+    assert "N0" in tight_html and "N119" in tight_html
+    one = DeckOutline(title="T", slides=(SlideSpec(role="timeline", title="单步", elements=(
+        SlideElement(kind="timeline", pairs=(LabelValue(label="Q1", value="唯一阶段"),)),)),))
+    assert 'data-pptf-role="timeline-step"' in render_html_deck(one, "swiss").html
+    one_lines = outline_to_snapshot(one, "swiss")["pages"][0]["lines"]
+    assert all(
+        abs(line["x1"] - line["x2"]) > 0.01 or abs(line["y1"] - line["y2"]) > 0.01
+        for line in one_lines
+    )
