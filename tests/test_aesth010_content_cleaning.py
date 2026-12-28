@@ -526,3 +526,41 @@ def test_grapheme_flags_archive_prefix_and_pair_surviving_side() -> None:
     )
     assert budget_pairs == [] and trimmed_budget >= 1
     assert "A" in notes2 and "乙" in notes2
+
+
+def test_archive_early_exit_newline_conservation_and_constants_runtime() -> None:
+    from pptforge.design.content_semantics import (
+        CARD_LABEL_UNITS,
+        STAT_NOTE_UNITS,
+        _fit_card_value,
+        _pair_bullet_text,
+        _trim_pair_budget,
+        archive_lines_from_raw,
+    )
+
+    exhausted = _extract_archive_lines(
+        ["raw-line"], extra=["x" * 5998, "y" * 600, "z"]
+    )
+    assert isinstance(exhausted, tuple)
+    assert isinstance(archive_lines_from_raw(["raw"]), tuple)
+    assert exhausted == ("x" * 5998,)
+    capped = _extract_archive_lines(["raw"], extra=["x" * 5999, "y"])
+    assert isinstance(capped, tuple) and capped == ("x" * 5999,)
+    assert _extract_archive_lines(["raw"], extra=["x" * 6000]) == ("x" * 5999,)
+
+    visible, remainder = _fit_card_value("甲\n乙", 26, 2)
+    assert visible + remainder == "甲\n乙"
+    assert "\n" in visible
+    spaces_visible, spaces_remainder = _fit_card_value("甲  乙", 26, 2)
+    assert spaces_visible + spaces_remainder == "甲  乙"
+    long_spaces = "甲" * 14 + "  乙" * 6
+    lines_visible, lines_remainder = _fit_card_value(long_spaces, 10, 2)
+    assert lines_visible.replace("\n", "") + lines_remainder == long_spaces
+
+    assert CARD_LABEL_UNITS == 18
+    assert STAT_NOTE_UNITS == 24
+    pairs, trimmed = _trim_pair_budget(
+        [LabelValue(label="A", value="B", note="N" * 30)], value_limit=60
+    )
+    assert trimmed >= 1 and pairs and _display_width(pairs[0].note) <= 24
+    assert "A" in _pair_bullet_text(LabelValue(label="A", value="B", note="N"))

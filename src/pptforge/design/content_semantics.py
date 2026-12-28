@@ -609,7 +609,7 @@ def _extract_archive_lines(
         nonlocal total_lines, total_chars
         for line in source:
             if total_lines >= MAX_ARCHIVE_LINES:
-                return
+                break
             cleaned = line.strip()
             if not cleaned:
                 continue
@@ -619,7 +619,7 @@ def _extract_archive_lines(
             if total_chars + len(cleaned) + 1 > MAX_ARCHIVE_CHARS:
                 remaining = MAX_ARCHIVE_CHARS - total_chars - 1
                 if remaining <= 0:
-                    return
+                    break
                 prefix, _ = _bounded_grapheme_prefix(
                     cleaned, remaining, char_mode=True
                 )
@@ -713,7 +713,7 @@ def _split_brackets(text: str) -> list[str]:
 
 
 def _split_ws_chunks(text: str, limit: int) -> list[str]:
-    tokens = re.findall(r"\S+\s*", text)
+    tokens = re.findall(r"\s*\S+|\s+$", text)
     if not tokens:
         return [text] if text.strip() else []
     merged_tokens: list[str] = []
@@ -746,7 +746,7 @@ def _split_ws_chunks(text: str, limit: int) -> list[str]:
         else:
             out.append(current)
             current = token
-    if current.strip():
+    if current:
         out.append(current)
     return out
 
@@ -755,7 +755,7 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
     units: list[str] = []
     openers = "（(【[《"
     closers = "）)】]》"
-    normalized = text.replace("\n", "；")
+    normalized = text
     urls = re.findall(r"https?://[A-Za-z0-9._~:/?#@!$&*+;=%-]+", normalized)
     placeholders: dict[str, str] = {}
     for idx, url in enumerate(urls):
@@ -769,7 +769,7 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
                 value = value.replace(placeholder, url)
         return value
 
-    for unit in _split_top_level(normalized, "。！？!?；;|｜"):
+    for unit in _split_top_level(normalized, "\n。！？!?；;|｜"):
         if _display_width(unit) <= limit:
             units.append(unit)
             continue
@@ -826,7 +826,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             continue
         width = _display_width(unit)
         if width > limit:
-            stripped_unit = unit.strip()
+            stripped_unit = unit
             if not lines:
                 bounded, tail = _bounded_grapheme_prefix(stripped_unit, limit)
                 if not bounded:

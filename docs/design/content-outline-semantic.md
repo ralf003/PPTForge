@@ -17,6 +17,6 @@
 
 ## 2. 本步验证（干净 venv `civenv-aesth010`）
 
-- `ruff check src tests`、`mypy src`、`pytest` 全绿：旧测试 1019 + 新增基础单元测试 12（`tests/test_aesth010_content_cleaning.py`，无 skip）= 1031（A1 6 + A2 6）。
+- `ruff check src tests`、`mypy src`、`pytest` 全绿：旧测试 1019 + 新增基础单元测试 13（`tests/test_aesth010_content_cleaning.py`，无 skip）= 1032（A1 6 + A2 7）。
 - 覆盖：严格边缘带/重复页脚/高正文保留/仅 skipped 原文入 `raw_lines`；同 shape 去重与跨 shape KPI；小号 KPI/页序等值/边带高框/40–99 页码数字规则与真页码归档；显示宽度有界前缀（无 `…`，纯标点前缀也受 limit 约束）、卡片行宽/斜杠迁移/前缀顺序/超长值填满当前行剩余宽度且 tail 即 stop；grapheme/ZWJ/组合 mark 安全切分，flag/keycap/VS16/ZWJ emoji 宽 2；归档超长行按 grapheme 前缀入剩余预算；pair 丢弃时存活侧进 trimmed_notes；warning code sanitize + 安全计数；`• 12`/`· 03` 先去列表标记再判页码/孤立数字；跨页重复大小写/NFKC 归一；预算不复活超长原文。note 前缀与 tail 归档、bullet/兜底 tail 归档；归档行/字符预算下 extra 优先。
-- 后续 PR B/C 将保持本原语行为不变，仅增补聚类重建与 `content_outline.py` 集成；完整行为与 1036 tests 覆盖由 A+B+C 合计等价承接（本步 Part A 单独 1031 tests）。
+- 后续 PR B/C 将保持本原语行为不变，仅增补聚类重建与 `content_outline.py` 集成；完整行为与 1036 tests 覆盖由 A+B+C 合计等价承接（本步 Part A 单独 1032 tests）。
