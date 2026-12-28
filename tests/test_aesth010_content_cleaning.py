@@ -493,3 +493,30 @@ def test_grapheme_flags_archive_prefix_and_pair_surviving_side() -> None:
     )
     assert budget_pairs == [] and trimmed_budget >= 1
     assert "A" in notes2 and "乙" in notes2
+
+
+def test_keycap_grapheme_newline_width_and_prefix_conservation() -> None:
+    from pptforge.design.content_semantics import (
+        _bounded_grapheme_prefix,
+        _split_long_text,
+        _trim_to_width,
+    )
+
+    keycap = "1\ufe0f\u20e3"
+    chunks = _split_long_text(keycap * 3, 2)
+    assert len(chunks) == 3
+    assert all(chunk == keycap for chunk in chunks)
+    assert all(not chunk.startswith("\u20e3") for chunk in chunks)
+    bounded, tail = _bounded_grapheme_prefix(keycap + "x", 2, char_mode=True)
+    assert bounded == keycap
+    assert tail == "x"
+
+    full = _trim_to_width("a\nb\nc\nd", 24)
+    assert full == ("a\nb\nc\nd", "")
+    visible, remainder = _trim_to_width("a\nb\nc\nd", 5)
+    assert visible + remainder == "a\nb\nc\nd"
+    assert "\n" in remainder
+
+    long_visible, long_remainder = _trim_to_width("甲乙\n丙丁\n戊己", 8)
+    assert long_visible + long_remainder == "甲乙\n丙丁\n戊己"
+    assert _display_width("a\nb") == _display_width("a") + 2 + _display_width("b")

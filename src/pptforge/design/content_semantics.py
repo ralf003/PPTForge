@@ -399,6 +399,9 @@ STAT_NOTE_UNITS = 24
 STAT_TEXT_UNITS = 80
 
 
+_NEWLINE_DISPLAY_WIDTH = 2
+
+
 def _grapheme_clusters(text: str) -> list[str]:
     clusters: list[str] = []
     join_next = False
@@ -414,6 +417,7 @@ def _grapheme_clusters(text: str) -> list[str]:
             join_next
             or ch == "\u200d"
             or unicodedata.combining(ch)
+            or unicodedata.category(ch) in ("Mn", "Me")
             or ch in ("\ufe0e", "\ufe0f")
             or 0x1F3FB <= codepoint <= 0x1F3FF
             or regional_pair
@@ -430,7 +434,7 @@ def _cluster_width(cluster: str) -> int:
         return 0
     first = cluster[0]
     if first == "\n":
-        return 10
+        return _NEWLINE_DISPLAY_WIDTH
     codepoint = ord(first)
     if (
         unicodedata.category(first) in ("Mn", "Me", "Cf")
@@ -453,7 +457,9 @@ def _display_width(text: str) -> int:
     return sum(_cluster_width(cluster) for cluster in _grapheme_clusters(text))
 
 
-def _split_top_level(text: str, delimiters: str) -> list[str]:
+def _split_top_level(
+    text: str, delimiters: str, *, keep_whitespace: bool = False
+) -> list[str]:
     """按顶层分隔符切分（忽略括号/成对引号内分隔符），保留分隔符。"""
     pieces: list[str] = []
     buffer: list[str] = []
@@ -486,6 +492,8 @@ def _split_top_level(text: str, delimiters: str) -> list[str]:
             buffer = []
     if buffer:
         pieces.append("".join(buffer))
+    if keep_whitespace:
+        return pieces
     return [piece for piece in pieces if piece.strip()]
 
 
@@ -499,6 +507,9 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
     for cluster in clusters:
         width = len(cluster) if char_mode else _cluster_width(cluster)
         if total + width > limit:
+            if char_mode and consumed == 0:
+                parts.append(cluster)
+                consumed += len(cluster)
             break
         parts.append(cluster)
         total += width
@@ -509,7 +520,7 @@ def _complete_prefix(
     text: str, limit: int, *, char_mode: bool = False, split_colon: bool = True
 ) -> tuple[str, str]:
     """保留完整分句/短语前缀（不生成机械省略号）；返回 (可见文本, 余下文本)。"""
-    cleaned = text.strip()
+    cleaned = text
 
     def size(value: str) -> int:
         return len(value) if char_mode else _display_width(value)
@@ -520,14 +531,16 @@ def _complete_prefix(
         return "", cleaned
     if size(cleaned) <= limit:
         return cleaned, ""
-    units = _split_top_level(cleaned, "\n。！？!?；;|｜")
+    units = _split_top_level(
+        cleaned, "\n。！？!?；;|｜", keep_whitespace=True
+    )
     pieces: list[str] = []
     sub_delimiters = "，,、：:" if split_colon else "，,、"
     for unit in units:
         if size(unit) <= limit:
             pieces.append(unit)
             continue
-        sub_parts = _split_top_level(unit, sub_delimiters)
+        sub_parts = _split_top_level(unit, sub_delimiters, keep_whitespace=True)
         if len(sub_parts) == 1:
             pieces.append(unit)
         else:
@@ -539,33 +552,30 @@ def _complete_prefix(
             visible += piece
         else:
             rest.append(piece)
-    visible = visible.strip()
-    remainder = "".join(rest).strip()
+    remainder = "".join(rest)
     if not visible and pieces:
-        first = pieces[0].strip()
+        first = pieces[0]
         if size(first) > limit:
             bounded, tail = _bounded_grapheme_prefix(
                 first, limit, char_mode=char_mode
             )
+            if not bounded:
+                return "", cleaned
             visible = bounded
-            remainder = (tail + "".join(pieces[1:])).strip()
+            remainder = tail + "".join(pieces[1:])
         else:
             visible = first
-            remainder = "".join(pieces[1:]).strip()
+            remainder = "".join(pieces[1:])
     if remainder:
-        stripped = visible.rstrip().rstrip("，,、；;：:|｜")
+        stripped = visible.rstrip(" \t\r\n，,、；;：:|｜")
         if stripped:
             suffix = visible[len(stripped) :]
             visible = stripped
             if suffix:
                 remainder = suffix + remainder
     if not visible:
-        prefix, tail = _bounded_grapheme_prefix(cleaned, limit, char_mode=char_mode)
-        if prefix:
-            return prefix.strip() or prefix, (tail + " " + remainder).strip()
-        return "", cleaned
+        return "", remainder or cleaned
     return visible, remainder
-
 
 def _trim_to_width(
     text: str, limit: int, *, split_colon: bool = True
