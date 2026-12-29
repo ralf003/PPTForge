@@ -28,3 +28,17 @@ def test_atom_helpers():
     assert "tC" in its[-1]
     sm, dr = cs._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
     assert sm and cs._display_width(sm) <= 20 and any("let y" in x for x in dr)
+    va = at("card", "a", "1", left=1, top=1, width=2, height=1)
+    vb = at("card", "b", "2", left=1, top=1.2, width=2, height=1, order=1)
+    assert len(cs._compress_blocks_to_bullets([va, vb])[0]) == 2
+    ha = p("a：", 1, .4)
+    hb = at("plain", items=("b",), top=1, left=3.1, width=2, height=.4, order=1)
+    hg = cs._mfa([ha, hb], merged_flag=[])
+    assert len(hg) == 1 and hg[0].width > 4
+    fg = cs._mfa([p("a：", 1, .4), p("b", 1.45, .4, 1), p("，c", 1.9, .4, 2)], merged_flag=[])
+    assert len(fg) == 1 and "c" in fg[0].items[0]
+    h1 = at("card", "H1", "x", top=1, width=2, height=.3)
+    h2 = at("card", "H2", "x", top=1, width=2, height=.3)
+    tg = at("stat", "L", "12%", note="n", top=1.4, width=2, height=1, order=2)
+    cs._ah([h1, h2, tg], merged_flag=[])
+    assert tg.label == "H1：x" and "H2" not in tg.note

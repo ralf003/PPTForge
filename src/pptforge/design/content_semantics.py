@@ -1221,8 +1221,8 @@ def _pps(text: str) -> tuple[str, str] | None:
     lab, val = m.group(1).strip(), m.group(2).strip()
     if not lab or not val or len(lab) > 18 or len(val) > 80:
         return None
-    if (len(val) > 20 and not re.search(r"\d", val)) or _SENTENCE_PUNCT_RE.search( lab
-    ) or _SENTENCE_PUNCT_RE.search(val):
+    if (len(val) > 20 and not re.search(r"\d", val)) or _SP.search( lab
+    ) or _SP.search(val):
         return None
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", lab) or re.match(r"^https?$", lab, re.I):
         return None
@@ -1309,7 +1309,7 @@ def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
         oth = [x for i, x in enumerate(xs) if i != mi]
         lab, nts = "", []
         for x in oth:
-            if not lab and len(x) <= 48 and not _SENTENCE_END_RE.search(x):
+            if not lab and len(x) <= 48 and not _SE.search(x):
                 lab = x
             else:
                 nts.append(x)
@@ -1318,11 +1318,11 @@ def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
         return [_At("stat", label=lab or mt, value=mt, note=_jp(nts, " "), **g)]
     fg = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
     x0 = xs[0]
-    fl = (not ps[0].bullet and len(x0) <= 30 and not _SENTENCE_END_RE.search(x0)
-                 and (bool(_HEADING_NUMBER_RE.match(x0)) or bool(_DL.match(x0.strip()))
+    fl = (not ps[0].bullet and len(x0) <= 30 and not _SE.search(x0)
+                 and (bool(_HN.match(x0)) or bool(_DL.match(x0.strip()))
                       or (len(x0) <= 16 and not re.search(r"\d", x0)
-                          and not _SENTENCE_PUNCT_RE.search(x0))))
-    sh = fl and not _FRAGMENT_END_RE.search(x0)
+                          and not _SP.search(x0))))
+    sh = fl and not _FE.search(x0)
     if fg or sh or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
         return [_At("plain", items=(x0,), **g)] if len(xs) == 1 else [
             _At("card", label=x0, value=_jp(xs[1:], "；"), **g) ]
@@ -1347,12 +1347,12 @@ def _ac(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
         kd.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
         if o.kind == "plain" and len(o.items) == 1:
             o.kind, o.label = "card", o.items[0]
-            o.value = _jp([_atom_bullet_text(c) for c in kd], "；")
+            o.value = _jp([_abt(c) for c in kd], "；")
             for c in kd:
                 c.consumed = True
             merged_flag.append(len(kd))
         elif o.kind in ("card", "stat"):
-            ad = [t for c in kd if (t := _atom_bullet_text(c))]
+            ad = [t for c in kd if (t := _abt(c))]
             if ad:
                 o.value = _jp([o.value, *ad], "；")
                 for c in kd:
@@ -1364,13 +1364,13 @@ def _ac(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
 def _iha(a: _At) -> bool:
     if a.kind == "card" and 0 < a.height <= 0.45 and a.value:
         t = a.display_text()
-        return len(t) <= 64 and not _SENTENCE_END_RE.search(t)
+        return len(t) <= 64 and not _SE.search(t)
     if a.kind != "plain" or len(a.items) != 1:
         return False
     t = a.items[0]
-    if len(t) > 64 or _SENTENCE_END_RE.search(t):
+    if len(t) > 64 or _SE.search(t):
         return False
-    return not (_FRAGMENT_END_RE.search(t) and len(t) > 24) and (a.size <= 0 or a.size >= 9.0)
+    return not (_FE.search(t) and len(t) > 24) and (a.size <= 0 or a.size >= 9.0)
 
 
 def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
@@ -1384,7 +1384,8 @@ def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
         if h.consumed:
             continue
         tx = h.display_text() if h.kind == "card" else (h.items[0] if h.items else "")
-        cs = [a for a in ts if a is not h and not a.consumed and -0.08 <= a.top - h.bottom <= 0.55
+        cs = [a for a in ts if a is not h and not a.consumed and not a.group_id
+              and -0.08 <= a.top - h.bottom <= 0.55
               and min(a.right, h.right) - max(a.left, h.left) > 0.15]
         if not cs:
             continue
@@ -1399,14 +1400,14 @@ def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
                           >= min(a.width, h.width) * 0.4] or rw[:1]
             n = 0
             for a in ch:
-                if _apply_heading(a, tx):
+                if _aph(a, tx):
                     a.group_id = gi
                     n += 1
             if n:
                 h.consumed = True
                 merged_flag.append(n)
             continue
-        if _apply_heading(rw[0], tx):
+        if _aph(rw[0], tx):
             rw[0].group_id = gi
             h.consumed = True
             merged_flag.append(1)
@@ -1459,19 +1460,20 @@ def _mfa(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
             if cr.size > 0 and nx.size > 0 and abs(cr.size - nx.size) > 2.5:
                 continue
             pv, nxt = it[-1], nx.items[0]
-            if not (_FRAGMENT_END_RE.search(pv) or _CONTINUATION_START_RE.match(nxt)):
-                break
+            if not (_FE.search(pv) or _CS.match(nxt)):
+                if sk:
+                    break
+                continue
             it[-1] = _join_fragments(pv, nxt)
             if len(nx.items) > 1:
                 it.extend(nx.items[1:])
             ud.add(id(nx))
             nx.consumed = True
             cr.value, cr.items = it[-1], tuple(it)
-            bot = max(cr.bottom, nx.bottom)
-            cr.top = min(cr.top, nx.top)
-            cr.height = bot - cr.top
+            x0, y0 = min(cr.left, nx.left), min(cr.top, nx.top)
+            x1, y1 = max(cr.right, nx.right), max(cr.bottom, nx.bottom)
+            cr.left, cr.top, cr.width, cr.height = x0, y0, x1 - x0, y1 - y0
             mg += 1
-            break
     if mg:
         merged_flag.append(mg)
     return [a for a in at if not a.consumed]
@@ -1556,7 +1558,8 @@ def _compress_blocks_to_bullets(at: Sequence[_At]) -> tuple[list[str], int]:
     rs = [*cd, *[a for a in at if a.kind == "plain"]]
     for a in sorted(rs, key=lambda a: (a.top, a.left, a.order)):
         for b in bs:
-            if abs(a.top - min(m.top for m in b)) <= 0.32:
+            if all(min(a.bottom, m.bottom) - max(a.top, m.top) > 0.02
+                   and (a.left >= m.right - 0.05 or m.left >= a.right - 0.05) for m in b):
                 b.append(a)
                 break
         else:
@@ -1565,9 +1568,9 @@ def _compress_blocks_to_bullets(at: Sequence[_At]) -> tuple[list[str], int]:
     for b in bs:
         b.sort(key=lambda a: (a.left, a.order))
         if len(b) == 1:
-            it.append(_atom_bullet_text(b[0]))
+            it.append(_abt(b[0]))
         else:
-            it.append(_jp([t for m in b if (t := _atom_bullet_text(m))], "；"))
+            it.append(_jp([t for m in b if (t := _abt(m))], "；"))
             mg += len(b) - 1
     return it, mg
 
@@ -1631,6 +1634,11 @@ def _dco(at: list[_At], *, slide_width: float, slide_height: float) -> tuple[lis
     for a in ca:
         a.consumed = True
     return tx, rs
+
+
+_SE, _FE = _SENTENCE_END_RE, _FRAGMENT_END_RE
+_CS, _HN, _SP = _CONTINUATION_START_RE, _HEADING_NUMBER_RE, _SENTENCE_PUNCT_RE
+_abt, _aph = _atom_bullet_text, _apply_heading
 
 
 __all__ = [
