@@ -1,6 +1,7 @@
 from pptforge.design import content_semantics as cs
 from pptforge.design.content_semantics import SemanticUnit as U
 from pptforge.design.content_semantics import SlideAtom as A
+from pptforge.design.errors import DesignValidationError as DV
 
 rec = cs.reconstruct_slide_atoms
 
@@ -179,3 +180,94 @@ def test_reconstruction_pipeline():
     sm = cs._rec_apply_row_grouping([fs, ss], slide_width=13.333, merged_flag=[])
     assert len(sm) == 1 and sm[0].value == "A：1；B：2"
     assert sm[0].display_text() == "Summary：A：1；B：2"
+
+
+_bc = iter(range(10**6))
+
+
+def u(e, tx, z=12, x=1, y=1, w=4, h=.4):
+    return U(e, "text", next(_bc), 0, tx, z, x, y, w, h)
+
+
+def B(us, **kw):
+    return cs.reconstruct_slide_body(us, slide_index=1, slide_width=13.333,
+                                     slide_height=7.5, title="T", kicker="", **kw)
+
+
+def bs(r):
+    return str([e.to_dict() for e in r.elements])
+
+
+def h(r, *xs):
+    return all(x in bs(r) for x in xs)
+
+
+def K(lb, v, x=1, t=1, w=2, h=.5, o=0, note="", items=()):
+    return at("card", lb, v, left=x, top=t, width=w, height=h, order=o, note=note, items=items)
+
+
+def S(lb, v, x=1, t=1, w=2, h=.5, o=0, note="", items=()):
+    return at("stat", lb, v, left=x, top=t, width=w, height=h, order=o, note=note, items=items)
+
+
+def P(it=(), x=1, t=1, w=2, h=.4, o=0, lb="", v="", note=""):
+    return at("plain", lb, v, items=it, left=x, top=t, width=w, height=h, order=o, note=note)
+
+
+def test_body_foundation(monkeypatch):
+    m = cs
+    og = m._new_slide_element
+    def bad(*a, **kw):
+        if kw.get("kind") in ("text", "bullets"):
+            raise DV("x")
+        return og(**kw)
+    monkeypatch.setattr(m, "_new_slide_element", bad)
+    pr, bl = ["k"], {}
+    assert not m._add(pr, bl, "text", text="x") and pr == ["k"] and bl == {}
+    monkeypatch.setattr(m, "_new_slide_element", og)
+    e2, b2 = [], {}
+    assert m._add(e2, b2, "callout", text="a") and m._add(e2, b2, "callout", text="b")
+    assert b2["callout"] == 2
+    sm, dr = m._ccv("a=1;\nbb=2;\ncc=3;\n", 8)
+    assert sm and m._display_width(sm) <= 8 and any("cc" in x for x in dr)
+    s3, d3 = m._ccv("abcdefgh;\nz;\n", 6)
+    assert s3 and s3 not in d3 and "abcdefgh;" not in d3
+    assert any("gh" in x for x in d3) and "z;" in d3
+    s2, d2 = m._ccv("a=1;\n" * 3, 12)
+    assert s2.count("a=1;") + sum(x.count("a=1;") for x in d2) == 3
+    dc = K("2026", "d", 1, 1, 2, .3)
+    lo = K("K", "V", 1, 1.4, 2, .4, 1, "U")
+    m3 = []
+    att = m._rec_attach_below([dc, lo], merged_flag=m3)
+    assert len(att) == 1 and "U" in att[0].value and m3 == [1]
+    d2 = K("L", "v", 5, 1, 2, .4)
+    pv = P((), 5, 1.5, 2, .4, 1, "", "P", "N")
+    m4 = []
+    at2 = m._rec_attach_below([d2, pv], merged_flag=m4)
+    assert len(at2) == 1 and all(x in at2[0].value for x in ("P", "N"))
+    sp = m._rec_split_long_pairs([m._new_label_value("L", "甲" * (m.MAX_ITEM_CHARS * 2))])
+    assert len(sp) > 1 and all("续" not in x.label for x in sp)
+    def kp(us, *its):
+        w, ss = m._rec_emitted_streams([m._new_slide_element(kind="bullets", items=its)])
+        return len(m._rec_kept_units([U("x", "text", 0, 0, x, 12, 1, 1, 2, .4) for x in us], w, ss))
+    assert kp(["a", "abc"], "abc") == 1 and kp(["abcd"], "ab", "cd") == 1
+    assert kp(["1", "12"], "12") == 1 and kp(["ab"], "xa", "b") == 0
+    assert kp(["my_var", "a_"], "my_var", "a_") == 2
+    p1 = P(("a",), 1, 1.5, 3, .4)
+    p2 = P(("b",), 2, 1, 3, .4, 1)
+    mp = []
+    pm = m._rec_merge_plain_lines([p1, p2], merged_flag=mp)
+    assert len(pm) == 1 and pm[0].items == ("b；a",) and mp == [1]
+    vf, vs = P((), 1, 1, 3, .4, 0, "", "A", "B"), P((), 2, 1.5, 3, .4, 1, "", "C", "D")
+    mv = []
+    vm = m._rec_merge_plain_lines([vf, vs], merged_flag=mv)
+    assert len(vm) == 1 and vm[0].items == ("A；B；C；D",) and vm[0].value == "" and mv == [1]
+    ee, ef = P((), 1, 1), P((), 2, 1.5, 3, .4, 1)
+    me = []
+    assert len(m._rec_merge_plain_lines([ee, ef], merged_flag=me)) == 2 and me == []
+    a, b = S("A", "1"), S("B", "2")
+    assert m._rec_is_stat_layout([a, b], [a, b], 1, 6)
+    its, _ = m._compress_blocks_to_bullets([K("A", "1", 1, 1, 2, .4), K("B", "2", 1, 1.3, 2, .4)])
+    assert len(its) == 2
+    its, _ = m._compress_blocks_to_bullets([at("code", "", "tC", top=9), K("a", "1", 1, 1, 2, .5)])
+    assert "tC" in its[-1]
