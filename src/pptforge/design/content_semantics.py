@@ -1163,19 +1163,18 @@ _trim_items_budget = trim_items_budget
 _pair_bullet_text = pair_bullet_text
 _fallback_bullet_items = fallback_bullet_items
 
-_REC_J, _REC_N, _REC_B = _join_parts, _new_label_value, _pair_bullet_text
-_REC_PAIR = re.compile(r"^([^：:\n]{1,24}?)\s*[：:]\s*(.+)$")
-_REC_PUNCT = re.compile(r"[。！？!?，,；;]")
-_REC_CONT = re.compile(r"^[，。、；：）)\]】,;:.!?]")
-_REC_FRAG = re.compile(r"[：:，,、]$")
-_REC_HEAD = re.compile(
+_REC_PAIR_RE = re.compile(r"^([^：:\n]{1,24}?)\s*[：:]\s*(.+)$")
+_REC_SENTENCE_PUNCT_RE = re.compile(r"[。！？!?，,；;]")
+_REC_CONTINUATION_START_RE = re.compile(r"^[，。、；：）)\]】,;:.!?]")
+_REC_FRAGMENT_END_RE = re.compile(r"[：:，,、]$")
+_REC_HEADING_NUMBER_RE = re.compile(
     r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE)
-_REC_DATE = _REC_DL = re.compile(
+_REC_DATE_LABEL_RE = re.compile(
     r"^(?:\d{4}(?:\s*[-/年.]\s*\d{1,2})?(?:\s*Q[1-4])?|\d{4}\s*Q[1-4]|Q[1-4]|Phase\s*\d|阶段\s*\d|Tier\s*\d)$",
     re.IGNORECASE)
 
 
-def _imp(text: str) -> bool:
+def _rec_is_metric_paragraph(text: str) -> bool:
     s = text.strip()
     if not s or len(s) > 24 or not re.search(r"\d", s):
         return False
@@ -1183,7 +1182,7 @@ def _imp(text: str) -> bool:
     return len(stripped) <= 2
 
 
-def _scl(line: str) -> bool:
+def _rec_is_code_line(line: str) -> bool:
     s = line.strip()
     if not s or re.match(r"^(?:#+\s|\*\s)", s):
         return False
@@ -1208,20 +1207,20 @@ def _scl(line: str) -> bool:
     return sig >= 2
 
 
-def _llc(lines: Sequence[str]) -> bool:
+def _rec_is_code_block(lines: Sequence[str]) -> bool:
     xs = [x for x in lines if x.strip()]
-    if len(xs) < 3 or not _scl(xs[0]):
+    if len(xs) < 3 or not _rec_is_code_line(xs[0]):
         return False
-    strong = sum(map(_scl, xs))
+    strong = sum(map(_rec_is_code_line, xs))
     if strong < max(2, math.ceil(len(xs) * 0.6)):
         return False
     return all(len(x) <= 100 for x in xs) or strong >= math.ceil(len(xs) * 0.75)
 
 
-def _pps(text: str) -> tuple[str, str] | None:
+def _rec_parse_pair_strict(text: str) -> tuple[str, str] | None:
     if "\n" in text or len(text) > 120:
         return None
-    m = _REC_PAIR.match(text.strip())
+    m = _REC_PAIR_RE.match(text.strip())
     if not m:
         return None
     lab, val = m.group(1).strip(), m.group(2).strip()
@@ -1229,8 +1228,8 @@ def _pps(text: str) -> tuple[str, str] | None:
         return None
     if (
         (len(val) > 20 and not re.search(r"\d", val))
-        or _REC_SP.search(lab)
-        or _REC_SP.search(val)
+        or _REC_SENTENCE_PUNCT_RE.search(lab)
+        or _REC_SENTENCE_PUNCT_RE.search(val)
     ):
         return None
     uri = r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.|(?:mailto|ftp|file|data|tel):)"
@@ -1240,7 +1239,7 @@ def _pps(text: str) -> tuple[str, str] | None:
 
 
 @dataclass
-class _REC_P:
+class _RecParagraph:
     unit: SemanticUnit
     text: str
     size: float
@@ -1248,7 +1247,13 @@ class _REC_P:
 
 
 @dataclass
-class _Atom:
+class SlideAtom:
+    """Reconstructed slide atom with source geometry.
+
+    Results are ordered by (top, left, order). Atoms with consumed=True were
+    absorbed by earlier pipeline stages and are omitted from public results.
+    """
+
     kind: str
     label: str = ""
     value: str = ""
@@ -1278,7 +1283,7 @@ class _Atom:
 
     def display_text(self) -> str:
         if self.kind not in ("card", "stat", "code"):
-            return _REC_J(self.items, "；")
+            return _rec_join_plain(self.items)
         v = self.value
         if self.label and v:
             sep = "" if self.label.endswith(("：", ":")) else "："
@@ -1286,10 +1291,54 @@ class _Atom:
         return self.label or v
 
 
-_REC_A = _Atom
 
 
-def _shape_atoms(sid: str, ps: list[_REC_P]) -> list[_REC_A]:
+
+@dataclass
+class SlideTextLine:
+    """Structured full-width callout line with source position and order."""
+
+    text: str
+    left: float
+    top: float
+    width: float
+    height: float
+    order: int
+    element_id: str
+    size: float
+
+
+def _rec_join_plain(items: Sequence[str]) -> str:
+    joined: list[str] = []
+    for item in items:
+        if not item:
+            continue
+        if joined and (
+            _REC_FRAGMENT_END_RE.search(joined[-1]) or _REC_CONTINUATION_START_RE.match(item)
+        ):
+            joined[-1] = _join_fragments(joined[-1], item)
+        else:
+            joined.append(item)
+    return _join_parts(joined, "；")
+
+
+def _rec_label_like(text: str, limit: int = 30) -> bool:
+    value = text.strip()
+    if not value or len(value) > limit:
+        return False
+    if (
+        _SENTENCE_END_RE.search(value)
+        or _rec_is_metric_paragraph(value)
+        or _REC_FRAGMENT_END_RE.search(value)
+        or _REC_DATE_LABEL_RE.match(value)
+        or ":" in value
+        or "：" in value
+    ):
+        return False
+    return True
+
+
+def _rec_shape_atoms(sid: str, ps: list[_RecParagraph]) -> list[SlideAtom]:
     f = ps[0].unit
     w = max((p.unit.width for p in ps), default=0.0)
     h = max((p.unit.height for p in ps), default=0.0)
@@ -1297,22 +1346,36 @@ def _shape_atoms(sid: str, ps: list[_REC_P]) -> list[_REC_A]:
     g: dict[str, Any] = dict(
         left=f.left, top=f.top, width=w, height=h, order=f.order, element_id=sid, size=f.size )
     if len(ps) == 1:
-        pr = _pps(xs[0])
-        return [_REC_A("card", pr[0], pr[1], **g)] if pr else [_REC_A("plain", items=(xs[0],), **g)]
-    if all(_pps(x) is not None for x in xs):
+        pr = _rec_parse_pair_strict(xs[0])
+        if pr:
+            return [SlideAtom("card", pr[0], pr[1], **g)]
+        return [SlideAtom("plain", items=(xs[0],), **g)]
+    if all(_rec_parse_pair_strict(x) is not None for x in xs):
         oo = []
         for p in ps:
-            pr = _pps(p.text)
+            pr = _rec_parse_pair_strict(p.text)
             if pr:
-                oo.append(_REC_A("card", pr[0], pr[1], left=p.unit.left, top=p.unit.top, width=w,
-                                 height=h, order=p.unit.order, element_id=sid, size=p.size))
+                oo.append(
+                    SlideAtom(
+                        "card",
+                        pr[0],
+                        pr[1],
+                        left=p.unit.left,
+                        top=p.unit.top,
+                        width=p.unit.width or w,
+                        height=p.unit.height or h,
+                        order=p.unit.order,
+                        element_id=sid,
+                        size=p.size,
+                    )
+                )
         if oo:
             return oo
-    if not any(p.bullet for p in ps) and _llc(xs):
+    if not any(p.bullet for p in ps) and _rec_is_code_block(xs):
         x = xs[0]
         lab = x.lstrip("/# ").strip() if x.startswith("//") or re.match(r"^#\s", x) else ""
-        return [_REC_A("code", label=lab, value="\n".join(xs), **g)]
-    ii = [i for i, p in enumerate(ps) if _imp(p.text) and (
+        return [SlideAtom("code", label=lab, value="\n".join(xs), **g)]
+    ii = [i for i, p in enumerate(ps) if _rec_is_metric_paragraph(p.text) and (
         p.size >= 24.0 or (p.size > 0 and p.size >= max(sz) * 0.95 and p.size >= 20.0))]
     if ii:
         mi = max(ii, key=lambda i: (sz[i], -i))
@@ -1320,73 +1383,94 @@ def _shape_atoms(sid: str, ps: list[_REC_P]) -> list[_REC_A]:
         oth = [x for i, x in enumerate(xs) if i != mi]
         lab, nts = "", []
         for x in oth:
-            if not lab and not _imp(x) and len(x) <= 48 and not _REC_SE.search(x):
+            if (
+                not lab
+                and not _rec_is_metric_paragraph(x)
+                and len(x) <= 48
+                and not _SENTENCE_END_RE.search(x)
+            ):
                 lab = x
             else:
                 nts.append(x)
-        return [_REC_A("stat", label=lab, value=mt, note=_REC_J(nts, " "), **g)]
+        return [SlideAtom("stat", label=lab, value=mt, note=_join_parts(nts, " "), **g)]
     fg = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
     x0 = xs[0]
-    fl = (not ps[0].bullet and len(x0) <= 30 and not _REC_SE.search(x0)
-                 and (bool(_REC_HN.match(x0)) or bool(_REC_DL.match(x0.strip()))
-                      or (len(x0) <= 16 and not re.search(r"\d", x0) and not _REC_SP.search(x0))))
-    sh = fl and not _REC_FE.search(x0)
+    fl = (
+        not ps[0].bullet
+        and len(x0) <= 30
+        and not _SENTENCE_END_RE.search(x0)
+        and (
+            bool(_REC_HEADING_NUMBER_RE.match(x0))
+            or bool(_REC_DATE_LABEL_RE.match(x0.strip()))
+            or (
+                len(x0) <= 16
+                and not re.search(r"\d", x0)
+                and not _REC_SENTENCE_PUNCT_RE.search(x0)
+            )
+        )
+    )
+    sh = fl and not _REC_FRAGMENT_END_RE.search(x0)
     if fg or sh or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
-        return [_REC_A("plain", items=(x0,), **g)] if len(xs) == 1 else [
-            _REC_A("card", label=x0, value=_REC_J(xs[1:], "；"), **g) ]
-    return [_REC_A("plain", items=tuple(xs), **g)]
+        return [SlideAtom("plain", items=(x0,), **g)] if len(xs) == 1 else [
+            SlideAtom("card", label=x0, value=_rec_join_plain(xs[1:]), **g) ]
+    return [SlideAtom("plain", items=tuple(xs), **g)]
 
 
-def _bc(o: _REC_A, i: _REC_A) -> bool:
+def _rec_bbox_contains(o: SlideAtom, i: SlideAtom) -> bool:
     if o.area <= 0 or i.area <= 0 or o.area <= i.area * 1.1:
         return False
     cx, cy = i.left + i.width / 2.0, i.top + i.height / 2.0
     return o.left - 0.05 <= cx <= o.right + 0.05 and o.top - 0.05 <= cy <= o.bottom + 0.05
 
 
-def _ac(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
+def _rec_absorb_containers(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
     for o in sorted(at, key=lambda a: (-a.area, a.order)):
         if o.consumed:
             continue
         kd = [i for i in at if i is not o and not i.consumed
-                and i.element_id != o.element_id and _bc(o, i)]
+                and i.element_id != o.element_id and _rec_bbox_contains(o, i)]
         if not kd:
             continue
         kd.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
+        contrib = [(c, txt) for c in kd if (txt := _rec_atom_bullet_text(c))]
+        if not contrib:
+            continue
         if o.kind == "plain" and len(o.items) == 1:
-            o.kind, o.label = "card", o.items[0]
-            o.value = _REC_J([_atom_bullet_text(c) for c in kd], "；")
-            for c in kd:
-                c.consumed = True
-            merged_flag.append(len(kd))
+            items = [txt for _, txt in contrib]
+            text = o.items[0]
+            if _rec_label_like(text, 30):
+                o.kind, o.label = "card", text
+                o.value = _join_parts(items, "；")
+            else:
+                o.kind, o.label = "card", ""
+                o.value = _join_parts([text, *items], "；")
+            for child, _ in contrib:
+                child.consumed = True
+            merged_flag.append(len(contrib))
         elif o.kind in ("card", "stat"):
-            ad = [t for c in kd if (t := _atom_bullet_text(c))]
-            if ad:
-                o.value = _REC_J([o.value, *ad], "；")
-                for c in kd:
-                    c.consumed = True
-                merged_flag.append(len(kd))
+            o.value = _join_parts([o.value, *[txt for _, txt in contrib]], "；")
+            for child, _ in contrib:
+                child.consumed = True
+            merged_flag.append(len(contrib))
     return [a for a in at if not a.consumed]
 
 
-def _iha(a: _REC_A) -> bool:
+def _rec_is_heading_atom(a: SlideAtom) -> bool:
     if a.kind == "card" and 0 < a.height <= 0.45 and a.value:
         t = a.display_text()
-        return len(t) <= 64 and not _REC_SE.search(t)
+        return len(t) <= 64 and not _SENTENCE_END_RE.search(t)
     if a.kind != "plain" or len(a.items) != 1:
         return False
     t = a.items[0].strip()
-    if not t or len(t) > 64 or _REC_SE.search(t):
+    if not t or len(t) > 64 or _SENTENCE_END_RE.search(t):
         return False
-    if ":" in t or "：" in t or _imp(t) or _REC_DL.match(t) or re.fullmatch(
-        r"[\d\s%％.+\-−/]+", t
-    ):
+    if not _rec_label_like(t, 64):
         return False
-    return not (_REC_FE.search(t) and len(t) > 24) and (a.size <= 0 or a.size >= 9.0)
+    return a.size <= 0 or a.size >= 9.0
 
 
-def _ah(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
-    hs = [a for a in at if _iha(a) and not a.consumed]
+def _rec_assign_headings(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
+    hs = [a for a in at if _rec_is_heading_atom(a) and not a.consumed]
     hi = {id(a) for a in hs}
     ts = [a for a in at if a.kind in ("card", "stat", "code", "plain")
           and not a.consumed and id(a) not in hi]
@@ -1412,24 +1496,24 @@ def _ah(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
                           >= min(a.width, h.width) * 0.4] or rw[:1]
             n = 0
             for a in ch:
-                if _apply_heading(a, tx):
+                if _rec_apply_heading(a, tx):
                     a.group_id = gi
                     n += 1
             if n:
                 h.consumed = True
                 merged_flag.append(n)
             continue
-        if _apply_heading(rw[0], tx):
+        if _rec_apply_heading(rw[0], tx):
             rw[0].group_id = gi
             h.consumed = True
             merged_flag.append(1)
     return [a for a in at if not a.consumed]
 
 
-def _apply_heading(a: _REC_A, h: str) -> bool:
+def _rec_apply_heading(a: SlideAtom, h: str) -> bool:
     if a.kind == "stat":
         if a.label and a.label != h:
-            a.note = _REC_J([a.label, a.note], "；")
+            a.note = _join_parts([a.label, a.note], "；")
         a.label = h
         return True
     if a.kind == "code":
@@ -1444,13 +1528,13 @@ def _apply_heading(a: _REC_A, h: str) -> bool:
         if not a.items:
             return False
         a.kind, a.label = "card", h
-        a.value = _REC_J(a.items, "；")
+        a.value = _rec_join_plain(a.items)
         a.items = ()
         return True
     return False
 
 
-def _mfa(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
+def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
     ud: set[int] = set()
@@ -1472,7 +1556,7 @@ def _mfa(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
             if cr.size > 0 and nx.size > 0 and abs(cr.size - nx.size) > 2.5:
                 continue
             pv, nxt = it[-1], nx.items[0]
-            if not (_REC_FE.search(pv) or _REC_CS.match(nxt)):
+            if not (_REC_FRAGMENT_END_RE.search(pv) or _REC_CONTINUATION_START_RE.match(nxt)):
                 if sk:
                     break
                 continue
@@ -1491,8 +1575,8 @@ def _mfa(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
     return [a for a in at if not a.consumed]
 
 
-def _rws(at: Sequence[_REC_A]) -> list[list[_REC_A]]:
-    rw: list[list[_REC_A]] = []
+def _rec_group_rows(at: Sequence[SlideAtom]) -> list[list[SlideAtom]]:
+    rw: list[list[SlideAtom]] = []
     for a in sorted(at, key=lambda a: (a.top, a.left, a.order)):
         for r in rw:
             f = r[0]
@@ -1508,19 +1592,19 @@ def _rws(at: Sequence[_REC_A]) -> list[list[_REC_A]]:
     return rw
 
 
-def _mrow(at: Sequence[_REC_A], *, label: str, value_parts: Sequence[str]) -> _REC_A:
+def _rec_merge_row(at: Sequence[SlideAtom], *, label: str, value_parts: Sequence[str]) -> SlideAtom:
     x0, y0 = min(a.left for a in at), min(a.top for a in at)
     x1, y1 = max(a.right for a in at), max(a.bottom for a in at)
-    return _REC_A("card", label=label, value=_REC_J(value_parts, "；"), left=x0, top=y0,
+    return SlideAtom("card", label=label, value=_join_parts(value_parts, "；"), left=x0, top=y0,
                  width=x1 - x0, height=y1 - y0, order=min(a.order for a in at),
                  element_id=at[0].element_id, size=max((a.size for a in at), default=0.0))
 
 
-def _apply_row_grouping(at: list[_REC_A], *, slide_width: float, merged_flag: list[int]
-) -> list[_REC_A]:
+def _rec_apply_row_grouping(at: list[SlideAtom], *, slide_width: float, merged_flag: list[int]
+) -> list[SlideAtom]:
     stt = [a for a in at if a.kind in ("card", "stat", "code")]
-    oo: list[_REC_A] = []
-    for rw in _rws(stt):
+    oo: list[SlideAtom] = []
+    for rw in _rec_group_rows(stt):
         if len(rw) < 2:
             oo.extend(rw)
             continue
@@ -1536,20 +1620,20 @@ def _apply_row_grouping(at: list[_REC_A], *, slide_width: float, merged_flag: li
                 else:
                     break
             if len(mm) >= 2:
-                m = _mrow(mm, label=f.label, value_parts=([f.value] if f.value else []) +
+                m = _rec_merge_row(mm, label=f.label, value_parts=([f.value] if f.value else []) +
                                [a.display_text() for a in mm[1:]])
-                m.note = _REC_J([a.note for a in mm if a.note], "；")
+                m.note = _join_parts([a.note for a in mm if a.note], "；")
                 merged_flag.append(len(mm) - 1)
                 oo.append(m)
                 oo.extend(od[len(mm):])
                 continue
-        gs: dict[tuple[str, str], list[_REC_A]] = {}
+        gs: dict[tuple[str, str], list[SlideAtom]] = {}
         for a in od:
             if a.kind == "card" and a.label and a.group_id:
                 gs.setdefault((a.group_id, a.label), []).append(a)
         ms: set[int] = set()
         for (_gk, lab), grp in gs.items():
-            runs: list[list[_REC_A]] = []
+            runs: list[list[SlideAtom]] = []
             for a in sorted(grp, key=lambda a: (a.left, a.order)):
                 if runs and 0 <= a.left - runs[-1][-1].right <= 0.6:
                     runs[-1].append(a)
@@ -1558,8 +1642,8 @@ def _apply_row_grouping(at: list[_REC_A], *, slide_width: float, merged_flag: li
             for run in runs:
                 if len(run) < 2:
                     continue
-                m = _mrow(run, label=lab, value_parts=[a.value for a in run if a.value])
-                m.note = _REC_J([a.note for a in run if a.note], "；")
+                m = _rec_merge_row(run, label=lab, value_parts=[a.value for a in run if a.value])
+                m.note = _join_parts([a.note for a in run if a.note], "；")
                 merged_flag.append(len(run) - 1)
                 ms.update(id(a) for a in run)
                 oo.append(m)
@@ -1570,54 +1654,76 @@ def _apply_row_grouping(at: list[_REC_A], *, slide_width: float, merged_flag: li
     return oo
 
 
-def _atom_bullet_text(a: _REC_A) -> str:
+def _rec_atom_bullet_text(a: SlideAtom) -> str:
     if a.kind not in ("card", "stat", "code"):
         return a.display_text()
     if a.label.strip() and a.value.strip():
-        return _REC_B(_REC_N(label=a.label, value=a.value, note=a.note))
-    return _REC_J([a.label or a.value, a.note], "；")
+        return _pair_bullet_text(_new_label_value(label=a.label, value=a.value, note=a.note))
+    return _join_parts([a.label or a.value, a.note], "；")
 
 
 
 
-def _dco(
-    at: list[_REC_A], *, slide_width: float, slide_height: float
-) -> tuple[list[str], list[_REC_A]]:
-    tx, ca, rs = [], [], []
+def _rec_extract_callout_lines(
+    at: list[SlideAtom], *, slide_width: float, slide_height: float
+) -> tuple[list[SlideTextLine], list[SlideAtom], list[SlideAtom]]:
+    lines: list[SlideTextLine] = []
+    candidates: list[SlideAtom] = []
+    rest: list[SlideAtom] = []
     for a in at:
-        if (a.kind == "plain" and len(a.items) == 1 and slide_width > 0
-                and a.width >= slide_width * 0.72
-                and (slide_height <= 0 or a.top >= slide_height * 0.30)
-                and (a.size <= 0 or a.size <= 13.5) and len(a.items[0]) >= 12 and not _iha(a)):
-            tx.append(a.items[0])
-            ca.append(a)
+        if (
+            a.kind == "plain"
+            and len(a.items) == 1
+            and slide_width > 0
+            and a.width >= slide_width * 0.72
+            and (slide_height <= 0 or a.top >= slide_height * 0.30)
+            and (a.size <= 0 or a.size <= 13.5)
+            and len(a.items[0]) >= 12
+            and not _rec_is_heading_atom(a)
+        ):
+            lines.append(
+                SlideTextLine(
+                    a.items[0], a.left, a.top, a.width, a.height, a.order, a.element_id, a.size
+                )
+            )
+            candidates.append(a)
         else:
-            rs.append(a)
-    if not rs:
-        return [], list(at)
-    for a in ca:
-        a.consumed = True
-    return tx, rs
+            rest.append(a)
+    return lines, rest, candidates
 
 
-_REC_SE, _REC_FE = _SENTENCE_END_RE, _REC_FRAG
-_REC_CS, _REC_HN, _REC_SP = _REC_CONT, _REC_HEAD, _REC_PUNCT
 
 
 def reconstruct_slide_atoms(
     units: Sequence[SemanticUnit], *, slide_width: float = 13.333, slide_height: float = 7.5
-) -> tuple[list[_REC_A], list[str], int]:
-    shp: dict[str, list[_REC_P]] = {}
-    for u in sorted(units, key=lambda x: x.order):
-        shp.setdefault(u.element_id, []).append(_REC_P(u, u.text, u.size, u.bullet_marked))
-    at = [a for sid, ps in shp.items() for a in _shape_atoms(sid, ps)]
-    mf: list[int] = []
-    at = _mfa(at, merged_flag=mf)
-    cl, at = _dco(at, slide_width=slide_width, slide_height=slide_height)
-    at = _ac(at, merged_flag=mf)
-    at = _ah(at, merged_flag=mf)
-    at = _apply_row_grouping(at, slide_width=slide_width, merged_flag=mf)
-    return at, cl, sum(mf)
+) -> tuple[list[SlideAtom], list[SlideTextLine], int]:
+    """Reconstruct ordered atoms, structured callout lines and merge count.
+
+    Returns (atoms, text_lines, merged_count). Atoms are ordered by
+    (top, left, order) and consumed atoms are omitted. merged_count counts atoms
+    absorbed by fragment merging, headings and row grouping. If every atom
+    qualifies as a full-width callout line, atoms is empty and text_lines
+    carries all extracted lines with geometry for the caller to handle.
+    """
+    shapes: dict[str, list[_RecParagraph]] = {}
+    for unit in sorted(units, key=lambda x: x.order):
+        shapes.setdefault(unit.element_id, []).append(
+            _RecParagraph(unit, unit.text, unit.size, unit.bullet_marked)
+        )
+    atoms = [a for sid, pars in shapes.items() for a in _rec_shape_atoms(sid, pars)]
+    merges: list[int] = []
+    atoms = _rec_merge_fragment_atoms(atoms, merged_flag=merges)
+    lines, atoms, candidates = _rec_extract_callout_lines(
+        atoms, slide_width=slide_width, slide_height=slide_height
+    )
+    for atom in candidates:
+        atom.consumed = True
+    if not atoms:
+        return [], lines, sum(merges)
+    atoms = _rec_absorb_containers(atoms, merged_flag=merges)
+    atoms = _rec_assign_headings(atoms, merged_flag=merges)
+    atoms = _rec_apply_row_grouping(atoms, slide_width=slide_width, merged_flag=merges)
+    return atoms, lines, sum(merges)
 
 
 __all__ = [
@@ -1643,5 +1749,7 @@ __all__ = [
     "semantic_warning_lines",
     "bullet_limit", "fit_card_pairs", "trim_pair_budget", "trim_items_budget",
     "pair_bullet_text", "fallback_bullet_items",
+    "SlideAtom",
+    "SlideTextLine",
     "reconstruct_slide_atoms",
 ]

@@ -1,74 +1,97 @@
 from pptforge.design import content_semantics as cs
 from pptforge.design.content_semantics import SemanticUnit as U
+from pptforge.design.content_semantics import SlideAtom as A
+
+rec = cs.reconstruct_slide_atoms
 
 
 def at(k="card", lb="", v="", **w):
-    return cs._Atom(kind=k, label=lb, value=v, **w)
+    return A(kind=k, label=lb, value=v, **w)
 
 
 def p(i, t, h, o=0, x=1):
     return at("plain", items=(i,), top=t, left=x, width=2, height=h, order=o)
 
 
-def cr(lb, v, **w):
-    return at("card", lb, v, **w)
+def _u(e, t, z=12, x=1, y=1, w=4, h=.4, o=0, i=0):
+    return U(e, "text", o, i, t, z, x, y, w, h)
 
 
-def pt(e, t, z, o=0):
-    return cs._REC_P(U(e, "text", o, o, t, z, 1, 1, 4, .5), t, z, False)
-
-
-def test_atom_helpers():
-    f = cr("L", "v", width=2, height=1, group_id="g")
-    far = cr("R", "w", left=8, width=4, height=1, order=1, group_id="g")
-    assert len(cs._apply_row_grouping([f, far], slide_width=13.333, merged_flag=[])) == 2
-    near = cr("R", "w", left=2.2, width=4, height=1, order=1, group_id="g")
-    g = cs._apply_row_grouping([f, near], slide_width=13.333, merged_flag=[])
-    assert len(g) == 1 and "w" in g[0].value
-    ng = cr("R", "w", left=2.2, width=4, height=1, order=1)
-    assert len(cs._apply_row_grouping([f, ng], slide_width=13.333, merged_flag=[])) == 2
-    gs1 = cr("X", "v", left=0, width=2, height=1, group_id="g")
-    gs2 = cr("X", "v", left=8, width=2, height=1, order=1, group_id="g")
-    assert len(cs._apply_row_grouping([gs1, gs2], slide_width=13.333, merged_flag=[])) == 2
-    a, b, c = p("a", 1, .4), p("b", 1.45, .05, 1), p(",c", 1.55, .3, 2)
-    g = cs._mfa([a, b, c], merged_flag=[])
-    assert len(g) == 2 and g[0].items == ("a",)
-    m, n = p("a：", 1, .4), p("b", 1.45, .4, 1)
-    g = cs._mfa([m, n], merged_flag=[])
-    assert len(g) == 1 and g[0].height > .8
-    assert not cs._llc(["* a", "* b"]) and not cs._llc(["# a", "# b"])
-    ha = p("a：", 1, .4)
-    hb = p("b", 1, .4, 1, 3.1)
-    hg = cs._mfa([ha, hb], merged_flag=[])
-    assert len(hg) == 1 and hg[0].width > 4
-    fg = cs._mfa([p("a：", 1, .4), p("b", 1.45, .4, 1), p("，c", 1.9, .4, 2)], merged_flag=[])
+def test_reconstruction_pipeline():
+    assert rec([]) == ([], [], 0)
+    line = "一段完整结论带文本示例。"
+    bu = _u("body", line, 11, 1, 4, 10.5, .4)
+    ats, lines, _ = rec([bu])
+    assert ats == [] and len(lines) == 1 and isinstance(lines[0], cs.SlideTextLine)
+    assert (
+        lines[0].text, lines[0].left, lines[0].top, lines[0].width, lines[0].height,
+        lines[0].order, lines[0].element_id, lines[0].size,
+    ) == (line, 1, 4, 10.5, .4, 0, "body", 11)
+    ats, lines, _ = rec([bu, _u("cap", "caption", 9, 1, 1, 2, .3, o=1)])
+    assert len(lines) == 1 and lines[0].text == line
+    assert len(ats) == 1 and ats[0].items == ("caption",)
+    boxes = [_u("box", "A: 1", 12, 0, 0, 2, .5, o=0, i=0),
+             _u("box", "B: 22", 12, 4, 0, 5, .8, o=1, i=1)]
+    ats, _, _ = rec(boxes)
+    cards = [a for a in ats if a.kind == "card"]
+    assert {(c.label, c.width, c.height) for c in cards} == {
+        ("A", 2, .5), ("B", 5, .8)
+    }
+    code = [_u("c", "fn a() {", 12, 1, 1, 4, .4, o=0, i=0),
+            _u("c", "let x = 1;", 12, 1, 1, 4, .4, o=1, i=1),
+            _u("c", "}", 12, 1, 1, 4, .4, o=2, i=2)]
+    ats, _, _ = rec(code)
+    assert len(ats) == 1 and ats[0].kind == "code" and ats[0].label == ""
+    assert ats[0].value == "fn a() {\nlet x = 1;\n}"
+    hd = [_u("f", "标题文字", 20, 1, 1, 4, .5, o=0, i=0),
+          _u("f", "正文内容。", 12, 1, 1.4, 4, .5, o=1, i=1)]
+    ats, _, _ = rec(hd)
+    assert ats[0].kind == "card" and ats[0].label == "标题文字"
+    fr = [_u("fr", "Overview：", 12, 1, 1, 4, .4, o=0, i=0),
+          _u("fr", "a", 12, 1, 1.4, 4, .4, o=1, i=1),
+          _u("fr", "b", 12, 1, 1.8, 4, .4, o=2, i=2)]
+    ats, _, _ = rec(fr)
+    assert ats[0].kind == "plain" and ats[0].display_text() == "Overview：a；b"
+    long_text = "这是一段很长很长" * 20 + "。"
+    ats, _, mg = rec([_u("outer", long_text, 12, 0, 0, 8, 5, o=0),
+                      _u("child", "K: V", 12, 1, 1, 2, 1, o=1)])
+    assert len(ats) == 1 and ats[0].kind == "card" and ats[0].label == ""
+    assert long_text in ats[0].value and "K：V" in ats[0].value and mg >= 1
+    ats, _, mg = rec([_u("h", "Summary", 12, 1, 1, 4, .3, o=0),
+                      _u("t1", "A: 1", 12, 1, 1.4, 2, .6, o=1),
+                      _u("t2", "B: 2", 12, 3.2, 1.4, 2, .6, o=2)])
+    assert len(ats) == 1 and ats[0].kind == "card" and ats[0].label == "Summary"
+    assert "A：1" in ats[0].value and "B：2" in ats[0].value and mg >= 2
+    assert not cs._rec_is_code_block(["Region: APAC", "Owner: Bob", "Stage: Prod"])
+    assert not cs._rec_is_code_block(["*one*", "*two*", "*three*"])
+    assert not cs._rec_is_code_block(["参见 {x} 配置", "路径 a::b 说明", "说明 {y}"])
+    assert cs._rec_is_code_block(["fn a() {", "let x = 1;", "}"])
+    assert not cs._rec_is_heading_atom(at("plain", items=("12%",), size=12))
+    assert not cs._rec_is_heading_atom(at("plain", items=("Tier 2",), size=12))
+    assert not cs._rec_is_heading_atom(at("plain", items=("Label: long",), size=12))
+    assert cs._rec_is_heading_atom(at("plain", items=("标题",), size=12))
+    assert cs._rec_parse_pair_strict("www.example.com: value") is None
+    assert cs._rec_parse_pair_strict("mailto: a@b") is None
+    assert cs._rec_parse_pair_strict("ftp: file") is None
+    x, y, z = p("a", 1, .4), p("b", 1.45, .05, 1), p(",c", 1.55, .3, 2)
+    assert len(cs._rec_merge_fragment_atoms([x, y, z], merged_flag=[])) == 2
+    f1, f2 = p("a：", 1, .4), p("b", 1.45, .4, 1)
+    f3 = p("，c", 1.9, .4, 2)
+    fg = cs._rec_merge_fragment_atoms([f1, f2, f3], merged_flag=[])
     assert len(fg) == 1 and "c" in fg[0].items[0]
-    h1, h2 = (cr(x, "x", top=1, width=2, height=.3) for x in ("H1", "H2"))
+    ha = p("a：", 1, .4)
+    hb = at("plain", items=("b",), top=1, left=3.1, width=2, height=.4, order=1)
+    hg = cs._rec_merge_fragment_atoms([ha, hb], merged_flag=[])
+    assert len(hg) == 1 and hg[0].width > 4
+    h1, h2 = (at("card", x, "x", top=1, width=2, height=.3) for x in ("H1", "H2"))
     tg = at("stat", "L", "12%", note="n", top=1.4, width=2, height=1, order=2)
-    cs._ah([h1, h2, tg], merged_flag=[])
+    cs._rec_assign_headings([h1, h2, tg], merged_flag=[])
     assert tg.label == "H1：x" and "H2" not in tg.note
-    ps = [pt("s", "12%", 32), pt("s", "34%", 24, 1)]
-    sa = cs._shape_atoms("s", ps)[0]
-    assert sa.label == "" and sa.value == "12%" and "34%" in sa.note and sa.display_text() == "12%"
-    cps = [pt("c", "#include <a>", 12), pt("c", "#define X 1", 12, 1), pt("c", "int x = 1;", 12, 2)]
-    ca = cs._shape_atoms("c", cps)[0]
-    assert ca.kind == "code" and ca.label == ""
-    hh = cr("H", "h", left=1, top=1, width=2, height=.3)
-    bb = p("body。", 1.4, .4)
-    fc = cr("X", "v", left=10, top=6)
-    cs._ah([hh, bb, fc], merged_flag=[])
-    assert hh.consumed and bb.kind == "card" and bb.label == "H：h"
-    us = [U("h", "text", 0, 0, "H", 12, 1, 1, 4, .3),
-          U("b", "text", 1, 0, "body。", 12, 1, 1.4, 4, .4)]
-    ats, cls, mg = cs.reconstruct_slide_atoms(us)
-    assert ats and ats[0].label == "H" and cls == [] and mg >= 1
-    assert not cs._llc(["Region: APAC", "Owner: Bob", "Stage: Prod"])
-    assert not cs._llc(["*important*", "*note*", "*warning*"])
-    assert not cs._llc(["参见 {x} 配置", "路径 a::b 说明", "说明 {y}"])
-    assert cs._llc(["fn a() {", "let x = 1;", "}"])
-    assert not cs._iha(at("plain", items=("12%",), size=12))
-    assert not cs._iha(at("plain", items=("Tier 2",), size=12))
-    assert not cs._iha(at("plain", items=("Label: long value",), size=12))
-    assert cs._iha(at("plain", items=("标题",), size=12))
-    assert cs._pps("www.example.com: value") is None
-    assert cs._pps("mailto: a@b") is None and cs._pps("ftp: file") is None
+    f = at("card", "L", "v", width=2, height=1, group_id="g")
+    far = at("card", "R", "w", left=8, width=4, height=1, order=1, group_id="g")
+    near = at("card", "R", "w", left=2.2, width=4, height=1, order=1, group_id="g")
+    ng = at("card", "R", "w", left=2.2, width=4, height=1, order=1)
+    assert len(cs._rec_apply_row_grouping([f, far], slide_width=13.333, merged_flag=[])) == 2
+    got = cs._rec_apply_row_grouping([f, near], slide_width=13.333, merged_flag=[])
+    assert len(got) == 1 and "w" in got[0].value
+    assert len(cs._rec_apply_row_grouping([f, ng], slide_width=13.333, merged_flag=[])) == 2
