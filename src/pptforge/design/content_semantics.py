@@ -1185,7 +1185,7 @@ def _rec_is_metric_paragraph(text: str) -> bool:
 
 def _rec_is_code_line(line: str) -> bool:
     s = line.strip()
-    if not s or re.match(r"^(?:#+\s|\*\s)", s):
+    if not s or re.match(r"^\*\s|^#{2,}\s", s):
         return False
     if s.startswith(("//", "#", "/*")) or s in ("{", "}"):
         return True
@@ -1205,6 +1205,9 @@ def _rec_is_code_line(line: str) -> bool:
             return True
         if kw.group(1) in ("struct", "enum") and re.match(
                 r"^(?:struct|enum)\s+[A-Za-z_]\w*(?:\s*\{|;)?$", s):
+            return True
+        if kw.group(1) == "import" and re.match(
+                r"^import\s+[A-Za-z_]\w*(?:(?:\.\w+)|\s+as\s+\w+|,\s*[A-Za-z_][\w.]*)+$", s):
             return True
     if re.match(r"^\*\s*[A-Za-z_][\w.-]*\s*=[^=]", s):
         return True
@@ -1310,7 +1313,9 @@ class SlideAtom:
         return max(self.width, 0.0) * max(self.height, 0.0)
 
     def display_text(self) -> str:
-        if self.kind not in ("card", "stat", "code"):
+        if self.kind == "code":
+            return self.value
+        if self.kind not in ("card", "stat"):
             return _rec_join_plain(self.items)
         v = self.value
         if self.label and v:
@@ -1443,7 +1448,7 @@ def _rec_shape_atoms(sid: str, ps: list[_RecParagraph]) -> list[SlideAtom]:
             else:
                 nts.append(x)
         return [SlideAtom("stat", label=lab, value=mt, note=_join_parts(nts, " "), **g)]
-    fg = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
+    fg = sz[0] > 0 and sz[0] > max(sz[1:]) * 1.05
     x0 = xs[0]
     fl = (
         not ps[0].bullet
@@ -1461,8 +1466,7 @@ def _rec_shape_atoms(sid: str, ps: list[_RecParagraph]) -> list[SlideAtom]:
     )
     sh = fl and not _REC_FRAGMENT_END_RE.search(x0)
     if fg or sh or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
-        return [SlideAtom("plain", items=(x0,), **g)] if len(xs) == 1 else [
-            SlideAtom("card", label=x0, value=_rec_join_plain(xs[1:]), **g) ]
+        return [SlideAtom("card", label=x0, value=_rec_join_plain(xs[1:]), **g)]
     return [SlideAtom("plain", items=tuple(xs), **g)]
 
 
@@ -1598,7 +1602,7 @@ def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) ->
             continue
         cr, it = a, list(a.items)
         for nx in ps[i + 1 :]:
-            if id(nx) in ud or nx.top < cr.top - 0.25:
+            if id(nx) in ud:
                 continue
             if not cr.element_id or cr.element_id != nx.element_id:
                 continue
@@ -1730,9 +1734,8 @@ def _rec_atom_bullet_text(a: SlideAtom) -> str:
 
 def _rec_extract_callout_lines(
     at: list[SlideAtom], *, slide_width: float, slide_height: float
-) -> tuple[list[SlideTextLine], list[SlideAtom], list[SlideAtom]]:
+) -> tuple[list[SlideTextLine], list[SlideAtom]]:
     lines: list[SlideTextLine] = []
-    candidates: list[SlideAtom] = []
     rest: list[SlideAtom] = []
     for a in at:
         if (
@@ -1751,11 +1754,10 @@ def _rec_extract_callout_lines(
                     a.items[0], a.left, a.top, a.width, a.height, a.order, a.element_id, a.size
                 )
             )
-            candidates.append(a)
         else:
             rest.append(a)
     lines.sort(key=lambda ln: (ln.top, ln.left, ln.order))
-    return lines, rest, candidates
+    return lines, rest
 
 
 
@@ -1781,11 +1783,9 @@ def reconstruct_slide_atoms(
              for a in _rec_shape_atoms(pars[0].unit.element_id, pars)]
     merges: list[int] = []
     atoms = _rec_merge_fragment_atoms(atoms, merged_flag=merges)
-    lines, atoms, candidates = _rec_extract_callout_lines(
+    lines, atoms = _rec_extract_callout_lines(
         atoms, slide_width=slide_width, slide_height=slide_height
     )
-    for atom in candidates:
-        atom.consumed = True
     if not atoms:
         return [], lines, sum(merges)
     atoms = _rec_absorb_containers(atoms, merged_flag=merges)

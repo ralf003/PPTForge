@@ -75,11 +75,16 @@ def test_reconstruction_pipeline():
     assert cs._rec_join_plain(["a", "b"]) == "a；b"
     assert "\n" in cs._rec_atom_bullet_text(at("code", "fn a", "x\ny"))
     ats, _, mg = rec([_u("pc", "Box: x", 12, 0, 0, 10, 6, o=0),
-                      _u("cc2", "fn a() {", 12, 1, 1, 2, .4, o=1, i=1),
+                      _u("cc2", "// note", 12, 1, 1, 2, .4, o=1, i=1),
                       _u("cc2", "let x = 1;", 12, 2, 2, 2, .4, o=2, i=2),
                       _u("cc2", "}", 12, 1, 3, 2, .4, o=3, i=3)])
-    assert len(ats) == 1 and ats[0].kind == "card" and "\n" in ats[0].value
-    assert "fn a()" in ats[0].value and "let x = 1;" in ats[0].value and mg >= 1
+    assert len(ats) == 1 and ats[0].kind == "card"
+    assert ats[0].value == "x；// note\nlet x = 1;\n}" and mg >= 1
+    ats, _, _ = rec([_u("py", "# load data", 12, 0, 0, 10, 2, o=0, i=0),
+                     _u("py", "import pandas as pd", 12, 0, 2, 10, 2, o=1, i=1),
+                     _u("py", 'df = pd.read_csv("x.csv")', 12, 0, 4, 10, 2, o=2, i=2)])
+    assert len(ats) == 1 and ats[0].kind == "code" and ats[0].label == "load data"
+    assert ats[0].value == '# load data\nimport pandas as pd\ndf = pd.read_csv("x.csv")'
     outer = at("card", "Out", "x", left=0, top=0, width=10, height=5, order=0, element_id="O")
     empty = at("plain", items=("",), left=1, top=1, width=1, height=1, order=1, element_id="E")
     mgs: list[int] = []
@@ -104,6 +109,7 @@ def test_reconstruction_pipeline():
     assert not cs._rec_is_code_block(["*one*", "*two*", "*three*"])
     assert not cs._rec_is_code_block(["参见 {x} 配置", "路径 a::b 说明", "说明 {y}"])
     assert cs._rec_is_code_block(["fn a() {", "let x = 1;", "}"])
+    assert cs._rec_is_code_line("# load data") and not cs._rec_is_code_line("## Overview")
     assert cs._rec_is_code_block(["from x.y import Z", "def f():", "    return Z"])
     assert cs._rec_is_code_block(["from pathlib import Path", "import os", "print(Path.cwd())"])
     assert not cs._rec_is_code_block(["fn a() {", "let x = 1;", "if the cache is cold"])
