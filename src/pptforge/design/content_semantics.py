@@ -1796,14 +1796,14 @@ def reconstruct_slide_atoms(
 
 MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
 _CODE_SUMMARY_UNITS, _STAT_VALUE_UNITS, _CARD_VALUE_UNITS = 46, 60, 26
-_BODY_CARD_MANY_PAIRS, _BODY_CARD_LINES_MANY, _BODY_CARD_LINES_STD = 5, 2, 3
-_BODY_GAP_MIN, _BODY_ATTACH_GAP_MAX, _BODY_ATTACH_DATE_GAP_MAX = -0.05, 0.85, 0.9
-_ATTACH_MIN_TOP, _ATTACH_OVERLAP, _ATTACH_TIME_OV = 0.1, 0.45, 0.5
-_ATTACH_MAX_W, _MERGE_OVERLAP = 1.45, 0.6
+_CARD_MANY, _LINE_MANY, _LINE_STD = 5, 2, 3
+_GAP_MIN, _GAP_MAX, _DG = -0.05, 0.85, 0.9
+_ATTACH_MIN_TOP, _AO, _ATO = 0.1, 0.45, 0.5
+_AW, _MERGE_OVERLAP = 1.45, 0.6
 _MERGE_GAP_MAX, _MERGE_SIZE_DIFF = 0.4, 2.5
-_ROW_TOP_TOL, _ROW_OVERLAP, _BLOCK_ROW_EDGE, _BLOCK_MIN_SIZE = 0.32, 0.45, 0.05, 0.01
-_STAT_LAYOUT_RATIO, _CALLOUT_LABEL_MAX = 0.5, 16
-_CALLOUT_TOP, _CALLOUT_ORDER = 999.0, 9999
+_ROW_TOP_TOL, _ROW_OVERLAP, _EDGE, _MIN_SIZE = 0.32, 0.45, 0.05, 0.01
+_RATIO, _CALLOUT_LABEL_MAX = 0.5, 16
+_CT, _CO = 999.0, 9999
 
 
 @dataclass
@@ -1833,12 +1833,12 @@ def _rec_attach_below(at, *, merged_flag):
             if c.consumed:
                 continue
             g = p.top - c.bottom
-            if (g < _BODY_GAP_MIN or g > _BODY_ATTACH_GAP_MAX
+            if (g < _GAP_MIN or g > _GAP_MAX
                     or p.top <= c.top + _ATTACH_MIN_TOP):
                 continue
             if (min(p.right, c.right) - max(p.left, c.left)
-                    < min(p.width, c.width) * _ATTACH_OVERLAP
-                    or p.width > c.width * _ATTACH_MAX_W):
+                    < min(p.width, c.width) * _AO
+                    or p.width > c.width * _AW):
                 continue
             if g < bg:
                 b, bg = c, g
@@ -1862,11 +1862,11 @@ def _rec_attach_below(at, *, merged_flag):
             if lo is dc or _REC_DATE_LABEL_RE.match(lo.label.strip()):
                 continue
             g = lo.top - dc.bottom
-            if (g < _BODY_GAP_MIN or g > _BODY_ATTACH_DATE_GAP_MAX
+            if (g < _GAP_MIN or g > _DG
                     or lo.top <= dc.top + _ATTACH_MIN_TOP):
                 continue
             if (min(lo.right, dc.right) - max(lo.left, dc.left)
-                    < min(lo.width, dc.width) * _ATTACH_TIME_OV):
+                    < min(lo.width, dc.width) * _ATO):
                 continue
             if g < bg:
                 b, bg = lo, g
@@ -1880,23 +1880,26 @@ def _rec_attach_below(at, *, merged_flag):
 def _rec_merge_plain_lines(at, *, merged_flag):
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
-    for index, f in enumerate(ps):
+    for ix, f in enumerate(ps):
         if f.consumed:
             continue
-        for s in ps[index + 1 :]:
+        for s in ps[ix + 1 :]:
             if s.consumed:
                 continue
             if (min(f.right, s.right) - max(f.left, s.left)
                     < min(f.width, s.width) * _MERGE_OVERLAP):
                 continue
             g = s.top - f.bottom
-            if g < _BODY_GAP_MIN or g > _MERGE_GAP_MAX:
+            if g < _GAP_MIN or g > _MERGE_GAP_MAX:
                 continue
             if (f.size > 0 and s.size > 0
                     and abs(f.size - s.size) > _MERGE_SIZE_DIFF):
                 continue
-            f.items = (_rec_join_plain([*f.items, *s.items]),)
-            f.value = f.items[0]
+            fi, si = _rec_plain_items(f), _rec_plain_items(s)
+            if not any(x.strip() for x in fi) or not any(x.strip() for x in si):
+                continue
+            f.items = (_rec_join_plain([*fi, *si]),)
+            f.label = f.value = f.note = ""
             f.height = max(f.bottom, s.bottom) - f.top
             s.consumed = True
             merged_flag.append(1)
@@ -1910,10 +1913,10 @@ def _rec_split_long_pairs(pairs):
         if len(ck) <= 1:
             out.append(pr)
             continue
-        for index, chunk in enumerate(ck):
-            label = pr.label if index == 0 else f"{pr.label} {index + 1}"
+        for ix, chunk in enumerate(ck):
+            label = pr.label if ix == 0 else f"{pr.label} {ix + 1}"
             out.append(_new_label_value(
-                label=label, value=chunk, note=pr.note if index == 0 else ""))
+                label=label, value=chunk, note=pr.note if ix == 0 else ""))
     return out
 
 
@@ -1926,11 +1929,11 @@ def _compress_blocks_to_bullets(at, st=None):
             f = r[0]
             same_y = abs(a.top - f.top) <= _ROW_TOP_TOL or (
                 min(a.bottom, f.bottom) - max(a.top, f.top)
-                > min(max(a.height, _BLOCK_MIN_SIZE), max(f.height, _BLOCK_MIN_SIZE))
+                > min(max(a.height, _MIN_SIZE), max(f.height, _MIN_SIZE))
                 * _ROW_OVERLAP
             )
-            disjoint = (a.right <= min(m.left for m in r) + _BLOCK_ROW_EDGE
-                        or a.left >= max(m.right for m in r) - _BLOCK_ROW_EDGE)
+            disjoint = (a.right <= min(m.left for m in r) + _EDGE
+                        or a.left >= max(m.right for m in r) - _EDGE)
             if same_y and disjoint:
                 r.append(a)
                 break
@@ -1979,38 +1982,38 @@ def _rec_ccv_score(ln):
 
 
 def _ccv(value, limit):
-    lines = [ln.strip() for ln in value.split("\n") if ln.strip()]
-    if not lines:
+    ls = [ln.strip() for ln in value.split("\n") if ln.strip()]
+    if not ls:
         return "", []
-    candidates = lines
+    candidates = ls
     ranked = sorted(candidates, key=lambda x: (-_rec_ccv_score(x), candidates.index(x)))
-    picked = []
+    pk = []
     for ln in ranked:
-        if picked and _rec_ccv_score(ln) <= 0:
+        if pk and _rec_ccv_score(ln) <= 0:
             continue
-        if _display_width("；".join([*picked, ln])) <= limit or not picked:
-            picked.append(ln)
-        if len(picked) >= 2:
+        if _display_width("；".join([*pk, ln])) <= limit or not pk:
+            pk.append(ln)
+        if len(pk) >= 2:
             break
-    candidate = "；".join(picked) if picked else lines[0]
-    visible, _tail = _trim_to_width(candidate, limit)
-    if not visible:
-        return "", list(lines)
-    if len(lines) == 1 and visible == lines[0]:
-        return visible, []
-    consumed, dropped = {}, []
-    if visible == candidate:
-        for ln in picked:
+    candidate = "；".join(pk) if pk else ls[0]
+    vis, _tail = _trim_to_width(candidate, limit)
+    if not vis:
+        return "", list(ls)
+    if len(ls) == 1 and vis == ls[0]:
+        return vis, []
+    consumed, dp = {}, []
+    if vis == candidate:
+        for ln in pk:
             consumed[ln] = consumed.get(ln, 0) + 1
     else:
         pl = 0
-        while (pl < len(visible) and pl < len(candidate)
-               and visible[pl] == candidate[pl]):
+        while (pl < len(vis) and pl < len(candidate)
+               and vis[pl] == candidate[pl]):
             pl += 1
-        if pl == 0 and visible:
-            pl = min(len(visible), len(candidate))
+        if pl == 0 and vis:
+            pl = min(len(vis), len(candidate))
         cursor = 0
-        for ln in picked:
+        for ln in pk:
             i0 = cursor
             line_end = i0 + len(ln)
             cursor = line_end + 1
@@ -2022,13 +2025,13 @@ def _ccv(value, limit):
                     consumed[ln] = consumed.get(ln, 0) + 1
                     remainder = ln[cut:].strip()
                     if remainder:
-                        dropped.append(remainder)
-    for ln in lines:
+                        dp.append(remainder)
+    for ln in ls:
         if consumed.get(ln, 0):
             consumed[ln] -= 1
             continue
-        dropped.append(ln)
-    return visible, dropped
+        dp.append(ln)
+    return vis, dp
 
 
 # unique B1b helpers; no legacy same-name defs.
@@ -2108,8 +2111,8 @@ def _rec_plain_items(a):
 
 def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
     shapes = {}
-    for index, unit in enumerate(sorted(units, key=lambda x: x.order)):
-        key = unit.element_id if unit.element_id else f"\x00{index}"
+    for ix, unit in enumerate(sorted(units, key=lambda x: x.order)):
+        key = unit.element_id if unit.element_id else f"\x00{ix}"
         shapes.setdefault(key, []).append(
             _RecParagraph(unit, unit.text, unit.size, unit.bullet_marked)
         )
@@ -2139,8 +2142,8 @@ def _rec_expand_callout_cards(cd, pi, cl, mc):
                 label, value = "-", ex.strip()
             extra_cards.append(
                 SlideAtom(
-                    "card", label=label, value=value, left=0.0, top=_CALLOUT_TOP,
-                    width=1.0, height=0.1, order=_CALLOUT_ORDER,
+                    "card", label=label, value=value, left=0.0, top=_CT,
+                    width=1.0, height=0.1, order=_CO,
                     element_id="callout-extra", size=10.0,
                 )
             )
@@ -2170,7 +2173,7 @@ def _rec_is_stat_layout(sa, cd, plain_blocks, max_blocks):
     return (
         len(sa) >= 2
         and (len(sa) >= len(cd) - len(sa) or total <= max_blocks)
-        and len(sa) >= total * _STAT_LAYOUT_RATIO
+        and len(sa) >= total * _RATIO
     )
 
 
@@ -2204,9 +2207,9 @@ def _rec_render_stat_branch(sa, oa, pi, st, mc):
     )
     st.tru += tm
     if len(pairs) > mc:
-        dropped = pairs[mc:]
-        st.ovu += len(dropped)
-        st.ex.extend(_pair_bullet_text(pr) for pr in dropped)
+        dp = pairs[mc:]
+        st.ovu += len(dp)
+        st.ex.extend(_pair_bullet_text(pr) for pr in dp)
         pairs = pairs[:mc]
     context = _join_parts([*[_rec_atom_any_text(a) for a in oa], *pi], "；")
     ck = _split_long_text(context, MAX_ITEM_CHARS) if context else []
@@ -2281,16 +2284,16 @@ def _rec_render_card_branch(cd, st, mc):
                                       note=note))
     pairs = _rec_split_long_pairs(pairs)
     if len(pairs) > mc:
-        dropped = pairs[mc:]
-        st.ovu += len(dropped)
-        st.ex.extend(_pair_bullet_text(pr) for pr in dropped)
+        dp = pairs[mc:]
+        st.ovu += len(dp)
+        st.ex.extend(_pair_bullet_text(pr) for pr in dp)
         pairs = pairs[:mc]
     pc = len(pairs)
     pairs, tm = _fit_card_pairs(
         pairs, label_limit=CARD_LABEL_UNITS, value_limit=_CARD_VALUE_UNITS,
         max_value_lines=(
-            _BODY_CARD_LINES_MANY if pc >= _BODY_CARD_MANY_PAIRS
-            else _BODY_CARD_LINES_STD
+            _LINE_MANY if pc >= _CARD_MANY
+            else _LINE_STD
         ),
         trimmed_notes=st.ex,
     )
@@ -2357,31 +2360,31 @@ def _rec_emitted_streams(elements):
         for out in outs:
             out.extend(ids)
 
-    for element in elements:
-        data = element.to_dict() if hasattr(element, "to_dict") else {}
-        full, vals = [], []
+    for el in elements:
+        dt = el.to_dict() if hasattr(el, "to_dict") else {}
+        fl, vals = [], []
 
-        def walk(v, full, vals):
+        def walk(v, fl, vals):
             if isinstance(v, str):
-                emit(v, full)
+                emit(v, fl)
             elif isinstance(v, Mapping):
                 if "label" in v or "value" in v:
                     if isinstance(v.get("label"), str):
-                        emit(v["label"], full)
+                        emit(v["label"], fl)
                     for key in ("value", "note"):
                         if isinstance(v.get(key), str):
-                            emit(v[key], full, vals)
+                            emit(v[key], fl, vals)
                     return
                 for key, item in v.items():
                     if key != "kind":
-                        walk(item, full, vals)
+                        walk(item, fl, vals)
             elif isinstance(v, (list, tuple)):
                 for item in v:
-                    walk(item, full, vals)
+                    walk(item, fl, vals)
 
-        walk(data, full, vals)
-        if full:
-            ss.append(full)
+        walk(dt, fl, vals)
+        if fl:
+            ss.append(fl)
         if vals:
             ss.append(vals)
     return ws, ss

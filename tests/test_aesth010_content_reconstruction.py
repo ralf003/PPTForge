@@ -343,6 +343,13 @@ def test_reconstruct_body_core(monkeypatch):
     mp = []
     pm = m._rec_merge_plain_lines([p1, p2], merged_flag=mp)
     assert len(pm) == 1 and pm[0].items == ("b；a",) and mp == [1]
+    vf, vs = P((), 1, 1, 3, .4, 0, "", "A", "B"), P((), 2, 1.5, 3, .4, 1, "", "C", "D")
+    mv = []
+    vm = m._rec_merge_plain_lines([vf, vs], merged_flag=mv)
+    assert len(vm) == 1 and vm[0].items == ("A；B；C；D",) and vm[0].value == "" and mv == [1]
+    ee, ef = P((), 1, 1), P((), 2, 1.5, 3, .4, 1)
+    me = []
+    assert len(m._rec_merge_plain_lines([ee, ef], merged_flag=me)) == 2 and me == []
     ll = H([at("u", "H", "lt", items=("lt",))], [u("x", "lt", 12)])
     s = ll.stats
     assert any("lt" in line for line in ll.archive_lines)
