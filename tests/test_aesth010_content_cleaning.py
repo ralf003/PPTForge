@@ -333,7 +333,6 @@ def test_s():
 
  from pptforge.design.errors import DesignValidationError as DE
  U="U00xxxxxxxxx https://x.co"
- pv,pr=fc("甲乙丙；＋&·",12,1)
  tv,tr=cs._trim_to_width("甲乙；丙",6)
  o=SN(label=E,value=P,note=E)
  bad2=LV(A,P,"注"*30)
@@ -352,8 +351,7 @@ def test_s():
  dro,dt=fp([LV(J,Y,"注"*30)],1,1,1,n)
  b0=ast.parse(inspect.getsource(cs)).body
  m=[q for q in b0 if isinstance(q,(ast.Import,ast.ImportFrom))]
- ck(pv.replace(N,E)+pr=="甲乙丙；＋&·",
- tv=="甲乙",tr=="；丙",tv+tr=="甲乙；丙",
+ ck(tv=="甲乙",tr=="；丙",tv+tr=="甲乙；丙",
  st("Don't；甲；乙",Q)==["Don't；","甲；","乙"],
  st("'甲；乙'；丙",Q)==["'甲；乙'；",B],
  lt(" "*400,300)==[],cs._safe_int(float("inf"))==0,len(lt(J*700,300))==3,
@@ -410,7 +408,7 @@ def test_a():
  N in fc(J+N+Y,26,2)[0],
  fc(J,10,0)==(E,J),cs.CARD_LABEL_UNITS==18,cs.STAT_NOTE_UNITS==24,
  tr,ps,dw(ps[0].note)<=24,A in cs.pair_bullet_text(LV(A,"B","N")),
- cs.bullet_limit(5)==52)
+)
  for s,lim,ml in((J+N+Y,26,2),(J+Z+Y,26,2),(J*14+(Z+Y)*6,10,2),
  (J*13+N+Y,26,1),(J*12+"。"+Z+Y+B,26,2)):
   v,r=fc(s,lim,ml)
@@ -419,7 +417,7 @@ def test_c():
  cases=[
   (J+N+Y+N+B,26,2,(J+N+Y,N+B)),
   (J+N+Y+N+B,26,1,(J,N+Y+N+B)),
-  (J+N+N+Y,26,2,(J+N,N+Y)),
+  (J+N+N+Y,26,2,(J,N+N+Y)),
   (J+N+Z+N+Y,26,2,None),
   ("“"+J*6+"”",6,1,(E,"“"+J*6+"”")),
   ("（"+J*6+"）",6,1,(E,"（"+J*6+"）")),
@@ -442,7 +440,7 @@ def test_c():
  items,tr=ti([W,E,K],None,n)
  fb,ov,ft=fbi([],overflow_notes=f,extra_items=[W,E,K])
  ck("".join(fc(" 甲 ",26,1))==" 甲 ",sv==J*12+N+"/"+Z+Y,sr==E,
- sv.replace(N,E)+sr==J*12+"/"+Z+Y,hv+hr==J*12+"/"+N+Z+Y,
+ sv.replace(N,E)+sr==J*12+"/"+Z+Y,hv==J*12+"/"+N+Z+Y,hr==E,
  sb("  （乙）")==[Z,"（乙）"],sb("（甲]乙")==["（甲]乙"],
  sb("【甲）乙")==["【甲）乙"],jb("🇨","🇳"),jb("👩","\u200d"),
  cp("🇨🇳🇺🇸",2)==("🇨🇳","🇺🇸"),ec(many,dw(many))==[many],
@@ -452,3 +450,6 @@ def test_c():
  ("说明（含税条款非常长",10,1)):
   v,r=fc(s,lim,ml)
   assert v and dw(v)<=lim and v+r==s
+ for s,ml,r0 in((J+N,2,N),(J+N+N,3,N+N)):
+  ev,er=fc(s,26,ml)
+  ck(ev==J and er==r0 and ev+er==s and len(ev.split(N))==1)

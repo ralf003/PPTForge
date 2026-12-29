@@ -901,7 +901,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         return "", text
     bl = _spans_balanced(text)
     o = [""]
-    sf: list[bool] = []
+    sf = [True]
     rm = []
     st = False
 
@@ -986,7 +986,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
                 rs = b + rs
                 o[-1] = a
     for i in range(len(o) - 1):
-        if o[i].endswith("/") and o[i] != "/" and sf[i]:
+        if o[i].endswith("/") and o[i] != "/" and sf[i + 1]:
             mv = "/" + o[i + 1]
             if _display_width(mv) <= limit and (not bl or (ok(o[i][:-1]) and ok(mv))):
                 o[i] = o[i][:-1]
@@ -997,6 +997,10 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
         if s and len(s) < len(ll) and (not bl or (ok(s) and ok(ll[len(s) :]))):
             rs = ll[len(s) :] + rs
             o[-1] = s
+    while len(o) > 1 and not o[-1]:
+        o.pop()
+        sf.pop()
+        rs = "\n" + rs
     vs = "\n".join(o)
     if bl and vs and not (ok(vs) and ok(rs)):
         return "", text
