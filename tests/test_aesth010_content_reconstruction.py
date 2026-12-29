@@ -95,7 +95,11 @@ def test_reconstruction_pipeline():
                       _u("t1", "A: 1", 12, 1, 1.4, 2, .6, o=1),
                       _u("t2", "B: 2", 12, 3.2, 1.4, 2, .6, o=2)])
     assert len(ats) == 1 and ats[0].kind == "card" and ats[0].label == "Summary"
-    assert "A：1" in ats[0].value and "B：2" in ats[0].value and mg >= 2
+    assert ats[0].value == "A：1；B：2" and mg >= 2
+    ats, _, _ = rec([_u("", "alpha。", 12, 1, 1, 2, .4, o=0),
+                     _u("", "beta。", 12, 5, 3, 3, .5, o=1)])
+    assert [(a.items, a.left, a.top, a.width, a.height) for a in ats] == [
+        (("alpha。",), 1, 1, 2, .4), (("beta。",), 5, 3, 3, .5)]
     assert not cs._rec_is_code_block(["Region: APAC", "Owner: Bob", "Stage: Prod"])
     assert not cs._rec_is_code_block(["*one*", "*two*", "*three*"])
     assert not cs._rec_is_code_block(["参见 {x} 配置", "路径 a::b 说明", "说明 {y}"])
@@ -106,7 +110,6 @@ def test_reconstruction_pipeline():
     assert not cs._rec_is_code_block(["Revenue = $5M", "Cost = $2M", "Margin = $4M"])
     assert not cs._rec_is_code_block(["x = 1", "y = " + "2" * 110, "z = 3"])
     assert cs._rec_is_code_block(["x = 1", "y = 2", "z = x + y"])
-    assert not cs._rec_is_code_line("from the data below")
     for prose in ("if the cache is cold", "for each region", "from the data below",
                   "class is in session"):
         assert not cs._rec_is_code_line(prose)
@@ -116,6 +119,13 @@ def test_reconstruction_pipeline():
     assert not cs._rec_is_heading_atom(at("plain", items=("Tier 2",), size=12))
     assert not cs._rec_is_heading_atom(at("plain", items=("Label: long",), size=12))
     assert cs._rec_is_heading_atom(at("plain", items=("标题",), size=12))
+    assert not cs._rec_is_heading_atom(at("card", "A", "1", width=2, height=.3))
+    r1 = at("card", "Region", "APAC", top=1, left=0, width=1.5, height=.3)
+    r2 = at("card", "Owner", "Bob", top=1, left=2, width=1.5, height=.3, order=1)
+    kc = at("card", "Keep", "v", top=1.4, left=0, width=3, height=.6, order=2)
+    cs._rec_assign_headings([r1, r2, kc], merged_flag=[])
+    assert kc.label == "Keep" and kc.value == "v" and not r1.consumed and not r2.consumed
+    assert cs._rec_is_heading_atom(at("card", "H", "x", width=2, height=.3))
     assert cs._rec_parse_pair_strict("www.example.com: value") is None
     assert cs._rec_parse_pair_strict("mailto: a@b") is None
     assert cs._rec_parse_pair_strict("ftp: file") is None
@@ -158,3 +168,8 @@ def test_reconstruction_pipeline():
     got = cs._rec_apply_row_grouping([f, near], slide_width=13.333, merged_flag=[])
     assert len(got) == 1 and "w" in got[0].value
     assert len(cs._rec_apply_row_grouping([f, ng], slide_width=13.333, merged_flag=[])) == 2
+    fs = at("card", "Summary", "A：1", top=0, left=0, width=1.5, height=.4, group_id="g")
+    ss = at("card", "Summary", "B：2", top=0, left=2, width=4, height=.4, order=1, group_id="g")
+    sm = cs._rec_apply_row_grouping([fs, ss], slide_width=13.333, merged_flag=[])
+    assert len(sm) == 1 and sm[0].value == "A：1；B：2"
+    assert sm[0].display_text() == "Summary：A：1；B：2"

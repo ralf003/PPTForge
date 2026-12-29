@@ -1505,6 +1505,8 @@ def _rec_absorb_containers(at: list[SlideAtom], *, merged_flag: list[int]) -> li
 
 def _rec_is_heading_atom(a: SlideAtom) -> bool:
     if a.kind == "card" and 0 < a.height <= 0.45 and a.value:
+        if _rec_is_metric_paragraph(a.value):
+            return False
         t = a.display_text()
         return len(t) <= 64 and not _SENTENCE_END_RE.search(t)
     if a.kind != "plain" or len(a.items) != 1:
@@ -1519,6 +1521,9 @@ def _rec_is_heading_atom(a: SlideAtom) -> bool:
 
 def _rec_assign_headings(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
     hs = [a for a in at if _rec_is_heading_atom(a) and not a.consumed]
+    hs = [a for a in hs if a.kind != "card" or not any(
+        b is not a and b.kind == "card" and abs(b.top - a.top) <= 0.12
+        and (b.right <= a.left + 0.05 or b.left >= a.right - 0.05) for b in at)]
     hi = {id(a) for a in hs}
     ts = [a for a in at if a.kind in ("card", "stat", "code", "plain")
           and not a.consumed and id(a) not in hi]
@@ -1673,8 +1678,11 @@ def _rec_apply_row_grouping(at: list[SlideAtom], *, slide_width: float, merged_f
                 else:
                     break
             if len(mm) >= 2:
-                m = _rec_merge_row(mm, label=f.label, value_parts=([f.value] if f.value else []) +
-                               [a.display_text() for a in mm[1:]])
+                m = _rec_merge_row(
+                    mm, label=f.label,
+                    value_parts=([f.value] if f.value else [])
+                    + [a.value if a.label == f.label else a.display_text() for a in mm[1:]],
+                )
                 m.note = _join_parts([a.note for a in mm if a.note], "；")
                 merged_flag.append(len(mm) - 1)
                 oo.append(m)
@@ -1764,11 +1772,13 @@ def reconstruct_slide_atoms(
     carries all extracted lines with geometry for the caller to handle.
     """
     shapes: dict[str, list[_RecParagraph]] = {}
-    for unit in sorted(units, key=lambda x: x.order):
-        shapes.setdefault(unit.element_id, []).append(
+    for idx, unit in enumerate(sorted(units, key=lambda x: x.order)):
+        key = unit.element_id if unit.element_id else f"\x00{idx}"
+        shapes.setdefault(key, []).append(
             _RecParagraph(unit, unit.text, unit.size, unit.bullet_marked)
         )
-    atoms = [a for sid, pars in shapes.items() for a in _rec_shape_atoms(sid, pars)]
+    atoms = [a for pars in shapes.values()
+             for a in _rec_shape_atoms(pars[0].unit.element_id, pars)]
     merges: list[int] = []
     atoms = _rec_merge_fragment_atoms(atoms, merged_flag=merges)
     lines, atoms, candidates = _rec_extract_callout_lines(
