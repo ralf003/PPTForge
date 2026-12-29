@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from pptforge.design.errors import DesignValidationError
+
 if TYPE_CHECKING:
     from pptforge.design.html_template import LabelValue
 
@@ -384,7 +386,7 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
 def _split_items(items: Sequence[str]) -> list[str]:
     out: list[str] = []
     for item in items:
-        out += [item] if not item.strip() else _split_long_text(item, MAX_ITEM_CHARS)
+        out.extend(_split_long_text(item, MAX_ITEM_CHARS))
     return out
 
 
@@ -874,7 +876,7 @@ def _expand_complete_units(text: str, limit: int) -> list[str]:
     return [rest(u) for u in cb]
 
 
-def _bullet_limit(count: int) -> int:
+def bullet_limit(count: int) -> int:
     if count >= 5:
         return 52
     if count == 4:
@@ -894,113 +896,117 @@ def _is_protected_span(text: str) -> bool:
 
 
 def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
-    """≤max_lines 行，保留边界空白；源平衡时 span 不拆。"""
+    """≤max_lines 行；平衡源不拆 span。"""
     if not text.strip() or max_lines <= 0:
         return "", text
-    bal = _spans_balanced(text)
-    out: list[str] = [""]
-    soft: list[bool] = []
-    rem: list[str] = []
-    stop = False
-    for hi, h in enumerate(text.split("\n")):
-        if hi:
-            if stop:
-                rem.append("\n")
-            elif len(out) < max_lines:
-                out.append("")
-                soft.append(False)
+    bl = _spans_balanced(text)
+    o = [""]
+    sf: list[bool] = []
+    rm = []
+    st = False
+
+    def ok(s: str) -> bool:
+        return not bl or _spans_balanced(s, text)
+
+    def rj(u: str) -> None:
+        nonlocal st
+        if len(o) > 1 and not o[-1] and not sf[-1]:
+            o.pop()
+            sf.pop()
+            rm.append("\n")
+        rm.append(u)
+        st = True
+
+    for ix, ln in enumerate(text.split("\n")):
+        if ix:
+            if st:
+                rm.append("\n")
+            elif len(o) < max_lines:
+                o.append("")
+                sf.append(False)
             else:
-                rem.append("\n")
-                stop = True
-        if stop:
-            rem.append(h)
+                rm.append("\n")
+                st = True
+        if st:
+            rm.append(ln)
             continue
-        units = [h] if h and not h.strip() else _expand_complete_units(h, limit)
-        for u in units:
-            if stop:
-                rem.append(u)
+        us = [ln] if ln and not ln.strip() else _expand_complete_units(ln, limit)
+        for u in us:
+            if st:
+                rm.append(u)
                 continue
-            w = _display_width(u)
-            if w <= limit:
-                if _display_width(out[-1] + u) <= limit:
-                    out[-1] += u
-                elif len(out) < max_lines:
-                    out.append(u)
-                    soft.append(True)
+            if _display_width(u) <= limit:
+                cd = o[-1] + u
+                if _display_width(cd) <= limit:
+                    if ok(cd):
+                        o[-1] = cd
+                    else:
+                        rj(u)
+                    continue
+                if len(o) < max_lines and ok(u):
+                    o.append(u)
+                    sf.append(True)
                 else:
-                    rem.append(u)
-                    stop = True
+                    rj(u)
                 continue
             if _is_protected_span(u):
-                rem.append(u)
-                stop = True
+                rj(u)
                 continue
-            opts: list[tuple[int | None, int]] = []
-            if (space := limit - _display_width(out[-1])) > 0:
-                opts.append((len(out) - 1, space))
-            if len(out) < max_lines:
-                opts.append((None, limit))
-            placed = False
-            for tgt, space in opts:
-                a, b = _bounded_grapheme_prefix(u, space)
-                ok = not bal or (_spans_balanced(a, u) and _spans_balanced(b, u))
-                if not a or not ok:
+            op: list[tuple[int | None, int]] = []
+            if (spc := limit - _display_width(o[-1])) > 0:
+                op.append((len(o) - 1, spc))
+            if len(o) < max_lines:
+                op.append((None, limit))
+            for tg, spc in op:
+                a, b = _bounded_grapheme_prefix(u, spc)
+                if not a:
                     continue
-                if tgt is None:
-                    out.append(a)
-                    soft.append(True)
+                li = a if tg is None else o[tg] + a
+                if not ok(li) or (b and not ok(b)):
+                    continue
+                if tg is None:
+                    o.append(a)
+                    sf.append(True)
                 else:
-                    out[tgt] += a
+                    o[tg] = li
                 if b:
-                    rem.append(b)
-                    stop = True
-                placed = True
+                    rm.append(b)
+                    st = True
                 break
-            if not placed:
-                rem.append(u)
-                stop = True
-    rest = "".join(rem)
-    if rest:
-        ll = out[-1]
+            else:
+                rj(u)
+    rs = "".join(rm)
+    if rs:
+        ll = o[-1]
         ms = list(re.finditer(r"[。！？!?]", ll))
         if ms and ms[-1].end() < len(ll):
             pos = ms[-1].end()
             a, b = ll[:pos], ll[pos:]
-            if not bal or (_spans_balanced(a, ll) and _spans_balanced(b, ll)):
-                rest = b + rest
-                out[-1] = a
-    for i in range(len(out) - 1):
-        if out[i].endswith("/") and out[i] != "/" and soft[i]:
-            moved = "/" + out[i + 1]
-            if _display_width(moved) <= limit:
-                out[i] = out[i][:-1]
-                out[i + 1] = moved
-    if rest:
-        ll = out[-1]
+            if (not bl or (ok(a) and ok(b))) and _spans_balanced(a, ll) and _spans_balanced(b, ll):
+                rs = b + rs
+                o[-1] = a
+    for i in range(len(o) - 1):
+        if o[i].endswith("/") and o[i] != "/" and sf[i]:
+            mv = "/" + o[i + 1]
+            if _display_width(mv) <= limit and (not bl or (ok(o[i][:-1]) and ok(mv))):
+                o[i] = o[i][:-1]
+                o[i + 1] = mv
+    if rs:
+        ll = o[-1]
         s = ll.rstrip("，,、；;：:|｜")
-        if s and len(s) < len(ll):
-            out[-1] = s
-            rest = ll[len(s) :] + rest
-    return "\n".join(out), rest
+        if s and len(s) < len(ll) and (not bl or (ok(s) and ok(ll[len(s) :]))):
+            rs = ll[len(s) :] + rs
+            o[-1] = s
+    vs = "\n".join(o)
+    if bl and vs and not (ok(vs) and ok(rs)):
+        return "", text
+    return vs, rs
 
 
-def _new_label_value(label: str, value: str, note: str = "") -> Any:
+def _new_label_value(label: str, value: str, note: str = "") -> LabelValue:
     from pptforge.design.html_template import LabelValue as PairValue
 
     return PairValue(label=label, value=value, note=note)
-
-
-def _rebuild_pair(pair: Any, label: str, value: str, note: str) -> Any:
-    from pptforge.design.html_template import LabelValue as PairValue
-
-    if label and value:
-        return _new_label_value(label=label, value=value, note=note)
-    if isinstance(pair, PairValue):
-        fresh = object.__new__(PairValue)
-        for key, val in (("label", label), ("value", value), ("note", note)):
-            object.__setattr__(fresh, key, val)
-        return fresh
-    return type(pair)(label=label, value=value, note=note)
 
 
 def _double_quote_delims(text: str) -> int:
@@ -1041,38 +1047,41 @@ def _pair_process(
     trimmed_notes: list[str] | None,
     fit: bool,
 ) -> tuple[list[LabelValue], int]:
-    out: list[LabelValue] = []
-    trimmed = 0
-    for pair in pairs:
+    from pptforge.design.html_template import LabelValue as PairValue
+
+    o = []
+    tr = 0
+    for p in pairs:
+        if not isinstance(p, PairValue):
+            raise DesignValidationError("需要 LabelValue", field="pairs")
+        p.validate()
         if fit:
-            label, lt = _fit_card_value(pair.label, label_limit, 1)
-            value, vt = _fit_card_value(pair.value, value_limit, max_value_lines)
+            lb, lt = _fit_card_value(p.label, label_limit, 1)
+            vl, vt = _fit_card_value(p.value, value_limit, max_value_lines)
         else:
-            label, lt = _trim_to_width(pair.label, label_limit, split_colon=True)
-            value, vt = _trim_to_width(pair.value, value_limit, split_colon=False)
-        note, nt = pair.note, ""
-        if note and _display_width(note) > STAT_NOTE_UNITS:
-            note, nt = _trim_to_width(note, STAT_NOTE_UNITS)
+            lb, lt = _trim_to_width(p.label, label_limit, split_colon=True)
+            vl, vt = _trim_to_width(p.value, value_limit, split_colon=False)
+        ntx, nt = p.note, ""
+        if ntx and _display_width(ntx) > STAT_NOTE_UNITS:
+            ntx, nt = _trim_to_width(ntx, STAT_NOTE_UNITS)
         if lt or vt or nt:
-            trimmed += 1
+            tr += 1
             if trimmed_notes is not None:
-                trimmed_notes.extend(x for x in (lt, vt, nt) if x)
-        if label == pair.label and value == pair.value and note == pair.note:
-            out.append(pair)
+                trimmed_notes.extend(x for x in (lt, vt, nt) if x.strip())
+        if lb == p.label and vl == p.value and ntx == p.note:
+            o.append(p)
             continue
-        if not (pair.label or pair.value) or (
-            (pair.label and not label) or (pair.value and not value)
-        ):
+        if not lb.strip() or not vl.strip():
             if not (lt or vt or nt):
-                trimmed += 1
+                tr += 1
             if trimmed_notes is not None:
-                trimmed_notes.extend(x for x in (label, value, note) if x)
+                trimmed_notes.extend(x for x in (lb, vl, ntx) if x.strip())
             continue
-        out.append(_rebuild_pair(pair, label, value, note))
-    return out, trimmed
+        o.append(_new_label_value(label=lb, value=vl, note=ntx))
+    return o, tr
 
 
-def _fit_card_pairs(
+def fit_card_pairs(
     pairs: Sequence[LabelValue],
     *,
     label_limit: int,
@@ -1083,7 +1092,7 @@ def _fit_card_pairs(
     return _pair_process(pairs, label_limit, value_limit, max_value_lines, trimmed_notes, True)
 
 
-def _trim_pair_budget(
+def trim_pair_budget(
     pairs: Sequence[LabelValue],
     *,
     label_limit: int = CARD_LABEL_UNITS,
@@ -1093,20 +1102,18 @@ def _trim_pair_budget(
     return _pair_process(pairs, label_limit, value_limit, 1, trimmed_notes, False)
 
 
-def _trim_items_budget(
+def trim_items_budget(
     items: Sequence[str],
     count_hint: int | None = None,
     trimmed_notes: list[str] | None = None,
 ) -> tuple[list[str], int]:
     count = count_hint if count_hint is not None else len(items)
-    limit = _bullet_limit(count)
-    out: list[str] = []
+    limit = bullet_limit(count)
+    out = []
     trimmed = 0
     for item in items:
         if not item.strip():
             trimmed += 1
-            if trimmed_notes is not None and item:
-                trimmed_notes.append(item)
             continue
         visible, tail = _fit_card_value(item, limit, 1)
         if tail:
@@ -1118,36 +1125,39 @@ def _trim_items_budget(
     return out, trimmed
 
 
-def _pair_bullet_text(pair: LabelValue) -> str:
+def pair_bullet_text(pair: LabelValue) -> str:
     text = f"{pair.label}：{pair.value}" if pair.label and pair.value else (
         pair.label or pair.value
     )
-    if pair.note:
-        text = _join_parts([text, pair.note], "；")
-    return text
+    return _join_parts([text, pair.note], "；") if pair.note else text
 
 
-def _fallback_bullet_items(
+def fallback_bullet_items(
     pairs: Sequence[LabelValue],
     *,
     overflow_notes: list[str],
     extra_items: Sequence[str] = (),
 ) -> tuple[list[str], int, int]:
     blank_extras = [item for item in extra_items if not item.strip()]
-    items = [item for item in extra_items if item.strip()] + [
-        _pair_bullet_text(pair) for pair in pairs
-    ]
-    items = _split_items(items)
+    items = _split_items(
+        [item for item in extra_items if item.strip()] + [pair_bullet_text(p) for p in pairs]
+    )
     overflow = 0
     if len(items) > MAX_BULLETS:
         overflow = len(items) - MAX_BULLETS
         overflow_notes.extend(items[MAX_BULLETS:])
         items = items[:MAX_BULLETS]
-    items, trimmed = _trim_items_budget(items, trimmed_notes=overflow_notes)
-    if blank_extras:
-        overflow_notes.extend(item for item in blank_extras if item)
-        trimmed += len(blank_extras)
+    items, trimmed = trim_items_budget(items, trimmed_notes=overflow_notes)
+    trimmed += len(blank_extras)
     return items, overflow, trimmed
+
+
+_bullet_limit = bullet_limit
+_fit_card_pairs = fit_card_pairs
+_trim_pair_budget = trim_pair_budget
+_trim_items_budget = trim_items_budget
+_pair_bullet_text = pair_bullet_text
+_fallback_bullet_items = fallback_bullet_items
 
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",
@@ -1170,4 +1180,6 @@ __all__ = [
     "STAT_TEXT_UNITS",
     "archive_lines_from_raw",
     "semantic_warning_lines",
+    "bullet_limit", "fit_card_pairs", "trim_pair_budget", "trim_items_budget",
+    "pair_bullet_text", "fallback_bullet_items",
 ]

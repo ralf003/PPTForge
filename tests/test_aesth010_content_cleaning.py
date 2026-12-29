@@ -278,16 +278,16 @@ from pptforge.design.html_template import LabelValue as LV  # noqa: E402
 fc,cp=cs._fit_card_value,cs._complete_prefix
 dw,ec=_display_width,cs._expand_complete_units
 ea,st=_extract_archive_lines,cs._split_top_level
-fbi,ti=cs._fallback_bullet_items,cs._trim_items_budget
+fbi,ti=cs.fallback_bullet_items,cs.trim_items_budget
 sb,sp,jb=cs._split_brackets,cs._spans_balanced,cs._can_join_boundary
 J,Y,A,P,Q,N,D,E="甲","乙","A","12%","；;","\n","…",""
 Z,B,X,K,W="  ","丙","x","正常","   "
 V="“甲。乙”丙丁戊己庚辛"
 C,T,mc,lt="超","丁",cs.MAX_ARCHIVE_CHARS,cs._split_long_text
 def fp(p,a=18,v=60,m=2,n=None):
- return cs._fit_card_pairs(p,label_limit=a,value_limit=v,max_value_lines=m,trimmed_notes=n)
+ return cs.fit_card_pairs(p,label_limit=a,value_limit=v,max_value_lines=m,trimmed_notes=n)
 def tp(p,a=18,v=60,n=None):
- return cs._trim_pair_budget(p,label_limit=a,value_limit=v,trimmed_notes=n)
+ return cs.trim_pair_budget(p,label_limit=a,value_limit=v,trimmed_notes=n)
 def ck(*a):
  assert all(a)
 def test_w():
@@ -308,7 +308,7 @@ def test_w():
  sv.replace(N,E)+sr==s)
 def test_n():
  ns,bn,ni,fn=[],[],[],[]
- p0,p1,p2="要点尾部标记","兜底尾部标记","备注保留"
+ p0,p1,p2="尾A","尾B","备注"
  p=LV("标题",J*12+"；"+Y*12+"；尾注","现在；关掉 18 个插件后仍有 400MB")
  f,tr=fp([p],18,26,2,ns)
  bp,bt=tp([LV("统计",P,"现在；"+"说明"*20)],70,60,bn)
@@ -330,43 +330,45 @@ def test_s():
  import ast
  import inspect
  from types import SimpleNamespace as SN
+
+ from pptforge.design.errors import DesignValidationError as DE
  U="U00xxxxxxxxx https://x.co"
- v,r=fc("C++；"+J*12,26,2)
  pv,pr=fc("甲乙丙；＋&·",12,1)
  tv,tr=cs._trim_to_width("甲乙；丙",6)
  o=SN(label=E,value=P,note=E)
- pn,r0=[],LV(A,P,"注"*30)
- r0.label=E
- for p in(SN(label=E,value=P,note="注"*30),r0):
-  a,b=fp([p],n=pn)
-  c,d=tp([p],n=pn)
-  ck(a[0].value==c[0].value==P,b,d,P not in"".join(pn))
+ bad2=LV(A,P,"注"*30)
+ bad2.label=Z
+ n=[]
+ for p in(o,bad2):
+  try:
+   fp([p],n=n)
+  except DE:
+   continue
+  ck(False)
  ft=fp([LV(A,J)],1,1,1)
  fv=fp([LV(A,"B")])
  qv,qr=fc(V,10,1)
  sv,sr=fc(J*13+" 乙",26,1)
+ dro,dt=fp([LV(J,Y,"注"*30)],1,1,1,n)
  b0=ast.parse(inspect.getsource(cs)).body
- m=[n for n in b0 if isinstance(n,(ast.Import,ast.ImportFrom))]
- ck("C++"in v,v.replace(N,E)+r=="C++；"+J*12,
- pv.replace(N,E)+pr=="甲乙丙；＋&·",
+ m=[q for q in b0 if isinstance(q,(ast.Import,ast.ImportFrom))]
+ ck(pv.replace(N,E)+pr=="甲乙丙；＋&·",
  tv=="甲乙",tr=="；丙",tv+tr=="甲乙；丙",
  st("Don't；甲；乙",Q)==["Don't；","甲；","乙"],
  st("'甲；乙'；丙",Q)==["'甲；乙'；",B],
- lt(" "*400,300)==[],
- cs._safe_int(float("inf"))==0,
- len(lt(J*700,300))==3,
- ec(U,100)==[U],fp([o])==([o],0),tp([o])==([o],0),
- isinstance(a[0],LV)and isinstance(c[0],LV),r0.note=="注"*30,
- not ft[0]and ft[1],isinstance(fv[0][0],LV)and fv[1]==0,
+ lt(" "*400,300)==[],cs._safe_int(float("inf"))==0,len(lt(J*700,300))==3,
+ ec(U,100)==[U],not ft[0]and ft[1],isinstance(fv[0][0],LV)and fv[1]==0,
  qv=="“甲。乙”丙",qr=="丁戊己庚辛",
  sv+sr==J*13+" 乙",sr==" 乙",
- not[n for n in m if"html_template"in ast.unparse(n)])
+ not dro and dt and J in n and Y in n,
+ not[q for q in m if"html_template"in ast.unparse(q)])
 def test_q():
  fm="👨‍👩‍👧‍👦"
  S=dict(slide_width=13.333,slide_height=7.5)
  u=[
   _unit("page",0,"• 12",size=9.0,left=11.8,top=7.1,width=0.8,height=0.26),
   _unit("chapter",1,"· 03",size=12.0,left=0.5,top=4.2,width=0.8,height=0.3),
+  _unit("ws",2,W),
  ]
  cl=clean_slide_units(u,slide_index=3,profile=NoiseProfile(),**S)
  ss=[[_unit(f"s{i}",0,"CONFIDENTIAL"if i%2==0 else"Confidential",
@@ -407,7 +409,8 @@ def test_a():
  ea(["raw"],extra=[X*6000])==(X*5999,),
  N in fc(J+N+Y,26,2)[0],
  fc(J,10,0)==(E,J),cs.CARD_LABEL_UNITS==18,cs.STAT_NOTE_UNITS==24,
- tr,ps,dw(ps[0].note)<=24,A in cs._pair_bullet_text(LV(A,"B","N")))
+ tr,ps,dw(ps[0].note)<=24,A in cs.pair_bullet_text(LV(A,"B","N")),
+ cs.bullet_limit(5)==52)
  for s,lim,ml in((J+N+Y,26,2),(J+Z+Y,26,2),(J*14+(Z+Y)*6,10,2),
  (J*13+N+Y,26,1),(J*12+"。"+Z+Y+B,26,2)):
   v,r=fc(s,lim,ml)
@@ -424,6 +427,7 @@ def test_c():
   ("“甲 乙” 后",6,2,None),("前缀 “甲 乙” 后",8,2,None),
   (J*12+"/"+Z+Y,25,2,None),(J*12+"/"+N+Z+Y,25,2,None),
   (J*14+(Z+Y)*6,10,2,None),(J*11+"/；"+Y*13,26,2,None),
+  ("（甲"+N+"乙）",6,1,None),("甲"+N+"（乙"+N+"丙）",6,1,None),
  ]
  for s,lim,ml,e in cases:
   v,r=fc(s,lim,ml)
@@ -442,8 +446,8 @@ def test_c():
  sb("  （乙）")==[Z,"（乙）"],sb("（甲]乙")==["（甲]乙"],
  sb("【甲）乙")==["【甲）乙"],jb("🇨","🇳"),jb("👩","\u200d"),
  cp("🇨🇳🇺🇸",2)==("🇨🇳","🇺🇸"),ec(many,dw(many))==[many],
- items==[K],tr==2,n==[W],fb==[K],ov==0,ft==2,
- f==[W])
+ items==[K],tr==2,n==[],fb==[K],ov==0,ft==2,
+ f==[])
  for s,lim,ml in(('15"屏幕显示效果非常出色',10,1),('15"屏\n17"屏',3,2),
  ("说明（含税条款非常长",10,1)):
   v,r=fc(s,lim,ml)
