@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pptforge.design.errors import DesignValidationError
 
 if TYPE_CHECKING:
-    from pptforge.design.html_template import LabelValue
+    from pptforge.design.html_template import LabelValue, SlideElement
 
 SEMANTIC_SCHEMA_VERSION = 1
 
@@ -1794,6 +1794,240 @@ def reconstruct_slide_atoms(
     return atoms, lines, sum(merges)
 
 
+MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
+
+
+@dataclass
+class SemanticSlide:
+    elements: tuple[SlideElement, ...] = ()
+    title: str = ""
+    kicker: str = ""
+    role_hint: str = ""
+    block_counts: dict[str, int] = field(default_factory=dict)
+    stats: dict[str, Any] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+    archive_lines: tuple[str, ...] = ()
+    needs_archive: bool = False
+    overflow_count: int = 0
+
+
+def _rec_attach_below(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
+    ps = [a for a in at if a.kind == "plain" and not a.consumed and len(a.items) >= 1]
+    cs = [a for a in at if a.kind in ("card", "stat", "code") and not a.consumed]
+    for p in sorted(ps, key=lambda a: a.order):
+        if p.consumed:
+            continue
+        bt, bg = None, 1e9
+        for c in cs:
+            if c.consumed:
+                continue
+            gp = p.top - c.bottom
+            if gp < -0.05 or gp > 0.85 or p.top <= c.top + 0.1:
+                continue
+            if (min(p.right, c.right) - max(p.left, c.left) < min(p.width, c.width) * 0.45
+                    or p.width > c.width * 1.45):
+                continue
+            if gp < bg:
+                bt, bg = c, gp
+        if bt is None:
+            continue
+        ad = _join_parts(p.items, "；")
+        if bt.kind == "stat":
+            bt.note = _join_parts([bt.note, ad], "；")
+        else:
+            bt.value = _join_parts([bt.value, ad], "；")
+        p.consumed = True
+        merged_flag.append(1)
+    dts = [a for a in cs
+           if a.kind == "card" and not a.consumed and _REC_DATE_LABEL_RE.match(a.label.strip())]
+    for dc in dts:
+        if dc.consumed:
+            continue
+        ac, bg = None, 1e9
+        for lo in sorted([a for a in at if a.kind in ("card", "code", "stat")
+                          and not a.consumed], key=lambda a: (a.top, a.left, a.order)):
+            if lo is dc or _REC_DATE_LABEL_RE.match(lo.label.strip()):
+                continue
+            gp = lo.top - dc.bottom
+            if gp < -0.05 or gp > 0.9 or lo.top <= dc.top + 0.1:
+                continue
+            if min(lo.right, dc.right) - max(lo.left, dc.left) < min(lo.width, dc.width) * 0.5:
+                continue
+            if gp < bg:
+                ac, bg = lo, gp
+        if ac is not None:
+            dc.value = _join_parts([dc.value, ac.display_text()], "；")
+            ac.consumed = True
+            merged_flag.append(1)
+    return [a for a in at if not a.consumed]
+
+
+def _rec_merge_plain_lines(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
+    ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
+                key=lambda a: (a.left, a.top, a.order))
+    chg = True
+    while chg:
+        chg = False
+        for i, f in enumerate(ps):
+            if f.consumed:
+                continue
+            for s in ps[i + 1 :]:
+                if s.consumed:
+                    continue
+                if min(f.right, s.right) - max(f.left, s.left) < min(f.width, s.width) * 0.6:
+                    continue
+                gp = s.top - f.bottom
+                if gp < -0.05 or gp > 0.4:
+                    continue
+                if f.size > 0 and s.size > 0 and abs(f.size - s.size) > 2.5:
+                    continue
+                top, bot = sorted((f, s), key=lambda a: (a.top, a.left))
+                top.items = (_rec_join_plain([*top.items, *bot.items]),)
+                top.value = top.items[0]
+                top.height = max(top.bottom, bot.bottom) - top.top
+                bot.consumed = True
+                merged_flag.append(1)
+                chg = True
+                break
+            if chg:
+                break
+    return [a for a in at if not a.consumed]
+
+
+def _rec_split_long_pairs(pairs: Sequence[LabelValue]) -> list[LabelValue]:
+    oo: list[LabelValue] = []
+    for p in pairs:
+        chunks = _split_long_text(p.value, MAX_ITEM_CHARS)
+        if len(chunks) <= 1:
+            oo.append(p)
+            continue
+        for i, ch in enumerate(chunks):
+            if i == 0:
+                oo.append(_new_label_value(label=p.label, value=ch, note=p.note))
+            else:
+                z = "二三四五六"[i - 1] if 1 <= i <= 5 else str(i + 1)
+                oo.append(_new_label_value(label=f"{p.label}（续{z}）", value=ch))
+    return oo
+
+
+def _compress_blocks_to_bullets(at: Sequence[SlideAtom]) -> tuple[list[str], int]:
+    blocks = [*[a for a in at if a.kind in ("card", "stat", "code")],
+              *[a for a in at if a.kind == "plain"]]
+    rows: list[list[SlideAtom]] = []
+    for a in sorted(blocks, key=lambda a: (a.top, a.left, a.order)):
+        for row in rows:
+            f = row[0]
+            same_y = abs(a.top - f.top) <= 0.32 or (
+                min(a.bottom, f.bottom) - max(a.top, f.top)
+                > min(max(a.height, .01), max(f.height, .01)) * .45
+            )
+            disjoint = (a.right <= min(m.left for m in row) + .05
+                        or a.left >= max(m.right for m in row) - .05)
+            if same_y and disjoint:
+                row.append(a)
+                break
+        else:
+            rows.append([a])
+    items: list[str] = []
+    merged = 0
+    for row in rows:
+        row.sort(key=lambda a: (a.left, a.order))
+        vals = [t for m in row if (t := _rec_atom_bullet_text(m))]
+        if len(row) == 1:
+            items.extend(vals)
+        else:
+            joined = _join_parts(vals, "；")
+            if joined:
+                items.append(joined)
+            merged += len(row) - 1
+    return items, merged
+
+
+def _ccv(value: str, limit: int) -> tuple[str, list[str]]:
+    ln = [x.strip() for x in value.split("\n") if x.strip()]
+    if not ln:
+        return "", []
+    vs = [x for x in ln if not x.startswith(("//", "#"))] or ln
+
+    def score(x: str) -> int:
+        n = 3 if re.search(r"\d", x) else 0
+        if re.search(r"https?://|127\.0\.0\.1|baseurl|providers?|apikey|models|endpoint", x, re.I):
+            n += 4
+        if any(t in x for t in
+               ("pub trait", "fn ", "PluginManifest", ".provides", ".requires", "struct ")):
+            n += 3
+        return n + (1 if re.search(r"[:=]", x) else 0)
+
+    ranked = sorted(vs, key=lambda x: (-score(x), vs.index(x)))
+    picked: list[str] = []
+    for x in ranked:
+        if picked and score(x) <= 0:
+            continue
+        if _display_width("；".join([*picked, x])) <= limit or not picked:
+            picked.append(x)
+        if len(picked) >= 2:
+            break
+    candidate = "；".join(picked) if picked else vs[0]
+    visible, _tail = _trim_to_width(candidate, limit)
+    if not visible:
+        return "", list(ln)
+    if len(ln) == 1 and visible == ln[0]:
+        return visible, []
+    kept = set(picked) if visible == candidate else set()
+    return visible, [x for x in ln if x not in kept]
+
+
+def _new_slide_element(**kwargs: Any) -> Any:
+    from pptforge.design.html_template import SlideElement as Element
+
+    return Element(**kwargs)
+
+
+def _add( els: list[Any], bl: dict[str, int], kind: str, *, items: Sequence[str] | None = None,
+    pairs: Sequence[Any] | None = None, text: str | None = None, ) -> bool:
+    kw: dict[str, Any] = {"kind": kind}
+    if items is not None:
+        kw["items"] = tuple(items)
+    if pairs is not None:
+        kw["pairs"] = tuple(pairs)
+    if text is not None:
+        kw["text"] = text
+    try:
+        els.append(_new_slide_element(**kw))
+    except DesignValidationError:
+        return False
+    bl[kind] = 1 if kind in ("text", "callout") else len(kw.get("pairs", kw.get("items", ())))
+    return True
+
+
+def _bul(els: list[Any], bl: dict[str, int], items: Sequence[str],
+         fail: list[str] | None = None, lost: list[int] | None = None) -> str:
+    if not items:
+        return ""
+    if not _add(els, bl, "bullets", items=items):
+        if fail is not None:
+            fail.extend(items)
+        if lost is not None:
+            lost[0] += len(items)
+        return ""
+    return "key-points" if len(items) >= 2 else "content"
+
+
+def _one(els: list[Any], bl: dict[str, int], text: str, fail: list[str],
+         lost: list[int]) -> str:
+    if _add(els, bl, "text", text=text):
+        return "content"
+    return _bul(els, bl, [text], fail, lost)
+
+
+def _cap_items(items: list[str], over: list[str]) -> tuple[list[str], int]:
+    mb = MAX_BULLETS
+    if len(items) > mb:
+        over.extend(items[mb:])
+        return items[:mb], len(items) - mb
+    return items, 0
+
+
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",
     "SEMANTIC_ENGINE_VERSION",
@@ -1820,4 +2054,7 @@ __all__ = [
     "SlideAtom",
     "SlideTextLine",
     "reconstruct_slide_atoms",
+    "MAX_PAGE_BLOCKS",
+    "MAX_CARDS",
+    "SemanticSlide",
 ]

@@ -1,6 +1,7 @@
 from pptforge.design import content_semantics as cs
 from pptforge.design.content_semantics import SemanticUnit as U
 from pptforge.design.content_semantics import SlideAtom as A
+from pptforge.design.errors import DesignValidationError as DV
 
 rec = cs.reconstruct_slide_atoms
 
@@ -179,3 +180,56 @@ def test_reconstruction_pipeline():
     sm = cs._rec_apply_row_grouping([fs, ss], slide_width=13.333, merged_flag=[])
     assert len(sm) == 1 and sm[0].value == "A：1；B：2"
     assert sm[0].display_text() == "Summary：A：1；B：2"
+
+
+def test_body_foundation_helpers(monkeypatch):
+    assert (cs.MAX_PAGE_BLOCKS, cs.MAX_CARDS) == (6, 6)
+    sl = cs.SemanticSlide()
+    assert sl.elements == () and not sl.needs_archive and sl.overflow_count == 0
+    assert cs._new_slide_element(kind="text", text="x").kind == "text"
+    els, bl = [], {}
+    assert cs._add(els, bl, "text", text="x") and len(els) == 1 and bl == {"text": 1}
+    orig = cs._new_slide_element
+
+    def reject(*a, **k):
+        if k.get("kind") in {"text", "bullets"}:
+            raise DV("x")
+        return orig(*a, **k)
+
+    monkeypatch.setattr(cs, "_new_slide_element", reject)
+    pr, bl2 = ["k"], {}
+    assert not cs._add(pr, bl2, "text", text="x") and pr == ["k"] and bl2 == {}
+    fail, lost = [], [0]
+    assert cs._bul([], {}, ["a"], fail, lost) == "" and fail == ["a"] and lost == [1]
+    assert cs._one([], {}, "t", fail, lost) == "" and fail[-1] == "t"
+    monkeypatch.setattr(cs, "_new_slide_element", orig)
+    els, bl = [], {}
+    assert cs._bul(els, bl, ["a", "b"]) == "key-points" and bl["bullets"] == 2
+    els2, bl2 = [], {}
+    assert cs._one(els2, bl2, "t", [], [0]) == "content" and els2[0].kind == "text"
+    over = []
+    cap, n = cs._cap_items([str(i) for i in range(cs.MAX_BULLETS + 2)], over)
+    assert n == 2 and len(cap) == cs.MAX_BULLETS and len(over) == 2
+    lv = cs._new_label_value(label="L", value="甲" * (cs.MAX_ITEM_CHARS * 2 + 10))
+    spl = cs._rec_split_long_pairs([lv])
+    assert len(spl) > 1 and spl[0].label == "L" and "续" in spl[1].label
+    a = at("plain", items=("a",), top=1, left=1, width=2, height=.4, element_id="box")
+    b = at("plain", items=("b",), top=1.5, left=1, width=2, height=.4, order=1, element_id="box")
+    mg = []
+    got = cs._rec_merge_plain_lines([a, b], merged_flag=mg)
+    assert len(got) == 1 and got[0].items == ("a；b",) and got[0].value == "a；b" and mg == [1]
+    card = at("card", "L", "v", top=1, left=1, width=2, height=.4, element_id="c")
+    below = at("plain", items=("extra",), top=1.5, left=1, width=2, height=.4, order=1,
+               element_id="p")
+    mg2 = []
+    att = cs._rec_attach_below([card, below], merged_flag=mg2)
+    assert len(att) == 1 and att[0].value == "v；extra" and mg2 == [1]
+    its, _ = cs._compress_blocks_to_bullets([
+        at("card", "A", "1", top=1, left=1, width=2, height=.4),
+        at("card", "B", "2", top=1.3, left=1, width=2, height=.4)])
+    assert len(its) == 2
+    its, _ = cs._compress_blocks_to_bullets(
+        [at("code", "", "tC", top=9), at("card", "a", "1", top=1)])
+    assert "tC" in its[-1]
+    sm, dr = cs._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
+    assert sm and cs._display_width(sm) <= 20 and any("let y" in x for x in dr)
