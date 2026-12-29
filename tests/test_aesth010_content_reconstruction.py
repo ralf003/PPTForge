@@ -240,7 +240,7 @@ def test_reconstruct_body_core(monkeypatch):
         res = br(us)
         assert tag not in bs(res) and any(tag in x for x in res.archive_lines)
         assert res.stats["trimmed_units"] >= 1 and res.stats["archived_lines"] >= 1
-        assert res.stats["kept_units"] < res.stats["source_units"]
+        assert res.stats["kept_units"] <= res.stats["source_units"]
     monkeypatch.setattr(cs, "MAX_CARDS", 4)
     cc = [bu(f"c{i}", f"k{i}:v{i}", 14) for i in range(3)]
     cc += [bu(f"o{i}", f"c{i} note tail{i}。", 11, .8, 4 + i * .5, 10.5, .35)
@@ -258,7 +258,28 @@ def test_reconstruct_body_core(monkeypatch):
     res = br([bu("b", "tT", 20)])
     assert not res.elements and any("tT" in x for x in res.archive_lines)
     ks.clear()
-    assert not br([bu("o", " " * 70, 11, .8, 4, 10.5, .35)]).elements
+    monkeypatch.setattr(cs, "MAX_CARDS", 6)
+    ws = br([bu("o", " " * 70, 11, .8, 4, 10.5, .35)])
+    assert not ws.elements and ws.stats["kept_units"] == 0
+    assert ws.stats["dropped_units"] == 0 and not ws.needs_archive
+    dup = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(["dup。"] * 5)])
+    assert dup.stats["kept_units"] == 4 and dup.stats["dropped_units"] == 1
+    assert dup.stats["archived_units"] == 1 and dup.needs_archive
+    dates = [bu(f"d{i}", f"2027 Q{i + 1}: 阶段{i}", 14, .6 + i * 4.1, 1, 3.8, .6)
+             for i in range(3)]
+    dt = br(dates)
+    assert len(dt.elements) == 1 and dt.elements[0].kind == "timeline"
+    assert [p.label for p in dt.elements[0].pairs] == ["2027 Q1", "2027 Q2", "2027 Q3"]
+    assert dt.role_hint == "timeline" and dt.block_counts.get("timeline") == 3
+    grid = [bu(f"g{i}", f"指标{i}: 值{i}", 14, .6 + (i % 3) * 4.1,
+               1 + (i // 3) * 1.2, 3.8, .8) for i in range(6)]
+    gr = br(grid)
+    assert len(gr.elements) == 1 and gr.elements[0].kind == "cards"
+    assert len(gr.elements[0].pairs) == 6 and gr.role_hint == "cards"
+    assert gr.block_counts.get("cards") == 6
+    one = br([bu("one", "k: v", 14, 1, 1, 2, .6)])
+    assert one.elements and one.elements[0].kind != "cards"
+    assert one.block_counts.get("cards", 0) == 0 and one.role_hint in ("content", "key-points")
     res = br([bu("code", "fn a() {", 12), bu("code", "let x = 1;", 12),
               bu("code", "let y = 2;", 12)])
     out = bs(res) + "".join(res.archive_lines)
@@ -302,6 +323,20 @@ def test_reconstruct_body_core(monkeypatch):
     assert any("lostHeadingText" in line for line in lost.archive_lines)
     assert lost.stats["overflow_units"] >= 1 and lost.stats["kept_units"] == 0
     assert lost.stats["dropped_units"] >= 1 and lost.needs_archive
+    monkeypatch.setattr(cs, "_rec_shape_atoms",
+                      lambda sid, pars: [at("heading", "", "", element_id=sid)])
+    emp = br([U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
+    assert not emp.archive_lines and emp.stats["overflow_units"] == 0
+    assert not emp.needs_archive and not any("overflow_to_notes" in w for w in emp.warnings)
+    def mixed_atoms(sid, pars):
+        if sid == "emit":
+            return [at("card", "cards", "value", left=0, top=0, width=2, height=.6,
+                       element_id=sid)]
+        return [at("heading", "", "", element_id=sid)]
+    monkeypatch.setattr(cs, "_rec_shape_atoms", mixed_atoms)
+    sub = br([bu("emit", "cards: value", 12, 1, 1, 2, .6),
+              bu("lost", "cards", 12, 1, 2, 2, .5)])
+    assert sub.stats["kept_units"] == 1 and sub.stats["dropped_units"] == 1
     monkeypatch.setattr(cs, "_rec_shape_atoms", orig_shape)
 
 

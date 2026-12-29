@@ -2113,7 +2113,6 @@ def _rec_prepare_body(
     atoms = _rec_merge_plain_lines(atoms, merged_flag=merged_flag)
     atoms = _rec_assign_headings(atoms, merged_flag=merged_flag)
     atoms = _rec_attach_below(atoms, merged_flag=merged_flag)
-    atoms = _rec_apply_row_grouping(atoms, slide_width=slide_width, merged_flag=merged_flag)
     return atoms, callout_lines
 
 
@@ -2294,10 +2293,11 @@ def _rec_render_card_branch(
     )
     state.trimmed_units += trimmed
     if (
-        all(atom.kind in ("card", "code") for atom in cards)
+        len(pairs) >= 2
+        and all(atom.kind in ("card", "code") for atom in cards)
         and _add(state.elements, state.block_counts, "cards", pairs=pairs)
     ):
-        return "cards" if len(pairs) >= 2 else "content"
+        return "cards"
     items = _split_items([_pair_bullet_text(pair) for pair in pairs])
     items, overflowed = _cap_items(items, state.archive_extra)
     state.overflow_units += overflowed
@@ -2371,23 +2371,59 @@ def _rec_identity_text(value: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
 
-def _rec_collect_emitted_text(value: Any, parts: list[str]) -> None:
+def _rec_collect_emitted_slots(value: Any, slots: list[str]) -> None:
     if isinstance(value, str):
-        parts.append(value)
+        ident = _rec_identity_text(value)
+        if ident:
+            slots.append(ident)
     elif isinstance(value, Mapping):
-        for item in value.values():
-            _rec_collect_emitted_text(item, parts)
+        for key, item in value.items():
+            if key != "kind":
+                _rec_collect_emitted_slots(item, slots)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _rec_collect_emitted_text(item, parts)
+            _rec_collect_emitted_slots(item, slots)
 
 
-def _rec_emitted_text(elements: Sequence[SlideElement], title: str, kicker: str) -> str:
-    parts = [title, kicker]
+def _rec_emitted_slots(elements: Sequence[SlideElement]) -> list[str]:
+    slots: list[str] = []
     for element in elements:
         data = element.to_dict() if hasattr(element, "to_dict") else {}
-        _rec_collect_emitted_text(data, parts)
-    return _rec_identity_text("".join(parts))
+        _rec_collect_emitted_slots(data, slots)
+    return slots
+
+
+def _rec_consume_slot_identity(ident: str, slots: list[str]) -> bool:
+    if len(ident) < 3:
+        for index, slot in enumerate(slots):
+            if slot == ident:
+                slots[index] = ""
+                return True
+        for index in range(len(slots) - 1):
+            if slots[index] and slots[index] + slots[index + 1] == ident:
+                slots[index] = slots[index + 1] = ""
+                return True
+        return False
+    for index, slot in enumerate(slots):
+        if ident in slot:
+            slots[index] = slot.replace(ident, "", 1)
+            return True
+    for index, slot in enumerate(slots):
+        if len(slot) >= 2 and ident.startswith(slot):
+            slots[index] = ""
+            return True
+    combined = "".join(slots)
+    start = combined.find(ident)
+    if start < 0:
+        return False
+    end = start + len(ident)
+    offset = 0
+    for index, slot in enumerate(slots):
+        low, high = max(start, offset), min(end, offset + len(slot))
+        if low < high:
+            slots[index] = slot[: low - offset] + slot[high - offset :]
+        offset += len(slot)
+    return True
 
 
 def reconstruct_slide_body(
@@ -2404,8 +2440,10 @@ def reconstruct_slide_body(
     supported_kinds = ("card", "stat", "code", "plain")
     for atom in atoms:
         if atom.kind not in supported_kinds:
-            state.archive_extra.append(_rec_atom_any_text(atom))
-            state.overflow_units += 1
+            text = _rec_atom_any_text(atom)
+            if text.strip():
+                state.archive_extra.append(text)
+                state.overflow_units += 1
     render_atoms = [atom for atom in atoms if atom.kind in supported_kinds]
     cards = sorted(
         [atom for atom in render_atoms if atom.kind in ("card", "stat", "code")],
@@ -2445,18 +2483,29 @@ def reconstruct_slide_body(
     archive_lines = tuple(_extract_archive_lines(raw_lines))
     if state.archive_extra:
         archive_lines = tuple(_extract_archive_lines(archive_lines, extra=state.archive_extra))
-    emitted_identity = _rec_emitted_text(state.elements, title, kicker)
-    kept_units = sum(
-        1 for unit in units
-        if (identity := _rec_identity_text(unit.text)) and identity in emitted_identity
-    )
-    dropped_units = max(0, len(units) - kept_units)
+    slots = _rec_emitted_slots(state.elements)
+    archived_identity = _rec_identity_text("".join(archive_lines))
+    active_units = 0
+    kept_units = 0
+    archived_units = 0
+    for unit in units:
+        identity = _rec_identity_text(unit.text)
+        if not identity:
+            continue
+        active_units += 1
+        if _rec_consume_slot_identity(identity, slots):
+            kept_units += 1
+        elif identity in archived_identity:
+            archived_identity = archived_identity.replace(identity, "", 1)
+            archived_units += 1
+    dropped_units = max(0, active_units - kept_units)
     total_overflow = state.overflow_units + state.overflow_lines + state.overflow_chunks
     stats: dict[str, Any] = {
         "slide": slide_index,
         "source_units": len(units),
         "kept_units": kept_units,
         "dropped_units": dropped_units,
+        "archived_units": archived_units,
         "archived_lines": len(archive_lines),
         "skipped": skipped,
         "duplicate_units": duplicate_count,
@@ -2469,7 +2518,7 @@ def reconstruct_slide_body(
     }
     needs_archive = bool(
         skipped or duplicate_count or total_overflow or state.trimmed_units
-        or state.archive_extra
+        or state.archive_extra or dropped_units
     )
     return SemanticSlide(
         elements=tuple(state.elements),
