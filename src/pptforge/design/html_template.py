@@ -1730,6 +1730,8 @@ class _BaseStyle:
         pairs = support_el.pairs
         row_h = h / max(1, len(pairs))
         pad = self.d(12)
+        tx = rx + pad
+        tw = max(1.0, rw - 2 * pad)
         label_h = round(T["caption"] * 1.25)
         for idx, pair in enumerate(pairs):
             ry = y + idx * row_h
@@ -1738,25 +1740,25 @@ class _BaseStyle:
                 max(2.0, lw) if idx == 0 else 1.0, role="statement-split-rule",
             )
             s.text(
-                rx, ry + pad, rw, label_h, pair.label, font="mono", size=T["caption"],
+                tx, ry + pad, tw, label_h, pair.label, font="mono", size=T["caption"],
                 color="ink", weight=W["label"], line_height=1.2,
                 role="statement-split-label",
             )
             vtop = ry + pad + label_h + self.d(4)
             nh = (
-                min(row_h * 0.28, self.est(pair.note, rw, T["footnote"], 1.3) + 2)
+                min(row_h * 0.28, self.est(pair.note, tw, T["footnote"], 1.3) + 2)
                 if pair.note else 0.0
             )
             avail = max(1.0, ry + row_h - vtop - pad - (nh + self.d(4) if pair.note else 0.0))
-            vs = self.fit(pair.value, rw, avail, T["item_name"], T["footnote"], 1.28)
-            vh = min(avail, self.fit_height(pair.value, rw, vs, 1.28, max_h=avail))
+            vs = self.fit(pair.value, tw, avail, T["item_name"], T["footnote"], 1.28)
+            vh = min(avail, self.fit_height(pair.value, tw, vs, 1.28, max_h=avail))
             s.text(
-                rx, vtop, rw, vh, pair.value, font="body", size=vs, color="ink",
+                tx, vtop, tw, vh, pair.value, font="body", size=vs, color="ink",
                 weight=W["strong"], line_height=1.28, role="statement-split-value",
             )
             if pair.note:
                 s.text(
-                    rx, ry + row_h - pad - nh, rw, nh, pair.note, font="mono",
+                    tx, ry + row_h - pad - nh, tw, nh, pair.note, font="mono",
                     size=T["footnote"], color="ink", weight=W["body"],
                     line_height=1.3, role="statement-split-note",
                 )
@@ -2287,10 +2289,20 @@ class _BaseStyle:
             quote_h = max(0.0, y + h - actual - (self.d(10) if actual > 0 else 0.0) - quote_top)
         if quote_h > 1.0:
             lh = 1.2
-            size = self.fit(element.text, quote_w, quote_h, T["section"], T["item_name"], lh)
-            th = min(quote_h, self.fit_height(element.text, quote_w, size, lh, max_h=quote_h))
+            qtext = element.text
+            size = self.fit(qtext, quote_w, quote_h, T["section"], T["item_name"], lh)
+            if _wrapped_line_count(qtext, quote_w, float(size), 0.0) > 1:
+                if "：" in qtext:
+                    a, b = qtext.split("：", 1)
+                    qtext = a + "：\n" + b
+                else:
+                    size = self.fit(
+                        qtext, quote_w, quote_h, T["section"], T["item_name"], lh,
+                        single_line=True,
+                    )
+            th = min(quote_h, self.fit_height(qtext, quote_w, size, lh, max_h=quote_h))
             self._put_txt(s, x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th,
-                          element.text, "pull-quote-text", size, font="display",
+                          qtext, "pull-quote-text", size, font="display",
                           weight="heading", valign="middle", lh=lh)
         s.hline(x, y + h, quote_w, "rule", lw, role="pull-quote-rule")
 
@@ -3418,6 +3430,7 @@ class _EditorialStyle(_BaseStyle):
             self.type["cover_title"],
             self.type["section"],
             1.08,
+            single_line=True,
         )
         title_h = self.fit_height(slide.title, title_w, size, 1.08, max_h=max_title_h)
         s.text(
@@ -4465,6 +4478,7 @@ class _SwissStyle(_BaseStyle):
             self.type["cover_title"],
             self.type["section"],
             1.02,
+            single_line=True,
         )
         title_h = self.fit_height(slide.title, title_w, size, 1.02, max_h=max_h)
         s.text(
