@@ -96,3 +96,16 @@ def test_layouts3_render_native_and_guards(tmp_path) -> None:
     assert any(s.role == "timeline-band" for s in tl.shapes)
     assert all(100 <= o.x and o.x + o.w <= 600.5 and 100 <= o.y and o.y + o.h <= 180.5
                for o in (*tl.texts, *tl.shapes))
+
+
+def test_pull_quote_colon_split_refits_within_box() -> None:
+    style = _ctx_style()
+    canvas = _cv()
+    text = "先验证一个足够长的冒号前句子内容：然后冒号后面也有足够长的句子内容用于换行"
+    style.el_pull_quote(canvas, SlideElement(
+        kind="pull-quote", title="栏", text=text, caption="— 出处"),
+        100.0, 100.0, 800.0, 400.0)
+    quote = next(t for t in canvas.texts if t.role == "pull-quote-text")
+    assert "\n" in quote.text
+    assert style.est(quote.text, quote.w, quote.size_px, quote.line_height) <= quote.h + 0.01
+    assert quote.y >= 100.0 and quote.y + quote.h <= 500.0

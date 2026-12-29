@@ -2295,6 +2295,15 @@ class _BaseStyle:
                 if "：" in qtext:
                     a, b = qtext.split("：", 1)
                     qtext = a + "：\n" + b
+                    size = self.fit(
+                        qtext, quote_w, quote_h, T["section"], T["item_name"], lh
+                    )
+                    if self.fit_height(qtext, quote_w, size, lh) > quote_h:
+                        qtext = element.text
+                        size = self.fit(
+                            qtext, quote_w, quote_h, T["section"], T["item_name"], lh,
+                            single_line=True,
+                        )
                 else:
                     size = self.fit(
                         qtext, quote_w, quote_h, T["section"], T["item_name"], lh,
