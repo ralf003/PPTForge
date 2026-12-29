@@ -1188,14 +1188,29 @@ def _rec_is_code_line(line: str) -> bool:
         return False
     if s.startswith(("//", "#", "/*")) or s in ("{", "}"):
         return True
-    if re.match(
-        r"^(?:pub\s|fn\s|use\s|struct\s|enum\s|impl\s|def\s|class\s|import\s|from\s|const\s|"
-        r"let\s|var\s|return\s|if\s|for\s|while\s|switch\s|match\s)", s):
-        return True
+    kw = re.match(
+        r"^(pub|fn|use|struct|enum|impl|def|class|import|from|const|"
+        r"let|var|return|if|for|while|switch|match)\s", s)
+    if kw:
+        code_sig = bool(re.search(
+            r"[{}();]|==|!=|<=|>=|[<>]|=>|->|:=|::|(?<![=!<>])=(?!=)|\+=|-=|\*=|/=", s))
+        if code_sig or (line[:1].isspace() and not _SENTENCE_END_RE.search(s)):
+            return True
+        if kw.group(1) in ("if", "for", "while", "switch", "match", "def", "class") and (
+                s.endswith(":") and not re.search(r"[.!?]$", s)):
+            return True
+        if kw.group(1) == "from" and re.search(
+                r"\s+import\s+[A-Za-z_][\w.*]*(?:\s*,|\s+as\s+\w+)?", s):
+            return True
+        if kw.group(1) in ("struct", "enum") and re.match(
+                r"^(?:struct|enum)\s+[A-Za-z_]\w*(?:\s*\{|;)?$", s):
+            return True
     if re.match(r"^\*\s*[A-Za-z_][\w.-]*\s*=[^=]", s):
         return True
     if re.search(r"[\u4e00-\u9fff]", s):
         return False
+    if not s.endswith((".", "!", "?")) and re.search(r"\b[A-Za-z_]\w*\([^()\s]*\)", s):
+        return True
     if re.search(r"(?<![=!<>])=(?!=)|:=|\+=|-=|\*=|/=", s):
         return True
     sig = (
@@ -1212,7 +1227,11 @@ def _rec_is_code_block(lines: Sequence[str]) -> bool:
     if len(xs) < 3 or not _rec_is_code_line(xs[0]):
         return False
     strong = sum(map(_rec_is_code_line, xs))
-    if strong < max(2, math.ceil(len(xs) * 0.6)):
+    imps = [x for x in xs if re.match(
+        r"^(?:from\s+[\w.]+\s+import\s+[\w.*]+|import\s+[A-Za-z_][\w.]*)$", x.strip())]
+    if len(imps) >= 2:
+        strong += sum(1 for x in imps if not _rec_is_code_line(x))
+    if strong < max(2, math.ceil(len(xs) * 0.75)):
         return False
     return all(len(x) <= 100 for x in xs) or strong >= math.ceil(len(xs) * 0.75)
 
@@ -1268,6 +1287,7 @@ class SlideAtom:
     size: float = 0.0
     consumed: bool = False
     group_id: str = ""
+    bullet: bool = False
 
     @property
     def right(self) -> float:
@@ -1340,11 +1360,19 @@ def _rec_label_like(text: str, limit: int = 30) -> bool:
 
 def _rec_shape_atoms(sid: str, ps: list[_RecParagraph]) -> list[SlideAtom]:
     f = ps[0].unit
-    w = max((p.unit.width for p in ps), default=0.0)
-    h = max((p.unit.height for p in ps), default=0.0)
+    if len(ps) == 1:
+        left, top, w, h = f.left, f.top, f.width, f.height
+    else:
+        left = min(p.unit.left for p in ps)
+        top = min(p.unit.top for p in ps)
+        right = max(p.unit.left + p.unit.width for p in ps)
+        bottom = max(p.unit.top + p.unit.height for p in ps)
+        w, h = round(right - left, 6), round(bottom - top, 6)
     xs, sz = [p.text for p in ps], [p.size for p in ps]
+    bullet = any(p.bullet for p in ps)
     g: dict[str, Any] = dict(
-        left=f.left, top=f.top, width=w, height=h, order=f.order, element_id=sid, size=f.size )
+        left=left, top=top, width=w, height=h, order=f.order, element_id=sid, size=f.size,
+        bullet=bullet )
     if len(ps) == 1:
         pr = _rec_parse_pair_strict(xs[0])
         if pr:
@@ -1367,6 +1395,7 @@ def _rec_shape_atoms(sid: str, ps: list[_RecParagraph]) -> list[SlideAtom]:
                         order=p.unit.order,
                         element_id=sid,
                         size=p.size,
+                        bullet=p.bullet,
                     )
                 )
         if oo:
@@ -1435,20 +1464,24 @@ def _rec_absorb_containers(at: list[SlideAtom], *, merged_flag: list[int]) -> li
         contrib = [(c, txt) for c in kd if (txt := _rec_atom_bullet_text(c))]
         if not contrib:
             continue
-        if o.kind == "plain" and len(o.items) == 1:
-            items = [txt for _, txt in contrib]
-            text = o.items[0]
-            if _rec_label_like(text, 30):
-                o.kind, o.label = "card", text
-                o.value = _join_parts(items, "；")
+        texts = [txt for _, txt in contrib]
+        if o.kind == "plain" and o.items:
+            if len(o.items) == 1 and _rec_label_like(o.items[0], 30):
+                o.kind, o.label = "card", o.items[0]
+                o.value = _join_parts(texts, "；")
             else:
                 o.kind, o.label = "card", ""
-                o.value = _join_parts([text, *items], "；")
+                o.value = _rec_join_plain([*o.items, *texts])
+            for child, _ in contrib:
+                child.consumed = True
+            merged_flag.append(len(contrib))
+        elif o.kind == "code":
+            o.value = "\n".join([o.value, *texts])
             for child, _ in contrib:
                 child.consumed = True
             merged_flag.append(len(contrib))
         elif o.kind in ("card", "stat"):
-            o.value = _join_parts([o.value, *[txt for _, txt in contrib]], "；")
+            o.value = _join_parts([o.value, *texts], "；")
             for child, _ in contrib:
                 child.consumed = True
             merged_flag.append(len(contrib))
@@ -1546,12 +1579,16 @@ def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) ->
         for nx in ps[i + 1 :]:
             if id(nx) in ud or nx.top < cr.top - 0.25:
                 continue
+            same_box = bool(cr.element_id) and cr.element_id == nx.element_id
+            same_group = bool(cr.group_id) and cr.group_id == nx.group_id
+            if not (same_box or same_group):
+                continue
             sm = abs(nx.top - cr.top) <= 0.25 or ( min(nx.bottom, cr.bottom) - max(nx.top, cr.top)
                 > min(nx.height, cr.height) * 0.4 )
             sk = abs(nx.left - cr.left) <= 0.35 and 0 <= nx.top - cr.bottom <= 0.30
             if not (sm or sk):
                 continue
-            if sm and (nx.left < cr.left - 0.2 or nx.left - cr.right > 1.1):
+            if sm and (nx.left < cr.left - 0.2 or nx.left - cr.right > 0.25):
                 continue
             if cr.size > 0 and nx.size > 0 and abs(cr.size - nx.size) > 2.5:
                 continue
@@ -1565,6 +1602,7 @@ def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) ->
                 it.extend(nx.items[1:])
             ud.add(id(nx))
             nx.consumed = True
+            cr.bullet = cr.bullet or nx.bullet
             cr.value, cr.items = it[-1], tuple(it)
             x0, y0 = min(cr.left, nx.left), min(cr.top, nx.top)
             x1, y1 = max(cr.right, nx.right), max(cr.bottom, nx.bottom)
@@ -1597,7 +1635,8 @@ def _rec_merge_row(at: Sequence[SlideAtom], *, label: str, value_parts: Sequence
     x1, y1 = max(a.right for a in at), max(a.bottom for a in at)
     return SlideAtom("card", label=label, value=_join_parts(value_parts, "；"), left=x0, top=y0,
                  width=x1 - x0, height=y1 - y0, order=min(a.order for a in at),
-                 element_id=at[0].element_id, size=max((a.size for a in at), default=0.0))
+                 element_id=at[0].element_id, size=max((a.size for a in at), default=0.0),
+                 bullet=any(a.bullet for a in at))
 
 
 def _rec_apply_row_grouping(at: list[SlideAtom], *, slide_width: float, merged_flag: list[int]
@@ -1655,7 +1694,10 @@ def _rec_apply_row_grouping(at: list[SlideAtom], *, slide_width: float, merged_f
 
 
 def _rec_atom_bullet_text(a: SlideAtom) -> str:
-    if a.kind not in ("card", "stat", "code"):
+    if a.kind == "code":
+        text = a.display_text()
+        return _join_parts([text, a.note], "；") if a.note else text
+    if a.kind not in ("card", "stat"):
         return a.display_text()
     if a.label.strip() and a.value.strip():
         return _pair_bullet_text(_new_label_value(label=a.label, value=a.value, note=a.note))
@@ -1679,6 +1721,7 @@ def _rec_extract_callout_lines(
             and (slide_height <= 0 or a.top >= slide_height * 0.30)
             and (a.size <= 0 or a.size <= 13.5)
             and len(a.items[0]) >= 12
+            and not a.bullet
             and not _rec_is_heading_atom(a)
         ):
             lines.append(
@@ -1689,6 +1732,7 @@ def _rec_extract_callout_lines(
             candidates.append(a)
         else:
             rest.append(a)
+    lines.sort(key=lambda ln: (ln.top, ln.left, ln.order))
     return lines, rest, candidates
 
 
