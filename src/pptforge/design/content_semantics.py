@@ -1169,12 +1169,10 @@ _SENTENCE_PUNCT_RE = re.compile(r"[。！？!?，,；;]")
 _CONTINUATION_START_RE = re.compile(r"^[，。、；：）)\]】,;:.!?]")
 _FRAGMENT_END_RE = re.compile(r"[：:，,、]$")
 _HEADING_NUMBER_RE = re.compile(
-    r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE
-)
+    r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE )
 _DATE_LABEL_RE = re.compile(
     r"^(?:\d{4}(?:\s*[-/年.]\s*\d{1,2})?(?:\s*Q[1-4])?|\d{4}\s*Q[1-4]|Q[1-4]|Phase\s*\d|阶段\s*\d|Tier\s*\d)$",
-    re.IGNORECASE,
-)
+    re.IGNORECASE, )
 
 
 @dataclass
@@ -1191,7 +1189,7 @@ class SemanticSlide:
     overflow_count: int = 0
 
 
-def _is_metric_paragraph(text: str) -> bool:
+def _imp(text: str) -> bool:
     s = text.strip()
     if not s or len(s) > 24 or not re.search(r"\d", s):
         return False
@@ -1199,7 +1197,7 @@ def _is_metric_paragraph(text: str) -> bool:
     return len(stripped) <= 2
 
 
-def _strong_code_line(line: str) -> bool:
+def _scl(line: str) -> bool:
     s = line.strip()
     if not s:
         return False
@@ -1207,9 +1205,7 @@ def _strong_code_line(line: str) -> bool:
         return True
     if re.match(
         r"^(?:pub\s|fn\s|use\s|struct\s|enum\s|impl\s|def\s|class\s|import\s|from\s|const\s|"
-        r"let\s|var\s|return\s|\.\w+\s*\(|[-A-Za-z_][\w.-]*\s*:\s)",
-        s,
-    ):
+        r"let\s|var\s|return\s|\.\w+\s*\(|[-A-Za-z_][\w.-]*\s*:\s)", s, ):
         return True
     if any(m in s for m in ("::", "=>", "->", "{", "};")):
         return True
@@ -1218,17 +1214,17 @@ def _strong_code_line(line: str) -> bool:
     return bool(re.match(r"^[A-Za-z_][\w.]*\s*\(", s)) and not re.search(r"[\u4e00-\u9fff]", s)
 
 
-def _looks_like_code(lines: Sequence[str]) -> bool:
+def _llc(lines: Sequence[str]) -> bool:
     xs = [x.strip() for x in lines if x.strip()]
-    if len(xs) < 2 or not _strong_code_line(xs[0]):
+    if len(xs) < 2 or not _scl(xs[0]):
         return False
-    strong = sum(map(_strong_code_line, xs))
+    strong = sum(map(_scl, xs))
     if strong < max(2, math.ceil(len(xs) * 0.5)):
         return False
     return all(len(x) <= 100 for x in xs) or strong >= math.ceil(len(xs) * 0.75)
 
 
-def _parse_pair_strict(text: str) -> tuple[str, str] | None:
+def _pps(text: str) -> tuple[str, str] | None:
     if "\n" in text or len(text) > 120:
         return None
     m = _PAIR_RE.match(text.strip())
@@ -1237,8 +1233,7 @@ def _parse_pair_strict(text: str) -> tuple[str, str] | None:
     lab, val = m.group(1).strip(), m.group(2).strip()
     if not lab or not val or len(lab) > 18 or len(val) > 80:
         return None
-    if (len(val) > 20 and not re.search(r"\d", val)) or _SENTENCE_PUNCT_RE.search(
-        lab
+    if (len(val) > 20 and not re.search(r"\d", val)) or _SENTENCE_PUNCT_RE.search( lab
     ) or _SENTENCE_PUNCT_RE.search(val):
         return None
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", lab) or re.match(r"^https?$", lab, re.I):
@@ -1247,7 +1242,7 @@ def _parse_pair_strict(text: str) -> tuple[str, str] | None:
 
 
 @dataclass
-class _Paragraph:
+class _P:
     unit: SemanticUnit
     text: str
     size: float
@@ -1288,40 +1283,39 @@ class _Atom:
             return _join_parts(self.items, "；")
         v = self.value
         if self.kind == "code" and v:
-            v = _compact_code_value(v, 90)
+            v = _ccv(v, 90)
         if self.label and v:
             sep = "" if self.label.endswith(("：", ":")) else "："
             return f"{self.label}{sep}{v}"
         return self.label or v
 
 
-def _shape_atoms(sid: str, ps: list[_Paragraph]) -> list[_Atom]:
+def _shape_atoms(sid: str, ps: list[_P]) -> list[_Atom]:
     f = ps[0].unit
     w = max((p.unit.width for p in ps), default=0.0)
     h = max((p.unit.height for p in ps), default=0.0)
     xs, sz = [p.text for p in ps], [p.size for p in ps]
     g: dict[str, Any] = dict(
-        left=f.left, top=f.top, width=w, height=h, order=f.order, element_id=sid, size=f.size
-    )
+        left=f.left, top=f.top, width=w, height=h, order=f.order, element_id=sid, size=f.size )
     if len(ps) == 1:
-        pr = _parse_pair_strict(xs[0])
+        pr = _pps(xs[0])
         return [_Atom("card", pr[0], pr[1], **g)] if pr else [_Atom("plain", items=(xs[0],), **g)]
-    if all(_parse_pair_strict(x) is not None for x in xs):
-        out = []
+    if all(_pps(x) is not None for x in xs):
+        oo = []
         for p in ps:
-            pr = _parse_pair_strict(p.text)
+            pr = _pps(p.text)
             if pr:
-                out.append(_Atom("card", pr[0], pr[1], left=p.unit.left, top=p.unit.top, width=w,
+                oo.append(_Atom("card", pr[0], pr[1], left=p.unit.left, top=p.unit.top, width=w,
                                  height=h, order=p.unit.order, element_id=sid, size=p.size))
-        if out:
-            return out
-    if _looks_like_code(xs):
+        if oo:
+            return oo
+    if _llc(xs):
         lab = xs[0].lstrip("/# ").strip() if xs[0].startswith(("//", "#")) else ""
         return [_Atom("code", label=lab, value="\n".join(xs), **g)]
-    idxs = [i for i, p in enumerate(ps) if _is_metric_paragraph(p.text) and (
+    ii = [i for i, p in enumerate(ps) if _imp(p.text) and (
         p.size >= 24.0 or (p.size > 0 and p.size >= max(sz) * 0.95 and p.size >= 20.0))]
-    if idxs:
-        mi = max(idxs, key=lambda i: (sz[i], -i))
+    if ii:
+        mi = max(ii, key=lambda i: (sz[i], -i))
         mt = xs[mi]
         oth = [x for i, x in enumerate(xs) if i != mi]
         lab, nts = "", []
@@ -1333,53 +1327,52 @@ def _shape_atoms(sid: str, ps: list[_Paragraph]) -> list[_Atom]:
         if not lab and oth:
             lab, nts = oth[0], nts[1:]
         return [_Atom("stat", label=lab or mt, value=mt, note=_join_parts(nts, " "), **g)]
-    first_gt = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
+    fg = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
     x0 = xs[0]
-    first_lab = (not ps[0].bullet and len(x0) <= 30 and not _SENTENCE_END_RE.search(x0)
+    fl = (not ps[0].bullet and len(x0) <= 30 and not _SENTENCE_END_RE.search(x0)
                  and (bool(_HEADING_NUMBER_RE.match(x0)) or bool(_DATE_LABEL_RE.match(x0.strip()))
                       or (len(x0) <= 16 and not re.search(r"\d", x0)
                           and not _SENTENCE_PUNCT_RE.search(x0))))
-    short = first_lab and not _FRAGMENT_END_RE.search(x0)
-    if first_gt or short or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
+    sh = fl and not _FRAGMENT_END_RE.search(x0)
+    if fg or sh or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
         return [_Atom("plain", items=(x0,), **g)] if len(xs) == 1 else [
-            _Atom("card", label=x0, value=_join_parts(xs[1:], "；"), **g)
-        ]
+            _Atom("card", label=x0, value=_join_parts(xs[1:], "；"), **g) ]
     return [_Atom("plain", items=tuple(xs), **g)]
 
 
-def _bbox_contains(o: _Atom, i: _Atom) -> bool:
+def _bc(o: _Atom, i: _Atom) -> bool:
     if o.area <= 0 or i.area <= 0 or o.area <= i.area * 1.1:
         return False
     cx, cy = i.left + i.width / 2.0, i.top + i.height / 2.0
     return o.left - 0.05 <= cx <= o.right + 0.05 and o.top - 0.05 <= cy <= o.bottom + 0.05
 
 
-def _apply_containment(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
+def _ac(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
     for o in sorted(atoms, key=lambda a: (-a.area, a.order)):
         if o.consumed:
             continue
-        kids = [i for i in atoms if i is not o and not i.consumed
-                and i.element_id != o.element_id and _bbox_contains(o, i)]
-        if not kids:
+        kd = [i for i in atoms if i is not o and not i.consumed
+                and i.element_id != o.element_id and _bc(o, i)]
+        if not kd:
             continue
-        kids.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
+        kd.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
         if o.kind == "plain" and len(o.items) == 1:
             o.kind, o.label = "card", o.items[0]
-            o.value = _join_parts([_atom_bullet_text(c) for c in kids], "；")
-            for c in kids:
+            o.value = _join_parts([_atom_bullet_text(c) for c in kd], "；")
+            for c in kd:
                 c.consumed = True
-            merged_flag.append(len(kids))
+            merged_flag.append(len(kd))
         elif o.kind in ("card", "stat"):
-            adds = [t for c in kids if (t := _atom_bullet_text(c))]
-            if adds:
-                o.value = _join_parts([o.value, *adds], "；")
-                for c in kids:
+            ad = [t for c in kd if (t := _atom_bullet_text(c))]
+            if ad:
+                o.value = _join_parts([o.value, *ad], "；")
+                for c in kd:
                     c.consumed = True
-                merged_flag.append(len(kids))
+                merged_flag.append(len(kd))
     return [a for a in atoms if not a.consumed]
 
 
-def _is_heading_atom(a: _Atom) -> bool:
+def _iha(a: _Atom) -> bool:
     if a.kind == "card" and 0 < a.height <= 0.45 and a.value:
         t = a.display_text()
         return len(t) <= 64 and not _SENTENCE_END_RE.search(t)
@@ -1391,42 +1384,41 @@ def _is_heading_atom(a: _Atom) -> bool:
     return not (_FRAGMENT_END_RE.search(t) and len(t) > 24) and (a.size <= 0 or a.size >= 9.0)
 
 
-def _attach_headings(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
-    hs = [a for a in atoms if _is_heading_atom(a) and not a.consumed]
-    hids = {id(a) for a in hs}
+def _ah(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
+    hs = [a for a in atoms if _iha(a) and not a.consumed]
+    hi = {id(a) for a in hs}
     ts = [a for a in atoms if a.kind in ("card", "stat", "code", "plain")
-          and not a.consumed and id(a) not in hids]
+          and not a.consumed and id(a) not in hi]
     if any(a.kind in ("card", "stat", "code") for a in ts):
         ts = [a for a in ts if a.kind in ("card", "stat", "code")]
     for h in hs:
         if h.consumed:
             continue
-        text = h.display_text() if h.kind == "card" else (h.items[0] if h.items else "")
-        cs = [a for a in ts if a is not h and not a.consumed
-              and -0.08 <= a.top - h.bottom <= 0.55
+        tx = h.display_text() if h.kind == "card" else (h.items[0] if h.items else "")
+        cs = [a for a in ts if a is not h and not a.consumed and -0.08 <= a.top - h.bottom <= 0.55
               and min(a.right, h.right) - max(a.left, h.left) > 0.15]
         if not cs:
             continue
-        mtop = min(a.top for a in cs)
-        row = [a for a in cs if a.top - mtop <= 0.35]
-        gid = f"h:{h.order}:{h.element_id}"
-        if len(row) > 1:
-            if abs(h.left - min(a.left for a in row)) <= 0.5:
-                chosen = row
+        mt = min(a.top for a in cs)
+        rw = [a for a in cs if a.top - mt <= 0.35]
+        gi = f"h:{h.order}:{h.element_id}"
+        if len(rw) > 1:
+            if abs(h.left - min(a.left for a in rw)) <= 0.5:
+                ch = rw
             else:
-                chosen = [a for a in row if min(a.right, h.right) - max(a.left, h.left)
-                          >= min(a.width, h.width) * 0.4] or row[:1]
+                ch = [a for a in rw if min(a.right, h.right) - max(a.left, h.left)
+                          >= min(a.width, h.width) * 0.4] or rw[:1]
             n = 0
-            for a in chosen:
-                if _apply_heading(a, text):
-                    a.group_id = gid
+            for a in ch:
+                if _apply_heading(a, tx):
+                    a.group_id = gi
                     n += 1
             if n:
                 h.consumed = True
                 merged_flag.append(n)
             continue
-        if _apply_heading(row[0], text):
-            row[0].group_id = gid
+        if _apply_heading(rw[0], tx):
+            rw[0].group_id = gi
             h.consumed = True
             merged_flag.append(1)
     return [a for a in atoms if not a.consumed]
@@ -1456,123 +1448,119 @@ def _apply_heading(a: _Atom, h: str) -> bool:
     return False
 
 
-def _attach_below(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
+def _ab(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
     ps = [a for a in atoms if a.kind == "plain" and not a.consumed and len(a.items) >= 1]
     cs = [a for a in atoms if a.kind in ("card", "stat", "code") and not a.consumed]
     for p in sorted(ps, key=lambda a: a.order):
         if p.consumed:
             continue
-        best, bg = None, 1e9
+        bt, bg = None, 1e9
         for c in cs:
             if c.consumed:
                 continue
-            gap = p.top - c.bottom
-            if gap < -0.05 or gap > 0.85 or p.top <= c.top + 0.1:
+            gp = p.top - c.bottom
+            if gp < -0.05 or gp > 0.85 or p.top <= c.top + 0.1:
                 continue
             if (min(p.right, c.right) - max(p.left, c.left) < min(p.width, c.width) * 0.45
                     or p.width > c.width * 1.45):
                 continue
-            if gap < bg:
-                best, bg = c, gap
-        if best is None:
+            if gp < bg:
+                bt, bg = c, gp
+        if bt is None:
             continue
-        add = _join_parts(p.items, "；")
-        if best.kind == "stat":
-            best.note = _join_parts([best.note, add], "；")
+        ad = _join_parts(p.items, "；")
+        if bt.kind == "stat":
+            bt.note = _join_parts([bt.note, ad], "；")
         else:
-            best.value = _join_parts([best.value, add], "；")
+            bt.value = _join_parts([bt.value, ad], "；")
         p.consumed = True
         merged_flag.append(1)
-    dates = [a for a in cs if a.kind == "card" and not a.consumed
+    dts = [a for a in cs if a.kind == "card" and not a.consumed
              and _DATE_LABEL_RE.match(a.label.strip())]
-    for dc in dates:
+    for dc in dts:
         if dc.consumed:
             continue
-        att, bg = None, 1e9
+        ac, bg = None, 1e9
         for lo in sorted([a for a in atoms if a.kind in ("card", "code", "stat")
                           and not a.consumed], key=lambda a: (a.top, a.left, a.order)):
             if lo is dc or _DATE_LABEL_RE.match(lo.label.strip()):
                 continue
-            gap = lo.top - dc.bottom
-            if gap < -0.05 or gap > 0.9 or lo.top <= dc.top + 0.1:
+            gp = lo.top - dc.bottom
+            if gp < -0.05 or gp > 0.9 or lo.top <= dc.top + 0.1:
                 continue
             if min(lo.right, dc.right) - max(lo.left, dc.left) < min(lo.width, dc.width) * 0.5:
                 continue
-            if gap < bg:
-                att, bg = lo, gap
-        if att is not None:
-            dc.value = _join_parts([dc.value, att.display_text()], "；")
-            att.consumed = True
+            if gp < bg:
+                ac, bg = lo, gp
+        if ac is not None:
+            dc.value = _join_parts([dc.value, ac.display_text()], "；")
+            ac.consumed = True
             merged_flag.append(1)
     return [a for a in atoms if not a.consumed]
 
 
-def _merge_fragment_atoms(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
+def _mfa(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
     ps = sorted([a for a in atoms if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
-    used: set[int] = set()
-    merges = 0
+    ud: set[int] = set()
+    mg = 0
     for i, a in enumerate(ps):
-        if id(a) in used:
+        if id(a) in ud:
             continue
-        cur, items = a, list(a.items)
+        cr, it = a, list(a.items)
         for nx in ps[i + 1 :]:
-            if id(nx) in used or nx.top < cur.top - 0.25:
+            if id(nx) in ud or nx.top < cr.top - 0.25:
                 continue
-            same = abs(nx.top - cur.top) <= 0.25 or (
-                min(nx.bottom, cur.bottom) - max(nx.top, cur.top)
-                > min(nx.height, cur.height) * 0.4
-            )
-            stack = abs(nx.left - cur.left) <= 0.35 and 0 <= nx.top - cur.bottom <= 0.30
-            if not (same or stack):
+            sm = abs(nx.top - cr.top) <= 0.25 or ( min(nx.bottom, cr.bottom) - max(nx.top, cr.top)
+                > min(nx.height, cr.height) * 0.4 )
+            sk = abs(nx.left - cr.left) <= 0.35 and 0 <= nx.top - cr.bottom <= 0.30
+            if not (sm or sk):
                 continue
-            if same and (nx.left < cur.left - 0.2 or nx.left - cur.right > 1.1):
+            if sm and (nx.left < cr.left - 0.2 or nx.left - cr.right > 1.1):
                 continue
-            if cur.size > 0 and nx.size > 0 and abs(cur.size - nx.size) > 2.5:
+            if cr.size > 0 and nx.size > 0 and abs(cr.size - nx.size) > 2.5:
                 continue
-            prev, nxt = items[-1], nx.items[0]
-            if not (_FRAGMENT_END_RE.search(prev) or _CONTINUATION_START_RE.match(nxt)):
+            pv, nxt = it[-1], nx.items[0]
+            if not (_FRAGMENT_END_RE.search(pv) or _CONTINUATION_START_RE.match(nxt)):
                 continue
-            items[-1] = _join_fragments(prev, nxt)
+            it[-1] = _join_fragments(pv, nxt)
             if len(nx.items) > 1:
-                items.extend(nx.items[1:])
-            used.add(id(nx))
+                it.extend(nx.items[1:])
+            ud.add(id(nx))
             nx.consumed = True
-            cur.value, cur.items = items[-1], tuple(items)
-            merges += 1
+            cr.value, cr.items = it[-1], tuple(it)
+            mg += 1
             break
-    if merges:
-        merged_flag.append(merges)
+    if mg:
+        merged_flag.append(mg)
     return [a for a in atoms if not a.consumed]
 
 
-def _detect_callouts(
-    atoms: list[_Atom], *, slide_width: float, slide_height: float
+def _dco( atoms: list[_Atom], *, slide_width: float, slide_height: float
 ) -> tuple[list[str], list[_Atom]]:
-    txts, cas, rest = [], [], []
+    tx, ca, rs = [], [], []
     for a in atoms:
         if (a.kind == "plain" and len(a.items) == 1 and slide_width > 0
                 and a.width >= slide_width * 0.72
                 and (slide_height <= 0 or a.top >= slide_height * 0.30)
-                and (a.size <= 0 or a.size <= 13.5) and len(a.items[0]) >= 12
-                and not _is_heading_atom(a)):
-            txts.append(a.items[0])
-            cas.append(a)
+                and (a.size <= 0 or a.size <= 13.5) and len(a.items[0]) >= 12 and not _iha(a)):
+            tx.append(a.items[0])
+            ca.append(a)
         else:
-            rest.append(a)
-    if not rest:
+            rs.append(a)
+    if not rs:
         return [], list(atoms)
-    for a in cas:
+    for a in ca:
         a.consumed = True
-    return txts, rest
+    return tx, rs
 
 
-def _merge_plain_stacks(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
+def _mpl(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_Atom]:
     ps = sorted([a for a in atoms if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.left, a.top, a.order))
-    changed = True
-    while changed:
-        changed = False
+    chg = True
+    while chg:
+        chg = False
         for i, f in enumerate(ps):
             if f.consumed:
                 continue
@@ -1581,8 +1569,8 @@ def _merge_plain_stacks(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_
                     continue
                 if min(f.right, s.right) - max(f.left, s.left) < min(f.width, s.width) * 0.6:
                     continue
-                gap = s.top - f.bottom
-                if gap < -0.05 or gap > 0.4:
+                gp = s.top - f.bottom
+                if gp < -0.05 or gp > 0.4:
                     continue
                 if f.size > 0 and s.size > 0 and abs(f.size - s.size) > 2.5:
                     continue
@@ -1591,32 +1579,31 @@ def _merge_plain_stacks(atoms: list[_Atom], *, merged_flag: list[int]) -> list[_
                 top.height = max(top.bottom, bot.bottom) - top.top
                 bot.consumed = True
                 merged_flag.append(1)
-                changed = True
+                chg = True
                 break
-            if changed:
+            if chg:
                 break
     return [a for a in atoms if not a.consumed]
 
 
-def _rows(atoms: Sequence[_Atom]) -> list[list[_Atom]]:
-    rows: list[list[_Atom]] = []
+def _rws(atoms: Sequence[_Atom]) -> list[list[_Atom]]:
+    rw: list[list[_Atom]] = []
     for a in sorted(atoms, key=lambda a: (a.top, a.left, a.order)):
-        for r in rows:
+        for r in rw:
             f = r[0]
             if abs(a.top - f.top) <= 0.32 or min(a.bottom, f.bottom) - max(a.top, f.top) > min(
-                max(a.height, 0.01), max(f.height, 0.01)
-            ) * 0.45:
+                max(a.height, 0.01), max(f.height, 0.01) ) * 0.45:
                 r.append(a)
                 break
         else:
-            rows.append([a])
-    for r in rows:
+            rw.append([a])
+    for r in rw:
         r.sort(key=lambda a: (a.left, a.order))
-    rows.sort(key=lambda r: (min(a.top for a in r), min(a.left for a in r)))
-    return rows
+    rw.sort(key=lambda r: (min(a.top for a in r), min(a.left for a in r)))
+    return rw
 
 
-def _merge_row(atoms: Sequence[_Atom], *, label: str, value_parts: Sequence[str]) -> _Atom:
+def _mrow(atoms: Sequence[_Atom], *, label: str, value_parts: Sequence[str]) -> _Atom:
     x0, y0 = min(a.left for a in atoms), min(a.top for a in atoms)
     x1, y1 = max(a.right for a in atoms), max(a.bottom for a in atoms)
     return _Atom("card", label=label, value=_join_parts(value_parts, "；"), left=x0, top=y0,
@@ -1624,123 +1611,121 @@ def _merge_row(atoms: Sequence[_Atom], *, label: str, value_parts: Sequence[str]
                  element_id=atoms[0].element_id, size=max((a.size for a in atoms), default=0.0))
 
 
-def _apply_row_grouping(
-    atoms: list[_Atom], *, slide_width: float, merged_flag: list[int]
+def _apply_row_grouping( atoms: list[_Atom], *, slide_width: float, merged_flag: list[int]
 ) -> list[_Atom]:
-    struct = [a for a in atoms if a.kind in ("card", "stat", "code")]
-    out: list[_Atom] = []
-    for row in _rows(struct):
-        if len(row) < 2:
-            out.extend(row)
+    stt = [a for a in atoms if a.kind in ("card", "stat", "code")]
+    oo: list[_Atom] = []
+    for rw in _rws(stt):
+        if len(rw) < 2:
+            oo.extend(rw)
             continue
-        od = sorted(row, key=lambda a: (a.left, a.order))
+        od = sorted(rw, key=lambda a: (a.left, a.order))
         f, s = od[0], od[1]
         if (f.kind == "card" and f.width > 0 and slide_width > 0
                 and f.width <= slide_width * 0.20 and f.width <= s.width * 0.75):
             mm = od[:-1] if len(od) >= 3 else od
-            m = _merge_row(mm, label=f.label,
-                           value_parts=([f.value] if f.value else []) +
+            m = _mrow(mm, label=f.label, value_parts=([f.value] if f.value else []) +
                            [a.display_text() for a in mm[1:]])
             m.note = _join_parts([a.note for a in mm if a.note], "；")
             merged_flag.append(len(mm) - 1)
-            out.append(m)
+            oo.append(m)
             if len(od) >= 3:
-                out.append(od[-1])
+                oo.append(od[-1])
             continue
-        groups: dict[tuple[str, str], list[_Atom]] = {}
+        gs: dict[tuple[str, str], list[_Atom]] = {}
         for a in od:
             if a.kind == "card" and a.label and a.group_id:
-                groups.setdefault((a.group_id, a.label), []).append(a)
-        mids: set[int] = set()
-        for (_gk, lab), grp in groups.items():
+                gs.setdefault((a.group_id, a.label), []).append(a)
+        ms: set[int] = set()
+        for (_gk, lab), grp in gs.items():
             if len(grp) < 2:
                 continue
-            m = _merge_row(grp, label=lab, value_parts=[a.value for a in grp if a.value])
+            m = _mrow(grp, label=lab, value_parts=[a.value for a in grp if a.value])
             m.note = _join_parts([a.note for a in grp if a.note], "；")
             merged_flag.append(len(grp) - 1)
-            mids.update(id(a) for a in grp)
-            out.append(m)
-        out.extend(a for a in od if id(a) not in mids)
-    sids = {id(a) for a in struct}
-    out.extend(a for a in atoms if id(a) not in sids and not a.consumed)
-    out.sort(key=lambda a: (a.top, a.left, a.order))
-    return out
+            ms.update(id(a) for a in grp)
+            oo.append(m)
+        oo.extend(a for a in od if id(a) not in ms)
+    ss = {id(a) for a in stt}
+    oo.extend(a for a in atoms if id(a) not in ss and not a.consumed)
+    oo.sort(key=lambda a: (a.top, a.left, a.order))
+    return oo
 
 
 def _compress_blocks_to_bullets(atoms: Sequence[_Atom]) -> tuple[list[str], int]:
-    cards = [a for a in atoms if a.kind in ("card", "stat", "code")]
-    items = [_atom_bullet_text(a) for a in cards if a.kind == "code"]
-    bands: list[list[_Atom]] = []
-    rest = [*[a for a in cards if a.kind != "code"], *[a for a in atoms if a.kind == "plain"]]
-    for a in sorted(rest, key=lambda a: (a.top, a.left, a.order)):
-        for b in bands:
+    cd = [a for a in atoms if a.kind in ("card", "stat", "code")]
+    it: list[str] = []
+    bs: list[list[_Atom]] = []
+    rs = [*cd, *[a for a in atoms if a.kind == "plain"]]
+    for a in sorted(rs, key=lambda a: (a.top, a.left, a.order)):
+        for b in bs:
             if abs(a.top - min(m.top for m in b)) <= 0.32:
                 b.append(a)
                 break
         else:
-            bands.append([a])
-    merged = 0
-    for b in bands:
+            bs.append([a])
+    mg = 0
+    for b in bs:
         b.sort(key=lambda a: (a.left, a.order))
         if len(b) == 1:
-            items.append(_atom_bullet_text(b[0]))
+            it.append(_atom_bullet_text(b[0]))
         else:
-            items.append(_join_parts([t for m in b if (t := _atom_bullet_text(m))], "；"))
-            merged += len(b) - 1
-    return items, merged
+            it.append(_join_parts([t for m in b if (t := _atom_bullet_text(m))], "；"))
+            mg += len(b) - 1
+    return it, mg
 
 
-def _split_pairs(pairs: Sequence[LabelValue]) -> list[LabelValue]:
-    out: list[LabelValue] = []
+def _spl(pairs: Sequence[LabelValue]) -> list[LabelValue]:
+    oo: list[LabelValue] = []
     for p in pairs:
         chunks = _split_long_text(p.value, MAX_ITEM_CHARS)
         if len(chunks) <= 1:
-            out.append(p)
+            oo.append(p)
             continue
         for i, ch in enumerate(chunks):
             if i == 0:
-                out.append(_new_label_value(label=p.label, value=ch, note=p.note))
+                oo.append(_new_label_value(label=p.label, value=ch, note=p.note))
             else:
                 z = "二三四五六"[i - 1] if 1 <= i <= 5 else str(i + 1)
-                out.append(_new_label_value(label=f"{p.label}（续{z}）", value=ch))
-    return out
+                oo.append(_new_label_value(label=f"{p.label}（续{z}）", value=ch))
+    return oo
 
 
-def _compact_code_value(value: str, limit: int) -> str:
-    ls = [x.strip() for x in value.split("\n") if x.strip()]
-    if not ls:
+def _ccv(value: str, limit: int) -> str:
+    ln = [x.strip() for x in value.split("\n") if x.strip()]
+    if not ln:
         return ""
-    cs = [x for x in ls if not x.startswith(("//", "#"))] or ls
+    vs = [x for x in ln if not x.startswith(("//", "#"))] or ln
 
     def score(x: str) -> int:
         n = 3 if re.search(r"\d", x) else 0
         if re.search(r"https?://|127\.0\.0\.1|baseurl|providers?|apikey|models|endpoint", x, re.I):
             n += 4
-        if any(
-            t in x
-            for t in ("pub trait", "fn ", "PluginManifest", ".provides", ".requires", "struct ")
-        ):
+        if any( t in x
+            for t in ("pub trait", "fn ", "PluginManifest", ".provides", ".requires", "struct ") ):
             n += 3
         return n + (1 if re.search(r"[:=]", x) else 0)
 
-    ranked = sorted(cs, key=lambda x: (-score(x), cs.index(x)))
-    picked: list[str] = []
-    for x in ranked:
-        if picked and score(x) <= 0:
+    rk = sorted(vs, key=lambda x: (-score(x), vs.index(x)))
+    pk: list[str] = []
+    for x in rk:
+        if pk and score(x) <= 0:
             continue
-        if _display_width("；".join([*picked, x])) <= limit or not picked:
-            picked.append(x)
-        if len(picked) >= 2:
+        if _display_width("；".join([*pk, x])) <= limit or not pk:
+            pk.append(x)
+        if len(pk) >= 2:
             break
-    comp = "；".join(picked) if picked else cs[0]
-    vis, _ = _trim_to_width(comp, limit)
-    return vis or comp
+    cp = "；".join(pk) if pk else vs[0]
+    vw, _ = _trim_to_width(cp, limit)
+    return vw or cp
 
 
-def _atom_bullet_text(a):
-    if a.kind in ("card", "stat", "code"):
+def _atom_bullet_text(a: _Atom) -> str:
+    if a.kind not in ("card", "stat", "code"):
+        return a.display_text()
+    if a.label.strip() and a.value.strip():
         return _pair_bullet_text(_new_label_value(label=a.label, value=a.value, note=a.note))
-    return a.display_text()
+    return _join_parts([a.label or a.value, a.note], "；")
 
 
 def _new_slide_element(**kwargs: Any) -> Any:
@@ -1749,7 +1734,8 @@ def _new_slide_element(**kwargs: Any) -> Any:
     return Element(**kwargs)
 
 
-def _add(els, bl, kind, *, items=None, pairs=None, text=None):
+def _add( els: list[Any], bl: dict[str, int], kind: str, *, items: Sequence[str] | None = None,
+    pairs: Sequence[Any] | None = None, text: str | None = None, ) -> bool:
     kw: dict[str, Any] = {"kind": kind}
     if items is not None:
         kw["items"] = tuple(items)
@@ -1760,177 +1746,178 @@ def _add(els, bl, kind, *, items=None, pairs=None, text=None):
     try:
         els.append(_new_slide_element(**kw))
     except DesignValidationError:
-        els.clear()
         return False
     bl[kind] = 1 if kind == "text" else len(kw.get("pairs", kw.get("items", ())))
     return True
 
 
-def _bul(els, bl, items):
-    if not items or not _add(els, bl, "bullets", items=items):
+def _bul(els: list[Any], bl: dict[str, int], items: Sequence[str],
+         fail: list[str] | None = None) -> str:
+    if not items:
+        return ""
+    if not _add(els, bl, "bullets", items=items):
+        if fail is not None:
+            fail.extend(items)
         return ""
     return "key-points" if len(items) >= 2 else "content"
 
 
-def _cap_items(items, over):
+def _one(els: list[Any], bl: dict[str, int], text: str, fail: list[str]) -> str:
+    if _add(els, bl, "text", text=text):
+        return "content"
+    return _bul(els, bl, [text], fail)
+
+
+def _cap_items(items: list[str], over: list[str]) -> tuple[list[str], int]:
     if len(items) > MAX_BULLETS:
         over.extend(items[MAX_BULLETS:])
         return items[:MAX_BULLETS], len(items) - MAX_BULLETS
     return items, 0
 
 
-def reconstruct_slide_body(
-    units: Sequence[SemanticUnit], *, slide_index: int, slide_width: float,
+def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, slide_width: float,
     slide_height: float, title: str, kicker: str, raw_lines: Sequence[str] = (),
-    skipped_counts: Mapping[str, int] | None = None, duplicate_count: int = 0,
-) -> SemanticSlide:
+    skipped_counts: Mapping[str, int] | None = None, duplicate_count: int = 0, ) -> SemanticSlide:
     sk = dict(sorted((skipped_counts or {}).items()))
     mf: list[int] = []
-    shp: dict[str, list[_Paragraph]] = {}
+    sh: dict[str, list[_P]] = {}
     for u in sorted(units, key=lambda x: x.order):
-        shp.setdefault(u.element_id, []).append(_Paragraph(u, u.text, u.size, u.bullet_marked))
-    atoms = [a for sid, ps in shp.items() for a in _shape_atoms(sid, ps)]
-    atoms = _merge_fragment_atoms(atoms, merged_flag=mf)
-    cl, atoms = _detect_callouts(atoms, slide_width=slide_width, slide_height=slide_height)
-    atoms = _apply_containment(atoms, merged_flag=mf)
-    atoms = _merge_plain_stacks(atoms, merged_flag=mf)
-    atoms = _attach_headings(atoms, merged_flag=mf)
-    atoms = _attach_below(atoms, merged_flag=mf)
+        sh.setdefault(u.element_id, []).append(_P(u, u.text, u.size, u.bullet_marked))
+    atoms = [a for sid, ps in sh.items() for a in _shape_atoms(sid, ps)]
+    atoms = _mfa(atoms, merged_flag=mf)
+    cl, atoms = _dco(atoms, slide_width=slide_width, slide_height=slide_height)
+    atoms = _ac(atoms, merged_flag=mf)
+    atoms = _mpl(atoms, merged_flag=mf)
+    atoms = _ah(atoms, merged_flag=mf)
+    atoms = _ab(atoms, merged_flag=mf)
     atoms = _apply_row_grouping(atoms, slide_width=slide_width, merged_flag=mf)
-    ovl: list[str] = []
+    vl: list[str] = []
     tr = 0
-    cds = sorted([a for a in atoms if a.kind in ("card", "stat", "code")],
+    cd = sorted([a for a in atoms if a.kind in ("card", "stat", "code")],
                    key=lambda a: (a.top, a.left, a.order))
     pl = [a for a in atoms if a.kind == "plain"]
     p0 = [x for a in pl for x in a.items]
     vc = list(cl)
-    if len(cds) == 3 and not p0 and len(cl) >= 2:
+    if len(cd) == 3 and not p0 and 2 <= len(cl) <= MAX_CARDS - 2:
         for extra in cl[1:]:
             m = re.match(r"^([^：:\n]{1,16})\s*[：:]\s*(.+)$", extra.strip())
             lab, val = (
-                (m.group(1).strip(), m.group(2).strip()) if m else ("补充结论", extra.strip())
-            )
-            cds.append(_Atom("card", label=lab, value=val, left=0.0, top=999.0, width=1.0,
+                (m.group(1).strip(), m.group(2).strip()) if m else ("补充结论", extra.strip()) )
+            cd.append(_Atom("card", label=lab, value=val, left=0.0, top=999.0, width=1.0,
                              height=0.1, order=9999, element_id="callout-extra", size=10.0))
         vc = cl[:1]
     ct = ""
     if vc:
-        chs = _split_long_text(" ".join(vc), MAX_CALLOUT_CHARS)
-        ovl.extend(chs[1:])
-        ct, tail = _complete_prefix(chs[0], CALLOUT_UNITS, split_colon=False)
+        ch = _split_long_text(" ".join(vc), MAX_CALLOUT_CHARS)
+        vl.extend(ch[1:])
+        ct, tail = _complete_prefix(ch[0], CALLOUT_UNITS, split_colon=False)
         if tail:
             tr += 1
-            ovl.append(tail)
-    els: list[SlideElement] = []
-    role = "content"
+            vl.append(tail)
+    el: list[SlideElement] = []
+    rl = "content"
     bl: dict[str, int] = {}
-    ov = len(ovl)
-    cp = False
-    ut = False
-    sa = [a for a in cds if a.kind == "stat"]
-    ns = [a for a in cds if a.kind != "stat"]
-    tot = len(cds) + len(p0)
-    sd = (len(sa) >= 2 and (len(sa) >= len(cds) - len(sa) or tot <= MAX_PAGE_BLOCKS)
+    ov = len(vl)
+    sa = [a for a in cd if a.kind == "stat"]
+    ns = [a for a in cd if a.kind != "stat"]
+    tot = len(cd) + len(p0)
+    sd = (len(sa) >= 2 and (len(sa) >= len(cd) - len(sa) or tot <= MAX_PAGE_BLOCKS)
           and len(sa) >= tot * 0.5)
     if tot == 0:
         pass
     elif sd:
-        ps = _split_pairs([_new_label_value(label=a.label or "数值", value=a.value, note=a.note)
-                              for a in sa])
+        ps = _spl([_new_label_value(label=a.label or "数值", value=a.value, note=a.note)
+                   for a in sa])
         ps, t = _trim_pair_budget(ps, label_limit=STAT_LABEL_UNITS, value_limit=60,
-                                     trimmed_notes=ovl)
+                                     trimmed_notes=vl)
         tr += t
         if len(ps) > MAX_CARDS:
             ov += len(ps) - MAX_CARDS
-            ovl.extend(f"{p.label}：{p.value}" for p in ps[MAX_CARDS:])
+            vl.extend(_pair_bullet_text(p) for p in ps[MAX_CARDS:])
             ps = ps[:MAX_CARDS]
         cx = _join_parts([*[a.display_text() for a in ns], *p0], "；")
         cc = _split_long_text(cx, MAX_ITEM_CHARS) if cx else []
         et = cc[0] if cc else ""
         if len(cc) > 1:
             ov += len(cc) - 1
-            ovl.extend(cc[1:])
+            vl.extend(cc[1:])
         if et:
             et, ctail = _trim_to_width(et, STAT_TEXT_UNITS)
             if ctail:
                 tr += 1
-                ovl.append(ctail)
-        if not _add(els, bl, "stat", pairs=ps, text=et):
-            cp = True
-            fi, ao, at = _fallback_bullet_items(ps, overflow_notes=ovl,
+                vl.append(ctail)
+        if not _add(el, bl, "stat", pairs=ps, text=et):
+            fi, ao, at = _fallback_bullet_items(ps, overflow_notes=vl,
                                                     extra_items=(et,) if et else ())
             ov += ao
             tr += at
-            rh = _bul(els, bl, fi)
+            rh = _bul(el, bl, fi, vl)
             if rh:
-                role = rh
-    elif (not p0 and 3 <= len(cds) <= MAX_CARDS
-          and all(a.kind == "card" and _DATE_LABEL_RE.match(a.label.strip()) for a in cds)
-          and len(_rows(cds)) == 1):
+                rl = rh
+    elif (not p0 and 3 <= len(cd) <= MAX_CARDS
+          and all(a.kind == "card" and _DATE_LABEL_RE.match(a.label.strip()) for a in cd)
+          and len(_rws(cd)) == 1):
         ps = [_new_label_value(label=a.label,
                                   value=_join_parts([a.value, a.note], "；") if a.value else a.note)
-                 for a in cds[:MAX_CARDS]]
+                 for a in cd[:MAX_CARDS]]
         ps, t = _trim_pair_budget(ps, label_limit=CARD_LABEL_UNITS,
-                                     value_limit=TIMELINE_VALUE_UNITS, trimmed_notes=ovl)
+                                     value_limit=TIMELINE_VALUE_UNITS, trimmed_notes=vl)
         tr += t
-        if _add(els, bl, "timeline", pairs=ps):
-            role = "timeline"
-            ut = True
+        if _add(el, bl, "timeline", pairs=ps):
+            rl = "timeline"
         else:
-            cp = True
-            fi, ao, at = _fallback_bullet_items(ps, overflow_notes=ovl)
+            fi, ao, at = _fallback_bullet_items(ps, overflow_notes=vl)
             ov += ao
             tr += at
-            rh = _bul(els, bl, fi)
+            rh = _bul(el, bl, fi, vl)
             if rh:
-                role = rh
-    elif not p0 and 1 <= len(cds) <= MAX_CARDS:
+                rl = rh
+    elif not p0 and 1 <= len(cd) <= MAX_CARDS:
         ps = []
-        for a in cds:
+        for a in cd:
             v = a.value or a.note
             if a.kind == "code" and v:
-                v = _compact_code_value(v, 46)
+                v = _ccv(v, 46)
             ps.append(_new_label_value(label=a.label or "要点", value=v,
                                        note=a.note if a.value else ""))
-        ps = _split_pairs(ps)
+        ps = _spl(ps)
         if len(ps) > MAX_CARDS:
             ov += len(ps) - MAX_CARDS
-            ovl.extend(_pair_bullet_text(p) for p in ps[MAX_CARDS:])
+            vl.extend(_pair_bullet_text(p) for p in ps[MAX_CARDS:])
             ps = ps[:MAX_CARDS]
         pc = len(ps)
         ps, t = _fit_card_pairs(ps, label_limit=CARD_LABEL_UNITS, value_limit=26,
-                                max_value_lines=2 if pc >= 5 else 3, trimmed_notes=ovl)
+                                max_value_lines=2 if pc >= 5 else 3, trimmed_notes=vl)
         tr += t
-        if all(a.kind in ("card", "code") for a in cds) and _add(els, bl, "cards", pairs=ps):
-            role = "cards" if len(ps) >= 2 else "content"
-        if not els:
-            cp = True
+        if all(a.kind in ("card", "code") for a in cd) and _add(el, bl, "cards", pairs=ps):
+            rl = "cards" if len(ps) >= 2 else "content"
+        if not el:
             pi = _split_items([_pair_bullet_text(p) for p in ps])
-            pi, o = _cap_items(pi, ovl)
+            pi, o = _cap_items(pi, vl)
             ov += o
-            pi, t = _trim_items_budget(pi, trimmed_notes=ovl)
+            pi, t = _trim_items_budget(pi, trimmed_notes=vl)
             tr += t
-            rh = _bul(els, bl, pi)
+            rh = _bul(el, bl, pi, vl)
             if rh:
-                role = rh
-    elif not cds and p0:
+                rl = rh
+    elif not cd and p0:
         po = _split_items(p0)
-        po, o = _cap_items(po, ovl)
+        po, o = _cap_items(po, vl)
         ov += o
-        po, t = _trim_items_budget(po, trimmed_notes=ovl)
+        po, t = _trim_items_budget(po, trimmed_notes=vl)
         tr += t
         if len(po) == 1:
-            if _add(els, bl, "text", text=po[0]):
-                role = "content"
-        elif po:
-            rh = _bul(els, bl, po)
+            rh = _one(el, bl, po[0], vl)
             if rh:
-                role = rh
+                rl = rh
+        elif po:
+            rh = _bul(el, bl, po, vl)
+            if rh:
+                rl = rh
     else:
-        cp = True
         if tot <= MAX_PAGE_BLOCKS:
             mi: list[str] = []
-            for a in sorted([*cds, *pl], key=lambda a: (a.top, a.left, a.order)):
+            for a in sorted([*cd, *pl], key=lambda a: (a.top, a.left, a.order)):
                 if a.kind == "plain":
                     mi.extend(a.items)
                 else:
@@ -1942,35 +1929,36 @@ def reconstruct_slide_body(
             mi, mr = _compress_blocks_to_bullets(atoms)
             mf.append(mr)
             mi = _split_items(mi)
-        mi, o = _cap_items(mi, ovl)
+        mi, o = _cap_items(mi, vl)
         ov += o
-        mi, t = _trim_items_budget(mi, trimmed_notes=ovl)
+        mi, t = _trim_items_budget(mi, trimmed_notes=vl)
         tr += t
         if len(mi) == 1:
-            _add(els, bl, "text", text=mi[0])
-        elif mi:
-            rh = _bul(els, bl, mi)
+            rh = _one(el, bl, mi[0], vl)
             if rh:
-                role = rh
+                rl = rh
+        elif mi:
+            rh = _bul(el, bl, mi, vl)
+            if rh:
+                rl = rh
     if ct:
         try:
-            els.append(_new_slide_element(kind="callout", text=ct))
+            el.append(_new_slide_element(kind="callout", text=ct))
             bl["callout"] = 1
         except DesignValidationError:
-            ovl.append(ct)
+            vl.append(ct)
     ar = _extract_archive_lines(raw_lines)
-    merged = sum(mf)
-    ov = max(ov, len(ovl))
-    nd = bool(sk or duplicate_count or merged or ov or tr or sd or ut or cp)
+    mg = sum(mf)
+    ov = max(ov, len(vl))
+    nd = bool(sk or duplicate_count or ov or tr)
     st: dict[str, Any] = {
         "slide": slide_index, "source_units": len(units), "kept_units": len(units),
-        "skipped": sk, "duplicate_units": duplicate_count, "merged_units": merged,
-        "overflow_units": ov, "trimmed_units": tr, "blocks": dict(bl),
-    }
-    res = SemanticSlide(tuple(els), title, kicker, role, dict(bl), st,
+        "skipped": sk, "duplicate_units": duplicate_count, "merged_units": mg,
+        "overflow_units": ov, "trimmed_units": tr, "blocks": dict(bl), }
+    res = SemanticSlide(tuple(el), title, kicker, rl, dict(bl), st,
                         tuple(_semantic_warning_lines(slide_index, st)), ar, nd, ov)
-    if ovl:
-        res.archive_lines = _extract_archive_lines(res.archive_lines, extra=ovl)
+    if vl:
+        res.archive_lines = _extract_archive_lines(res.archive_lines, extra=vl)
     if ov or tr:
         res.needs_archive = True
         res.stats["overflow_units"] = ov

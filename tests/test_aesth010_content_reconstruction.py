@@ -29,8 +29,10 @@ def has(res, *xs):
 
 
 def test_heading_stack_containment():
-    has(r([u("h", "标题1", y=1, w=3, h=.3), u("b", "正文甲。", y=1.75),
-           u("b", "正文乙。", y=2.25)]), "标题1", "正文甲", "正文乙")
+    plain = r([u("h", "标题1", y=1, w=3, h=.3), u("b", "正文甲。", y=1.75),
+               u("b", "正文乙。", y=2.25)])
+    has(plain, "标题1", "正文甲", "正文乙")
+    assert not plain.needs_archive and not plain.archive_lines
     res = r([u("h", "标题2", y=1, w=3, h=.3), u("s1", "现在", 11, .5, 1.4, 4, .5),
              u("s1", "424 MB", 32, .5, 2, 3, .6),
              u("s1", "关掉 18 个插件后仍有 400MB", 10, .5, 2.7),
@@ -56,12 +58,11 @@ def test_fallback_cards_tails(monkeypatch):
         tl += [u(f"t{k}", x, 16, .5 + k * 2.6, 1.5, 4, .7),
                u(f"t{k}", y, 18, .5 + k * 2.6, 1.5, 4, .7)]
     orig = cs._new_slide_element
-
+    kinds = {"stat", "timeline"}
     def bad(*a, **k):
-        if k.get("kind") in ("stat", "timeline"):
-            raise DesignValidationError("x", field="elements")
+        if k.get("kind") in kinds:
+            raise DesignValidationError("x")
         return orig(**k)
-
     monkeypatch.setattr(cs, "_new_slide_element", bad)
     for us, subs in ((stat, ("424 MB", "3.5 MB")), (tl, ("Q1", "Q3", "底座"))):
         res = r(us)
@@ -93,6 +94,29 @@ def test_fallback_cards_tails(monkeypatch):
         res = r(us)
         assert tag not in s(res) and any(tag in x for x in res.archive_lines)
         assert res.stats["trimmed_units"] >= 1 and res.stats["overflow_units"] >= 1
+    kinds.clear()
+    monkeypatch.setattr(cs, "MAX_CARDS", 4)
+    cc = [u(f"c{i}", f"k{i}:v{i}", 14, .5 + i * 2, 1, 1.8, .5) for i in range(3)]
+    cc += [u(f"o{i}", f"c{i} note tail{i}。", 11, .8, 4 + i * .5, 10.5, .35)
+           for i in range(3)]
+    res = r(cc)
+    out = s(res) + "".join(res.archive_lines)
+    assert all(f"tail{i}" in out for i in range(3))
+    monkeypatch.setattr(cs, "MAX_CARDS", 1)
+    sts = [u("q0", "k0", 11, .2, 1, 2.8, .4), u("q0", "1%", 24, .2, 1.5, 2.8, .5),
+           u("q1", "k1", 11, 3.3, 1, 2.8, .4), u("q1", "2%", 24, 3.3, 1.5, 2.8, .5),
+           u("q1", "nN1", 10, 3.3, 2, 2.8, .4)]
+    res = r(sts)
+    assert any("nN1" in x for x in res.archive_lines)
+    pr, bl = ["k"], {}
+    kinds.update(("text", "bullets"))
+    assert not cs._add(pr, bl, "text", text="x") and pr == ["k"] and bl == {}
+    res = r([u("b", "tT", 20, 1, 1.5, 8, 1)])
+    assert not res.elements and any("tT" in x for x in res.archive_lines)
+    its, _ = cs._compress_blocks_to_bullets(
+        [cs._Atom(kind="code", label="", value="tailC", top=9),
+         cs._Atom(kind="card", label="a", value="1", top=1)])
+    assert "tailC" in its[-1]
 
 
 def test_archive_extra():
