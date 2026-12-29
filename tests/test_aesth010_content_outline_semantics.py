@@ -1,7 +1,12 @@
+import json
+
 from pptx import Presentation
 from pptx.util import Inches, Pt
 
 from pptforge.design.content_outline import outline_from_pptx
+from pptforge.design.html_template import DeckOutline, render_html_deck
+
+STYLES = ("editorial", "swiss", "technical")
 
 
 def _txt(s, lines, x, y, w, h, size=12):
@@ -82,6 +87,28 @@ def _coll(v):
     return []
 
 
+def _blocks(e):
+    if e.kind in ("cards", "kv", "stat", "timeline"):
+        return len(e.pairs)
+    if e.kind == "bullets":
+        return len(e.items)
+    return 0 if e.kind == "callout" else 1
+
+
+def _vis(o):
+    return [s for sl in o.slides for s in [sl.title, sl.subtitle, sl.kicker, sl.action_title]
+            + [x for e in sl.elements for x in _coll(e.to_dict())]]
+
+
+def _html(o, contains):
+    for st in STYLES:
+        d = render_html_deck(o, style_id=st)
+        h = d.html
+        assert (d.width_px, d.height_px, d.slide_count) == (1920, 1080, len(o.slides))
+        assert h.count("data-notes=") == len(o.slides)
+        assert "<script" not in h.lower() and "http://" not in h and "https://" not in h
+        assert all(n in h for n in contains)
+
 def test_small_numeric_units_archived(tmp_path):
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
@@ -116,3 +143,94 @@ def test_provenance_fallback(tmp_path, monkeypatch):
     res = outline_from_pptx(src)
     rec = next(x for x in res.provenance["slide_map"] if x["slide"] == 2)
     assert "elements[0:bullets]" in [t for m in rec["mappings"] for t in m["targets"]]
+
+
+def test_scattered_pptx_semantics(tmp_path):
+    src = _build(tmp_path)
+    res = outline_from_pptx(src)
+    o = res.outline
+    assert DeckOutline.from_dict(o.to_dict()).to_dict() == o.to_dict()
+    st = res.semantic_stats
+    assert st["max_page_blocks"] == 6
+    ns = st["noise_skipped"]
+    assert ns["page_number"] == 4 and ns["repeated_header_footer"] >= 8
+    assert st["overflow_units"] >= 2
+    assert (o.author, o.title) == ("李四", "云原生网关年度复盘")
+    assert o.slides[0].role == "cover" and o.slides[-1].role == "summary"
+    roles = [s.role for s in o.slides]
+    assert "timeline" in roles and any(r in ("cards", "key-points", "content") for r in roles[1:-1])
+    v = "\n".join(_vis(o))
+    for bad in ("星辰科技 · 内部资料", "云原生网关年度复盘 · 架构评审", "→", "· Session"):
+        assert bad not in v
+    assert "\n03\n" not in f"\n{v}\n"
+    for good in ("Session 事件日志", "Memory", "核心架构：三层两个契约", "扩展至 20 个业务域",
+                 "层与层之间只有两个契约："):
+        assert good in v
+    assert "HTTP/SSE（对外）和工具 ABI（对内）。" in v + "\n".join(s.notes for s in o.slides)
+    assert all(1 <= sum(_blocks(e) for e in s.elements) <= 6 for s in o.slides[1:-1])
+    txt = "\n".join(_coll(o.to_dict()))
+    for x in ("15%", "12 个区域", "99.95%", "HTTP/SSE", "工具 ABI", "78ms", "[1]",
+              "内核 ABI 定稿", "端边云产品"):
+        assert x in txt
+    tls = next(s for s in o.slides if s.role == "timeline")
+    te = next(e for e in tls.elements if e.kind == "timeline")
+    assert [p.label for p in te.pairs] == ["2027 Q1", "2027 Q2", "2027 Q3", "2027 Q4"]
+    assert "内核 ABI 定稿" in te.pairs[0].value and "端边云产品" in te.pairs[3].value
+    ov = next(s for s in o.slides if s.title == "超量要点页")
+    assert len(next(e for e in ov.elements if e.kind == "bullets").items) == 4
+    assert "指标 G 引用来源 [1]" in ov.notes and "指标 H 覆盖 14 个区域" in ov.notes
+    assert "原文：" in ov.notes
+    sm = o.slides[-1]
+    assert sm.notes.startswith("原始备注：保留") and "原文：" in sm.notes
+    assert "星辰科技 · 内部资料" in sm.notes
+    blob = json.dumps({k: res.to_dict().get(k) for k in ("provenance", "warnings", "unsupported",
+                      "semantic_warnings", "semantic_stats")}, ensure_ascii=False)
+    for bad in ("云原生网关年度复盘", "核心架构", "星辰科技", "HTTP/SSE", "指标 A",
+                "Session 事件日志", str(tmp_path.resolve())):
+        assert bad not in blob
+    assert any("noise_skipped" in w for w in res.semantic_warnings)
+    assert any("overflow_to_notes" in w for w in res.semantic_warnings)
+    assert all("云原生" not in w for w in res.semantic_warnings)
+    again = outline_from_pptx(src)
+    assert again.to_dict() == res.to_dict() and again.to_json() == res.to_json()
+    _html(o, ["云原生网关年度复盘", "核心架构：三层两个契约", "HTTP/SSE", "99.95%",
+               "原始备注：保留"])
+
+
+def test_dedupe_shape_local_kpi_grid(tmp_path):
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    prs.core_properties.title, prs.core_properties.author = "KPI 面板", "测试"
+    b = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(b)
+    _txt(cover, "KPI 面板", .8, 1.4, 9, .9, 36)
+    ct = prs.slides.add_slide(b)
+    _txt(ct, "六个指标", .8, .6, 9, .8, 30)
+    vals = []
+    for i in range(6):
+        row, col = divmod(i, 3)
+        val = f"覆盖 {i + 10} 个区域"
+        vals.append(val)
+        _txt(ct, [("指标", 14), (val, 11)], .6 + col * 4.15, 1.6 + row * 2.1, 3.8, 1.5)
+    su = prs.slides.add_slide(b)
+    _txt(su, "下一步行动", .8, .6, 8.5, .8, 30)
+    _txt(su, "继续推进 20 个业务域", .8, 1.8, 8.5, .8, 20)
+    src = tmp_path / "kpi_grid.pptx"
+    prs.save(str(src))
+    res = outline_from_pptx(src)
+    cards = next(e for e in res.outline.slides[1].elements if e.kind == "cards")
+    assert len(cards.pairs) == 6 and [p.label for p in cards.pairs] == ["指标"] * 6
+    assert [p.value for p in cards.pairs] == vals and res.semantic_stats["duplicate_units"] == 0
+
+
+def test_core_llm_placeholder(tmp_path):
+    src = _build(tmp_path)
+
+    class Boom:
+        def complete(self, prompt):
+            raise AssertionError("core must not invoke LLM backend")
+
+    res = outline_from_pptx(src, semantic_llm=True, llm_backend=Boom())
+    llm = res.semantic_stats["llm"]
+    assert (llm["enabled"], llm["available"], llm["applied"]) == (False, False, 0)
+    assert any("AESTH-010b" in w for w in res.warnings)
