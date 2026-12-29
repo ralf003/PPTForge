@@ -69,8 +69,10 @@ def test_reconstruction_pipeline():
                       _u("mp", "Line two。", 12, 0, 2, 8, 2, o=1, i=1),
                       _u("mpkid", "K: V", 12, 1, 1, 2, 1, o=2, i=2)])
     assert len(ats) == 1 and ats[0].kind == "card" and ats[0].label == ""
-    assert "Line one" in ats[0].value and "Line two" in ats[0].value
-    assert "K：V" in ats[0].value and mg >= 1
+    assert ats[0].value == "Line one。Line two。K：V" and mg >= 1
+    assert cs._rec_join_plain(["Line one。", "Line two。"]) == "Line one。Line two。"
+    assert cs._rec_join_plain(["One.", "Two."]) == "One. Two."
+    assert cs._rec_join_plain(["a", "b"]) == "a；b"
     assert "\n" in cs._rec_atom_bullet_text(at("code", "fn a", "x\ny"))
     ats, _, mg = rec([_u("pc", "Box: x", 12, 0, 0, 10, 6, o=0),
                       _u("cc2", "fn a() {", 12, 1, 1, 2, .4, o=1, i=1),
@@ -78,6 +80,17 @@ def test_reconstruction_pipeline():
                       _u("cc2", "}", 12, 1, 3, 2, .4, o=3, i=3)])
     assert len(ats) == 1 and ats[0].kind == "card" and "\n" in ats[0].value
     assert "fn a()" in ats[0].value and "let x = 1;" in ats[0].value and mg >= 1
+    outer = at("card", "Out", "x", left=0, top=0, width=10, height=5, order=0, element_id="O")
+    empty = at("plain", items=("",), left=1, top=1, width=1, height=1, order=1, element_id="E")
+    mgs: list[int] = []
+    got = cs._rec_absorb_containers([outer, empty], merged_flag=mgs)
+    assert len(got) == 1 and got[0] is outer and mgs == [1]
+    inner = at("card", "Inner", "i", left=8, top=1, width=3, height=1, order=1, element_id="I")
+    grand = at("card", "Grand", "g", left=10.5, top=1, width=1, height=1, order=2,
+               element_id="G")
+    mgs2: list[int] = []
+    got2 = cs._rec_absorb_containers([outer, inner, grand], merged_flag=mgs2)
+    assert len(got2) == 1 and got2[0] is outer and "g" in outer.value and mgs2 == [1, 1]
     ats, _, mg = rec([_u("h", "Summary", 12, 1, 1, 4, .3, o=0),
                       _u("t1", "A: 1", 12, 1, 1.4, 2, .6, o=1),
                       _u("t2", "B: 2", 12, 3.2, 1.4, 2, .6, o=2)])
@@ -90,6 +103,9 @@ def test_reconstruction_pipeline():
     assert cs._rec_is_code_block(["from x.y import Z", "def f():", "    return Z"])
     assert cs._rec_is_code_block(["from pathlib import Path", "import os", "print(Path.cwd())"])
     assert not cs._rec_is_code_block(["fn a() {", "let x = 1;", "if the cache is cold"])
+    assert not cs._rec_is_code_block(["Revenue = $5M", "Cost = $2M", "Margin = $4M"])
+    assert not cs._rec_is_code_block(["x = 1", "y = " + "2" * 110, "z = 3"])
+    assert cs._rec_is_code_block(["x = 1", "y = 2", "z = x + y"])
     assert not cs._rec_is_code_line("from the data below")
     for prose in ("if the cache is cold", "for each region", "from the data below",
                   "class is in session"):
@@ -114,10 +130,16 @@ def test_reconstruction_pipeline():
             element_id="box")
     hg = cs._rec_merge_fragment_atoms([ha, hb], merged_flag=[])
     assert len(hg) == 1 and hg[0].width > 4
-    ha2 = at("plain", items=("a：",), top=1, left=1, width=2, height=.4, element_id="A")
+    ha2 = at("plain", items=("a：",), top=1, left=1, width=2, height=.4, element_id="A",
+             group_id="g")
     hb2 = at("plain", items=("b",), top=1, left=3.1, width=2, height=.4, order=1,
-             element_id="B")
+             element_id="B", group_id="g")
     assert len(cs._rec_merge_fragment_atoms([ha2, hb2], merged_flag=[])) == 2
+    va = at("plain", items=("a：",), top=1, left=1, width=2, height=.4, element_id="box")
+    vb = at("plain", items=("b", "c"), top=1, left=1, width=2, height=.8, order=1,
+            element_id="box")
+    vm = cs._rec_merge_fragment_atoms([va, vb], merged_flag=[])
+    assert len(vm) == 1 and vm[0].items == ("a：b", "c") and vm[0].value == "a：b；c"
     ba, bl, _ = rec([_u("bul", line, 11, 1, 4, 10.5, .4, b=True)])
     assert not bl and len(ba) == 1 and ba[0].kind == "plain" and ba[0].bullet
     ua, ul, _ = rec([_u("l1", "第一条完整结论带文本示例。", 11, 1, 5, 10.5, .4, o=1),

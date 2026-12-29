@@ -1167,6 +1167,7 @@ _REC_PAIR_RE = re.compile(r"^([^：:\n]{1,24}?)\s*[：:]\s*(.+)$")
 _REC_SENTENCE_PUNCT_RE = re.compile(r"[。！？!?，,；;]")
 _REC_CONTINUATION_START_RE = re.compile(r"^[，。、；：）)\]】,;:.!?]")
 _REC_FRAGMENT_END_RE = re.compile(r"[：:，,、]$")
+_REC_TERMINAL_RE = re.compile(r"[。！？.!?]$")
 _REC_HEADING_NUMBER_RE = re.compile(
     r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE)
 _REC_DATE_LABEL_RE = re.compile(
@@ -1211,8 +1212,15 @@ def _rec_is_code_line(line: str) -> bool:
         return False
     if not s.endswith((".", "!", "?")) and re.search(r"\b[A-Za-z_]\w*\([^()\s]*\)", s):
         return True
-    if re.search(r"(?<![=!<>])=(?!=)|:=|\+=|-=|\*=|/=", s):
-        return True
+    am = re.match(
+        r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]+\])*\s*"
+        r"(?::=|\+=|-=|\*=|/=|=(?!=))\s*(.+)$", s)
+    if am:
+        rhs = am.group(1).strip()
+        if not re.search(r"[$¥￥€£%]", rhs) and (
+            len(rhs.split()) == 1 or re.search(r"[(){}\[\].;'\",+*/<>-]", rhs)
+        ):
+            return True
     sig = (
         bool(re.search(r"\w+\s*\([^)]*\)", s))
         + s.endswith((";", "{", "}", "};"))
@@ -1233,7 +1241,7 @@ def _rec_is_code_block(lines: Sequence[str]) -> bool:
         strong += sum(1 for x in imps if not _rec_is_code_line(x))
     if strong < max(2, math.ceil(len(xs) * 0.75)):
         return False
-    return all(len(x) <= 100 for x in xs) or strong >= math.ceil(len(xs) * 0.75)
+    return all(len(x) <= 100 for x in xs)
 
 
 def _rec_parse_pair_strict(text: str) -> tuple[str, str] | None:
@@ -1339,7 +1347,20 @@ def _rec_join_plain(items: Sequence[str]) -> str:
             joined[-1] = _join_fragments(joined[-1], item)
         else:
             joined.append(item)
-    return _join_parts(joined, "；")
+    groups: list[list[str]] = []
+    for item in joined:
+        if groups and not _REC_TERMINAL_RE.search(groups[-1][-1].strip()):
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+    out = ""
+    for group in groups:
+        part = _join_parts(group, "；")
+        if not out:
+            out = part
+        else:
+            out += (" " if out.endswith((".", "!", "?")) else "") + part
+    return out
 
 
 def _rec_label_like(text: str, limit: int = 30) -> bool:
@@ -1453,7 +1474,7 @@ def _rec_bbox_contains(o: SlideAtom, i: SlideAtom) -> bool:
 
 
 def _rec_absorb_containers(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
-    for o in sorted(at, key=lambda a: (-a.area, a.order)):
+    for o in sorted(at, key=lambda a: (a.area, a.order)):
         if o.consumed:
             continue
         kd = [i for i in at if i is not o and not i.consumed
@@ -1462,31 +1483,25 @@ def _rec_absorb_containers(at: list[SlideAtom], *, merged_flag: list[int]) -> li
             continue
         kd.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
         contrib = [(c, txt) for c in kd if (txt := _rec_atom_bullet_text(c))]
+        for child in kd:
+            child.consumed = True
         if not contrib:
+            merged_flag.append(len(kd))
             continue
         texts = [txt for _, txt in contrib]
-        if o.kind == "plain" and o.items:
+        if o.kind == "plain":
             if len(o.items) == 1 and _rec_label_like(o.items[0], 30):
                 o.kind, o.label = "card", o.items[0]
                 o.value = _join_parts(texts, "；")
             else:
                 o.kind, o.label = "card", ""
                 o.value = _rec_join_plain([*o.items, *texts])
-            for child, _ in contrib:
-                child.consumed = True
-            merged_flag.append(len(contrib))
         elif o.kind == "code":
-            o.value = "\n".join([o.value, *texts])
-            for child, _ in contrib:
-                child.consumed = True
-            merged_flag.append(len(contrib))
+            o.value = "\n".join(([o.value] if o.value else []) + texts)
         elif o.kind in ("card", "stat"):
             o.value = _join_parts([o.value, *texts], "；")
-            for child, _ in contrib:
-                child.consumed = True
-            merged_flag.append(len(contrib))
+        merged_flag.append(len(kd))
     return [a for a in at if not a.consumed]
-
 
 def _rec_is_heading_atom(a: SlideAtom) -> bool:
     if a.kind == "card" and 0 < a.height <= 0.45 and a.value:
@@ -1568,6 +1583,7 @@ def _rec_apply_heading(a: SlideAtom, h: str) -> bool:
 
 
 def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
+    """Merge plain fragments only within the same non-empty element_id (group_id is later)."""
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
     ud: set[int] = set()
@@ -1579,9 +1595,7 @@ def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) ->
         for nx in ps[i + 1 :]:
             if id(nx) in ud or nx.top < cr.top - 0.25:
                 continue
-            same_box = bool(cr.element_id) and cr.element_id == nx.element_id
-            same_group = bool(cr.group_id) and cr.group_id == nx.group_id
-            if not (same_box or same_group):
+            if not cr.element_id or cr.element_id != nx.element_id:
                 continue
             sm = abs(nx.top - cr.top) <= 0.25 or ( min(nx.bottom, cr.bottom) - max(nx.top, cr.top)
                 > min(nx.height, cr.height) * 0.4 )
@@ -1603,7 +1617,7 @@ def _rec_merge_fragment_atoms(at: list[SlideAtom], *, merged_flag: list[int]) ->
             ud.add(id(nx))
             nx.consumed = True
             cr.bullet = cr.bullet or nx.bullet
-            cr.value, cr.items = it[-1], tuple(it)
+            cr.value, cr.items = _rec_join_plain(it), tuple(it)
             x0, y0 = min(cr.left, nx.left), min(cr.top, nx.top)
             x1, y1 = max(cr.right, nx.right), max(cr.bottom, nx.bottom)
             cr.left, cr.top, cr.width, cr.height = x0, y0, x1 - x0, y1 - y0
