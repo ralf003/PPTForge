@@ -1615,6 +1615,24 @@ def _atom_bullet_text(a: _At) -> str:
 
 
 
+def _dco(at: list[_At], *, slide_width: float, slide_height: float) -> tuple[list[str], list[_At]]:
+    tx, ca, rs = [], [], []
+    for a in at:
+        if (a.kind == "plain" and len(a.items) == 1 and slide_width > 0
+                and a.width >= slide_width * 0.72
+                and (slide_height <= 0 or a.top >= slide_height * 0.30)
+                and (a.size <= 0 or a.size <= 13.5) and len(a.items[0]) >= 12 and not _iha(a)):
+            tx.append(a.items[0])
+            ca.append(a)
+        else:
+            rs.append(a)
+    if not rs:
+        return [], list(at)
+    for a in ca:
+        a.consumed = True
+    return tx, rs
+
+
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",
     "SEMANTIC_ENGINE_VERSION",
