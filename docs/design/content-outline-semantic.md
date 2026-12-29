@@ -1,4 +1,4 @@
-# AESTH-010a Part A1：内容清洗 / 文本宽度 / 归档原语
+# AESTH-010a Part A+B1：清洗/宽度/拟合+重建核心
 
 状态：2026-12-28，基于 `main` `a5e284a6`（确定性核心拆分 A1；仅新增独立基础模块与单测，不改 `content_outline.py`/旧 tests/C0/依赖/CLI/html_template）。A2 将在本模块追加卡片拟合/预算/fallback helper；Part B/C 再做聚类重建与 `content_outline.py` 集成；LLM 路径仍留待单独 PR。本模块完全离线，不导入 `roles.llm`、不读端点 env、不发网络。
 
@@ -17,4 +17,4 @@
 
 - `ruff check src tests`、`mypy src`、`pytest` 全绿：旧测试 1019 + 本步基础单元测试 6（`tests/test_aesth010_content_cleaning.py`，无 skip）= 1025。
 - 覆盖：严格边缘带/重复页脚/高正文保留/skipped 原文 `raw_lines`；同 shape 去重与 KPI；数字 KPI/页码规则；列表标记/叙事 dash/大小写归一卷页重复；grapheme/ZWJ/keycap/flag/组合 mark 宽度与切分；换行宽度与 prefix/remainder 守恒；归档 extra 优先与行/字符预算。
-- A2：14 项（6+8），1033 passed；保边界空白、源平衡不拆 span、未配对引号/inch 字面。
+- A2：14 项（6+8）=1033 passed；保边界空白、源平衡不拆 span、未配对引号/inch 字面。B1：3 项；全量 1055 passed；离线无顶层 html_template。
