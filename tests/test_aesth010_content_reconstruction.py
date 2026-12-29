@@ -179,3 +179,83 @@ def test_reconstruction_pipeline():
     sm = cs._rec_apply_row_grouping([fs, ss], slide_width=13.333, merged_flag=[])
     assert len(sm) == 1 and sm[0].value == "A：1；B：2"
     assert sm[0].display_text() == "Summary：A：1；B：2"
+
+
+def B(us, **kw):
+    return cs.reconstruct_slide_body(
+        us, slide_index=1, slide_width=13.333, slide_height=7.5,
+        title="T", kicker="", **kw)
+
+
+def test_reconstruct_slide_body_core(monkeypatch):
+    m = cs
+    r = B([_u("p1", "第一条要点说明。", 12), _u("p2", "第二条要点说明。", 12)])
+    e = r.elements[0]
+    assert e.kind == "bullets" and e.items == ("第一条要点说明。", "第二条要点说明。")
+    assert (r.role_hint, r.block_counts.get("bullets"), r.stats["kept_units"]) == (
+        "key-points", 2, 2)
+    assert not r.needs_archive and r.archive_lines == ()
+    r = B([_u("c1", "名称一: 值一", 14), _u("c2", "名称二: 值二", 14)])
+    e = r.elements[0]
+    assert e.kind == "cards" and [(x.label, x.value) for x in e.pairs] == [
+        ("名称一", "值一"), ("名称二", "值二")]
+    assert r.role_hint == "cards" and r.block_counts.get("cards") == 2
+    assert r.stats["kept_units"] == 2 and not r.needs_archive
+    r = B([_u("c1", "A: 1", 14), _u("p1", "补充说明文本。", 12)])
+    e = r.elements[0]
+    assert e.kind == "bullets" and any("补充说明文本" in x for x in e.items)
+    assert any("A" in x and "1" in x for x in e.items)
+    r = B([_u("code", "// note", 12), _u("code", "a=1;", 12), _u("code", "bb=2;", 12)])
+    assert r.elements
+    texts = " ".join(
+        [e.text or "" for e in r.elements] + [x.value for e in r.elements for x in e.pairs]
+        + [x for e in r.elements for x in (e.items or ())]
+        + list(r.archive_lines))
+    assert "a=1;" in texts and "bb=2;" in texts
+    line = "一段完整结论带文本示例。"
+    r = B([_u("b", line, 11, 1, 4, 10.5, .4)])
+    assert r.elements[0].kind == "callout" and line in r.elements[0].text
+    r = B([_u("w", " " * 40, 12)])
+    assert not r.elements and r.stats["kept_units"] == 0 and r.stats["dropped_units"] == 0
+    assert not r.needs_archive and r.archive_lines == ()
+    r = B([_u("b", "甲" * 76 + "tA", 20)])
+    assert r.needs_archive and any("tA" in x for x in r.archive_lines)
+    assert all("tA" not in (e.text or "") for e in r.elements)
+    assert r.stats["trimmed_units"] >= 1 and r.stats["kept_units"] < r.stats["source_units"]
+    w1 = at("plain", items=("wide",), top=1, left=1, width=8, height=.4)
+    n2 = at("plain", items=("narrow",), top=1.2, left=1, width=2, height=.4, order=1)
+    mg = []
+    assert len(m._rec_merge_plain_lines([w1, n2], merged_flag=mg)) == 2 and mg == []
+    vf = at("plain", "", "A", items=(), note="B", top=1, left=1, width=3, height=.3)
+    vs = at("plain", "", "C", items=(), note="D", top=1.4, left=2, width=3, height=.3,
+            order=1)
+    mv = []
+    pm = m._rec_merge_plain_lines([vf, vs], merged_flag=mv)
+    assert len(pm) == 1 and pm[0].items == ("A；B；C；D",) and pm[0].value == ""
+    assert pm[0].label == "" and pm[0].note == "" and mv == [1]
+    class E:
+        def to_dict(self):
+            return {"label": "L", "value": "V", "items": ["ITEM"],
+                    "pairs": [{"label": "P", "value": "Q"}]}
+    ws, _ = m._rec_emitted_streams([E()])
+    assert all(x in ws for x in ("item", "p", "q"))
+    monkeypatch.setattr(m, "_trim_to_width", lambda text, limit: ("…" + text[:2], text[2:]))
+    vis, dp = m._ccv("abcdefghij;\nklmnopqrst;\n", 8)
+    assert vis and "abcdefghij;" in dp and "klmnopqrst;" in dp
+    cl0 = m.SlideTextLine("first", 0, 4, 10.5, .4, 0, "c0", 11)
+    cl1 = m.SlideTextLine("Op: Extra one", 0, 5, 10.5, .4, 1, "c1", 11)
+    cd = [at("card", "A", "1", element_id="card0"), at("card", "B", "2", element_id="card1"),
+          at("card", "C", "3", element_id="card2")]
+    ex, rem = m._rec_expand_callout_cards(cd, [], [cl0, cl1], 6)
+    assert len(ex) == 4 and len({a.element_id for a in ex}) == 4 and len(rem) == 1
+    assert (ex[-1].left, ex[-1].top, ex[-1].width, ex[-1].height, ex[-1].order) == (
+        0, 5, 10.5, .4, 1)
+    assert ex[-1].label == "Op" and ex[-1].value == "Extra one"
+    un = m.SlideTextLine("plain callout text", 0, 6, 10.5, .4, 2, "c2", 11)
+    ex2, rem2 = m._rec_expand_callout_cards(cd, [], [cl0, un], 6)
+    assert len(ex2) == 3 and len(rem2) == 2
+    st = m._BodyRenderState()
+    assert m._rec_render_card_branch([at("card", "", "V")], st, 6)
+    e = st.els[0]
+    assert e.kind in ("text", "bullets") and "V" in (e.text or "") + "".join(e.items or ())
+    assert all(p.label != "-" for e in st.els for p in e.pairs)

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pptforge.design.errors import DesignValidationError
 
 if TYPE_CHECKING:
-    from pptforge.design.html_template import LabelValue
+    from pptforge.design.html_template import LabelValue, SlideElement
 
 SEMANTIC_SCHEMA_VERSION = 1
 
@@ -1794,6 +1794,489 @@ def reconstruct_slide_atoms(
     return atoms, lines, sum(merges)
 
 
+MAX_CARDS = 6
+_CODE_SUMMARY_UNITS = 46
+_CARD_VALUE_UNITS = 26
+_CARD_LINES_MANY = 2
+_CARD_LINES_STD = 3
+_MERGE_OVERLAP = 0.6
+_MERGE_GAP_MIN = -0.05
+_MERGE_GAP_MAX = 0.4
+_MERGE_SIZE_DIFF = 2.5
+_CALLOUT_LABEL_MAX = 16
+
+
+@dataclass
+class SemanticSlide:
+    elements: tuple[SlideElement, ...] = ()
+    title: str = ""
+    kicker: str = ""
+    role_hint: str = ""
+    block_counts: dict[str, int] = field(default_factory=dict)
+    stats: dict[str, Any] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+    archive_lines: tuple[str, ...] = ()
+    needs_archive: bool = False
+    overflow_count: int = 0
+
+
+def _rec_merge_plain_lines(at, *, merged_flag):
+    ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
+                key=lambda a: (a.top, a.left, a.order))
+    for index, f in enumerate(ps):
+        if f.consumed:
+            continue
+        for s in ps[index + 1:]:
+            if s.consumed:
+                continue
+            overlap = min(f.right, s.right) - max(f.left, s.left)
+            if overlap < max(f.width, s.width) * _MERGE_OVERLAP:
+                continue
+            g = s.top - f.bottom
+            if g < _MERGE_GAP_MIN or g > _MERGE_GAP_MAX:
+                continue
+            if (f.size > 0 and s.size > 0
+                    and abs(f.size - s.size) > _MERGE_SIZE_DIFF):
+                continue
+            fi, si = _rec_plain_items(f), _rec_plain_items(s)
+            if not any(x.strip() for x in fi) or not any(x.strip() for x in si):
+                continue
+            f.items = (_rec_join_plain([*fi, *si]),)
+            f.label = f.value = f.note = ""
+            f.height = max(f.bottom, s.bottom) - f.top
+            s.consumed = True
+            merged_flag.append(1)
+    return [a for a in at if not a.consumed]
+
+
+def _rec_split_long_pairs(pairs):
+    out = []
+    for pr in pairs:
+        ck = _split_long_text(pr.value, MAX_ITEM_CHARS)
+        if len(ck) <= 1:
+            out.append(pr)
+            continue
+        for ix, chunk in enumerate(ck):
+            label = pr.label if ix == 0 else f"{pr.label} {ix + 1}"
+            out.append(_new_label_value(
+                label=label, value=chunk, note=pr.note if ix == 0 else ""))
+    return out
+
+
+def _rec_ccv_score(ln):
+    score = 0
+    if re.search(r"\b(?:def|class|fn|func|function|struct|interface|type|impl|pub)\b", ln):
+        score += 3
+    if re.search(r"(?<![=!<>])=(?!=)|:=|->|=>|:", ln):
+        score += 2
+    if ln.endswith((";", "{", ",")):
+        score += 1
+    if re.search(r"[A-Za-z_]\w*\s*\(", ln):
+        score += 1
+    if ln.startswith(("//", "#", "/*", "*")):
+        score -= 2
+    if ln in ("{", "}") or ln.endswith("}"):
+        score -= 1
+    return score
+
+
+def _ccv(value, limit):
+    ls = [ln.strip() for ln in value.split("\n") if ln.strip()]
+    if not ls:
+        return "", []
+    ranked = sorted(ls, key=lambda x: (-_rec_ccv_score(x), ls.index(x)))
+    pk = []
+    for ln in ranked:
+        if pk and _rec_ccv_score(ln) <= 0:
+            continue
+        if _display_width("；".join([*pk, ln])) <= limit or not pk:
+            pk.append(ln)
+        if len(pk) >= 2:
+            break
+    candidate = "；".join(pk) if pk else ls[0]
+    vis, _tail = _trim_to_width(candidate, limit)
+    if not vis:
+        return "", list(ls)
+    if len(ls) == 1 and vis == ls[0]:
+        return vis, []
+    consumed, dp = {}, []
+    if vis == candidate:
+        for ln in pk:
+            consumed[ln] = consumed.get(ln, 0) + 1
+    else:
+        pl = 0
+        while (pl < len(vis) and pl < len(candidate)
+               and vis[pl] == candidate[pl]):
+            pl += 1
+        cursor = 0
+        for ln in pk:
+            i0 = cursor
+            line_end = i0 + len(ln)
+            cursor = line_end + 1
+            if line_end <= pl:
+                consumed[ln] = consumed.get(ln, 0) + 1
+            elif i0 < pl:
+                cut = pl - i0
+                if ln[:cut].rstrip("；;，,。 "):
+                    consumed[ln] = consumed.get(ln, 0) + 1
+                    remainder = ln[cut:].strip()
+                    if remainder:
+                        dp.append(remainder)
+    for ln in ls:
+        if consumed.get(ln, 0):
+            consumed[ln] -= 1
+            continue
+        dp.append(ln)
+    return vis, dp
+
+
+def _new_slide_element(**kwargs):
+    from pptforge.design.html_template import SlideElement as Element
+    return Element(**kwargs)
+
+
+def _add(els, bl, kind, *, items=None, pairs=None, text=None):
+    kw = {"kind": kind}
+    if items is not None:
+        kw["items"] = tuple(items)
+    if pairs is not None:
+        kw["pairs"] = tuple(pairs)
+    if text is not None:
+        kw["text"] = text
+    try:
+        els.append(_new_slide_element(**kw))
+    except DesignValidationError:
+        return False
+    count = 1 if kind in ("text", "callout") else len(kw.get("pairs", kw.get("items", ())))
+    bl[kind] = bl.get(kind, 0) + count
+    return True
+
+
+def _bul(els, bl, items, fail=None, lost=None):
+    if not items:
+        return ""
+    if not _add(els, bl, "bullets", items=items):
+        if fail is not None:
+            fail.extend(items)
+        if lost is not None:
+            lost[0] += len(items)
+        return ""
+    return "key-points" if len(items) >= 2 else "content"
+
+
+def _one(els, bl, text, fail, lost):
+    if _add(els, bl, "text", text=text):
+        return "content"
+    return _bul(els, bl, [text], fail, lost)
+
+
+def _cap_items(items, over):
+    if len(items) > MAX_BULLETS:
+        over.extend(items[MAX_BULLETS:])
+        return items[:MAX_BULLETS], len(items) - MAX_BULLETS
+    return items, 0
+
+
+@dataclass
+class _BodyRenderState:
+    els: list[SlideElement] = field(default_factory=list)
+    bk: dict[str, int] = field(default_factory=dict)
+    ex: list[str] = field(default_factory=list)
+    ovu: int = 0
+    overflow_lines: int = 0
+    overflow_chunks: int = 0
+    tru: int = 0
+    lbi: list[int] = field(default_factory=lambda: [0])
+
+
+def _rec_atom_any_text(a):
+    if a.kind == "plain":
+        return _join_parts([a.label, a.value, a.note, *a.items], "；")
+    text = _rec_atom_bullet_text(a)
+    if a.items:
+        text = _join_parts([text, *a.items], "；")
+    return text or _join_parts([a.label, a.value, a.note, *a.items], "；")
+
+
+def _rec_plain_items(a):
+    ex = _join_parts([a.label, a.value, a.note], "；")
+    return [*a.items, *([ex] if ex.strip() else [])]
+
+
+def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
+    shapes = {}
+    for ix, unit in enumerate(sorted(units, key=lambda x: x.order)):
+        key = unit.element_id if unit.element_id else f"\x00{ix}"
+        shapes.setdefault(key, []).append(
+            _RecParagraph(unit, unit.text, unit.size, unit.bullet_marked))
+    ams = [a for key, pars in shapes.items() for a in _rec_shape_atoms(key, pars)]
+    ams = _rec_merge_fragment_atoms(ams, merged_flag=merged_flag)
+    lines, ams = _rec_extract_callout_lines(
+        ams, slide_width=slide_width, slide_height=slide_height)
+    ams = _rec_absorb_containers(ams, merged_flag=merged_flag)
+    ams = _rec_merge_plain_lines(ams, merged_flag=merged_flag)
+    ams = _rec_assign_headings(ams, merged_flag=merged_flag)
+    return ams, lines
+
+
+def _rec_expand_callout_cards(cd, pi, lines, mc):
+    if not (len(cd) == 3 and not pi and 2 <= len(lines) <= mc - 2):
+        return cd, lines
+    extras = []
+    for ix, line in enumerate(lines[1:], 1):
+        mt = re.match(
+            rf"^([^：:\n]{{1,{_CALLOUT_LABEL_MAX}}})\s*[：:]\s*(.+)$", line.text.strip())
+        if not mt:
+            return cd, lines
+        extras.append(SlideAtom(
+            "card", label=mt.group(1).strip(), value=mt.group(2).strip(),
+            left=line.left, top=line.top, width=line.width, height=line.height,
+            order=line.order, element_id=f"{line.element_id or 'callout'}-extra-{ix}",
+            size=line.size))
+    return [*cd, *extras], lines[:1]
+
+
+def _rec_prepare_callout_text(lines, st):
+    if not lines:
+        return ""
+    joined = " ".join(ln.text for ln in lines)
+    ck = _split_long_text(joined, MAX_CALLOUT_CHARS) if joined.strip() else []
+    if not ck:
+        return ""
+    if len(ck) > 1:
+        st.overflow_chunks += len(ck) - 1
+        st.ex.extend(ck[1:])
+    ct, tail = _complete_prefix(ck[0], CALLOUT_UNITS, split_colon=False)
+    if tail:
+        st.tru += 1
+        st.ex.append(tail)
+    return ct
+
+
+def _rec_emit_bullets(items, st):
+    return _bul(st.els, st.bk, items, st.ex, st.lbi) or "content"
+
+
+def _rec_emit_items(items, st):
+    items, ov = _cap_items(items, st.ex)
+    st.ovu += ov
+    items, tm = _trim_items_budget(items, trimmed_notes=st.ex)
+    st.tru += tm
+    if len(items) == 1:
+        return _one(st.els, st.bk, items[0], st.ex, st.lbi) or "content"
+    return _rec_emit_bullets(items, st) if items else "content"
+
+
+def _rec_render_plain_branch(pi, st):
+    return _rec_emit_items(_split_items(pi), st)
+
+
+def _rec_render_card_branch(cd, st, mc):
+    if any(not a.label.strip() for a in cd):
+        return _rec_emit_items(_split_items([_rec_atom_any_text(a) for a in cd]), st)
+    pairs = []
+    for a in cd:
+        value, note = _join_parts([a.value, *a.items], "；"), a.note.strip()
+        if not value:
+            value, note = note, ""
+        if a.kind == "code" and value:
+            value, dl = _ccv(value, _CODE_SUMMARY_UNITS)
+            st.overflow_lines += len(dl)
+            st.ex.extend(dl)
+        if not value.strip():
+            arch = [x for x in (a.label, a.note, *a.items) if x.strip()]
+            if arch:
+                st.ex.extend(arch)
+                st.ovu += 1
+            continue
+        pairs.append(_new_label_value(a.label.strip(), value, note))
+    pairs = _rec_split_long_pairs(pairs)
+    if len(pairs) > mc:
+        dp = pairs[mc:]
+        st.ovu += len(dp)
+        st.ex.extend(_pair_bullet_text(pr) for pr in dp)
+        pairs = pairs[:mc]
+    pc = len(pairs)
+    pairs, tm = _fit_card_pairs(
+        pairs, label_limit=CARD_LABEL_UNITS, value_limit=_CARD_VALUE_UNITS,
+        max_value_lines=_CARD_LINES_MANY if pc >= 5 else _CARD_LINES_STD,
+        trimmed_notes=st.ex)
+    st.tru += tm
+    if (len(pairs) >= 2 and all(a.kind in ("card", "code") for a in cd)
+            and _add(st.els, st.bk, "cards", pairs=pairs)):
+        return "cards"
+    return _rec_emit_items(_split_items([_pair_bullet_text(pr) for pr in pairs]), st)
+
+
+def _rec_identity_text(v):
+    return re.sub(r"\W+", "", unicodedata.normalize("NFKC", v).casefold())
+
+
+def _rec_token_ids(value, ws):
+    ids = []
+    for tok in re.findall(r"\w+", unicodedata.normalize("NFKC", str(value)).casefold()):
+        ids.append(len(ws))
+        ws.append(tok)
+    return ids
+
+
+def _rec_emitted_streams(elements):
+    ws, ss = [], []
+
+    def emit(value, *outs):
+        ids = _rec_token_ids(value, ws)
+        for out in outs:
+            out.extend(ids)
+
+    for el in elements:
+        dt = el.to_dict() if hasattr(el, "to_dict") else {}
+        fl, vals = [], []
+
+        def walk(v, fl, vals):
+            if isinstance(v, str):
+                emit(v, fl)
+            elif isinstance(v, Mapping):
+                if "label" in v or "value" in v:
+                    if isinstance(v.get("label"), str):
+                        emit(v["label"], fl)
+                    for key in ("value", "note"):
+                        if isinstance(v.get(key), str):
+                            emit(v[key], fl, vals)
+                    for key, item in v.items():
+                        if key not in ("label", "value", "note", "kind"):
+                            walk(item, fl, vals)
+                    return
+                for key, item in v.items():
+                    if key != "kind":
+                        walk(item, fl, vals)
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    walk(item, fl, vals)
+
+        walk(dt, fl, vals)
+        if fl:
+            ss.append(fl)
+        if vals:
+            ss.append(vals)
+    return ws, ss
+
+
+def _rec_kept_units(units, ws, ss):
+    active = [(i, idn) for i, u in enumerate(units)
+              if (idn := _rec_identity_text(u.text))]
+    used, kept, pending = set(), set(), []
+    for i, idn in active:
+        hit = next((tid for stream in ss for tid in stream
+                    if tid not in used and ws[tid] == idn), None)
+        if hit is None:
+            pending.append((i, idn))
+        else:
+            used.add(hit)
+            kept.add(i)
+    for i, idn in sorted(pending, key=lambda x: -len(x[1])):
+        hit = False
+        for stream in ss:
+            for i0, tid in enumerate(stream):
+                if tid in used:
+                    continue
+                acc = ""
+                for j in range(i0, len(stream)):
+                    cur = stream[j]
+                    if cur in used:
+                        break
+                    acc += ws[cur]
+                    if acc == idn:
+                        used.update(stream[i0:j + 1])
+                        kept.add(i)
+                        hit = True
+                        break
+                    if not idn.startswith(acc):
+                        break
+                if hit:
+                    break
+            if hit:
+                break
+    return kept
+
+
+def reconstruct_slide_body(
+    units: Sequence[SemanticUnit], *, slide_index: int, slide_width: float,
+    slide_height: float, title: str, kicker: str, raw_lines: Sequence[str] = (),
+    skipped_counts: Mapping[str, int] | None = None, duplicate_count: int = 0,
+) -> SemanticSlide:
+    skp = dict(sorted((skipped_counts or {}).items()))
+    merged_flag: list[int] = []
+    ams, lines = _rec_prepare_body(
+        units, slide_width=slide_width, slide_height=slide_height, merged_flag=merged_flag)
+    st = _BodyRenderState()
+    supported = ("card", "stat", "code", "plain")
+    for a in ams:
+        if a.kind not in supported:
+            text = _rec_atom_any_text(a)
+            if text.strip():
+                st.ex.append(text)
+                st.ovu += 1
+    ra = [a for a in ams if a.kind in supported]
+    cd = sorted([a for a in ra if a.kind in ("card", "stat", "code")],
+                key=lambda a: (a.top, a.left, a.order))
+    pa = [a for a in ra if a.kind == "plain"]
+    pi = [item for a in pa for item in _rec_plain_items(a)]
+    cd, lines = _rec_expand_callout_cards(cd, pi, lines, MAX_CARDS)
+    ct = _rec_prepare_callout_text(lines, st)
+    role_hint = "content"
+    if cd and pi:
+        items: list[str] = []
+        for a in sorted([*cd, *pa], key=lambda a: (a.top, a.left, a.order)):
+            items.extend(_rec_plain_items(a) if a.kind == "plain" else [_rec_atom_any_text(a)])
+        role_hint = _rec_emit_items(_split_items(items), st)
+    elif cd:
+        role_hint = _rec_render_card_branch(cd, st, MAX_CARDS)
+    elif pi:
+        role_hint = _rec_render_plain_branch(pi, st)
+    if ct and not _add(st.els, st.bk, "callout", text=ct):
+        st.ex.append(ct)
+        st.overflow_chunks += 1
+    st.ovu += st.lbi[0]
+    al = tuple(_extract_archive_lines(raw_lines))
+    if st.ex:
+        al = tuple(_extract_archive_lines(al, extra=st.ex))
+    ws, ss = _rec_emitted_streams(st.els)
+    kept_ids = _rec_kept_units(units, ws, ss)
+    au = sum(1 for u in units if _rec_identity_text(u.text))
+    ku = len(kept_ids)
+    ai = _rec_identity_text("".join(al))
+    aru = 0
+    for i, u in enumerate(units):
+        idn = _rec_identity_text(u.text)
+        if idn and i not in kept_ids and idn in ai:
+            ai = ai.replace(idn, "", 1)
+            aru += 1
+    du = max(0, au - ku)
+    ovt = st.ovu + st.overflow_lines + st.overflow_chunks
+    stats = {
+        "slide": slide_index,
+        "source_units": len(units),
+        "kept_units": ku,
+        "dropped_units": du,
+        "archived_units": aru,
+        "archived_lines": len(al),
+        "skipped": skp,
+        "duplicate_units": duplicate_count,
+        "merged_units": sum(merged_flag),
+        "overflow_units": st.ovu,
+        "overflow_lines": st.overflow_lines,
+        "overflow_chunks": st.overflow_chunks,
+        "trimmed_units": st.tru,
+        "blocks": dict(st.bk),
+    }
+    na = bool(skp or duplicate_count or ovt or st.tru or st.ex or du or al)
+    return SemanticSlide(
+        elements=tuple(st.els), title=title, kicker=kicker, role_hint=role_hint,
+        block_counts=dict(st.bk), stats=stats,
+        warnings=tuple(_semantic_warning_lines(slide_index, stats)),
+        archive_lines=al, needs_archive=na, overflow_count=ovt)
+
+
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",
     "SEMANTIC_ENGINE_VERSION",
@@ -1820,4 +2303,7 @@ __all__ = [
     "SlideAtom",
     "SlideTextLine",
     "reconstruct_slide_atoms",
+    "MAX_CARDS",
+    "SemanticSlide",
+    "reconstruct_slide_body",
 ]
