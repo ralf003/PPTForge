@@ -1381,6 +1381,27 @@ class _BaseStyle:
             height = min(height, max_h)
         return max(float(size), height)
 
+    def _fit_cover_title(
+        self, title: str, width: float, max_h: float, line_height: float
+    ) -> int:
+        size = self.fit(
+            title,
+            width,
+            max_h,
+            self.type["cover_title"],
+            self.type["section"],
+            line_height,
+            single_line=True,
+        )
+        if _wrapped_line_count(title, width, float(size), 0.0) > 1:
+            size = self.fit(
+                title, width, max_h, self.type["cover_title"], self.type["section"],
+                line_height,
+            )
+            if self.est(title, width, size, line_height) > max_h:
+                size = self.fit(title, width, max_h, self.type["cover_title"], 1, line_height)
+        return size
+
     def new_canvas(self, slide: SlideSpec, index: int, total: int) -> _SlideCanvas:
         return _SlideCanvas(slide.role, _bridge_role(slide.role), _summarize_slide(slide))
 
@@ -2292,23 +2313,17 @@ class _BaseStyle:
             qtext = element.text
             size = self.fit(qtext, quote_w, quote_h, T["section"], T["item_name"], lh)
             if _wrapped_line_count(qtext, quote_w, float(size), 0.0) > 1:
-                if "：" in qtext:
-                    a, b = qtext.split("：", 1)
-                    qtext = a + "：\n" + b
-                    size = self.fit(
-                        qtext, quote_w, quote_h, T["section"], T["item_name"], lh
-                    )
-                    if self.fit_height(qtext, quote_w, size, lh) > quote_h:
-                        qtext = element.text
-                        size = self.fit(
-                            qtext, quote_w, quote_h, T["section"], T["item_name"], lh,
-                            single_line=True,
+                sep = "：" if "：" in qtext else (":" if ":" in qtext else "")
+                if sep:
+                    a, b = qtext.split(sep, 1)
+                    a, b = a.strip(), b.strip()
+                    if a and b:
+                        candidate = a + sep + "\n" + b
+                        csize = self.fit(
+                            candidate, quote_w, quote_h, T["section"], T["item_name"], lh
                         )
-                else:
-                    size = self.fit(
-                        qtext, quote_w, quote_h, T["section"], T["item_name"], lh,
-                        single_line=True,
-                    )
+                        if self.est(candidate, quote_w, csize, lh) <= quote_h:
+                            qtext, size = candidate, csize
             th = min(quote_h, self.fit_height(qtext, quote_w, size, lh, max_h=quote_h))
             self._put_txt(s, x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th,
                           qtext, "pull-quote-text", size, font="display",
@@ -3432,15 +3447,7 @@ class _EditorialStyle(_BaseStyle):
         title_w = w - panel_w - gap
         title_top = int(self.layout["cover_title_top_px"])
         max_title_h = 460.0
-        size = self.fit(
-            slide.title,
-            title_w,
-            max_title_h,
-            self.type["cover_title"],
-            self.type["section"],
-            1.08,
-            single_line=True,
-        )
+        size = self._fit_cover_title(slide.title, title_w, max_title_h, 1.08)
         title_h = self.fit_height(slide.title, title_w, size, 1.08, max_h=max_title_h)
         s.text(
             x,
@@ -4480,15 +4487,7 @@ class _SwissStyle(_BaseStyle):
         )
         title_top = int(self.layout["cover_title_top_px"])
         max_h = 430.0
-        size = self.fit(
-            slide.title,
-            title_w,
-            max_h,
-            self.type["cover_title"],
-            self.type["section"],
-            1.02,
-            single_line=True,
-        )
+        size = self._fit_cover_title(slide.title, title_w, max_h, 1.02)
         title_h = self.fit_height(slide.title, title_w, size, 1.02, max_h=max_h)
         s.text(
             x,

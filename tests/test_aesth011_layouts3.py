@@ -126,6 +126,73 @@ def test_cover_title_fits_one_line_inside_title_column() -> None:
         title = next(t for t in canvas.texts if t.role == "title")
         panel = next(s for s in canvas.shapes if s.role == "panel")
         assert ht._wrapped_line_count(
+            title.text, title.w, float(title.size_px), 0.0
+        ) == 1 == ht._wrapped_line_count(
             title.text, title.w, float(title.size_px)
-        ) == 1
+        )
         assert title.x + title.w <= panel.x
+
+
+def test_pull_quote_no_colon_long_uses_multiline_fit() -> None:
+    style = _ctx_style()
+    canvas = _cv()
+    text = "这是一段没有冒号的长引语用于验证多行拟合不会溢出文本框"
+    style.el_pull_quote(canvas, SlideElement(
+        kind="pull-quote", title="栏", text=text, caption="— 出处"),
+        100.0, 100.0, 800.0, 400.0)
+    quote = next(t for t in canvas.texts if t.role == "pull-quote-text")
+    assert quote.text == text
+    assert quote.size_px > style.type["item_name"]
+    assert style.est(quote.text, quote.w, quote.size_px, quote.line_height) <= quote.h + 0.01
+
+
+def test_pull_quote_colon_edge_cases_and_fallback() -> None:
+    style = _ctx_style()
+    long_edge = "一段用于验证尾部冒号不会产生空行的长引语："
+    for text in (long_edge, "：" + long_edge):
+        canvas = _cv()
+        style.el_pull_quote(canvas, SlideElement(
+            kind="pull-quote", title="栏", text=text, caption="— 出处"),
+            100.0, 100.0, 800.0, 400.0)
+        quote = next(t for t in canvas.texts if t.role == "pull-quote-text")
+        assert "\n" not in quote.text
+        assert style.est(quote.text, quote.w, quote.size_px, quote.line_height) <= quote.h + 0.01
+    ascii_canvas = _cv()
+    style.el_pull_quote(ascii_canvas, SlideElement(
+        kind="pull-quote", title="栏",
+        text="Design is not decoration: meaning turns into editable order in every slide",
+        caption="— 出处"), 100.0, 100.0, 800.0, 400.0)
+    ascii_quote = next(t for t in ascii_canvas.texts if t.role == "pull-quote-text")
+    assert ascii_quote.text.startswith("Design is not decoration:\n")
+    assert style.est(
+        ascii_quote.text, ascii_quote.w, ascii_quote.size_px, ascii_quote.line_height
+    ) <= ascii_quote.h + 0.01
+    fallback = _cv()
+    fallback_text = "一二三四五六七八九十：甲乙"
+    style.el_pull_quote(fallback, SlideElement(
+        kind="pull-quote", title="栏", text=fallback_text, caption="— 出处"),
+        100.0, 100.0, 800.0, 160.0)
+    fquote = next(t for t in fallback.texts if t.role == "pull-quote-text")
+    assert fquote.text == fallback_text
+    assert fquote.size_px > style.type["item_name"]
+    assert style.est(fquote.text, fquote.w, fquote.size_px, fquote.line_height) <= fquote.h + 0.01
+
+
+def test_cover_title_long_falls_back_within_reserved_area() -> None:
+    for sid, max_h in (("editorial", 460.0), ("swiss", 430.0)):
+        ctx = ht._build_context(
+            sid, load_html_template(sid), density="standard", cover_density="standard"
+        )
+        style = ht._STYLE_RENDERERS[sid](
+            ctx, DeckOutline(title="T", slides=(SlideSpec(role="cover", title="C"),))
+        )
+        canvas = _cv()
+        title_text = "非" * 40
+        style.layout_cover(canvas, SlideSpec(role="cover", title=title_text), 0, 7)
+        title = next(t for t in canvas.texts if t.role == "title")
+        top = int(style.layout["cover_title_top_px"])
+        assert ht._wrapped_line_count(
+            title.text, title.w, float(title.size_px), 0.0
+        ) > 1
+        assert style.est(title.text, title.w, title.size_px, title.line_height) <= title.h + 0.01
+        assert title.y == top and title.y + title.h <= top + max_h + 0.01
