@@ -17,4 +17,4 @@
 
 - `ruff check src tests`、`mypy src`、`pytest` 全绿：旧测试 1019 + 本步基础单元测试 6（`tests/test_aesth010_content_cleaning.py`，无 skip）= 1025。
 - 覆盖：严格边缘带/重复页脚/高正文保留/skipped 原文 `raw_lines`；同 shape 去重与 KPI；数字 KPI/页码规则；列表标记/叙事 dash/大小写归一卷页重复；grapheme/ZWJ/keycap/flag/组合 mark 宽度与切分；换行宽度与 prefix/remainder 守恒；归档 extra 优先与行/字符预算。
-- A2a（第1片）：文本切分/展开/前缀/边界 join/归档早停去重原语；测试函数保留 14 个，1052 passed（A2b 补卡片拟合/配对/预算/fallback）。
+- A2a（第1片）：文本切分/展开/前缀/边界 join/归档早停去重原语；本文件 12 个测试函数，合计 1050 passed（A2b 补卡片拟合/配对/预算/fallback，回到 14 项/1052）。

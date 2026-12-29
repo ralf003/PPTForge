@@ -290,10 +290,6 @@ def test_w():
  ck(v and t and dw(v)<=26 and D not in v and len(v)+len(t)==80,
  len(v2)<=18 and v2 and t2==A*62,
  dw(p)<=4 and p and q and p+q=="；；；甲乙")
-def test_n():
- pass
-def test_o():
- pass
 def test_s():
  import ast
  import inspect
