@@ -1818,9 +1818,10 @@ class SemanticSlide:
     archive_lines: tuple[str, ...] = ()
     needs_archive: bool = False
     overflow_count: int = 0
+    headings: tuple[str, ...] = ()
 
 
-def _rec_attach_below(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
+def _rec_attach_below(at, *, merged_flag):
     ps = [a for a in at if a.kind == "plain" and not a.consumed and len(a.items) >= 1]
     cs = [a for a in at if a.kind in ("card", "stat", "code") and not a.consumed]
     for p in sorted(ps, key=lambda a: a.order):
@@ -1875,7 +1876,7 @@ def _rec_attach_below(at: list[SlideAtom], *, merged_flag: list[int]) -> list[Sl
     return [a for a in at if not a.consumed]
 
 
-def _rec_merge_plain_lines(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
+def _rec_merge_plain_lines(at, *, merged_flag):
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
     for index, first in enumerate(ps):
@@ -1901,8 +1902,8 @@ def _rec_merge_plain_lines(at: list[SlideAtom], *, merged_flag: list[int]) -> li
     return [a for a in at if not a.consumed]
 
 
-def _rec_split_long_pairs(pairs: Sequence[LabelValue]) -> list[LabelValue]:
-    out: list[LabelValue] = []
+def _rec_split_long_pairs(pairs):
+    out = []
     for pair in pairs:
         chunks = _split_long_text(pair.value, MAX_ITEM_CHARS)
         if len(chunks) <= 1:
@@ -1917,10 +1918,10 @@ def _rec_split_long_pairs(pairs: Sequence[LabelValue]) -> list[LabelValue]:
     return out
 
 
-def _compress_blocks_to_bullets(at: Sequence[SlideAtom]) -> tuple[list[str], int]:
+def _compress_blocks_to_bullets(at):
     blocks = [*[a for a in at if a.kind in ("card", "stat", "code")],
               *[a for a in at if a.kind == "plain"]]
-    rows: list[list[SlideAtom]] = []
+    rows = []
     for atom in sorted(blocks, key=lambda a: (a.top, a.left, a.order)):
         for row in rows:
             first = row[0]
@@ -1936,7 +1937,7 @@ def _compress_blocks_to_bullets(at: Sequence[SlideAtom]) -> tuple[list[str], int
                 break
         else:
             rows.append([atom])
-    items: list[str] = []
+    items = []
     merged = 0
     for row in rows:
         row.sort(key=lambda a: (a.left, a.order))
@@ -1951,7 +1952,7 @@ def _compress_blocks_to_bullets(at: Sequence[SlideAtom]) -> tuple[list[str], int
     return items, merged
 
 
-def _rec_ccv_score(line: str) -> int:
+def _rec_ccv_score(line):
     score = 0
     if re.search(r"\b(?:def|class|fn|func|function|struct|interface|type|impl|pub)\b", line):
         score += 3
@@ -1968,13 +1969,13 @@ def _rec_ccv_score(line: str) -> int:
     return score
 
 
-def _ccv(value: str, limit: int) -> tuple[str, list[str]]:
+def _ccv(value, limit):
     lines = [line.strip() for line in value.split("\n") if line.strip()]
     if not lines:
         return "", []
     candidates = lines
     ranked = sorted(candidates, key=lambda x: (-_rec_ccv_score(x), candidates.index(x)))
-    picked: list[str] = []
+    picked = []
     for line in ranked:
         if picked and _rec_ccv_score(line) <= 0:
             continue
@@ -1988,8 +1989,7 @@ def _ccv(value: str, limit: int) -> tuple[str, list[str]]:
         return "", list(lines)
     if len(lines) == 1 and visible == lines[0]:
         return visible, []
-    consumed: dict[str, int] = {}
-    dropped: list[str] = []
+    consumed, dropped = {}, []
     if visible == candidate:
         for line in picked:
             consumed[line] = consumed.get(line, 0) + 1
@@ -2022,15 +2022,14 @@ def _ccv(value: str, limit: int) -> tuple[str, list[str]]:
     return visible, dropped
 
 
-def _new_slide_element(**kwargs: Any) -> Any:
+# unique B1b helpers; no legacy same-name defs.
+def _new_slide_element(**kwargs):
     from pptforge.design.html_template import SlideElement as Element
-
     return Element(**kwargs)
 
 
-def _add(els: list[Any], bl: dict[str, int], kind: str, *, items: Sequence[str] | None = None,
-         pairs: Sequence[Any] | None = None, text: str | None = None) -> bool:
-    kw: dict[str, Any] = {"kind": kind}
+def _add(els, bl, kind, *, items=None, pairs=None, text=None):
+    kw = {"kind": kind}
     if items is not None:
         kw["items"] = tuple(items)
     if pairs is not None:
@@ -2046,8 +2045,7 @@ def _add(els: list[Any], bl: dict[str, int], kind: str, *, items: Sequence[str] 
     return True
 
 
-def _bul(els: list[Any], bl: dict[str, int], items: Sequence[str],
-         fail: list[str] | None = None, lost: list[int] | None = None) -> str:
+def _bul(els, bl, items, fail=None, lost=None):
     if not items:
         return ""
     if not _add(els, bl, "bullets", items=items):
@@ -2059,14 +2057,13 @@ def _bul(els: list[Any], bl: dict[str, int], items: Sequence[str],
     return "key-points" if len(items) >= 2 else "content"
 
 
-def _one(els: list[Any], bl: dict[str, int], text: str, fail: list[str],
-         lost: list[int]) -> str:
+def _one(els, bl, text, fail, lost):
     if _add(els, bl, "text", text=text):
         return "content"
     return _bul(els, bl, [text], fail, lost)
 
 
-def _cap_items(items: list[str], over: list[str]) -> tuple[list[str], int]:
+def _cap_items(items, over):
     if len(items) > MAX_BULLETS:
         over.extend(items[MAX_BULLETS:])
         return items[:MAX_BULLETS], len(items) - MAX_BULLETS
@@ -2086,18 +2083,16 @@ class _BodyRenderState:
     metadata: list[str] = field(default_factory=list)
 
 
-def _rec_atom_any_text(atom: SlideAtom) -> str:
-    text = _rec_atom_bullet_text(atom)
-    if text:
-        return text
-    return _join_parts([atom.label, atom.value, atom.note, *atom.items], "；")
+def _rec_atom_any_text(atom):
+    if atom.items and atom.kind in ("card", "stat", "code"):
+        return _join_parts([_rec_atom_bullet_text(atom), *atom.items], "；")
+    return _rec_atom_bullet_text(atom) or _join_parts(
+        [atom.label, atom.value, atom.note, *atom.items], "；"
+    )
 
 
-def _rec_prepare_body(
-    units: Sequence[SemanticUnit], *, slide_width: float, slide_height: float,
-    merged_flag: list[int],
-) -> tuple[list[SlideAtom], list[str]]:
-    shapes: dict[str, list[_RecParagraph]] = {}
+def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
+    shapes = {}
     for index, unit in enumerate(sorted(units, key=lambda x: x.order)):
         key = unit.element_id if unit.element_id else f"\x00{index}"
         shapes.setdefault(key, []).append(
@@ -2116,11 +2111,9 @@ def _rec_prepare_body(
     return atoms, callout_lines
 
 
-def _rec_expand_callout_cards(
-    cards: list[SlideAtom], plain_items: Sequence[str], callout_lines: list[str], max_cards: int
-) -> tuple[list[SlideAtom], list[str]]:
+def _rec_expand_callout_cards(cards, plain_items, callout_lines, max_cards):
     if len(cards) == 3 and not plain_items and 2 <= len(callout_lines) <= max_cards - 2:
-        extra_cards: list[SlideAtom] = []
+        extra_cards = []
         for extra in callout_lines[1:]:
             match = re.match(
                 rf"^([^：:\n]{{1,{_CALLOUT_CARD_LABEL_MAX}}})\s*[：:]\s*(.+)$", extra.strip()
@@ -2140,7 +2133,7 @@ def _rec_expand_callout_cards(
     return cards, callout_lines
 
 
-def _rec_prepare_callout_text(callout_lines: Sequence[str], state: _BodyRenderState) -> str:
+def _rec_prepare_callout_text(callout_lines, state):
     if not callout_lines:
         return ""
     joined = " ".join(callout_lines)
@@ -2157,11 +2150,8 @@ def _rec_prepare_callout_text(callout_lines: Sequence[str], state: _BodyRenderSt
     return callout_text
 
 
-def _rec_is_stat_layout(
-    stat_atoms: Sequence[SlideAtom], cards: Sequence[SlideAtom], plain_items: Sequence[str],
-    max_blocks: int,
-) -> bool:
-    total = len(cards) + len(plain_items)
+def _rec_is_stat_layout(stat_atoms, cards, plain_blocks, max_blocks):
+    total = len(cards) + plain_blocks
     return (
         len(stat_atoms) >= 2
         and (len(stat_atoms) >= len(cards) - len(stat_atoms) or total <= max_blocks)
@@ -2169,14 +2159,14 @@ def _rec_is_stat_layout(
     )
 
 
-def _rec_emit_bullets(items: Sequence[str], state: _BodyRenderState) -> str:
+def _rec_emit_bullets(items, state):
     return _bul(
         state.elements, state.block_counts, items, state.archive_extra,
         state.lost_bullet_items,
     ) or "content"
 
 
-def _rec_emit_items(items: list[str], state: _BodyRenderState) -> str:
+def _rec_emit_items(items, state):
     items, overflowed = _cap_items(items, state.archive_extra)
     state.overflow_units += overflowed
     items, trimmed = _trim_items_budget(items, trimmed_notes=state.archive_extra)
@@ -2189,14 +2179,10 @@ def _rec_emit_items(items: list[str], state: _BodyRenderState) -> str:
     return _rec_emit_bullets(items, state) if items else "content"
 
 
-def _rec_render_stat_branch(
-    stat_atoms: Sequence[SlideAtom], other_atoms: Sequence[SlideAtom],
-    plain_items: Sequence[str], state: _BodyRenderState, max_cards: int,
-) -> str:
-    pairs = _rec_split_long_pairs([
-        _new_label_value(label=atom.label or "数值", value=atom.value, note=atom.note)
-        for atom in stat_atoms
-    ])
+def _rec_render_stat_branch(stat_atoms, other_atoms, plain_items, state, max_cards):
+    pairs = _rec_split_long_pairs([_new_label_value(
+        label=a.label or "数值", value=_join_parts([a.value, *a.items], "；"), note=a.note
+    ) for a in stat_atoms])
     pairs, trimmed = _trim_pair_budget(
         pairs, label_limit=STAT_LABEL_UNITS, value_limit=_BODY_STAT_VALUE_UNITS,
         trimmed_notes=state.archive_extra,
@@ -2207,7 +2193,7 @@ def _rec_render_stat_branch(
         state.overflow_units += len(dropped)
         state.archive_extra.extend(_pair_bullet_text(pair) for pair in dropped)
         pairs = pairs[:max_cards]
-    context = _join_parts([*[a.display_text() for a in other_atoms], *plain_items], "；")
+    context = _join_parts([*[_rec_atom_any_text(a) for a in other_atoms], *plain_items], "；")
     chunks = _split_long_text(context, MAX_ITEM_CHARS) if context else []
     stat_text = chunks[0] if chunks else ""
     if len(chunks) > 1:
@@ -2229,9 +2215,7 @@ def _rec_render_stat_branch(
     return _rec_emit_bullets(fallback, state)
 
 
-def _rec_is_timeline_layout(
-    cards: Sequence[SlideAtom], plain_items: Sequence[str], max_cards: int
-) -> bool:
+def _rec_is_timeline_layout(cards, plain_items, max_cards):
     return (
         not plain_items
         and 3 <= len(cards) <= max_cards
@@ -2243,16 +2227,10 @@ def _rec_is_timeline_layout(
     )
 
 
-def _rec_render_timeline_branch(
-    cards: Sequence[SlideAtom], state: _BodyRenderState, max_cards: int
-) -> str:
-    pairs = [
-        _new_label_value(
-            label=atom.label,
-            value=_join_parts([atom.value, atom.note], "；") if atom.value else atom.note,
-        )
-        for atom in cards[:max_cards]
-    ]
+def _rec_render_timeline_branch(cards, state, max_cards):
+    pairs = [_new_label_value(
+        label=a.label, value=_join_parts([a.value, a.note, *a.items], "；")
+    ) for a in cards[:max_cards]]
     pairs, trimmed = _trim_pair_budget(
         pairs, label_limit=CARD_LABEL_UNITS, value_limit=TIMELINE_VALUE_UNITS,
         trimmed_notes=state.archive_extra,
@@ -2268,28 +2246,24 @@ def _rec_render_timeline_branch(
     return _rec_emit_bullets(fallback, state)
 
 
-def _rec_render_card_branch(
-    cards: Sequence[SlideAtom], state: _BodyRenderState, max_cards: int
-) -> str:
-    pairs: list[LabelValue] = []
+def _rec_render_card_branch(cards, state, max_cards):
+    pairs = []
     for atom in cards:
-        value = atom.value or atom.note
+        value, note = _join_parts([atom.value, *atom.items], "；"), atom.note.strip()
+        if not value:
+            value, note = note, ""
         if atom.kind == "code" and value:
             value, dropped_lines = _ccv(value, _BODY_CODE_SUMMARY_UNITS)
             state.overflow_lines += len(dropped_lines)
             state.archive_extra.extend(dropped_lines)
         if not value.strip():
             state.archive_extra.extend(
-                item for item in (atom.label, atom.note) if item.strip()
+                x for x in (atom.label, atom.note, *atom.items) if x.strip()
             )
             state.overflow_units += 1
             continue
-        pairs.append(
-            _new_label_value(
-                label=atom.label.strip() or "要点", value=value,
-                note=atom.note.strip() if atom.value else "",
-            )
-        )
+        pairs.append(_new_label_value(label=atom.label.strip() or "要点", value=value,
+                                      note=note))
     pairs = _rec_split_long_pairs(pairs)
     if len(pairs) > max_cards:
         dropped = pairs[max_cards:]
@@ -2317,20 +2291,16 @@ def _rec_render_card_branch(
     )
 
 
-def _rec_render_plain_branch(
-    plain_items: Sequence[str], state: _BodyRenderState
-) -> str:
+def _rec_render_plain_branch(plain_items, state):
     return _rec_emit_items(_split_items(plain_items), state)
 
 
 def _rec_render_mixed_branch(
-    cards: Sequence[SlideAtom], plain_atoms: Sequence[SlideAtom],
-    plain_items: Sequence[str], state: _BodyRenderState, max_blocks: int,
-    merged_flag: list[int],
-) -> str:
-    total = len(cards) + len(plain_items)
+    cards, plain_atoms, plain_items, state, max_blocks, merged_flag
+):
+    total = len(cards) + len(plain_atoms)
     if total <= max_blocks:
-        items: list[str] = []
+        items = []
         for atom in sorted([*cards, *plain_atoms], key=lambda a: (a.top, a.left, a.order)):
             if atom.kind == "plain":
                 items.extend(atom.items)
@@ -2346,41 +2316,42 @@ def _rec_render_mixed_branch(
     return _rec_emit_items(items, state)
 
 
-def _rec_identity_text(value: str) -> str:
-    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
+def _rec_identity_text(v):
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", v).casefold())
 
 
-def _rec_emitted_slots(elements: Sequence[SlideElement]) -> list[str]:
-    slots: list[str] = []
-
-    def add(value: Any) -> None:
+def _rec_emitted_slots(elements):
+    slots = []
+    def add(value):
         if isinstance(value, str):
             if ident := _rec_identity_text(value):
                 slots.append(ident)
         elif isinstance(value, Mapping):
+            if "label" in value or "value" in value:
+                ident = _rec_identity_text("".join(
+                    str(value.get(k, "")) for k in ("label", "value", "note")
+                ))
+                if ident:
+                    slots.append(ident)
+                return
             for key, item in value.items():
                 if key != "kind":
                     add(item)
         elif isinstance(value, (list, tuple)):
             for item in value:
                 add(item)
-
     for element in elements:
         add(element.to_dict() if hasattr(element, "to_dict") else {})
     return slots
 
 
-def _rec_consume_slot_identity(ident: str, slots: list[str]) -> bool:
-    start = "".join(slots).find(ident)
-    if start < 0:
-        return False
-    end, offset = start + len(ident), 0
-    for index, slot in enumerate(slots):
-        low, high = max(start, offset), min(end, offset + len(slot))
-        if low < high:
-            slots[index] = slot[: low - offset] + slot[high - offset :]
-        offset += len(slot)
-    return True
+def _rec_consume_slot_identity(ident, slots):
+    for exact in (True, False):
+        for i, slot in enumerate(slots):
+            if (slot == ident if exact else ident in slot):
+                slots[i] = "" if exact else slot.replace(ident, "", 1)
+                return True
+    return False
 
 
 def reconstruct_slide_body(
@@ -2416,12 +2387,12 @@ def reconstruct_slide_body(
         cards, plain_items, callout_lines, MAX_CARDS
     )
     callout_text = _rec_prepare_callout_text(callout_lines, state)
-    total = len(cards) + len(plain_items)
+    total = len(cards) + len(plain_atoms)
     role_hint = "content"
     if total > 0:
         stat_atoms = [atom for atom in cards if atom.kind == "stat"]
         other_atoms = [atom for atom in cards if atom.kind != "stat"]
-        if _rec_is_stat_layout(stat_atoms, cards, plain_items, MAX_PAGE_BLOCKS):
+        if _rec_is_stat_layout(stat_atoms, cards, len(plain_atoms), MAX_PAGE_BLOCKS):
             role_hint = _rec_render_stat_branch(
                 stat_atoms, other_atoms, plain_items, state, MAX_CARDS
             )
@@ -2477,10 +2448,11 @@ def reconstruct_slide_body(
         "overflow_chunks": state.overflow_chunks,
         "trimmed_units": state.trimmed_units,
         "blocks": dict(state.block_counts),
+        "headings": list(state.metadata),
     }
     needs_archive = bool(
         skipped or duplicate_count or total_overflow or state.trimmed_units
-        or state.archive_extra or dropped_units
+        or state.archive_extra or dropped_units or archive_lines
     )
     return SemanticSlide(
         elements=tuple(state.elements),
@@ -2493,6 +2465,7 @@ def reconstruct_slide_body(
         archive_lines=archive_lines,
         needs_archive=needs_archive,
         overflow_count=total_overflow,
+        headings=tuple(state.metadata),
     )
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",

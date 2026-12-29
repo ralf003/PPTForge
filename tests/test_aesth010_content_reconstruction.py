@@ -254,7 +254,7 @@ def test_reconstruct_body_core(monkeypatch):
     s = ws.stats
     assert not ws.elements and s["kept_units"] == 0
     assert s["dropped_units"] == 0 and not ws.needs_archive
-    dup = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(["dup。"] * 5)])
+    dup = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(["d。"] * 5)])
     s = dup.stats
     assert (s["kept_units"], s["dropped_units"], s["archived_units"]) == (4, 1, 1)
     assert dup.needs_archive
@@ -296,13 +296,13 @@ def test_reconstruct_body_core(monkeypatch):
     e2, b2 = [], {}
     assert m._add(e2, b2, "callout", text="a") and m._add(e2, b2, "callout", text="b")
     assert b2["callout"] == 2
-    dc = at("card", "2026-12", "d", top=1, left=1, width=2, height=.3)
+    dc = at("card", "2026", "d", top=1, left=1, width=2, height=.3)
     lo = at("card", "K", "V", note="NOTE", top=1.4, left=1, width=2, height=.4, order=1)
     mg3 = []
     att = m._rec_attach_below([dc, lo], merged_flag=mg3)
     assert len(att) == 1 and "NOTE" in att[0].value and mg3 == [1]
     slots = ["xa", "b"]
-    assert m._rec_consume_slot_identity("ab", slots) and slots == ["x", ""]
+    assert not m._rec_consume_slot_identity("ab", slots) and slots == ["xa", "b"]
     assert not m._rec_consume_slot_identity("abc", ["ab"])
     tsl = ["xabz"]
     assert m._rec_consume_slot_identity("ab", tsl) and tsl == ["xz"]
@@ -330,15 +330,28 @@ def test_reconstruct_body_core(monkeypatch):
     sh(lambda sid, pars: [at("heading", "H", "hm", items=("hm",))])
     hd = br([bu("h", "hm", 12)])
     assert (hd.stats["kept_units"], hd.stats["dropped_units"]) == (1, 0)
+    assert hd.headings == ("hm",) and hd.stats["headings"] == ["hm"]
     assert hd.stats["overflow_units"] == 0 and not hd.archive_lines and not hd.needs_archive
     sh(lambda sid, pars: [at("heading", "", "")])
     emp = br([U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
     assert not emp.archive_lines and emp.stats["overflow_units"] == 0
     assert not emp.needs_archive and not any("overflow_to_notes" in w for w in emp.warnings)
-    sh(lambda sid, pars: [at("card", "K", "V", left=0, top=0, width=2, height=.6)]
-       if sid == "emit" else [at("unknown", "", "")])
+    sh(lambda sid, pars: [at("card", "K", "V", note="NT", items=("IT",), left=0, top=0,
+                             width=2, height=.6)] if sid == "emit" else [at("unknown", "", "")])
     sub = br([bu("emit", "K: V", 12, 1, 1, 2, .6), bu("lost", "cards", 12, 1, 2, 2, .5)])
     assert (sub.stats["kept_units"], sub.stats["dropped_units"]) == (1, 1)
+    assert all(x in bs(sub) for x in ("IT", "NT"))
+    w = br([bu("x", "o", 12)], raw_lines=("r",))
+    assert w.needs_archive and "r" in w.archive_lines
+    a, b = at("stat", "A", "1"), at("stat", "B", "2")
+    assert m._rec_is_stat_layout([a, b], [a, b], 1, 6)
+    sh(lambda sid, pars: [
+        at("stat", "A", "1", note="SN", items=("SI",), left=1, top=1, width=2, height=.5),
+        at("stat", "B", "2", left=4, top=1, width=2, height=.5, order=1),
+        at("card", "C", "v", note="ON", items=("OI",), left=7, top=1, width=2, height=.5,
+           order=2)])
+    si = br([bu("x", "A: 1", 12)])
+    assert si.elements[0].kind == "stat" and all(x in bs(si) for x in ("SI", "SN", "ON", "OI"))
     ms(m, "_rec_shape_atoms", os)
 
 
