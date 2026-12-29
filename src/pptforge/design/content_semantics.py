@@ -1163,14 +1163,14 @@ _trim_items_budget = trim_items_budget
 _pair_bullet_text = pair_bullet_text
 _fallback_bullet_items = fallback_bullet_items
 
-_jp, _nlv, _pb = _join_parts, _new_label_value, _pair_bullet_text
-_PAIR_RE = re.compile(r"^([^：:\n]{1,24}?)\s*[：:]\s*(.+)$")
-_SENTENCE_PUNCT_RE = re.compile(r"[。！？!?，,；;]")
-_CONTINUATION_START_RE = re.compile(r"^[，。、；：）)\]】,;:.!?]")
-_FRAGMENT_END_RE = re.compile(r"[：:，,、]$")
-_HEADING_NUMBER_RE = re.compile(
+_REC_J, _REC_N, _REC_B = _join_parts, _new_label_value, _pair_bullet_text
+_REC_PAIR = re.compile(r"^([^：:\n]{1,24}?)\s*[：:]\s*(.+)$")
+_REC_PUNCT = re.compile(r"[。！？!?，,；;]")
+_REC_CONT = re.compile(r"^[，。、；：）)\]】,;:.!?]")
+_REC_FRAG = re.compile(r"[：:，,、]$")
+_REC_HEAD = re.compile(
     r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE)
-_DATE_LABEL_RE = _DL = re.compile(
+_REC_DATE = _REC_DL = re.compile(
     r"^(?:\d{4}(?:\s*[-/年.]\s*\d{1,2})?(?:\s*Q[1-4])?|\d{4}\s*Q[1-4]|Q[1-4]|Phase\s*\d|阶段\s*\d|Tier\s*\d)$",
     re.IGNORECASE)
 
@@ -1185,29 +1185,35 @@ def _imp(text: str) -> bool:
 
 def _scl(line: str) -> bool:
     s = line.strip()
-    if not s:
+    if not s or re.match(r"^(?:#+\s|\*\s)", s):
         return False
-    if re.match(r"^(?:#+\s|\*\s)", s):
-        return False
-    if s.startswith(("//", "#", "/*", "*", "{", "}")):
+    if s.startswith(("//", "#", "/*")) or s in ("{", "}"):
         return True
     if re.match(
         r"^(?:pub\s|fn\s|use\s|struct\s|enum\s|impl\s|def\s|class\s|import\s|from\s|const\s|"
-        r"let\s|var\s|return\s|\.\w+\s*\(|[-A-Za-z_][\w.-]*\s*:\s)", s):
+        r"let\s|var\s|return\s|if\s|for\s|while\s|switch\s|match\s)", s):
         return True
-    if any(m in s for m in ("::", "=>", "->", "{", "};")):
+    if re.match(r"^\*\s*[A-Za-z_][\w.-]*\s*=[^=]", s):
         return True
-    if s.endswith((";", "{", "}")) and not re.search(r"[\u4e00-\u9fff]", s):
+    if re.search(r"[\u4e00-\u9fff]", s):
+        return False
+    if re.search(r"(?<![=!<>])=(?!=)|:=|\+=|-=|\*=|/=", s):
         return True
-    return bool(re.match(r"^[A-Za-z_][\w.]*\s*\(", s)) and not re.search(r"[\u4e00-\u9fff]", s)
+    sig = (
+        bool(re.search(r"\w+\s*\([^)]*\)", s))
+        + s.endswith((";", "{", "}", "};"))
+        + bool(re.search(r"\w+::\w+", s))
+        + bool(line[:1].isspace())
+    )
+    return sig >= 2
 
 
 def _llc(lines: Sequence[str]) -> bool:
-    xs = [x.strip() for x in lines if x.strip()]
-    if len(xs) < 2 or not _scl(xs[0]):
+    xs = [x for x in lines if x.strip()]
+    if len(xs) < 3 or not _scl(xs[0]):
         return False
     strong = sum(map(_scl, xs))
-    if strong < max(2, math.ceil(len(xs) * 0.5)):
+    if strong < max(2, math.ceil(len(xs) * 0.6)):
         return False
     return all(len(x) <= 100 for x in xs) or strong >= math.ceil(len(xs) * 0.75)
 
@@ -1215,21 +1221,26 @@ def _llc(lines: Sequence[str]) -> bool:
 def _pps(text: str) -> tuple[str, str] | None:
     if "\n" in text or len(text) > 120:
         return None
-    m = _PAIR_RE.match(text.strip())
+    m = _REC_PAIR.match(text.strip())
     if not m:
         return None
     lab, val = m.group(1).strip(), m.group(2).strip()
     if not lab or not val or len(lab) > 18 or len(val) > 80:
         return None
-    if (len(val) > 20 and not re.search(r"\d", val)) or _SP.search( lab ) or _SP.search(val):
+    if (
+        (len(val) > 20 and not re.search(r"\d", val))
+        or _REC_SP.search(lab)
+        or _REC_SP.search(val)
+    ):
         return None
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", lab) or re.match(r"^https?$", lab, re.I):
+    uri = r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.|(?:mailto|ftp|file|data|tel):)"
+    if re.match(uri, text.strip(), re.I):
         return None
     return lab, val
 
 
 @dataclass
-class _P:
+class _REC_P:
     unit: SemanticUnit
     text: str
     size: float
@@ -1267,7 +1278,7 @@ class _Atom:
 
     def display_text(self) -> str:
         if self.kind not in ("card", "stat", "code"):
-            return _jp(self.items, "；")
+            return _REC_J(self.items, "；")
         v = self.value
         if self.label and v:
             sep = "" if self.label.endswith(("：", ":")) else "："
@@ -1275,10 +1286,10 @@ class _Atom:
         return self.label or v
 
 
-_At = _Atom
+_REC_A = _Atom
 
 
-def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
+def _shape_atoms(sid: str, ps: list[_REC_P]) -> list[_REC_A]:
     f = ps[0].unit
     w = max((p.unit.width for p in ps), default=0.0)
     h = max((p.unit.height for p in ps), default=0.0)
@@ -1287,20 +1298,20 @@ def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
         left=f.left, top=f.top, width=w, height=h, order=f.order, element_id=sid, size=f.size )
     if len(ps) == 1:
         pr = _pps(xs[0])
-        return [_At("card", pr[0], pr[1], **g)] if pr else [_At("plain", items=(xs[0],), **g)]
+        return [_REC_A("card", pr[0], pr[1], **g)] if pr else [_REC_A("plain", items=(xs[0],), **g)]
     if all(_pps(x) is not None for x in xs):
         oo = []
         for p in ps:
             pr = _pps(p.text)
             if pr:
-                oo.append(_At("card", pr[0], pr[1], left=p.unit.left, top=p.unit.top, width=w,
+                oo.append(_REC_A("card", pr[0], pr[1], left=p.unit.left, top=p.unit.top, width=w,
                                  height=h, order=p.unit.order, element_id=sid, size=p.size))
         if oo:
             return oo
     if not any(p.bullet for p in ps) and _llc(xs):
         x = xs[0]
         lab = x.lstrip("/# ").strip() if x.startswith("//") or re.match(r"^#\s", x) else ""
-        return [_At("code", label=lab, value="\n".join(xs), **g)]
+        return [_REC_A("code", label=lab, value="\n".join(xs), **g)]
     ii = [i for i, p in enumerate(ps) if _imp(p.text) and (
         p.size >= 24.0 or (p.size > 0 and p.size >= max(sz) * 0.95 and p.size >= 20.0))]
     if ii:
@@ -1309,31 +1320,31 @@ def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
         oth = [x for i, x in enumerate(xs) if i != mi]
         lab, nts = "", []
         for x in oth:
-            if not lab and not _imp(x) and len(x) <= 48 and not _SE.search(x):
+            if not lab and not _imp(x) and len(x) <= 48 and not _REC_SE.search(x):
                 lab = x
             else:
                 nts.append(x)
-        return [_At("stat", label=lab, value=mt, note=_jp(nts, " "), **g)]
+        return [_REC_A("stat", label=lab, value=mt, note=_REC_J(nts, " "), **g)]
     fg = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
     x0 = xs[0]
-    fl = (not ps[0].bullet and len(x0) <= 30 and not _SE.search(x0)
-                 and (bool(_HN.match(x0)) or bool(_DL.match(x0.strip()))
-                      or (len(x0) <= 16 and not re.search(r"\d", x0) and not _SP.search(x0))))
-    sh = fl and not _FE.search(x0)
+    fl = (not ps[0].bullet and len(x0) <= 30 and not _REC_SE.search(x0)
+                 and (bool(_REC_HN.match(x0)) or bool(_REC_DL.match(x0.strip()))
+                      or (len(x0) <= 16 and not re.search(r"\d", x0) and not _REC_SP.search(x0))))
+    sh = fl and not _REC_FE.search(x0)
     if fg or sh or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
-        return [_At("plain", items=(x0,), **g)] if len(xs) == 1 else [
-            _At("card", label=x0, value=_jp(xs[1:], "；"), **g) ]
-    return [_At("plain", items=tuple(xs), **g)]
+        return [_REC_A("plain", items=(x0,), **g)] if len(xs) == 1 else [
+            _REC_A("card", label=x0, value=_REC_J(xs[1:], "；"), **g) ]
+    return [_REC_A("plain", items=tuple(xs), **g)]
 
 
-def _bc(o: _At, i: _At) -> bool:
+def _bc(o: _REC_A, i: _REC_A) -> bool:
     if o.area <= 0 or i.area <= 0 or o.area <= i.area * 1.1:
         return False
     cx, cy = i.left + i.width / 2.0, i.top + i.height / 2.0
     return o.left - 0.05 <= cx <= o.right + 0.05 and o.top - 0.05 <= cy <= o.bottom + 0.05
 
 
-def _ac(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
+def _ac(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
     for o in sorted(at, key=lambda a: (-a.area, a.order)):
         if o.consumed:
             continue
@@ -1344,33 +1355,37 @@ def _ac(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
         kd.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
         if o.kind == "plain" and len(o.items) == 1:
             o.kind, o.label = "card", o.items[0]
-            o.value = _jp([_atom_bullet_text(c) for c in kd], "；")
+            o.value = _REC_J([_atom_bullet_text(c) for c in kd], "；")
             for c in kd:
                 c.consumed = True
             merged_flag.append(len(kd))
         elif o.kind in ("card", "stat"):
             ad = [t for c in kd if (t := _atom_bullet_text(c))]
             if ad:
-                o.value = _jp([o.value, *ad], "；")
+                o.value = _REC_J([o.value, *ad], "；")
                 for c in kd:
                     c.consumed = True
                 merged_flag.append(len(kd))
     return [a for a in at if not a.consumed]
 
 
-def _iha(a: _At) -> bool:
+def _iha(a: _REC_A) -> bool:
     if a.kind == "card" and 0 < a.height <= 0.45 and a.value:
         t = a.display_text()
-        return len(t) <= 64 and not _SE.search(t)
+        return len(t) <= 64 and not _REC_SE.search(t)
     if a.kind != "plain" or len(a.items) != 1:
         return False
-    t = a.items[0]
-    if len(t) > 64 or _SE.search(t):
+    t = a.items[0].strip()
+    if not t or len(t) > 64 or _REC_SE.search(t):
         return False
-    return not (_FE.search(t) and len(t) > 24) and (a.size <= 0 or a.size >= 9.0)
+    if ":" in t or "：" in t or _imp(t) or _REC_DL.match(t) or re.fullmatch(
+        r"[\d\s%％.+\-−/]+", t
+    ):
+        return False
+    return not (_REC_FE.search(t) and len(t) > 24) and (a.size <= 0 or a.size >= 9.0)
 
 
-def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
+def _ah(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
     hs = [a for a in at if _iha(a) and not a.consumed]
     hi = {id(a) for a in hs}
     ts = [a for a in at if a.kind in ("card", "stat", "code", "plain")
@@ -1411,10 +1426,10 @@ def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
     return [a for a in at if not a.consumed]
 
 
-def _apply_heading(a: _At, h: str) -> bool:
+def _apply_heading(a: _REC_A, h: str) -> bool:
     if a.kind == "stat":
         if a.label and a.label != h:
-            a.note = _jp([a.label, a.note], "；")
+            a.note = _REC_J([a.label, a.note], "；")
         a.label = h
         return True
     if a.kind == "code":
@@ -1429,13 +1444,13 @@ def _apply_heading(a: _At, h: str) -> bool:
         if not a.items:
             return False
         a.kind, a.label = "card", h
-        a.value = _jp(a.items, "；")
+        a.value = _REC_J(a.items, "；")
         a.items = ()
         return True
     return False
 
 
-def _mfa(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
+def _mfa(at: list[_REC_A], *, merged_flag: list[int]) -> list[_REC_A]:
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
     ud: set[int] = set()
@@ -1457,7 +1472,7 @@ def _mfa(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
             if cr.size > 0 and nx.size > 0 and abs(cr.size - nx.size) > 2.5:
                 continue
             pv, nxt = it[-1], nx.items[0]
-            if not (_FE.search(pv) or _CS.match(nxt)):
+            if not (_REC_FE.search(pv) or _REC_CS.match(nxt)):
                 if sk:
                     break
                 continue
@@ -1476,8 +1491,8 @@ def _mfa(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
     return [a for a in at if not a.consumed]
 
 
-def _rws(at: Sequence[_At]) -> list[list[_At]]:
-    rw: list[list[_At]] = []
+def _rws(at: Sequence[_REC_A]) -> list[list[_REC_A]]:
+    rw: list[list[_REC_A]] = []
     for a in sorted(at, key=lambda a: (a.top, a.left, a.order)):
         for r in rw:
             f = r[0]
@@ -1493,18 +1508,18 @@ def _rws(at: Sequence[_At]) -> list[list[_At]]:
     return rw
 
 
-def _mrow(at: Sequence[_At], *, label: str, value_parts: Sequence[str]) -> _At:
+def _mrow(at: Sequence[_REC_A], *, label: str, value_parts: Sequence[str]) -> _REC_A:
     x0, y0 = min(a.left for a in at), min(a.top for a in at)
     x1, y1 = max(a.right for a in at), max(a.bottom for a in at)
-    return _At("card", label=label, value=_jp(value_parts, "；"), left=x0, top=y0,
+    return _REC_A("card", label=label, value=_REC_J(value_parts, "；"), left=x0, top=y0,
                  width=x1 - x0, height=y1 - y0, order=min(a.order for a in at),
                  element_id=at[0].element_id, size=max((a.size for a in at), default=0.0))
 
 
-def _apply_row_grouping(at: list[_At], *, slide_width: float, merged_flag: list[int]
-) -> list[_At]:
+def _apply_row_grouping(at: list[_REC_A], *, slide_width: float, merged_flag: list[int]
+) -> list[_REC_A]:
     stt = [a for a in at if a.kind in ("card", "stat", "code")]
-    oo: list[_At] = []
+    oo: list[_REC_A] = []
     for rw in _rws(stt):
         if len(rw) < 2:
             oo.extend(rw)
@@ -1513,7 +1528,7 @@ def _apply_row_grouping(at: list[_At], *, slide_width: float, merged_flag: list[
         f, s = od[0], od[1]
         if (f.kind == "card" and f.width > 0 and slide_width > 0
                 and f.width <= slide_width * 0.20 and f.width <= s.width * 0.75
-                and 0 <= s.left - f.right <= 0.6 and f.group_id == s.group_id):
+                and 0 <= s.left - f.right <= 0.6 and f.group_id and f.group_id == s.group_id):
             mm = [f]
             for a in od[1:]:
                 if 0 <= a.left - mm[-1].right <= 0.6 and f.group_id == a.group_id:
@@ -1523,24 +1538,31 @@ def _apply_row_grouping(at: list[_At], *, slide_width: float, merged_flag: list[
             if len(mm) >= 2:
                 m = _mrow(mm, label=f.label, value_parts=([f.value] if f.value else []) +
                                [a.display_text() for a in mm[1:]])
-                m.note = _jp([a.note for a in mm if a.note], "；")
+                m.note = _REC_J([a.note for a in mm if a.note], "；")
                 merged_flag.append(len(mm) - 1)
                 oo.append(m)
                 oo.extend(od[len(mm):])
                 continue
-        gs: dict[tuple[str, str], list[_At]] = {}
+        gs: dict[tuple[str, str], list[_REC_A]] = {}
         for a in od:
             if a.kind == "card" and a.label and a.group_id:
                 gs.setdefault((a.group_id, a.label), []).append(a)
         ms: set[int] = set()
         for (_gk, lab), grp in gs.items():
-            if len(grp) < 2:
-                continue
-            m = _mrow(grp, label=lab, value_parts=[a.value for a in grp if a.value])
-            m.note = _jp([a.note for a in grp if a.note], "；")
-            merged_flag.append(len(grp) - 1)
-            ms.update(id(a) for a in grp)
-            oo.append(m)
+            runs: list[list[_REC_A]] = []
+            for a in sorted(grp, key=lambda a: (a.left, a.order)):
+                if runs and 0 <= a.left - runs[-1][-1].right <= 0.6:
+                    runs[-1].append(a)
+                else:
+                    runs.append([a])
+            for run in runs:
+                if len(run) < 2:
+                    continue
+                m = _mrow(run, label=lab, value_parts=[a.value for a in run if a.value])
+                m.note = _REC_J([a.note for a in run if a.note], "；")
+                merged_flag.append(len(run) - 1)
+                ms.update(id(a) for a in run)
+                oo.append(m)
         oo.extend(a for a in od if id(a) not in ms)
     ss = {id(a) for a in stt}
     oo.extend(a for a in at if id(a) not in ss and not a.consumed)
@@ -1548,17 +1570,19 @@ def _apply_row_grouping(at: list[_At], *, slide_width: float, merged_flag: list[
     return oo
 
 
-def _atom_bullet_text(a: _At) -> str:
+def _atom_bullet_text(a: _REC_A) -> str:
     if a.kind not in ("card", "stat", "code"):
         return a.display_text()
     if a.label.strip() and a.value.strip():
-        return _pb(_nlv(label=a.label, value=a.value, note=a.note))
-    return _jp([a.label or a.value, a.note], "；")
+        return _REC_B(_REC_N(label=a.label, value=a.value, note=a.note))
+    return _REC_J([a.label or a.value, a.note], "；")
 
 
 
 
-def _dco(at: list[_At], *, slide_width: float, slide_height: float) -> tuple[list[str], list[_At]]:
+def _dco(
+    at: list[_REC_A], *, slide_width: float, slide_height: float
+) -> tuple[list[str], list[_REC_A]]:
     tx, ca, rs = [], [], []
     for a in at:
         if (a.kind == "plain" and len(a.items) == 1 and slide_width > 0
@@ -1576,16 +1600,16 @@ def _dco(at: list[_At], *, slide_width: float, slide_height: float) -> tuple[lis
     return tx, rs
 
 
-_SE, _FE = _SENTENCE_END_RE, _FRAGMENT_END_RE
-_CS, _HN, _SP = _CONTINUATION_START_RE, _HEADING_NUMBER_RE, _SENTENCE_PUNCT_RE
+_REC_SE, _REC_FE = _SENTENCE_END_RE, _REC_FRAG
+_REC_CS, _REC_HN, _REC_SP = _REC_CONT, _REC_HEAD, _REC_PUNCT
 
 
 def reconstruct_slide_atoms(
     units: Sequence[SemanticUnit], *, slide_width: float = 13.333, slide_height: float = 7.5
-) -> tuple[list[_At], list[str]]:
-    shp: dict[str, list[_P]] = {}
+) -> tuple[list[_REC_A], list[str], int]:
+    shp: dict[str, list[_REC_P]] = {}
     for u in sorted(units, key=lambda x: x.order):
-        shp.setdefault(u.element_id, []).append(_P(u, u.text, u.size, u.bullet_marked))
+        shp.setdefault(u.element_id, []).append(_REC_P(u, u.text, u.size, u.bullet_marked))
     at = [a for sid, ps in shp.items() for a in _shape_atoms(sid, ps)]
     mf: list[int] = []
     at = _mfa(at, merged_flag=mf)
@@ -1593,7 +1617,7 @@ def reconstruct_slide_atoms(
     at = _ac(at, merged_flag=mf)
     at = _ah(at, merged_flag=mf)
     at = _apply_row_grouping(at, slide_width=slide_width, merged_flag=mf)
-    return at, cl
+    return at, cl, sum(mf)
 
 
 __all__ = [
