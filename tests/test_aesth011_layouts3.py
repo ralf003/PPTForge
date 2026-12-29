@@ -109,3 +109,23 @@ def test_pull_quote_colon_split_refits_within_box() -> None:
     assert "\n" in quote.text
     assert style.est(quote.text, quote.w, quote.size_px, quote.line_height) <= quote.h + 0.01
     assert quote.y >= 100.0 and quote.y + quote.h <= 500.0
+
+
+def test_cover_title_fits_one_line_inside_title_column() -> None:
+    for sid in ("editorial", "swiss"):
+        ctx = ht._build_context(
+            sid, load_html_template(sid), density="standard", cover_density="standard"
+        )
+        style = ht._STYLE_RENDERERS[sid](
+            ctx, DeckOutline(title="T", slides=(SlideSpec(role="cover", title="C"),))
+        )
+        canvas = _cv()
+        style.layout_cover(
+            canvas, SlideSpec(role="cover", title="非卡片版式演示"), 0, 7
+        )
+        title = next(t for t in canvas.texts if t.role == "title")
+        panel = next(s for s in canvas.shapes if s.role == "panel")
+        assert ht._wrapped_line_count(
+            title.text, title.w, float(title.size_px)
+        ) == 1
+        assert title.x + title.w <= panel.x
