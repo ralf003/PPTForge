@@ -233,3 +233,93 @@ def test_body_foundation_helpers(monkeypatch):
     assert "tC" in its[-1]
     sm, dr = cs._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
     assert sm and cs._display_width(sm) <= 20 and any("let y" in x for x in dr)
+
+
+_bo = 0
+
+
+def bu(e, tx, z=12, x=1, y=1, w=4, h=.4):
+    global _bo
+    _bo += 1
+    return U(e, "autoshape", _bo, 0, tx, z, x, y, w, h)
+
+
+def br(us, **kw):
+    return cs.reconstruct_slide_body(
+        us, slide_index=1, slide_width=13.333, slide_height=7.5,
+        title="T", kicker="", **kw)
+
+
+def bs(res):
+    return str([e.to_dict() for e in res.elements])
+
+
+def bh(res, *xs):
+    v = bs(res)
+    assert all(x in v for x in xs)
+
+
+def test_reconstruct_slide_body(monkeypatch):
+    st = [bu("s1", "x", 11), bu("s1", "424 MB", 32),
+          bu("s2", "y", 11), bu("s2", "3.5 MB", 32)]
+    tl = []
+    for k, (a, b) in enumerate((("Q1", "底座"), ("Q2", "接口"), ("Q3", "生态"))):
+        tl += [bu(f"t{k}", a, 16), bu(f"t{k}", b, 18)]
+    orig = cs._new_slide_element
+    ks = {"stat", "timeline"}
+
+    def bad(*a, **kw):
+        if kw.get("kind") in ks:
+            raise DV("x")
+        return orig(**kw)
+
+    monkeypatch.setattr(cs, "_new_slide_element", bad)
+    for us, xs in ((st, ("424 MB", "3.5 MB")), (tl, ("Q1", "Q3", "底座"))):
+        res = br(us)
+        assert res.elements[0].kind == "bullets" and res.role_hint == "key-points"
+        bh(res, *xs)
+    res = br([bu("s", "x", 11), bu("s", "424 MB", 32), bu("s", "注A", 10),
+              bu("c", "A", 14), bu("c", "B", 10)])
+    assert res.elements[0].kind == "bullets" and "注A" in bs(res)
+    cd = [z for i in range(6)
+          for z in (bu(f"c{i}", f"k{i}", 14), bu(f"c{i}", "甲" * 27 + f"xA{i}", 10))]
+    res = br(cd)
+    assert res.elements[0].kind == "cards" and len(res.elements[0].pairs) <= 6
+    assert res.stats["trimmed_units"] >= 1 and any("xA" in x for x in res.archive_lines)
+    for us, tag in (([bu("b", "甲" * 76 + "tA", 20)], "tA"),
+        ([bu("c", "c", 14), bu("o", "结论：" + "丙" * 40 + "tC", 11)], "tC"),
+        ([bu("s1", "x", 11), bu("s1", "424 MB", 32), bu("s2", "y", 11),
+          bu("s2", "3.5 MB", 32), bu("ctx", "解释", 14),
+          bu("ctx", "甲" * 41 + "tD", 10)], "tD")):
+        res = br(us)
+        assert tag not in bs(res) and any(tag in x for x in res.archive_lines)
+        assert res.stats["trimmed_units"] >= 1 and res.stats["archived_lines"] >= 1
+        assert res.stats["kept_units"] < res.stats["source_units"]
+    monkeypatch.setattr(cs, "MAX_CARDS", 4)
+    cc = [bu(f"c{i}", f"k{i}:v{i}", 14) for i in range(3)]
+    cc += [bu(f"o{i}", f"c{i} note tail{i}。", 11, .8, 4 + i * .5, 10.5, .35)
+           for i in range(3)]
+    res = br(cc)
+    out = bs(res) + "".join(res.archive_lines)
+    assert all(f"tail{i}" in out for i in range(3))
+    monkeypatch.setattr(cs, "MAX_CARDS", 1)
+    res = br([bu("q0", "k0", 11), bu("q0", "1%", 24), bu("q1", "k1", 11),
+              bu("q1", "2%", 24), bu("q1", "nN1", 10)])
+    assert any("nN1" in x for x in res.archive_lines)
+    ks.update(("text", "bullets"))
+    res = br([bu("b", "tT", 20)])
+    assert not res.elements and any("tT" in x for x in res.archive_lines)
+    ks.clear()
+    assert not br([bu("o", " " * 70, 11, .8, 4, 10.5, .35)]).elements
+    res = br([bu("code", "fn a() {", 12), bu("code", "let x = 1;", 12),
+              bu("code", "let y = 2;", 12)])
+    out = bs(res) + "".join(res.archive_lines)
+    assert res.elements and all(x in out for x in ("fn a() {", "let x = 1;", "let y = 2;"))
+    assert res.stats["archived_lines"] >= 1 and res.needs_archive
+    ts = ["p1。", "p2。", "p3。", "p4。", "ovfP", "p6。", "p7。", "p8。"]
+    res = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(ts)],
+             raw_lines=tuple(f"r{i:03d}" for i in range(125)))
+    assert res.needs_archive and len(res.archive_lines) <= cs.MAX_ARCHIVE_LINES
+    assert any("ovfP" in x for x in res.archive_lines) and res.stats["overflow_units"] >= 1
+    assert res.stats["dropped_units"] >= 1 and res.stats["archived_lines"] >= 1
+    assert res.stats["kept_units"] < res.stats["source_units"]

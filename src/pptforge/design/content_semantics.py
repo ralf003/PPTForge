@@ -2028,6 +2028,218 @@ def _cap_items(items: list[str], over: list[str]) -> tuple[list[str], int]:
     return items, 0
 
 
+def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, slide_width: float,
+    slide_height: float, title: str, kicker: str, raw_lines: Sequence[str] = (),
+    skipped_counts: Mapping[str, int] | None = None, duplicate_count: int = 0, ) -> SemanticSlide:
+    sk = dict(sorted((skipped_counts or {}).items()))
+    mc, mp = MAX_CARDS, MAX_PAGE_BLOCKS
+    mf: list[int] = []
+    sh: dict[str, list[_RecParagraph]] = {}
+    for idx, unit in enumerate(sorted(units, key=lambda x: x.order)):
+        key = unit.element_id if unit.element_id else f"\x00{idx}"
+        sh.setdefault(key, []).append(
+            _RecParagraph(unit, unit.text, unit.size, unit.bullet_marked)
+        )
+    ag = [a for pars in sh.values()
+          for a in _rec_shape_atoms(pars[0].unit.element_id, pars)]
+    ag = _rec_merge_fragment_atoms(ag, merged_flag=mf)
+    callout_records, ag = _rec_extract_callout_lines(
+        ag, slide_width=slide_width, slide_height=slide_height
+    )
+    cl = [line.text for line in callout_records]
+    ag = _rec_absorb_containers(ag, merged_flag=mf)
+    ag = _rec_merge_plain_lines(ag, merged_flag=mf)
+    ag = _rec_assign_headings(ag, merged_flag=mf)
+    ag = _rec_attach_below(ag, merged_flag=mf)
+    ag = _rec_apply_row_grouping(ag, slide_width=slide_width, merged_flag=mf)
+    vl: list[str] = []
+    ls: list[int] = [0]
+    tr = 0
+    ov = 0
+    cd = sorted([a for a in ag if a.kind in ("card", "stat", "code")],
+                   key=lambda a: (a.top, a.left, a.order))
+    pl = [a for a in ag if a.kind == "plain"]
+    p0 = [x for a in pl for x in a.items]
+    vc = list(cl)
+    if len(cd) == 3 and not p0 and 2 <= len(cl) <= mc - 2:
+        for ex in cl[1:]:
+            m = re.match(r"^([^：:\n]{1,16})\s*[：:]\s*(.+)$", ex.strip())
+            lab, val = (
+                (m.group(1).strip(), m.group(2).strip()) if m else ("补充结论", ex.strip()) )
+            cd.append(SlideAtom("card", label=lab, value=val, left=0.0, top=999.0, width=1.0,
+                             height=0.1, order=9999, element_id="callout-extra", size=10.0))
+        vc = cl[:1]
+    ct = ""
+    if vc:
+        jd = " ".join(vc)
+        ch = _split_long_text(jd, MAX_CALLOUT_CHARS) if jd.strip() else []
+        if ch:
+            vl.extend(ch[1:])
+            ov += len(ch) - 1
+            ct, tail = _complete_prefix(ch[0], CALLOUT_UNITS, split_colon=False)
+            if tail:
+                tr += 1
+                vl.append(tail)
+    el: list[SlideElement] = []
+    rl = "content"
+    bl: dict[str, int] = {}
+    sa = [a for a in cd if a.kind == "stat"]
+    ns = [a for a in cd if a.kind != "stat"]
+    tot = len(cd) + len(p0)
+    sd = (len(sa) >= 2 and (len(sa) >= len(cd) - len(sa) or tot <= mp) and len(sa) >= tot * 0.5)
+    if tot == 0:
+        pass
+    elif sd:
+        ps = _rec_split_long_pairs([
+            _new_label_value(label=a.label or "数值", value=a.value, note=a.note) for a in sa
+        ])
+        ps, t = _trim_pair_budget(
+            ps, label_limit=STAT_LABEL_UNITS, value_limit=60, trimmed_notes=vl
+        )
+        tr += t
+        if len(ps) > mc:
+            ov += len(ps) - mc
+            vl.extend(_pair_bullet_text(p) for p in ps[mc:])
+            ps = ps[:mc]
+        cx = _join_parts([*[a.display_text() for a in ns], *p0], "；")
+        cc = _split_long_text(cx, MAX_ITEM_CHARS) if cx else []
+        et = cc[0] if cc else ""
+        if len(cc) > 1:
+            ov += len(cc) - 1
+            vl.extend(cc[1:])
+        if et:
+            et, cq = _trim_to_width(et, STAT_TEXT_UNITS)
+            if cq:
+                tr += 1
+                vl.append(cq)
+        if not _add(el, bl, "stat", pairs=ps, text=et):
+            fi, ao, at = _fallback_bullet_items(
+                ps, overflow_notes=vl, extra_items=(et,) if et else ()
+            )
+            ov += ao
+            tr += at
+            rh = _bul(el, bl, fi, vl, ls)
+            if rh:
+                rl = rh
+    elif (not p0 and 3 <= len(cd) <= mc
+          and all(a.kind == "card" and _REC_DATE_LABEL_RE.match(a.label.strip()) for a in cd)
+          and len(_rec_group_rows(cd)) == 1):
+        ps = [
+            _new_label_value(
+                label=a.label, value=_join_parts([a.value, a.note], "；") if a.value else a.note
+            )
+            for a in cd[:mc]
+        ]
+        ps, t = _trim_pair_budget(ps, label_limit=CARD_LABEL_UNITS,
+                                     value_limit=TIMELINE_VALUE_UNITS, trimmed_notes=vl)
+        tr += t
+        if _add(el, bl, "timeline", pairs=ps):
+            rl = "timeline"
+        else:
+            fi, ao, at = _fallback_bullet_items(ps, overflow_notes=vl)
+            ov += ao
+            tr += at
+            rh = _bul(el, bl, fi, vl, ls)
+            if rh:
+                rl = rh
+    elif not p0 and 1 <= len(cd) <= mc:
+        ps = []
+        for a in cd:
+            v = a.value or a.note
+            if a.kind == "code" and v:
+                v, dr = _ccv(v, 46)
+                vl.extend(dr)
+                ov += len(dr)
+            if not v.strip():
+                vl.extend(x for x in (a.label, a.note) if x.strip())
+                ov += 1
+                continue
+            ps.append(_new_label_value(label=a.label.strip() or "要点", value=v,
+                                       note=a.note.strip() if a.value else ""))
+        ps = _rec_split_long_pairs(ps)
+        if len(ps) > mc:
+            ov += len(ps) - mc
+            vl.extend(_pair_bullet_text(p) for p in ps[mc:])
+            ps = ps[:mc]
+        pc = len(ps)
+        ps, t = _fit_card_pairs(ps, label_limit=CARD_LABEL_UNITS, value_limit=26,
+                                max_value_lines=2 if pc >= 5 else 3, trimmed_notes=vl)
+        tr += t
+        if all(a.kind in ("card", "code") for a in cd) and _add(el, bl, "cards", pairs=ps):
+            rl = "cards" if len(ps) >= 2 else "content"
+        if not el:
+            pi = _split_items([_pair_bullet_text(p) for p in ps])
+            pi, o = _cap_items(pi, vl)
+            ov += o
+            pi, t = _trim_items_budget(pi, trimmed_notes=vl)
+            tr += t
+            rh = _bul(el, bl, pi, vl, ls)
+            if rh:
+                rl = rh
+    elif not cd and p0:
+        po = _split_items(p0)
+        po, o = _cap_items(po, vl)
+        ov += o
+        po, t = _trim_items_budget(po, trimmed_notes=vl)
+        tr += t
+        if len(po) == 1:
+            rh = _one(el, bl, po[0], vl, ls)
+            if rh:
+                rl = rh
+        elif po:
+            rh = _bul(el, bl, po, vl, ls)
+            if rh:
+                rl = rh
+    else:
+        if tot <= mp:
+            mi: list[str] = []
+            for a in sorted([*cd, *pl], key=lambda a: (a.top, a.left, a.order)):
+                if a.kind == "plain":
+                    mi.extend(a.items)
+                else:
+                    x = _rec_atom_bullet_text(a)
+                    if x:
+                        mi.append(x)
+            mi = _split_items(mi)
+        else:
+            mi, mr = _compress_blocks_to_bullets(ag)
+            mf.append(mr)
+            mi = _split_items(mi)
+        mi, o = _cap_items(mi, vl)
+        ov += o
+        mi, t = _trim_items_budget(mi, trimmed_notes=vl)
+        tr += t
+        if len(mi) == 1:
+            rh = _one(el, bl, mi[0], vl, ls)
+            if rh:
+                rl = rh
+        elif mi:
+            rh = _bul(el, bl, mi, vl, ls)
+            if rh:
+                rl = rh
+    if ct and not _add(el, bl, "callout", text=ct):
+        vl.append(ct)
+        ov += 1
+    ar = _extract_archive_lines(raw_lines)
+    mg = sum(mf)
+    ov += ls[0]
+    nd = bool(sk or duplicate_count or ov or tr or vl)
+    st: dict[str, Any] = { "slide": slide_index, "source_units": len(units),
+        "kept_units": max(0, len(units) - ov - tr), "dropped_units": ov,
+        "archived_lines": len(vl), "skipped": sk, "duplicate_units": duplicate_count,
+        "merged_units": mg, "overflow_units": ov, "trimmed_units": tr, "blocks": dict(bl), }
+    res = SemanticSlide(tuple(el), title, kicker, rl, dict(bl), st,
+                        tuple(_semantic_warning_lines(slide_index, st)), ar, nd, ov)
+    if vl:
+        res.archive_lines = _extract_archive_lines(res.archive_lines, extra=vl)
+    if ov or tr or vl:
+        res.needs_archive = True
+        res.stats["overflow_units"] = ov
+        res.stats["trimmed_units"] = tr
+        res.warnings = tuple(_semantic_warning_lines(slide_index, res.stats))
+    return res
+
+
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",
     "SEMANTIC_ENGINE_VERSION",
@@ -2057,4 +2269,5 @@ __all__ = [
     "MAX_PAGE_BLOCKS",
     "MAX_CARDS",
     "SemanticSlide",
+    "reconstruct_slide_body",
 ]
