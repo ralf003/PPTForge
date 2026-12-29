@@ -101,14 +101,25 @@ def test_layouts3_render_native_and_guards(tmp_path) -> None:
 def test_pull_quote_colon_split_refits_within_box() -> None:
     style = _ctx_style()
     canvas = _cv()
-    text = "先验证一个足够长的冒号前句子内容：然后冒号后面也有足够长的句子内容用于换行"
+    text = "版式不是装饰：语义变成可编辑秩序。"
     style.el_pull_quote(canvas, SlideElement(
         kind="pull-quote", title="栏", text=text, caption="— 出处"),
-        100.0, 100.0, 800.0, 400.0)
+        100.0, 100.0, 1500.0, 500.0)
     quote = next(t for t in canvas.texts if t.role == "pull-quote-text")
-    assert "\n" in quote.text
+    assert quote.text == "版式不是装饰：\n语义变成可编辑秩序。"
     assert style.est(quote.text, quote.w, quote.size_px, quote.line_height) <= quote.h + 0.01
-    assert quote.y >= 100.0 and quote.y + quote.h <= 500.0
+    assert quote.y >= 100.0 and quote.y + quote.h <= 600.0
+    degraded = _cv()
+    long_text = "先验证一个足够长的冒号前句子内容：然后冒号后面也有足够长的句子内容用于换行"
+    style.el_pull_quote(degraded, SlideElement(
+        kind="pull-quote", title="栏", text=long_text, caption="— 出处"),
+        100.0, 100.0, 800.0, 400.0)
+    dquote = next(t for t in degraded.texts if t.role == "pull-quote-text")
+    assert dquote.text == long_text
+    assert dquote.size_px == style.fit(
+        long_text, dquote.w, dquote.h, style.type["section"], style.type["item_name"], 1.2
+    )
+    assert style.est(dquote.text, dquote.w, dquote.size_px, dquote.line_height) <= dquote.h + 0.01
 
 
 def test_cover_title_fits_one_line_inside_title_column() -> None:
@@ -121,7 +132,7 @@ def test_cover_title_fits_one_line_inside_title_column() -> None:
         )
         canvas = _cv()
         style.layout_cover(
-            canvas, SlideSpec(role="cover", title="非卡片版式演示"), 0, 7
+            canvas, SlideSpec(role="cover", title="版式演示"), 0, 7
         )
         title = next(t for t in canvas.texts if t.role == "title")
         panel = next(s for s in canvas.shapes if s.role == "panel")
@@ -167,6 +178,19 @@ def test_pull_quote_colon_edge_cases_and_fallback() -> None:
     assert style.est(
         ascii_quote.text, ascii_quote.w, ascii_quote.size_px, ascii_quote.line_height
     ) <= ascii_quote.h + 0.01
+    for text in (
+        "会议时间 10:30 开始，请大家准时参加并预留讨论时间",
+        "比例 3:1 的对比关系需要保持稳定以便评审确认",
+        "参见 https://example.com/docs/guide 获取完整说明与示例",
+        "版本 v1.2:3 已经发布，请升级后验证兼容性与行为",
+    ):
+        canvas = _cv()
+        style.el_pull_quote(canvas, SlideElement(
+            kind="pull-quote", title="栏", text=text, caption="— 出处"),
+            100.0, 100.0, 800.0, 400.0)
+        q = next(t for t in canvas.texts if t.role == "pull-quote-text")
+        assert q.text == text
+        assert style.est(q.text, q.w, q.size_px, q.line_height) <= q.h + 0.01
     fallback = _cv()
     fallback_text = "一二三四五六七八九十：甲乙"
     style.el_pull_quote(fallback, SlideElement(
@@ -196,3 +220,54 @@ def test_cover_title_long_falls_back_within_reserved_area() -> None:
         ) > 1
         assert style.est(title.text, title.w, title.size_px, title.line_height) <= title.h + 0.01
         assert title.y == top and title.y + title.h <= top + max_h + 0.01
+
+
+def test_cover_title_mid_length_prefers_multiline() -> None:
+    for sid, max_h in (("editorial", 460.0), ("swiss", 430.0)):
+        ctx = ht._build_context(
+            sid, load_html_template(sid), density="standard", cover_density="standard"
+        )
+        style = ht._STYLE_RENDERERS[sid](
+            ctx, DeckOutline(title="T", slides=(SlideSpec(role="cover", title="C"),))
+        )
+        canvas = _cv()
+        style.layout_cover(canvas, SlideSpec(role="cover", title="非卡片版式演示"), 0, 7)
+        title = next(t for t in canvas.texts if t.role == "title")
+        top = int(style.layout["cover_title_top_px"])
+        assert "\n" in title.text
+        assert title.size_px >= 0.8 * style.type["cover_title"]
+        assert style.est(title.text, title.w, title.size_px, title.line_height) <= title.h + 0.01
+        assert title.y == top and title.y + title.h <= top + max_h + 0.01
+        assert all(
+            ht._line_width_px(line, float(title.size_px)) <= title.w + 0.01
+            for line in title.text.split("\n")
+        )
+
+
+def test_statement_split_narrow_clamps_text_within_rows() -> None:
+    style = _ctx_style()
+    canvas = _cv()
+    style.statement_split(
+        canvas,
+        SlideElement(kind="text", text="主张内容"),
+        SlideElement(kind="kv", pairs=(
+            LabelValue(
+                label="这是一个非常长的窄宽标签内容用于测试溢出边界情况",
+                value="长值" * 10,
+                note="这是一段非常长的注释文本需要被截断以适配窄宽布局并避免溢出",
+            ),
+            LabelValue(label="短标签", value="值", note="短注释"),
+        )),
+        100.0, 100.0, 420.0, 360.0,
+    )
+    labels = [t for t in canvas.texts if t.role == "statement-split-label"]
+    values = [t for t in canvas.texts if t.role == "statement-split-value"]
+    notes = [t for t in canvas.texts if t.role == "statement-split-note"]
+    assert len(labels) == len(values) == len(notes) == 2
+    for label, value, note in zip(labels, values, notes, strict=True):
+        assert label.y + label.h <= value.y + 0.01
+        assert value.y + value.h <= note.y + 0.01
+        assert note.y + note.h <= 100.0 + 360.0 + 0.01
+        for item in (label, value, note):
+            assert style.est(item.text, item.w, item.size_px, item.line_height) <= item.h + 0.01
+    assert "…" in labels[0].text and "…" in values[0].text and "…" in notes[0].text

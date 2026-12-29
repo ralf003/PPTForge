@@ -1383,8 +1383,8 @@ class _BaseStyle:
 
     def _fit_cover_title(
         self, title: str, width: float, max_h: float, line_height: float
-    ) -> int:
-        size = self.fit(
+    ) -> tuple[str, int]:
+        single = self.fit(
             title,
             width,
             max_h,
@@ -1393,14 +1393,77 @@ class _BaseStyle:
             line_height,
             single_line=True,
         )
-        if _wrapped_line_count(title, width, float(size), 0.0) > 1:
-            size = self.fit(
+        if _wrapped_line_count(title, width, float(single), 0.0) == 1:
+            multi = self.fit(
                 title, width, max_h, self.type["cover_title"], self.type["section"],
                 line_height,
             )
-            if self.est(title, width, size, line_height) > max_h:
-                size = self.fit(title, width, max_h, self.type["cover_title"], 1, line_height)
-        return size
+            if single >= 0.8 * multi:
+                return title, single
+        size = self.fit(
+            title, width, max_h, self.type["cover_title"], self.type["section"],
+            line_height,
+        )
+        if self.est(title, width, size, line_height) > max_h:
+            size = self.fit(title, width, max_h, self.type["cover_title"], 1, line_height)
+        if _wrapped_line_count(title, width, float(size), 0.0) <= 1:
+            return title, size
+        limit = max(1.0, width * 0.96)
+        lines: list[str] = []
+        cur = ""
+        for ch in title:
+            if cur and _line_width_px(cur + ch, float(size)) > limit:
+                lines.append(cur)
+                cur = ch
+            else:
+                cur += ch
+        if cur:
+            lines.append(cur)
+        return "\n".join(lines), size
+
+    def _fit_text_box(
+        self, text: str, width: float, max_h: float, max_px: int, min_px: int,
+        line_height: float,
+    ) -> tuple[str, int, float]:
+        size = self.fit(text, width, max_h, max_px, min_px, line_height)
+        line = text
+        if self.est(line, width, size, line_height) > max_h + 0.01:
+            lo, hi = 0, len(line)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                cand = line[:mid].rstrip() + "…"
+                if self.est(cand, width, size, line_height) <= max_h + 0.01:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            line = line[:lo].rstrip() + "…" if lo else ""
+        height = min(max_h, self.fit_height(line, width, size, line_height, max_h=max_h))
+        return line, size, (height if line else 0.0)
+
+    def _split_quote_clause(self, text: str) -> str:
+        if "\n" in text:
+            return text
+        for sep in ("：", ":"):
+            start = 0
+            while True:
+                idx = text.find(sep, start)
+                if idx < 0:
+                    break
+                before = text[idx - 1] if idx else ""
+                tail = text[idx + 1 :]
+                after = tail.lstrip()[:1]
+                left = text[:idx].strip()
+                right = tail.strip()
+                if (
+                    len(left) >= 4
+                    and right
+                    and not before.isdigit()
+                    and not after.isdigit()
+                    and after not in ("/", "\\")
+                ):
+                    return left + sep + "\n" + right
+                start = idx + 1
+        return text
 
     def new_canvas(self, slide: SlideSpec, index: int, total: int) -> _SlideCanvas:
         return _SlideCanvas(slide.role, _bridge_role(slide.role), _summarize_slide(slide))
@@ -1733,9 +1796,9 @@ class _BaseStyle:
         h: float,
     ) -> None:
         gap = float(self.ctx.layout_gap("column_gap_px"))
-        left_w = max(160.0, (w - gap) * 0.58)
+        left_w = min(max(160.0, (w - gap) * 0.58), max(1.0, w - gap - 1.0))
         rx = x + left_w + gap
-        rw = max(120.0, w - left_w - gap)
+        rw = max(1.0, w - left_w - gap)
         lw = max(1.0, float(self.ctx.hairline_px))
         T, W = self.type, self.weights
         s.shape(rx, y, rw, h, fill="rule", role="statement-split-ledger")
@@ -1753,33 +1816,38 @@ class _BaseStyle:
         pad = self.d(12)
         tx = rx + pad
         tw = max(1.0, rw - 2 * pad)
-        label_h = round(T["caption"] * 1.25)
         for idx, pair in enumerate(pairs):
             ry = y + idx * row_h
             s.hline(
-                rx, ry, rw, "accent" if idx == 0 else "rule",
+                tx, ry, tw, "accent" if idx == 0 else "rule",
                 max(2.0, lw) if idx == 0 else 1.0, role="statement-split-rule",
             )
+            label_text, label_size, label_h = self._fit_text_box(
+                pair.label, tw, row_h * 0.30, T["caption"], T["footnote"], 1.2
+            )
             s.text(
-                tx, ry + pad, tw, label_h, pair.label, font="mono", size=T["caption"],
+                tx, ry + pad, tw, label_h, label_text, font="mono", size=label_size,
                 color="ink", weight=W["label"], line_height=1.2,
                 role="statement-split-label",
             )
             vtop = ry + pad + label_h + self.d(4)
-            nh = (
-                min(row_h * 0.28, self.est(pair.note, tw, T["footnote"], 1.3) + 2)
-                if pair.note else 0.0
+            note_text, _, nh = (
+                self._fit_text_box(
+                    pair.note, tw, row_h * 0.28, T["footnote"], T["footnote"], 1.3
+                )
+                if pair.note else ("", T["footnote"], 0.0)
             )
-            avail = max(1.0, ry + row_h - vtop - pad - (nh + self.d(4) if pair.note else 0.0))
-            vs = self.fit(pair.value, tw, avail, T["item_name"], T["footnote"], 1.28)
-            vh = min(avail, self.fit_height(pair.value, tw, vs, 1.28, max_h=avail))
+            avail = max(1.0, ry + row_h - vtop - pad - (nh + self.d(4) if nh > 0 else 0.0))
+            value_text, vs, vh = self._fit_text_box(
+                pair.value, tw, avail, T["item_name"], T["footnote"], 1.28
+            )
             s.text(
-                tx, vtop, tw, vh, pair.value, font="body", size=vs, color="ink",
+                tx, vtop, tw, vh, value_text, font="body", size=vs, color="ink",
                 weight=W["strong"], line_height=1.28, role="statement-split-value",
             )
-            if pair.note:
+            if note_text:
                 s.text(
-                    tx, ry + row_h - pad - nh, tw, nh, pair.note, font="mono",
+                    tx, ry + row_h - pad - nh, tw, nh, note_text, font="mono",
                     size=T["footnote"], color="ink", weight=W["body"],
                     line_height=1.3, role="statement-split-note",
                 )
@@ -2312,18 +2380,19 @@ class _BaseStyle:
             lh = 1.2
             qtext = element.text
             size = self.fit(qtext, quote_w, quote_h, T["section"], T["item_name"], lh)
-            if _wrapped_line_count(qtext, quote_w, float(size), 0.0) > 1:
-                sep = "：" if "：" in qtext else (":" if ":" in qtext else "")
-                if sep:
-                    a, b = qtext.split(sep, 1)
-                    a, b = a.strip(), b.strip()
-                    if a and b:
-                        candidate = a + sep + "\n" + b
-                        csize = self.fit(
-                            candidate, quote_w, quote_h, T["section"], T["item_name"], lh
-                        )
-                        if self.est(candidate, quote_w, csize, lh) <= quote_h:
-                            qtext, size = candidate, csize
+            orig_lines = _wrapped_line_count(qtext, quote_w, float(size), 0.0)
+            if orig_lines > 1:
+                candidate = self._split_quote_clause(qtext)
+                if candidate != qtext:
+                    csize = self.fit(
+                        candidate, quote_w, quote_h, T["section"], T["item_name"], lh
+                    )
+                    clines = _wrapped_line_count(candidate, quote_w, float(csize), 0.0)
+                    if (
+                        (csize > size or (csize == size and clines <= orig_lines))
+                        and self.est(candidate, quote_w, csize, lh) <= quote_h
+                    ):
+                        qtext, size = candidate, csize
             th = min(quote_h, self.fit_height(qtext, quote_w, size, lh, max_h=quote_h))
             self._put_txt(s, x, quote_top + max(0.0, (quote_h - th) / 2.0), quote_w, th,
                           qtext, "pull-quote-text", size, font="display",
@@ -3447,14 +3516,14 @@ class _EditorialStyle(_BaseStyle):
         title_w = w - panel_w - gap
         title_top = int(self.layout["cover_title_top_px"])
         max_title_h = 460.0
-        size = self._fit_cover_title(slide.title, title_w, max_title_h, 1.08)
-        title_h = self.fit_height(slide.title, title_w, size, 1.08, max_h=max_title_h)
+        title_text, size = self._fit_cover_title(slide.title, title_w, max_title_h, 1.08)
+        title_h = self.fit_height(title_text, title_w, size, 1.08, max_h=max_title_h)
         s.text(
             x,
             title_top,
             title_w,
             title_h,
-            slide.title,
+            title_text,
             font="display",
             size=size,
             color="ink",
@@ -4487,14 +4556,14 @@ class _SwissStyle(_BaseStyle):
         )
         title_top = int(self.layout["cover_title_top_px"])
         max_h = 430.0
-        size = self._fit_cover_title(slide.title, title_w, max_h, 1.02)
-        title_h = self.fit_height(slide.title, title_w, size, 1.02, max_h=max_h)
+        title_text, size = self._fit_cover_title(slide.title, title_w, max_h, 1.02)
+        title_h = self.fit_height(title_text, title_w, size, 1.02, max_h=max_h)
         s.text(
             x,
             title_top,
             title_w,
             title_h,
-            slide.title,
+            title_text,
             font="display",
             size=size,
             color="ink",
