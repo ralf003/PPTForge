@@ -1,8 +1,8 @@
-"""AESTH-010a 内容层语义重构基础库（Part A1：清洗 / 文本宽度 / 归档）。
+"""AESTH-010a Part A 基础原语。
 
-纯离线确定性原语，供后续 A2 拟合/预算 helper 与 Part B/C 聚类/集成复用：
+纯离线确定性原语，供 B/C 复用：
 - 去噪清污：严格边缘带页眉页脚、页码、孤立编号、装饰符号、同 shape 去重；
-- 文本处理：grapheme 宽度、完整分句/有界 grapheme 前缀、长文本切分；
+- 文本处理：宽度/分句/前缀/长文本/卡片拟合；
 - 归档：skipped/trimmed/overflow 原文按行/字符预算归档（extra 优先）。
 """
 
@@ -317,6 +317,8 @@ def _join_fragments(left: str, right: str) -> str:
 
 
 def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
+    if not text.strip():
+        return []
     if len(text) <= limit:
         return [text]
     pieces: list[str] = []
@@ -358,9 +360,11 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
                 buffer = _join_fragments(buffer, segment)
         if buffer:
             pieces.append(buffer)
+    if not pieces:
+        return []
     chunks: list[str] = []
     current = ""
-    for piece in pieces or [text]:
+    for piece in pieces:
         if not current:
             current = piece
             continue
@@ -371,7 +375,7 @@ def _split_long_text(text: str, limit: int = MAX_ITEM_CHARS) -> list[str]:
             current = piece
     if current:
         chunks.append(current)
-    return chunks or [text[:limit]]
+    return chunks
 
 
 def _split_items(items: Sequence[str]) -> list[str]:
@@ -463,19 +467,23 @@ def _split_top_level(
     """按顶层分隔符切分（忽略括号/成对引号内分隔符），保留分隔符。"""
     pieces: list[str] = []
     buffer: list[str] = []
-    depth = 0
+    stack: list[str] = []
     quote_close = ""
+    brackets = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
     closer_map = {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    last_occurrence = {
+        closing: text.rfind(closing) for closing in set(closer_map.values())
+    }
     for index, ch in enumerate(text):
         buffer.append(ch)
         if quote_close:
             if ch == quote_close:
                 quote_close = ""
             continue
-        if ch in ("（", "(", "【", "[", "《"):
-            depth += 1
-        elif ch in ("）", ")", "】", "]", "》"):
-            depth = max(0, depth - 1)
+        if ch in brackets:
+            stack.append(brackets[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
         elif ch in closer_map:
             closing = closer_map[ch]
             if ch == "'":
@@ -485,9 +493,9 @@ def _split_top_level(
                     continue
                 if not following or following.isspace():
                     continue
-            if closing in text[index + 1 :]:
+            if last_occurrence.get(closing, -1) > index:
                 quote_close = closing
-        if depth == 0 and not quote_close and ch in delimiters:
+        if not stack and not quote_close and ch in delimiters:
             pieces.append("".join(buffer))
             buffer = []
     if buffer:
@@ -515,6 +523,21 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
         total += width
         consumed += len(cluster)
     return "".join(parts), text[consumed:]
+
+
+def _can_join_boundary(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    a, b = left[-1], right[0]
+    return (
+        a == "\u200d"
+        or b == "\u200d"
+        or unicodedata.combining(b) != 0
+        or unicodedata.category(b) in ("Mn", "Me")
+        or b in ("\ufe0e", "\ufe0f")
+        or 0x1F3FB <= ord(b) <= 0x1F3FF
+        or (0x1F1E6 <= ord(a) <= 0x1F1FF and 0x1F1E6 <= ord(b) <= 0x1F1FF)
+    )
 
 
 def _complete_prefix(
@@ -546,13 +569,26 @@ def _complete_prefix(
             pieces.append(unit)
         else:
             pieces.extend(sub_parts)
-    visible = ""
+    visible_parts: list[str] = []
+    visible_width = 0
     rest: list[str] = []
     for piece in pieces:
-        if not rest and size(visible + piece) <= limit:
-            visible += piece
-        else:
-            rest.append(piece)
+        piece_width = size(piece)
+        if not rest:
+            joined = "".join(visible_parts)
+            if _can_join_boundary(joined, piece):
+                candidate = joined + piece
+                candidate_width = size(candidate)
+                fits = candidate_width <= limit
+            else:
+                candidate_width = visible_width + piece_width
+                fits = candidate_width <= limit
+            if fits:
+                visible_parts.append(piece)
+                visible_width = candidate_width
+                continue
+        rest.append(piece)
+    visible = "".join(visible_parts)
     remainder = "".join(rest)
     if not visible and pieces:
         first = pieces[0]
@@ -598,7 +634,7 @@ def _extract_archive_lines(
         nonlocal total_lines, total_chars
         for line in source:
             if total_lines >= MAX_ARCHIVE_LINES:
-                return
+                break
             cleaned = line.strip()
             if not cleaned:
                 continue
@@ -608,13 +644,16 @@ def _extract_archive_lines(
             if total_chars + len(cleaned) + 1 > MAX_ARCHIVE_CHARS:
                 remaining = MAX_ARCHIVE_CHARS - total_chars - 1
                 if remaining <= 0:
-                    continue
+                    break
                 prefix, _ = _bounded_grapheme_prefix(
                     cleaned, remaining, char_mode=True
                 )
-                if not prefix:
+                if not prefix or len(prefix) > remaining:
                     continue
                 cleaned = prefix
+                key = _compact(cleaned)
+                if key in seen:
+                    continue
             seen.add(key)
             target.append(cleaned)
             total_lines += 1
@@ -632,7 +671,7 @@ def archive_lines_from_raw(raw_lines: Sequence[str]) -> tuple[str, ...]:
 def _safe_int(value: Any) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -669,6 +708,178 @@ def _semantic_warning_lines(
 def semantic_warning_lines(slide_index: int, stats: Mapping[str, Any]) -> list[str]:
     """脱敏的结构化语义警告（仅页号/固定码/计数，不含源正文）。"""
     return _semantic_warning_lines(slide_index, stats)
+
+
+
+def _split_brackets(text: str) -> list[str]:
+    """顶层括号切分；不匹配 closer 按字面。"""
+    ps: list[str] = []
+    buf: list[str] = []
+    pairs = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
+    st: list[str] = []
+    for ch in text:
+        if ch in pairs:
+            if not st and buf:
+                ps.append("".join(buf))
+                buf = []
+            buf.append(ch)
+            st.append(pairs[ch])
+            continue
+        buf.append(ch)
+        if st and ch == st[-1]:
+            st.pop()
+            if not st:
+                ps.append("".join(buf))
+                buf = []
+    if buf:
+        ps.append("".join(buf))
+    return [p for p in ps if p]
+
+
+def _split_ws_chunks(text: str, limit: int) -> list[str]:
+    ts: list[str] = []
+    buf = pend = quote = ""
+    br = {"（": "）", "(": ")", "【": "】", "[": "]", "《": "》"}
+    qm = {"“": "”", "‘": "’", '"': '"', "'": "'"}
+    stack: list[str] = []
+    for i, ch in enumerate(text):
+        if quote:
+            buf += pend + ch
+            pend = ""
+            if ch == quote:
+                quote = ""
+            continue
+        close = qm.get(ch, "")
+        if close:
+            prev = text[i - 1] if i else ""
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if (
+                ch == "'"
+                and ((prev and (prev.isalnum() or prev == "_")) or not nxt or nxt.isspace())
+            ) or text.rfind(close) <= i:
+                close = ""
+            if close:
+                quote = close
+                buf += pend + ch
+                pend = ""
+                continue
+        if ch in br:
+            stack.append(br[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+        if not stack and ch.isspace():
+            if buf:
+                ts.append(buf)
+                buf = ""
+            pend += ch
+        else:
+            buf += pend + ch
+            pend = ""
+    if buf:
+        ts.append(buf)
+    if pend:
+        ts.append(pend)
+    mt: list[str] = []
+    i = 0
+    while i < len(ts):
+        a = ts[i]
+        if i + 1 < len(ts):
+            b = ts[i + 1]
+            if (
+                re.search(r"[\d%％]$", a.rstrip())
+                and re.match(r"^[\u4e00-\u9fff]", b.lstrip())
+            ) or (
+                re.search(r"[\u4e00-\u9fff]$", a.rstrip())
+                and re.match(r"^\d", b.lstrip())
+            ):
+                mt.append(a + b)
+                i += 2
+                continue
+        mt.append(a)
+        i += 1
+    out: list[str] = []
+    cur = ""
+    for tok in mt:
+        if cur and _display_width(cur + tok) > limit:
+            out.append(cur)
+            cur = tok
+        else:
+            cur += tok
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _expand_complete_units(text: str, limit: int) -> list[str]:
+    us: list[str] = []
+    s = text
+    urls = re.findall(r"https?://[A-Za-z0-9._~:/?#@!$&*+;=%-]+", s)
+    ph: dict[str, str] = {}
+    nonce = "U"
+    while nonce in s:
+        nonce += "Z"
+    w = max(2, len(str(max(len(urls) - 1, 0))))
+    for i, u in enumerate(urls):
+        b = f"{nonce}{i:0{w}d}"
+        p = b + ("x" * max(0, len(u) - len(b)))
+        ph[p] = u
+        s = s.replace(u, p, 1)
+
+    def rest(v: str) -> str:
+        for p, u in ph.items():
+            if p in v:
+                v = v.replace(p, u)
+        return v
+
+    for u in _split_top_level(s, "\n。！？!?；;|｜", keep_whitespace=True):
+        if not u.strip() or _display_width(u) <= limit:
+            us.append(u)
+            continue
+        ex: list[str] = []
+        for part in _split_top_level(u, "，,：:、", keep_whitespace=True):
+            if not part.strip() or _display_width(part) <= limit or _is_protected_span(part):
+                ex.append(part)
+            else:
+                for piece in _split_brackets(part):
+                    if _display_width(piece) <= limit or _is_protected_span(piece):
+                        ex.append(piece)
+                    else:
+                        ex.extend(_split_ws_chunks(piece, limit))
+        for piece in ex:
+            if _display_width(piece) <= limit or _is_protected_span(piece):
+                us.append(piece)
+            else:
+                us.extend(_split_ws_chunks(piece, limit))
+    cb: list[str] = []
+    pend = ""
+    for u in us:
+        if not u:
+            continue
+        if not u.strip():
+            if cb:
+                cb[-1] += u
+            else:
+                pend += u
+            continue
+        cb.append(pend + u)
+        pend = ""
+    if pend:
+        if cb:
+            cb[-1] += pend
+        else:
+            cb.append(pend)
+    return [rest(u) for u in cb]
+
+
+_SPAN_PAIRS = {
+    "（": "）", "(": ")", "【": "】", "[": "]", "《": "》",
+    "“": "”", "‘": "’", '"': '"',
+}
+
+
+def _is_protected_span(text: str) -> bool:
+    s = text.strip()
+    return len(s) >= 2 and s[0] in _SPAN_PAIRS and s[-1] == _SPAN_PAIRS[s[0]]
 
 
 __all__ = [
