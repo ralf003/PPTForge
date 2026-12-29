@@ -1,19 +1,28 @@
 from pptforge.design import content_semantics as cs
+from pptforge.design.content_semantics import SemanticUnit as U
 
 
 def at(k="card", lb="", v="", **w):
     return cs._Atom(kind=k, label=lb, value=v, **w)
 
 
-def p(items, top, h, o=0):
-    return at("plain", items=(items,), top=top, left=1, width=2, height=h, order=o)
+def p(i, t, h, o=0, x=1):
+    return at("plain", items=(i,), top=t, left=x, width=2, height=h, order=o)
+
+
+def cr(lb, v, **w):
+    return at("card", lb, v, **w)
+
+
+def pt(e, t, z, o=0):
+    return cs._P(U(e, "text", o, o, t, z, 1, 1, 4, .5), t, z, False)
 
 
 def test_atom_helpers():
-    f = at("card", "L", "v", width=2, height=1)
-    far = at("card", "R", "w", left=8, width=4, height=1, order=1)
+    f = cr("L", "v", width=2, height=1)
+    far = cr("R", "w", left=8, width=4, height=1, order=1)
     assert len(cs._apply_row_grouping([f, far], slide_width=13.333, merged_flag=[])) == 2
-    near = at("card", "R", "w", left=2.2, width=4, height=1, order=1)
+    near = cr("R", "w", left=2.2, width=4, height=1, order=1)
     g = cs._apply_row_grouping([f, near], slide_width=13.333, merged_flag=[])
     assert len(g) == 1 and "w" in g[0].value
     a, b, c = p("a", 1, .4), p("b", 1.45, .05, 1), p(",c", 1.55, .3, 2)
@@ -23,22 +32,28 @@ def test_atom_helpers():
     g = cs._mfa([m, n], merged_flag=[])
     assert len(g) == 1 and g[0].height > .8
     assert not cs._llc(["* a", "* b"]) and not cs._llc(["# a", "# b"])
-    its, _ = cs._compress_blocks_to_bullets(
-        [at("code", "", "tC", top=9), at("card", "a", "1", top=1)])
-    assert "tC" in its[-1]
-    sm, dr = cs._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
-    assert sm and cs._display_width(sm) <= 20 and any("let y" in x for x in dr)
-    va = at("card", "a", "1", left=1, top=1, width=2, height=1)
-    vb = at("card", "b", "2", left=1, top=1.2, width=2, height=1, order=1)
-    assert len(cs._compress_blocks_to_bullets([va, vb])[0]) == 2
     ha = p("a：", 1, .4)
-    hb = at("plain", items=("b",), top=1, left=3.1, width=2, height=.4, order=1)
+    hb = p("b", 1, .4, 1, 3.1)
     hg = cs._mfa([ha, hb], merged_flag=[])
     assert len(hg) == 1 and hg[0].width > 4
     fg = cs._mfa([p("a：", 1, .4), p("b", 1.45, .4, 1), p("，c", 1.9, .4, 2)], merged_flag=[])
     assert len(fg) == 1 and "c" in fg[0].items[0]
-    h1 = at("card", "H1", "x", top=1, width=2, height=.3)
-    h2 = at("card", "H2", "x", top=1, width=2, height=.3)
+    h1, h2 = (cr(x, "x", top=1, width=2, height=.3) for x in ("H1", "H2"))
     tg = at("stat", "L", "12%", note="n", top=1.4, width=2, height=1, order=2)
     cs._ah([h1, h2, tg], merged_flag=[])
     assert tg.label == "H1：x" and "H2" not in tg.note
+    ps = [pt("s", "12%", 32), pt("s", "34%", 24, 1)]
+    sa = cs._shape_atoms("s", ps)[0]
+    assert sa.label == "" and sa.value == "12%" and "34%" in sa.note and sa.display_text() == "12%"
+    cps = [pt("c", "#include <a>", 12), pt("c", "#define X 1", 12, 1)]
+    ca = cs._shape_atoms("c", cps)[0]
+    assert ca.kind == "code" and ca.label == ""
+    hh = cr("H", "h", left=1, top=1, width=2, height=.3)
+    bb = p("body。", 1.4, .4)
+    fc = cr("X", "v", left=10, top=6)
+    cs._ah([hh, bb, fc], merged_flag=[])
+    assert hh.consumed and bb.kind == "card" and bb.label == "H：h"
+    us = [U("h", "text", 0, 0, "H", 12, 1, 1, 4, .3),
+          U("b", "text", 1, 0, "body。", 12, 1, 1.4, 4, .4)]
+    ats, cls = cs.reconstruct_slide_atoms(us)
+    assert ats and ats[0].label == "H" and cls == []

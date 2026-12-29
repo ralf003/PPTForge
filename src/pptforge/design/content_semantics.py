@@ -1169,10 +1169,10 @@ _SENTENCE_PUNCT_RE = re.compile(r"[。！？!?，,；;]")
 _CONTINUATION_START_RE = re.compile(r"^[，。、；：）)\]】,;:.!?]")
 _FRAGMENT_END_RE = re.compile(r"[：:，,、]$")
 _HEADING_NUMBER_RE = re.compile(
-    r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE )
+    r"^(?:[①-⑳]|第[一二三四五六七八九十\d]+[步章节部分]|Tier\s*\d|Phase\s*\d)", re.IGNORECASE)
 _DATE_LABEL_RE = _DL = re.compile(
     r"^(?:\d{4}(?:\s*[-/年.]\s*\d{1,2})?(?:\s*Q[1-4])?|\d{4}\s*Q[1-4]|Q[1-4]|Phase\s*\d|阶段\s*\d|Tier\s*\d)$",
-    re.IGNORECASE, )
+    re.IGNORECASE)
 
 
 def _imp(text: str) -> bool:
@@ -1193,7 +1193,7 @@ def _scl(line: str) -> bool:
         return True
     if re.match(
         r"^(?:pub\s|fn\s|use\s|struct\s|enum\s|impl\s|def\s|class\s|import\s|from\s|const\s|"
-        r"let\s|var\s|return\s|\.\w+\s*\(|[-A-Za-z_][\w.-]*\s*:\s)", s, ):
+        r"let\s|var\s|return\s|\.\w+\s*\(|[-A-Za-z_][\w.-]*\s*:\s)", s):
         return True
     if any(m in s for m in ("::", "=>", "->", "{", "};")):
         return True
@@ -1221,8 +1221,7 @@ def _pps(text: str) -> tuple[str, str] | None:
     lab, val = m.group(1).strip(), m.group(2).strip()
     if not lab or not val or len(lab) > 18 or len(val) > 80:
         return None
-    if (len(val) > 20 and not re.search(r"\d", val)) or _SP.search( lab
-    ) or _SP.search(val):
+    if (len(val) > 20 and not re.search(r"\d", val)) or _SP.search( lab ) or _SP.search(val):
         return None
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", lab) or re.match(r"^https?$", lab, re.I):
         return None
@@ -1299,7 +1298,8 @@ def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
         if oo:
             return oo
     if not any(p.bullet for p in ps) and _llc(xs):
-        lab = xs[0].lstrip("/# ").strip() if xs[0].startswith(("//", "#")) else ""
+        x = xs[0]
+        lab = x.lstrip("/# ").strip() if x.startswith("//") or re.match(r"^#\s", x) else ""
         return [_At("code", label=lab, value="\n".join(xs), **g)]
     ii = [i for i, p in enumerate(ps) if _imp(p.text) and (
         p.size >= 24.0 or (p.size > 0 and p.size >= max(sz) * 0.95 and p.size >= 20.0))]
@@ -1309,19 +1309,16 @@ def _shape_atoms(sid: str, ps: list[_P]) -> list[_At]:
         oth = [x for i, x in enumerate(xs) if i != mi]
         lab, nts = "", []
         for x in oth:
-            if not lab and len(x) <= 48 and not _SE.search(x):
+            if not lab and not _imp(x) and len(x) <= 48 and not _SE.search(x):
                 lab = x
             else:
                 nts.append(x)
-        if not lab and oth:
-            lab, nts = oth[0], nts[1:]
-        return [_At("stat", label=lab or mt, value=mt, note=_jp(nts, " "), **g)]
+        return [_At("stat", label=lab, value=mt, note=_jp(nts, " "), **g)]
     fg = sz[0] > 0 and (sz[0] > max(sz[1:]) * 1.05 if len(sz) > 1 else False)
     x0 = xs[0]
     fl = (not ps[0].bullet and len(x0) <= 30 and not _SE.search(x0)
                  and (bool(_HN.match(x0)) or bool(_DL.match(x0.strip()))
-                      or (len(x0) <= 16 and not re.search(r"\d", x0)
-                          and not _SP.search(x0))))
+                      or (len(x0) <= 16 and not re.search(r"\d", x0) and not _SP.search(x0))))
     sh = fl and not _FE.search(x0)
     if fg or sh or (any(p.bullet for p in ps) and any(not p.bullet for p in ps)):
         return [_At("plain", items=(x0,), **g)] if len(xs) == 1 else [
@@ -1347,12 +1344,12 @@ def _ac(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
         kd.sort(key=lambda a: (round(a.top, 2), a.left, a.order))
         if o.kind == "plain" and len(o.items) == 1:
             o.kind, o.label = "card", o.items[0]
-            o.value = _jp([_abt(c) for c in kd], "；")
+            o.value = _jp([_atom_bullet_text(c) for c in kd], "；")
             for c in kd:
                 c.consumed = True
             merged_flag.append(len(kd))
         elif o.kind in ("card", "stat"):
-            ad = [t for c in kd if (t := _abt(c))]
+            ad = [t for c in kd if (t := _atom_bullet_text(c))]
             if ad:
                 o.value = _jp([o.value, *ad], "；")
                 for c in kd:
@@ -1378,8 +1375,6 @@ def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
     hi = {id(a) for a in hs}
     ts = [a for a in at if a.kind in ("card", "stat", "code", "plain")
           and not a.consumed and id(a) not in hi]
-    if any(a.kind in ("card", "stat", "code") for a in ts):
-        ts = [a for a in ts if a.kind in ("card", "stat", "code")]
     for h in hs:
         if h.consumed:
             continue
@@ -1387,6 +1382,8 @@ def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
         cs = [a for a in ts if a is not h and not a.consumed and not a.group_id
               and -0.08 <= a.top - h.bottom <= 0.55
               and min(a.right, h.right) - max(a.left, h.left) > 0.15]
+        if any(a.kind in ("card", "stat", "code") for a in cs):
+            cs = [a for a in cs if a.kind in ("card", "stat", "code")]
         if not cs:
             continue
         mt = min(a.top for a in cs)
@@ -1400,14 +1397,14 @@ def _ah(at: list[_At], *, merged_flag: list[int]) -> list[_At]:
                           >= min(a.width, h.width) * 0.4] or rw[:1]
             n = 0
             for a in ch:
-                if _aph(a, tx):
+                if _apply_heading(a, tx):
                     a.group_id = gi
                     n += 1
             if n:
                 h.consumed = True
                 merged_flag.append(n)
             continue
-        if _aph(rw[0], tx):
+        if _apply_heading(rw[0], tx):
             rw[0].group_id = gi
             h.consumed = True
             merged_flag.append(1)
@@ -1504,7 +1501,7 @@ def _mrow(at: Sequence[_At], *, label: str, value_parts: Sequence[str]) -> _At:
                  element_id=at[0].element_id, size=max((a.size for a in at), default=0.0))
 
 
-def _apply_row_grouping( at: list[_At], *, slide_width: float, merged_flag: list[int]
+def _apply_row_grouping(at: list[_At], *, slide_width: float, merged_flag: list[int]
 ) -> list[_At]:
     stt = [a for a in at if a.kind in ("card", "stat", "code")]
     oo: list[_At] = []
@@ -1551,63 +1548,6 @@ def _apply_row_grouping( at: list[_At], *, slide_width: float, merged_flag: list
     return oo
 
 
-def _compress_blocks_to_bullets(at: Sequence[_At]) -> tuple[list[str], int]:
-    cd = [a for a in at if a.kind in ("card", "stat", "code")]
-    it: list[str] = []
-    bs: list[list[_At]] = []
-    rs = [*cd, *[a for a in at if a.kind == "plain"]]
-    for a in sorted(rs, key=lambda a: (a.top, a.left, a.order)):
-        for b in bs:
-            if all(min(a.bottom, m.bottom) - max(a.top, m.top) > 0.02
-                   and (a.left >= m.right - 0.05 or m.left >= a.right - 0.05) for m in b):
-                b.append(a)
-                break
-        else:
-            bs.append([a])
-    mg = 0
-    for b in bs:
-        b.sort(key=lambda a: (a.left, a.order))
-        if len(b) == 1:
-            it.append(_abt(b[0]))
-        else:
-            it.append(_jp([t for m in b if (t := _abt(m))], "；"))
-            mg += len(b) - 1
-    return it, mg
-
-
-def _ccv(value: str, limit: int) -> tuple[str, list[str]]:
-    ln = [x.strip() for x in value.split("\n") if x.strip()]
-    if not ln:
-        return "", []
-    vs = [x for x in ln if not x.startswith(("//", "#"))] or ln
-
-    def score(x: str) -> int:
-        n = 3 if re.search(r"\d", x) else 0
-        if re.search(r"https?://|127\.0\.0\.1|baseurl|providers?|apikey|models|endpoint", x, re.I):
-            n += 4
-        if any( t in x
-            for t in ("pub trait", "fn ", "PluginManifest", ".provides", ".requires", "struct ") ):
-            n += 3
-        return n + (1 if re.search(r"[:=]", x) else 0)
-
-    rk = sorted(vs, key=lambda x: (-score(x), vs.index(x)))
-    pk: list[str] = []
-    for x in rk:
-        if pk and score(x) <= 0:
-            continue
-        if _display_width("；".join([*pk, x])) <= limit or not pk:
-            pk.append(x)
-        if len(pk) >= 2:
-            break
-    cp = "；".join(pk) if pk else vs[0]
-    vw, tail = _trim_to_width(cp, limit)
-    if not vw:
-        return "", list(ln)
-    if len(ln) == 1 and vw == ln[0] and not tail:
-        return vw, []
-    return vw, list(ln)
-
-
 def _atom_bullet_text(a: _At) -> str:
     if a.kind not in ("card", "stat", "code"):
         return a.display_text()
@@ -1638,7 +1578,22 @@ def _dco(at: list[_At], *, slide_width: float, slide_height: float) -> tuple[lis
 
 _SE, _FE = _SENTENCE_END_RE, _FRAGMENT_END_RE
 _CS, _HN, _SP = _CONTINUATION_START_RE, _HEADING_NUMBER_RE, _SENTENCE_PUNCT_RE
-_abt, _aph = _atom_bullet_text, _apply_heading
+
+
+def reconstruct_slide_atoms(
+    units: Sequence[SemanticUnit], *, slide_width: float = 13.333, slide_height: float = 7.5
+) -> tuple[list[_At], list[str]]:
+    shp: dict[str, list[_P]] = {}
+    for u in sorted(units, key=lambda x: x.order):
+        shp.setdefault(u.element_id, []).append(_P(u, u.text, u.size, u.bullet_marked))
+    at = [a for sid, ps in shp.items() for a in _shape_atoms(sid, ps)]
+    mf: list[int] = []
+    at = _mfa(at, merged_flag=mf)
+    cl, at = _dco(at, slide_width=slide_width, slide_height=slide_height)
+    at = _ac(at, merged_flag=mf)
+    at = _ah(at, merged_flag=mf)
+    at = _apply_row_grouping(at, slide_width=slide_width, merged_flag=mf)
+    return at, cl
 
 
 __all__ = [
@@ -1664,4 +1619,5 @@ __all__ = [
     "semantic_warning_lines",
     "bullet_limit", "fit_card_pairs", "trim_pair_budget", "trim_items_budget",
     "pair_bullet_text", "fallback_bullet_items",
+    "reconstruct_slide_atoms",
 ]
