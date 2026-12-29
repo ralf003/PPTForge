@@ -1795,30 +1795,15 @@ def reconstruct_slide_atoms(
 
 
 MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
-_BODY_CODE_SUMMARY_UNITS = 46
-_BODY_STAT_VALUE_UNITS = 60
-_BODY_CARD_VALUE_UNITS = 26
-_BODY_CARD_MANY_PAIRS = 5
-_BODY_CARD_LINES_MANY = 2
-_BODY_CARD_LINES_STD = 3
-_BODY_GAP_MIN = -0.05
-_BODY_ATTACH_GAP_MAX = 0.85
-_BODY_ATTACH_DATE_GAP_MAX = 0.9
-_BODY_ATTACH_MIN_TOP = 0.1
-_BODY_ATTACH_OVERLAP = 0.45
-_BODY_ATTACH_TIME_OVERLAP = 0.5
-_BODY_ATTACH_MAX_WIDTH_RATIO = 1.45
-_BODY_PLAIN_MERGE_OVERLAP = 0.6
-_BODY_PLAIN_MERGE_GAP_MAX = 0.4
-_BODY_PLAIN_MERGE_SIZE_DIFF = 2.5
-_BLOCK_ROW_TOP_TOL = 0.32
-_BLOCK_ROW_OVERLAP = 0.45
-_BLOCK_ROW_EDGE = 0.05
-_BLOCK_MIN_SIZE = 0.01
-_STAT_LAYOUT_RATIO = 0.5
-_CALLOUT_CARD_LABEL_MAX = 16
-_CALLOUT_CARD_TOP = 999.0
-_CALLOUT_CARD_ORDER = 9999
+_BODY_CODE_SUMMARY_UNITS, _BODY_STAT_VALUE_UNITS, _BODY_CARD_VALUE_UNITS = 46, 60, 26
+_BODY_CARD_MANY_PAIRS, _BODY_CARD_LINES_MANY, _BODY_CARD_LINES_STD = 5, 2, 3
+_BODY_GAP_MIN, _BODY_ATTACH_GAP_MAX, _BODY_ATTACH_DATE_GAP_MAX = -0.05, 0.85, 0.9
+_BODY_ATTACH_MIN_TOP, _BODY_ATTACH_OVERLAP, _BODY_ATTACH_TIME_OVERLAP = 0.1, 0.45, 0.5
+_BODY_ATTACH_MAX_WIDTH_RATIO, _BODY_PLAIN_MERGE_OVERLAP = 1.45, 0.6
+_BODY_PLAIN_MERGE_GAP_MAX, _BODY_PLAIN_MERGE_SIZE_DIFF = 0.4, 2.5
+_BLOCK_ROW_TOP_TOL, _BLOCK_ROW_OVERLAP, _BLOCK_ROW_EDGE, _BLOCK_MIN_SIZE = 0.32, 0.45, 0.05, 0.01
+_STAT_LAYOUT_RATIO, _CALLOUT_CARD_LABEL_MAX = 0.5, 16
+_CALLOUT_CARD_TOP, _CALLOUT_CARD_ORDER = 999.0, 9999
 
 
 @dataclass
@@ -1884,7 +1869,7 @@ def _rec_attach_below(at: list[SlideAtom], *, merged_flag: list[int]) -> list[Sl
             if gap < best_gap:
                 best, best_gap = lo, gap
         if best is not None:
-            dc.value = _join_parts([dc.value, best.display_text()], "；")
+            dc.value = _join_parts([dc.value, _rec_atom_any_text(best)], "；")
             best.consumed = True
             merged_flag.append(1)
     return [a for a in at if not a.consumed]
@@ -1892,35 +1877,27 @@ def _rec_attach_below(at: list[SlideAtom], *, merged_flag: list[int]) -> list[Sl
 
 def _rec_merge_plain_lines(at: list[SlideAtom], *, merged_flag: list[int]) -> list[SlideAtom]:
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
-                key=lambda a: (a.left, a.top, a.order))
-    changed = True
-    while changed:
-        changed = False
-        for i, first in enumerate(ps):
-            if first.consumed:
+                key=lambda a: (a.top, a.left, a.order))
+    for index, first in enumerate(ps):
+        if first.consumed:
+            continue
+        for second in ps[index + 1 :]:
+            if second.consumed:
                 continue
-            for second in ps[i + 1 :]:
-                if second.consumed:
-                    continue
-                if (min(first.right, second.right) - max(first.left, second.left)
-                        < min(first.width, second.width) * _BODY_PLAIN_MERGE_OVERLAP):
-                    continue
-                gap = second.top - first.bottom
-                if gap < _BODY_GAP_MIN or gap > _BODY_PLAIN_MERGE_GAP_MAX:
-                    continue
-                if (first.size > 0 and second.size > 0
-                        and abs(first.size - second.size) > _BODY_PLAIN_MERGE_SIZE_DIFF):
-                    continue
-                top, bottom = sorted((first, second), key=lambda a: (a.top, a.left))
-                top.items = (_rec_join_plain([*top.items, *bottom.items]),)
-                top.value = top.items[0]
-                top.height = max(top.bottom, bottom.bottom) - top.top
-                bottom.consumed = True
-                merged_flag.append(1)
-                changed = True
-                break
-            if changed:
-                break
+            if (min(first.right, second.right) - max(first.left, second.left)
+                    < min(first.width, second.width) * _BODY_PLAIN_MERGE_OVERLAP):
+                continue
+            gap = second.top - first.bottom
+            if gap < _BODY_GAP_MIN or gap > _BODY_PLAIN_MERGE_GAP_MAX:
+                continue
+            if (first.size > 0 and second.size > 0
+                    and abs(first.size - second.size) > _BODY_PLAIN_MERGE_SIZE_DIFF):
+                continue
+            first.items = (_rec_join_plain([*first.items, *second.items]),)
+            first.value = first.items[0]
+            first.height = max(first.bottom, second.bottom) - first.top
+            second.consumed = True
+            merged_flag.append(1)
     return [a for a in at if not a.consumed]
 
 
@@ -2012,10 +1989,31 @@ def _ccv(value: str, limit: int) -> tuple[str, list[str]]:
     if len(lines) == 1 and visible == lines[0]:
         return visible, []
     consumed: dict[str, int] = {}
+    dropped: list[str] = []
     if visible == candidate:
         for line in picked:
             consumed[line] = consumed.get(line, 0) + 1
-    dropped: list[str] = []
+    else:
+        prefix_len = 0
+        while (prefix_len < len(visible) and prefix_len < len(candidate)
+               and visible[prefix_len] == candidate[prefix_len]):
+            prefix_len += 1
+        if prefix_len == 0 and visible:
+            prefix_len = min(len(visible), len(candidate))
+        cursor = 0
+        for line in picked:
+            start = cursor
+            line_end = start + len(line)
+            cursor = line_end + 1
+            if line_end <= prefix_len:
+                consumed[line] = consumed.get(line, 0) + 1
+            elif start < prefix_len:
+                cut = prefix_len - start
+                if line[:cut].rstrip("；;，,。 "):
+                    consumed[line] = consumed.get(line, 0) + 1
+                    remainder = line[cut:].strip()
+                    if remainder:
+                        dropped.append(remainder)
     for line in lines:
         if consumed.get(line, 0):
             consumed[line] -= 1
@@ -2043,7 +2041,8 @@ def _add(els: list[Any], bl: dict[str, int], kind: str, *, items: Sequence[str] 
         els.append(_new_slide_element(**kw))
     except DesignValidationError:
         return False
-    bl[kind] = 1 if kind in ("text", "callout") else len(kw.get("pairs", kw.get("items", ())))
+    count = 1 if kind in ("text", "callout") else len(kw.get("pairs", kw.get("items", ())))
+    bl[kind] = bl.get(kind, 0) + count
     return True
 
 
@@ -2084,6 +2083,7 @@ class _BodyRenderState:
     overflow_chunks: int = 0
     trimmed_units: int = 0
     lost_bullet_items: list[int] = field(default_factory=lambda: [0])
+    metadata: list[str] = field(default_factory=list)
 
 
 def _rec_atom_any_text(atom: SlideAtom) -> str:
@@ -2169,6 +2169,26 @@ def _rec_is_stat_layout(
     )
 
 
+def _rec_emit_bullets(items: Sequence[str], state: _BodyRenderState) -> str:
+    return _bul(
+        state.elements, state.block_counts, items, state.archive_extra,
+        state.lost_bullet_items,
+    ) or "content"
+
+
+def _rec_emit_items(items: list[str], state: _BodyRenderState) -> str:
+    items, overflowed = _cap_items(items, state.archive_extra)
+    state.overflow_units += overflowed
+    items, trimmed = _trim_items_budget(items, trimmed_notes=state.archive_extra)
+    state.trimmed_units += trimmed
+    if len(items) == 1:
+        return _one(
+            state.elements, state.block_counts, items[0], state.archive_extra,
+            state.lost_bullet_items,
+        ) or "content"
+    return _rec_emit_bullets(items, state) if items else "content"
+
+
 def _rec_render_stat_branch(
     stat_atoms: Sequence[SlideAtom], other_atoms: Sequence[SlideAtom],
     plain_items: Sequence[str], state: _BodyRenderState, max_cards: int,
@@ -2206,10 +2226,7 @@ def _rec_render_stat_branch(
     )
     state.overflow_units += overflowed
     state.trimmed_units += trimmed
-    return _bul(
-        state.elements, state.block_counts, fallback, state.archive_extra,
-        state.lost_bullet_items,
-    ) or "content"
+    return _rec_emit_bullets(fallback, state)
 
 
 def _rec_is_timeline_layout(
@@ -2248,10 +2265,7 @@ def _rec_render_timeline_branch(
     )
     state.overflow_units += overflowed
     state.trimmed_units += trimmed
-    return _bul(
-        state.elements, state.block_counts, fallback, state.archive_extra,
-        state.lost_bullet_items,
-    ) or "content"
+    return _rec_emit_bullets(fallback, state)
 
 
 def _rec_render_card_branch(
@@ -2298,36 +2312,15 @@ def _rec_render_card_branch(
         and _add(state.elements, state.block_counts, "cards", pairs=pairs)
     ):
         return "cards"
-    items = _split_items([_pair_bullet_text(pair) for pair in pairs])
-    items, overflowed = _cap_items(items, state.archive_extra)
-    state.overflow_units += overflowed
-    items, trimmed = _trim_items_budget(items, trimmed_notes=state.archive_extra)
-    state.trimmed_units += trimmed
-    return _bul(
-        state.elements, state.block_counts, items, state.archive_extra,
-        state.lost_bullet_items,
-    ) or "content"
+    return _rec_emit_items(
+        _split_items([_pair_bullet_text(pair) for pair in pairs]), state
+    )
 
 
 def _rec_render_plain_branch(
     plain_items: Sequence[str], state: _BodyRenderState
 ) -> str:
-    items = _split_items(plain_items)
-    items, overflowed = _cap_items(items, state.archive_extra)
-    state.overflow_units += overflowed
-    items, trimmed = _trim_items_budget(items, trimmed_notes=state.archive_extra)
-    state.trimmed_units += trimmed
-    if len(items) == 1:
-        return _one(
-            state.elements, state.block_counts, items[0], state.archive_extra,
-            state.lost_bullet_items,
-        ) or "content"
-    if items:
-        return _bul(
-            state.elements, state.block_counts, items, state.archive_extra,
-            state.lost_bullet_items,
-        ) or "content"
-    return "content"
+    return _rec_emit_items(_split_items(plain_items), state)
 
 
 def _rec_render_mixed_branch(
@@ -2350,74 +2343,38 @@ def _rec_render_mixed_branch(
         items, merged = _compress_blocks_to_bullets([*cards, *plain_atoms])
         merged_flag.append(merged)
         items = _split_items(items)
-    items, overflowed = _cap_items(items, state.archive_extra)
-    state.overflow_units += overflowed
-    items, trimmed = _trim_items_budget(items, trimmed_notes=state.archive_extra)
-    state.trimmed_units += trimmed
-    if len(items) == 1:
-        return _one(
-            state.elements, state.block_counts, items[0], state.archive_extra,
-            state.lost_bullet_items,
-        ) or "content"
-    if items:
-        return _bul(
-            state.elements, state.block_counts, items, state.archive_extra,
-            state.lost_bullet_items,
-        ) or "content"
-    return "content"
+    return _rec_emit_items(items, state)
 
 
 def _rec_identity_text(value: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
 
-def _rec_collect_emitted_slots(value: Any, slots: list[str]) -> None:
-    if isinstance(value, str):
-        ident = _rec_identity_text(value)
-        if ident:
-            slots.append(ident)
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            if key != "kind":
-                _rec_collect_emitted_slots(item, slots)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _rec_collect_emitted_slots(item, slots)
-
-
 def _rec_emitted_slots(elements: Sequence[SlideElement]) -> list[str]:
     slots: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str):
+            if ident := _rec_identity_text(value):
+                slots.append(ident)
+        elif isinstance(value, Mapping):
+            for key, item in value.items():
+                if key != "kind":
+                    add(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add(item)
+
     for element in elements:
-        data = element.to_dict() if hasattr(element, "to_dict") else {}
-        _rec_collect_emitted_slots(data, slots)
+        add(element.to_dict() if hasattr(element, "to_dict") else {})
     return slots
 
 
 def _rec_consume_slot_identity(ident: str, slots: list[str]) -> bool:
-    if len(ident) < 3:
-        for index, slot in enumerate(slots):
-            if slot == ident:
-                slots[index] = ""
-                return True
-        for index in range(len(slots) - 1):
-            if slots[index] and slots[index] + slots[index + 1] == ident:
-                slots[index] = slots[index + 1] = ""
-                return True
-        return False
-    for index, slot in enumerate(slots):
-        if ident in slot:
-            slots[index] = slot.replace(ident, "", 1)
-            return True
-    for index, slot in enumerate(slots):
-        if len(slot) >= 2 and ident.startswith(slot):
-            slots[index] = ""
-            return True
-    combined = "".join(slots)
-    start = combined.find(ident)
+    start = "".join(slots).find(ident)
     if start < 0:
         return False
-    end = start + len(ident)
-    offset = 0
+    end, offset = start + len(ident), 0
     for index, slot in enumerate(slots):
         low, high = max(start, offset), min(end, offset + len(slot))
         if low < high:
@@ -2439,7 +2396,11 @@ def reconstruct_slide_body(
     state = _BodyRenderState()
     supported_kinds = ("card", "stat", "code", "plain")
     for atom in atoms:
-        if atom.kind not in supported_kinds:
+        if atom.kind == "heading":
+            text = _rec_atom_any_text(atom)
+            if text.strip():
+                state.metadata.append(text)
+        elif atom.kind not in supported_kinds:
             text = _rec_atom_any_text(atom)
             if text.strip():
                 state.archive_extra.append(text)
@@ -2484,6 +2445,7 @@ def reconstruct_slide_body(
     if state.archive_extra:
         archive_lines = tuple(_extract_archive_lines(archive_lines, extra=state.archive_extra))
     slots = _rec_emitted_slots(state.elements)
+    slots.extend(ident for value in state.metadata if (ident := _rec_identity_text(value)))
     archived_identity = _rec_identity_text("".join(archive_lines))
     active_units = 0
     kept_units = 0

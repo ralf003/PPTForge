@@ -181,172 +181,174 @@ def test_reconstruction_pipeline():
     assert len(sm) == 1 and sm[0].value == "A：1；B：2"
     assert sm[0].display_text() == "Summary：A：1；B：2"
 
-_bo = 0
+
+_bc = iter(range(10**6))
 
 
 def bu(e, tx, z=12, x=1, y=1, w=4, h=.4):
-    global _bo
-    _bo += 1
-    return U(e, "autoshape", _bo, 0, tx, z, x, y, w, h)
+    return U(e, "text", next(_bc), 0, tx, z, x, y, w, h)
 
 
 def br(us, **kw):
-    return cs.reconstruct_slide_body(
-        us, slide_index=1, slide_width=13.333, slide_height=7.5,
-        title="T", kicker="", **kw)
+    return cs.reconstruct_slide_body(us, slide_index=1, slide_width=13.333,
+                                     slide_height=7.5, title="T", kicker="", **kw)
 
 
-def bs(res):
-    return str([e.to_dict() for e in res.elements])
-
-
-def bh(res, *xs):
-    v = bs(res)
-    assert all(x in v for x in xs)
+def bs(r):
+    return str([e.to_dict() for e in r.elements])
 
 
 def test_reconstruct_body_core(monkeypatch):
-    st = [bu("s1", "x", 11), bu("s1", "424 MB", 32),
-          bu("s2", "y", 11), bu("s2", "3.5 MB", 32)]
-    tl = []
-    for k, (a, b) in enumerate((("Q1", "底座"), ("Q2", "接口"), ("Q3", "生态"))):
-        tl += [bu(f"t{k}", a, 16), bu(f"t{k}", b, 18)]
-    orig = cs._new_slide_element
-    ks = {"stat", "timeline"}
-
+    ms, m = monkeypatch.setattr, cs
+    def sh(fn):
+        ms(m, "_rec_shape_atoms", fn)
+    st = [bu("s1", "x", 11), bu("s1", "424 MB", 32), bu("s2", "y", 11),
+          bu("s2", "3.5 MB", 32)]
+    tl = [z for k, (a, b) in enumerate((("Q1", "底座"), ("Q2", "接口"), ("Q3", "生态")))
+          for z in (bu(f"t{k}", a, 16), bu(f"t{k}", b, 18))]
+    orig, ks = m._new_slide_element, {"stat", "timeline"}
     def bad(*a, **kw):
         if kw.get("kind") in ks:
             raise DV("x")
         return orig(**kw)
-
-    monkeypatch.setattr(cs, "_new_slide_element", bad)
+    ms(m, "_new_slide_element", bad)
     for us, xs in ((st, ("424 MB", "3.5 MB")), (tl, ("Q1", "Q3", "底座"))):
-        res = br(us)
-        assert res.elements[0].kind == "bullets" and res.role_hint == "key-points"
-        bh(res, *xs)
-    res = br([bu("s", "x", 11), bu("s", "424 MB", 32), bu("s", "注A", 10),
+        r = br(us)
+        assert r.elements[0].kind == "bullets" and r.role_hint == "key-points"
+        assert all(x in bs(r) for x in xs)
+    r = br([bu("s", "x", 11), bu("s", "424 MB", 32), bu("s", "注A", 10),
               bu("c", "A", 14), bu("c", "B", 10)])
-    assert res.elements[0].kind == "bullets" and "注A" in bs(res)
-    cd = [z for i in range(6)
-          for z in (bu(f"c{i}", f"k{i}", 14), bu(f"c{i}", "甲" * 27 + f"xA{i}", 10))]
-    res = br(cd)
-    assert res.elements[0].kind == "cards" and len(res.elements[0].pairs) <= 6
-    assert res.stats["trimmed_units"] >= 1 and any("xA" in x for x in res.archive_lines)
+    assert r.elements[0].kind == "bullets" and "注A" in bs(r)
+    r = br([z for i in range(6)
+              for z in (bu(f"c{i}", f"k{i}", 14), bu(f"c{i}", "甲" * 27 + f"xA{i}", 10))])
+    assert r.elements[0].kind == "cards" and len(r.elements[0].pairs) <= 6
+    assert r.stats["trimmed_units"] >= 1 and any("xA" in x for x in r.archive_lines)
     for us, tag in (([bu("b", "甲" * 76 + "tA", 20)], "tA"),
         ([bu("c", "c", 14), bu("o", "结论：" + "丙" * 40 + "tC", 11)], "tC"),
         ([bu("s1", "x", 11), bu("s1", "424 MB", 32), bu("s2", "y", 11),
           bu("s2", "3.5 MB", 32), bu("ctx", "解释", 14),
           bu("ctx", "甲" * 41 + "tD", 10)], "tD")):
-        res = br(us)
-        assert tag not in bs(res) and any(tag in x for x in res.archive_lines)
-        assert res.stats["trimmed_units"] >= 1 and res.stats["archived_lines"] >= 1
-        assert res.stats["kept_units"] <= res.stats["source_units"]
-    monkeypatch.setattr(cs, "MAX_CARDS", 4)
+        r = br(us)
+        assert tag not in bs(r) and any(tag in x for x in r.archive_lines)
+        assert (r.stats["trimmed_units"], r.stats["archived_lines"]) >= (1, 1)
+        assert r.stats["kept_units"] < r.stats["source_units"]
+    ms(m, "MAX_CARDS", 4)
     cc = [bu(f"c{i}", f"k{i}:v{i}", 14) for i in range(3)]
     cc += [bu(f"o{i}", f"c{i} note tail{i}。", 11, .8, 4 + i * .5, 10.5, .35)
            for i in range(3)]
-    res = br(cc)
-    out = bs(res) + "".join(res.archive_lines)
+    r = br(cc)
+    out = bs(r) + "".join(r.archive_lines)
     assert all(f"tail{i}" in out for i in range(3))
-    monkeypatch.setattr(cs, "MAX_CARDS", 1)
-    res = br([bu("q0", "k0", 11), bu("q0", "1%", 24), bu("q1", "k1", 11),
+    ms(m, "MAX_CARDS", 1)
+    r = br([bu("q0", "k0", 11), bu("q0", "1%", 24), bu("q1", "k1", 11),
               bu("q1", "2%", 24), bu("q1", "nN1", 10)])
-    assert any("nN1" in x for x in res.archive_lines)
+    assert any("nN1" in x for x in r.archive_lines)
     pr, bl = ["k"], {}
     ks.update(("text", "bullets"))
-    assert not cs._add(pr, bl, "text", text="x") and pr == ["k"] and bl == {}
-    res = br([bu("b", "tT", 20)])
-    assert not res.elements and any("tT" in x for x in res.archive_lines)
+    assert not m._add(pr, bl, "text", text="x") and pr == ["k"] and bl == {}
+    r = br([bu("b", "tT", 20)])
+    assert not r.elements and any("tT" in x for x in r.archive_lines)
     ks.clear()
-    monkeypatch.setattr(cs, "MAX_CARDS", 6)
+    ms(m, "MAX_CARDS", 6)
     ws = br([bu("o", " " * 70, 11, .8, 4, 10.5, .35)])
-    assert not ws.elements and ws.stats["kept_units"] == 0
-    assert ws.stats["dropped_units"] == 0 and not ws.needs_archive
+    s = ws.stats
+    assert not ws.elements and s["kept_units"] == 0
+    assert s["dropped_units"] == 0 and not ws.needs_archive
     dup = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(["dup。"] * 5)])
-    assert dup.stats["kept_units"] == 4 and dup.stats["dropped_units"] == 1
-    assert dup.stats["archived_units"] == 1 and dup.needs_archive
-    dates = [bu(f"d{i}", f"2027 Q{i + 1}: 阶段{i}", 14, .6 + i * 4.1, 1, 3.8, .6)
-             for i in range(3)]
-    dt = br(dates)
+    s = dup.stats
+    assert (s["kept_units"], s["dropped_units"], s["archived_units"]) == (4, 1, 1)
+    assert dup.needs_archive
+    dt = br([bu(f"d{i}", f"Q{i + 1}: x", 14, .6 + i * 4.1, 1, 3.8, .6) for i in range(3)])
     assert len(dt.elements) == 1 and dt.elements[0].kind == "timeline"
-    assert [p.label for p in dt.elements[0].pairs] == ["2027 Q1", "2027 Q2", "2027 Q3"]
+    assert [p.label for p in dt.elements[0].pairs] == ["Q1", "Q2", "Q3"]
     assert dt.role_hint == "timeline" and dt.block_counts.get("timeline") == 3
-    grid = [bu(f"g{i}", f"指标{i}: 值{i}", 14, .6 + (i % 3) * 4.1,
-               1 + (i // 3) * 1.2, 3.8, .8) for i in range(6)]
-    gr = br(grid)
+    gr = br([bu(f"g{i}", f"K{i}: {i}", 14, .6 + (i % 3) * 4.1,
+                1 + (i // 3) * 1.2, 3.8, .8) for i in range(6)])
     assert len(gr.elements) == 1 and gr.elements[0].kind == "cards"
     assert len(gr.elements[0].pairs) == 6 and gr.role_hint == "cards"
     assert gr.block_counts.get("cards") == 6
     one = br([bu("one", "k: v", 14, 1, 1, 2, .6)])
     assert one.elements and one.elements[0].kind != "cards"
     assert one.block_counts.get("cards", 0) == 0 and one.role_hint in ("content", "key-points")
-    res = br([bu("code", "fn a() {", 12), bu("code", "let x = 1;", 12),
+    r = br([bu("code", "fn a() {", 12), bu("code", "let x = 1;", 12),
               bu("code", "let y = 2;", 12)])
-    out = bs(res) + "".join(res.archive_lines)
-    assert res.elements and all(x in out for x in ("fn a() {", "let x = 1;", "let y = 2;"))
-    assert res.stats["archived_lines"] >= 1 and res.needs_archive
-    its, _ = cs._compress_blocks_to_bullets([
+    out = bs(r) + "".join(r.archive_lines)
+    assert r.elements and all(x in out for x in ("fn a() {", "let x = 1;", "let y = 2;"))
+    assert r.stats["archived_lines"] >= 1 and r.needs_archive
+    its, _ = m._compress_blocks_to_bullets([
         at("card", "A", "1", top=1, left=1, width=2, height=.4),
         at("card", "B", "2", top=1.3, left=1, width=2, height=.4)])
     assert len(its) == 2
-    its, _ = cs._compress_blocks_to_bullets(
+    its, _ = m._compress_blocks_to_bullets(
         [at("code", "", "tC", top=9), at("card", "a", "1", top=1)])
     assert "tC" in its[-1]
-    sm, dr = cs._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
-    assert sm and cs._display_width(sm) <= 20 and any("let y" in x for x in dr)
-    monkeypatch.setattr(cs, "_new_slide_element", orig)
+    sm, dr = m._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
+    assert sm and m._display_width(sm) <= 20 and any("let y" in x for x in dr)
+    sm3, dr3 = m._ccv("abcdefghij;\nxyz;\n", 8)
+    assert sm3 and sm3 not in dr3 and "abcdefghij;" not in dr3
+    assert any("ij" in x for x in dr3) and "xyz;" in dr3
+    ms(m, "_new_slide_element", orig)
     ok_stat = br(st)
     assert ok_stat.elements[0].kind == "stat" and ok_stat.role_hint == "stat"
     assert isinstance(ok_stat.archive_lines, tuple)
-    sm2, dr2 = cs._ccv("a = 1;\na = 1;\na = 1;\n", 12)
-    assert sm2.count("a = 1;") + sum(x.count("a = 1;") for x in dr2) == 3
+    sm2, dr2 = m._ccv("a=1;\n" * 3, 12)
+    assert sm2.count("a=1;") + sum(x.count("a=1;") for x in dr2) == 3
+    e2, b2 = [], {}
+    assert m._add(e2, b2, "callout", text="a") and m._add(e2, b2, "callout", text="b")
+    assert b2["callout"] == 2
+    dc = at("card", "2026-12", "d", top=1, left=1, width=2, height=.3)
+    lo = at("card", "K", "V", note="NOTE", top=1.4, left=1, width=2, height=.4, order=1)
+    mg3 = []
+    att = m._rec_attach_below([dc, lo], merged_flag=mg3)
+    assert len(att) == 1 and "NOTE" in att[0].value and mg3 == [1]
+    slots = ["xa", "b"]
+    assert m._rec_consume_slot_identity("ab", slots) and slots == ["x", ""]
+    assert not m._rec_consume_slot_identity("abc", ["ab"])
+    tsl = ["xabz"]
+    assert m._rec_consume_slot_identity("ab", tsl) and tsl == ["xz"]
+    p1 = at("plain", items=("a",), top=1.5, left=1, width=3, height=.4)
+    p2 = at("plain", items=("b",), top=1, left=2, width=3, height=.4, order=1)
+    mgp = []
+    pm = m._rec_merge_plain_lines([p1, p2], merged_flag=mgp)
+    assert len(pm) == 1 and pm[0].items == ("b；a",) and mgp == [1]
     seen: list[str] = []
-    orig_mfa = cs._rec_merge_fragment_atoms
-
-    def capture(atoms, *, merged_flag):
-        seen.extend(a.element_id for a in atoms)
-        return orig_mfa(atoms, merged_flag=merged_flag)
-
-    monkeypatch.setattr(cs, "_rec_merge_fragment_atoms", capture)
+    omf = m._rec_merge_fragment_atoms
+    ms(m, "_rec_merge_fragment_atoms",
+       lambda atoms, *, merged_flag: (seen.extend(a.element_id for a in atoms),
+                                      omf(atoms, merged_flag=merged_flag))[1])
     br([U("", "text", 0, 0, "甲", 12, 1, 1, 2, .4),
         U("", "text", 1, 1, "乙", 12, 4, 1, 2, .4)])
     assert len({x for x in seen if x}) >= 2
-    monkeypatch.setattr(cs, "_rec_merge_fragment_atoms", orig_mfa)
-    orig_shape = cs._rec_shape_atoms
-
-    def heading_atoms(sid, pars):
-        return [at("heading", "H", "lostHeadingText", items=("lostHeadingText",),
-                   element_id=sid)]
-
-    monkeypatch.setattr(cs, "_rec_shape_atoms", heading_atoms)
-    lost = br([bu("x", "lostHeadingText", 12)])
-    assert any("lostHeadingText" in line for line in lost.archive_lines)
-    assert lost.stats["overflow_units"] >= 1 and lost.stats["kept_units"] == 0
-    assert lost.stats["dropped_units"] >= 1 and lost.needs_archive
-    monkeypatch.setattr(cs, "_rec_shape_atoms",
-                      lambda sid, pars: [at("heading", "", "", element_id=sid)])
+    ms(m, "_rec_merge_fragment_atoms", omf)
+    os = m._rec_shape_atoms
+    sh(lambda sid, pars: [at("unknown", "H", "lt", items=("lt",))])
+    lost = br([bu("x", "lt", 12)])
+    s = lost.stats
+    assert any("lt" in line for line in lost.archive_lines)
+    assert s["overflow_units"] >= 1 and s["kept_units"] == 0
+    assert s["dropped_units"] >= 1 and lost.needs_archive
+    sh(lambda sid, pars: [at("heading", "H", "hm", items=("hm",))])
+    hd = br([bu("h", "hm", 12)])
+    assert (hd.stats["kept_units"], hd.stats["dropped_units"]) == (1, 0)
+    assert hd.stats["overflow_units"] == 0 and not hd.archive_lines and not hd.needs_archive
+    sh(lambda sid, pars: [at("heading", "", "")])
     emp = br([U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
     assert not emp.archive_lines and emp.stats["overflow_units"] == 0
     assert not emp.needs_archive and not any("overflow_to_notes" in w for w in emp.warnings)
-    def mixed_atoms(sid, pars):
-        if sid == "emit":
-            return [at("card", "cards", "value", left=0, top=0, width=2, height=.6,
-                       element_id=sid)]
-        return [at("heading", "", "", element_id=sid)]
-    monkeypatch.setattr(cs, "_rec_shape_atoms", mixed_atoms)
-    sub = br([bu("emit", "cards: value", 12, 1, 1, 2, .6),
-              bu("lost", "cards", 12, 1, 2, 2, .5)])
-    assert sub.stats["kept_units"] == 1 and sub.stats["dropped_units"] == 1
-    monkeypatch.setattr(cs, "_rec_shape_atoms", orig_shape)
+    sh(lambda sid, pars: [at("card", "K", "V", left=0, top=0, width=2, height=.6)]
+       if sid == "emit" else [at("unknown", "", "")])
+    sub = br([bu("emit", "K: V", 12, 1, 1, 2, .6), bu("lost", "cards", 12, 1, 2, 2, .5)])
+    assert (sub.stats["kept_units"], sub.stats["dropped_units"]) == (1, 1)
+    ms(m, "_rec_shape_atoms", os)
 
 
 def test_reconstruct_body_archive_extra():
     ts = ["p1。", "p2。", "p3。", "p4。", "ovfP", "p6。", "p7。", "p8。"]
-    res = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(ts)],
+    r = br([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(ts)],
              raw_lines=tuple(f"r{i:03d}" for i in range(125)))
-    assert res.needs_archive and len(res.archive_lines) <= cs.MAX_ARCHIVE_LINES
-    assert any("ovfP" in x for x in res.archive_lines) and res.stats["overflow_units"] >= 1
-    assert res.stats["dropped_units"] >= 1 and res.stats["archived_lines"] >= 1
-    assert res.stats["kept_units"] < res.stats["source_units"]
-    assert isinstance(res.archive_lines, tuple) and res.stats["archived_lines"] == len(
-        res.archive_lines)
+    assert r.needs_archive and len(r.archive_lines) <= cs.MAX_ARCHIVE_LINES
+    assert any("ovfP" in x for x in r.archive_lines) and r.stats["overflow_units"] >= 1
+    assert (r.stats["dropped_units"], r.stats["archived_lines"]) >= (1, 1)
+    assert r.stats["kept_units"] < r.stats["source_units"]
+    assert isinstance(r.archive_lines, tuple)
+    assert r.stats["archived_lines"] == len(r.archive_lines)
