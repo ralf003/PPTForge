@@ -271,3 +271,62 @@ def test_statement_split_narrow_clamps_text_within_rows() -> None:
         for item in (label, value, note):
             assert style.est(item.text, item.w, item.size_px, item.line_height) <= item.h + 0.01
     assert "…" in labels[0].text and "…" in values[0].text and "…" in notes[0].text
+
+
+def test_cover_title_word_wrap_preserves_tokens_and_fits() -> None:
+    for sid, max_h in (("editorial", 460.0), ("swiss", 430.0)):
+        ctx = ht._build_context(
+            sid, load_html_template(sid), density="standard", cover_density="standard"
+        )
+        style = ht._STYLE_RENDERERS[sid](
+            ctx, DeckOutline(title="T", slides=(SlideSpec(role="cover", title="C"),))
+        )
+        for title_text in (
+            "Design systems turn semantic structure into editable native objects",
+            "Design systems turn structure:\ninto editable native objects",
+        ):
+            canvas = _cv()
+            style.layout_cover(canvas, SlideSpec(role="cover", title=title_text), 0, 7)
+            title = next(t for t in canvas.texts if t.role == "title")
+            top = int(style.layout["cover_title_top_px"])
+            assert "\n" in title.text
+            assert title.text.replace("\n", " ") == title_text.replace("\n", " ")
+            assert all(
+                ht._line_width_px(line, float(title.size_px)) <= title.w * 0.96 + 0.01
+                for line in title.text.split("\n")
+            )
+            assert style.est(
+                title.text, title.w, title.size_px, title.line_height
+            ) <= title.h + 0.01
+            assert title.y + title.h <= top + max_h + 0.01
+
+
+def test_fit_text_box_tiny_height_returns_empty_and_statement_skips_zero() -> None:
+    style = _ctx_style()
+    shown, _, shown_h = style._fit_text_box(
+        "很长的文本", 40.0, 5.0, style.type["caption"], style.type["footnote"], 1.2
+    )
+    assert shown == "" and shown_h == 0.0
+    canvas = _cv()
+    style.statement_split(
+        canvas,
+        SlideElement(kind="text", text="主张"),
+        SlideElement(kind="kv", pairs=(
+            LabelValue(
+                label="长标签内容用于测试", value="长值内容用于测试", note="长注释内容用于测试"
+            ),
+            LabelValue(label="标签二", value="值", note="注释"),
+            LabelValue(label="标签三", value="值", note="注释"),
+            LabelValue(label="标签四", value="值", note="注释"),
+        )),
+        100.0, 100.0, 420.0, 280.0,
+    )
+    ledger = [
+        t for t in canvas.texts
+        if t.role in ("statement-split-label", "statement-split-value", "statement-split-note")
+    ]
+    assert ledger
+    for item in ledger:
+        assert item.h > 0.0
+        assert item.y + item.h <= 100.0 + 280.0 + 0.01
+        assert style.est(item.text, item.w, item.size_px, item.line_height) <= item.h + 0.01

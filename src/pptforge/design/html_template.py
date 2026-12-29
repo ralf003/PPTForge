@@ -1408,23 +1408,51 @@ class _BaseStyle:
             size = self.fit(title, width, max_h, self.type["cover_title"], 1, line_height)
         if _wrapped_line_count(title, width, float(size), 0.0) <= 1:
             return title, size
+        broken = self._wrap_title_text(title, width, size)
+        if self.est(broken, width, size, line_height) > max_h:
+            size = self.fit(broken, width, max_h, self.type["cover_title"], 1, line_height)
+            broken = self._wrap_title_text(title, width, size)
+            while size > 1 and self.est(broken, width, size, line_height) > max_h:
+                size -= 1
+                broken = self._wrap_title_text(title, width, size)
+        return broken, size
+
+    def _wrap_title_text(self, text: str, width: float, size: int) -> str:
         limit = max(1.0, width * 0.96)
-        lines: list[str] = []
-        cur = ""
-        for ch in title:
-            if cur and _line_width_px(cur + ch, float(size)) > limit:
-                lines.append(cur)
-                cur = ch
-            else:
-                cur += ch
-        if cur:
-            lines.append(cur)
-        return "\n".join(lines), size
+        out: list[str] = []
+        for para in text.split("\n"):
+            if not para:
+                out.append("")
+                continue
+            start = 0
+            while start < len(para):
+                rest = para[start:]
+                if _line_width_px(rest, float(size)) <= limit:
+                    out.append(rest)
+                    break
+                end = len(rest)
+                while end > 1 and _line_width_px(rest[:end], float(size)) > limit:
+                    end -= 1
+                cut = end
+                for i in range(end, 0, -1):
+                    if rest[i - 1] in (" ", "-"):
+                        cut = i
+                        break
+                cut = max(1, cut)
+                piece = rest[:cut].rstrip()
+                if piece:
+                    out.append(piece)
+                start += cut
+                while start < len(para) and para[start] == " ":
+                    start += 1
+        return "\n".join(out)
 
     def _fit_text_box(
         self, text: str, width: float, max_h: float, max_px: int, min_px: int,
         line_height: float,
     ) -> tuple[str, int, float]:
+        if max_h <= 0:
+            return "", max_px, 0.0
         size = self.fit(text, width, max_h, max_px, min_px, line_height)
         line = text
         if self.est(line, width, size, line_height) > max_h + 0.01:
@@ -1437,8 +1465,12 @@ class _BaseStyle:
                 else:
                     hi = mid - 1
             line = line[:lo].rstrip() + "…" if lo else ""
+        if not line:
+            return "", size, 0.0
         height = min(max_h, self.fit_height(line, width, size, line_height, max_h=max_h))
-        return line, size, (height if line else 0.0)
+        if self.est(line, width, size, line_height) > height + 0.01:
+            return "", size, 0.0
+        return line, size, height
 
     def _split_quote_clause(self, text: str) -> str:
         if "\n" in text:
@@ -1825,11 +1857,12 @@ class _BaseStyle:
             label_text, label_size, label_h = self._fit_text_box(
                 pair.label, tw, row_h * 0.30, T["caption"], T["footnote"], 1.2
             )
-            s.text(
-                tx, ry + pad, tw, label_h, label_text, font="mono", size=label_size,
-                color="ink", weight=W["label"], line_height=1.2,
-                role="statement-split-label",
-            )
+            if label_text and label_h > 0:
+                s.text(
+                    tx, ry + pad, tw, label_h, label_text, font="mono", size=label_size,
+                    color="ink", weight=W["label"], line_height=1.2,
+                    role="statement-split-label",
+                )
             vtop = ry + pad + label_h + self.d(4)
             note_text, _, nh = (
                 self._fit_text_box(
@@ -1837,17 +1870,22 @@ class _BaseStyle:
                 )
                 if pair.note else ("", T["footnote"], 0.0)
             )
-            avail = max(1.0, ry + row_h - vtop - pad - (nh + self.d(4) if nh > 0 else 0.0))
-            value_text, vs, vh = self._fit_text_box(
-                pair.value, tw, avail, T["item_name"], T["footnote"], 1.28
-            )
-            s.text(
-                tx, vtop, tw, vh, value_text, font="body", size=vs, color="ink",
-                weight=W["strong"], line_height=1.28, role="statement-split-value",
-            )
-            if note_text:
+            note_y = ry + row_h - pad - nh
+            value_limit = (note_y - self.d(4)) if note_text and nh > 0 else (ry + row_h - pad)
+            avail = value_limit - vtop
+            value_text, vs, vh = ("", T["item_name"], 0.0)
+            if avail > 0:
+                value_text, vs, vh = self._fit_text_box(
+                    pair.value, tw, avail, T["item_name"], T["footnote"], 1.28
+                )
+            if value_text and vh > 0:
                 s.text(
-                    tx, ry + row_h - pad - nh, tw, nh, note_text, font="mono",
+                    tx, vtop, tw, vh, value_text, font="body", size=vs, color="ink",
+                    weight=W["strong"], line_height=1.28, role="statement-split-value",
+                )
+            if note_text and nh > 0 and note_y >= vtop:
+                s.text(
+                    tx, note_y, tw, nh, note_text, font="mono",
                     size=T["footnote"], color="ink", weight=W["body"],
                     line_height=1.3, role="statement-split-note",
                 )
