@@ -293,9 +293,9 @@ def test_reconstruct_slide_body_advanced(monkeypatch):
     def H(fn, us):
         ms(m, "_rec_shape_atoms", fn if callable(fn) else lambda s, p: fn)
         return B(us)
-    st = [u("s1", "x", 11), u("s1", "424 MB", 32), u("s2", "y", 11),
-          u("s2", "3.5 MB", 32)]
-    tl = [z for k, (a, b) in enumerate((("Q1", "底座"), ("Q2", "接口"), ("Q3", "生态")))
+    st = [u("s1", "x", 11), u("s1", "4%", 32), u("s2", "y", 11),
+          u("s2", "3%", 32)]
+    tl = [z for k, (a, b) in enumerate((("Q1", "A"), ("Q2", "B"), ("Q3", "C")))
           for z in (u(f"t{k}", a, 16), u(f"t{k}", b, 18))]
     og, ks = m._new_slide_element, {"stat", "timeline"}
     def bad(*a, **kw):
@@ -303,20 +303,20 @@ def test_reconstruct_slide_body_advanced(monkeypatch):
             raise DV("x")
         return og(**kw)
     ms(m, "_new_slide_element", bad)
-    for us, xs in ((st, ("424 MB", "3.5 MB")), (tl, ("Q1", "Q3", "底座"))):
+    for us, xs in ((st, ("4%", "3%")), (tl, ("Q1", "Q3", "A"))):
         r = B(us)
         assert r.elements[0].kind == "bullets" and r.role_hint == "key-points" and h(r, *xs)
-    r = B([u("s", "x", 11), u("s", "424 MB", 32), u("s", "注A", 10),
+    r = B([u("s", "x", 11), u("s", "4%", 32), u("s", "N", 10),
             u("c", "A", 14), u("c", "B", 10)])
-    assert r.elements[0].kind == "bullets" and h(r, "注A")
+    assert r.elements[0].kind == "bullets" and h(r, "N")
     r = B([z for i in range(6)
             for z in (u(f"c{i}", f"k{i}", 14), u(f"c{i}", "甲" * 27 + f"xA{i}", 10))])
     assert r.elements[0].kind == "cards" and len(r.elements[0].pairs) <= 6
     assert r.stats["trimmed_units"] >= 1 and any("xA" in x for x in r.archive_lines)
     for us, tag in (([u("b", "甲" * 76 + "tA", 20)], "tA"),
         ([u("c", "c", 14), u("o", "结论：" + "丙" * 40 + "tC", 11)], "tC"),
-        ([u("s1", "x", 11), u("s1", "424 MB", 32), u("s2", "y", 11),
-          u("s2", "3.5 MB", 32), u("ctx", "解释", 14),
+        ([u("s1", "x", 11), u("s1", "4%", 32), u("s2", "y", 11),
+          u("s2", "3%", 32), u("ctx", "EX", 14),
           u("ctx", "甲" * 41 + "tD", 10)], "tD")):
         r = B(us)
         assert tag not in bs(r) and any(tag in x for x in r.archive_lines)
@@ -420,11 +420,19 @@ def test_reconstruct_slide_body_advanced(monkeypatch):
     assert h(cp, "i", "n") and cp.stats["overflow_units"] == 0
     assert cp.stats["merged_units"] == 4 and not cp.needs_archive
     ms(m, "_rec_shape_atoms", osh)
-    ts = ["p1。", "p2。", "p3。", "p4。", "ovp", "p6。", "p7。", "p8。"]
+    s2 = m._BodyRenderState()
+    m._rec_render_card_branch([at("card", "", "x=1;\n" * 80)], s2, 6)
+    assert s2.els[0].kind == "bullets" and len(s2.els[0].items) >= 2
+    s3 = m._BodyRenderState()
+    m._rec_render_card_branch(
+        [at("card", "", "v"), at("code", "L", "x=1;", note="N", order=1)], s3, 6)
+    assert all(k in str([e.to_dict() for e in s3.els]) + "".join(s3.ex)
+               for k in ("L", "N"))
+    ts = ["a。", "b。", "c。", "d。", "v", "f。", "g。", "h。"]
     r = B([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(ts)],
            raw_lines=tuple(f"r{i:03d}" for i in range(125)))
     assert r.needs_archive and len(r.archive_lines) <= cs.MAX_ARCHIVE_LINES
-    assert any("ovp" in x for x in r.archive_lines) and r.stats["overflow_units"] >= 1
+    assert any("v" in x for x in r.archive_lines) and r.stats["overflow_units"] >= 1
     assert (r.stats["dropped_units"], r.stats["archived_lines"]) >= (1, 1)
     assert r.stats["kept_units"] < r.stats["source_units"] and isinstance(r.archive_lines, tuple)
     assert r.stats["archived_lines"] == len(r.archive_lines)

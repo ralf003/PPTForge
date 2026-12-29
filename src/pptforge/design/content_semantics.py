@@ -2092,18 +2092,16 @@ def _rec_render_card_branch(cd, st, mc):
         items = []
         for a in cd:
             if a.kind == "code":
-                val = _join_parts([a.value, *a.items], "；")
+                val = _join_parts([a.label, a.value, a.note, *a.items], "；")
                 if val:
                     val, dl = _ccv(val, _CODE_SUMMARY_UNITS)
                     st.overflow_lines += len(dl)
                     st.ex.extend(dl)
-                    if val.strip():
+                    if (val := val.strip()):
                         items.append(val)
-            else:
-                text = _rec_atom_any_text(a)
-                if text.strip():
-                    items.append(text)
-        return _rec_emit_items(items, st)
+            elif (text := _rec_atom_any_text(a)).strip():
+                items.append(text)
+        return _rec_emit_items(_split_items(items), st)
     pairs = []
     for a in cd:
         value, note = _join_parts([a.value, *a.items], "；"), a.note.strip()
@@ -2279,9 +2277,9 @@ def _rec_render_stat_branch(sa, oa, pi, st, mc):
 
 
 def _rec_is_timeline_layout(cd, pi, mc):
-    return (not pi and 3 <= len(cd) <= mc
-            and all(a.kind == "card" and _REC_DATE_LABEL_RE.match(a.label.strip()) for a in cd)
-            and len(_rec_group_rows(cd)) == 1)
+    return (not pi and 3 <= len(cd) <= mc and all(
+        a.kind == "card" and _REC_DATE_LABEL_RE.match(a.label.strip()) for a in cd)
+        and len(_rec_group_rows(cd)) == 1)
 
 
 def _rec_render_timeline_branch(cd, st, mc):
