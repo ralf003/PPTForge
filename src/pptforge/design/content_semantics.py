@@ -1818,6 +1818,7 @@ def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, 
     rl = "content"
     bl: dict[str, int] = {}
     ov = len(vl)
+    ut = cp = False
     sa = [a for a in cd if a.kind == "stat"]
     ns = [a for a in cd if a.kind != "stat"]
     tot = len(cd) + len(p0)
@@ -1847,6 +1848,7 @@ def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, 
                 tr += 1
                 vl.append(ctail)
         if not _add(el, bl, "stat", pairs=ps, text=et):
+            cp = True
             fi, ao, at = _fallback_bullet_items(ps, overflow_notes=vl,
                                                     extra_items=(et,) if et else ())
             ov += ao
@@ -1865,7 +1867,9 @@ def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, 
         tr += t
         if _add(el, bl, "timeline", pairs=ps):
             rl = "timeline"
+            ut = True
         else:
+            cp = True
             fi, ao, at = _fallback_bullet_items(ps, overflow_notes=vl)
             ov += ao
             tr += at
@@ -1892,6 +1896,7 @@ def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, 
         if all(a.kind in ("card", "code") for a in cd) and _add(el, bl, "cards", pairs=ps):
             rl = "cards" if len(ps) >= 2 else "content"
         if not el:
+            cp = True
             pi = _split_items([_pair_bullet_text(p) for p in ps])
             pi, o = _cap_items(pi, vl)
             ov += o
@@ -1915,6 +1920,7 @@ def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, 
             if rh:
                 rl = rh
     else:
+        cp = True
         if tot <= MAX_PAGE_BLOCKS:
             mi: list[str] = []
             for a in sorted([*cd, *pl], key=lambda a: (a.top, a.left, a.order)):
@@ -1950,7 +1956,7 @@ def reconstruct_slide_body( units: Sequence[SemanticUnit], *, slide_index: int, 
     ar = _extract_archive_lines(raw_lines)
     mg = sum(mf)
     ov = max(ov, len(vl))
-    nd = bool(sk or duplicate_count or ov or tr)
+    nd = bool(sk or duplicate_count or ov or tr or sd or ut or cp)
     st: dict[str, Any] = {
         "slide": slide_index, "source_units": len(units), "kept_units": len(units),
         "skipped": sk, "duplicate_units": duplicate_count, "merged_units": mg,
