@@ -77,11 +77,10 @@ jobs:
           fi
           echo "泄漏扫描通过"
 
-  # 渲染逐页回看：依赖 apt 安装 LibreOffice，环境抖动不得阻断核心质量结论
+  # 渲染逐页回看：依赖 apt 安装 LibreOffice；失败必须阻断并触发失败工单，禁止静默降级
   render-preview:
     needs: quality
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -94,11 +93,24 @@ jobs:
         # 加有界超时，让镜像卡死快速失败而不是吃满总预算。
         timeout-minutes: 15
         run: |
-          sudo apt-get update -qq \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=30
-          sudo apt-get install -y -qq --no-install-recommends \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-            libreoffice-impress poppler-utils fonts-noto-cjk
+          # apt 网络偶发卡死：每步加有界超时并重试一次，避免吃满 15 分钟。
+          apt_update() {
+            timeout 180 sudo apt-get update -qq \
+              -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          }
+          apt_install() {
+            timeout 480 sudo apt-get install -y -qq --no-install-recommends \
+              -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
+              libreoffice-impress poppler-utils fonts-noto-cjk
+          }
+          if ! apt_update; then
+            echo "apt-get update 超时/失败，重试一次" >&2
+            apt_update
+          fi
+          if ! apt_install; then
+            echo "apt-get install 超时/失败，重试一次" >&2
+            apt_install
+          fi
           # CJK 字体缺失会让渲染出现豆腐块/假视觉结果：安装后显式验证中文字体可用。
           fc-match "Microsoft YaHei"
           if ! fc-list :lang=zh family | grep -qi "Noto"; then

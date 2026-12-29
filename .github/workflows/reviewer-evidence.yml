@@ -1,4 +1,4 @@
-# Adapted from change-harness templates/hosts/reviewers/github-reviewer.yml@83e35bb65f31efac88f084267e5167d001dac64c
+# Adapted from change-harness templates/hosts/reviewers/github-reviewer.yml@8a1b8f0f6401da19b1c1e391b2bdb19204477fb7
 # for ralf003/PPTForge: two seats (primary=kilo-cloud, adversarial=workbuddy-code-cli),
 # matching root/seat-roster.json. CHANGE_HARNESS_REPO/REF are pinned repo variables.
 
@@ -58,101 +58,35 @@ jobs:
           CONSUMER="$GITHUB_WORKSPACE/consumer"
           git -C "$CONSUMER" fetch --no-tags origin "$HEAD_SHA"
           git -C "$CONSUMER" cat-file -e "$HEAD_SHA^{commit}"
-          MERGE_BASE_SHA="$(git -C "$CONSUMER" merge-base "$BASE_SHA" "$HEAD_SHA")"
-          case "$MERGE_BASE_SHA" in (*[!0-9a-f]*|'') echo "invalid merge-base sha" >&2; exit 1;; esac
-          test "${#MERGE_BASE_SHA}" -eq 40
           TREE_SHA="$(git -C "$CONSUMER" rev-parse "$HEAD_SHA^{tree}")"
-          case "$TREE_SHA" in (*[!0-9a-f]*|'') echo "invalid tree sha" >&2; exit 1;; esac
-          test "${#TREE_SHA}" -eq 40
           POLICY_PATH="${CHANGE_HARNESS_POLICY_PATH:-policies/consumer.policy.json}"
           if [ ! -f "$CONSUMER/$POLICY_PATH" ]; then
             echo "missing policy file: $POLICY_PATH (set vars.CHANGE_HARNESS_POLICY_PATH)" >&2
             exit 1
           fi
           POLICY_DIGEST=$(PYTHONPATH="$GITHUB_WORKSPACE/change-harness-tools/src" python3 -c 'import sys; from change_harness.policy import load_policy; from change_harness.verification.verify import digest; print(digest(load_policy(sys.argv[1])))' "$CONSUMER/$POLICY_PATH")
+          export TREE_SHA POLICY_DIGEST
           mkdir -p "$RUNNER_TEMP/review-request"
-          SUBJECT_EVIDENCE_JSON="$RUNNER_TEMP/subject-evidence.json"
           python3 "$GITHUB_WORKSPACE/change-harness-tools/scripts/subject_evidence.py" \
             --repo "$CONSUMER" \
             --base "$BASE_SHA" \
             --head "$HEAD_SHA" \
             --baseline merge-base \
-            --out "$SUBJECT_EVIDENCE_JSON"
-          DIFF_PATH="$RUNNER_TEMP/review-request/change.diff"
-          git -C "$CONSUMER" diff --binary --no-ext-diff --no-textconv \
-            "$MERGE_BASE_SHA" "$HEAD_SHA" > "$DIFF_PATH"
-          export MERGE_BASE_SHA TREE_SHA POLICY_DIGEST SUBJECT_EVIDENCE_JSON DIFF_PATH
-          python3 - "$RUNNER_TEMP/review-request/request.json" <<'PY'
-          import hashlib
+            --out "$RUNNER_TEMP/subject-evidence.json" \
+            --reviewer-binding-out "$RUNNER_TEMP/reviewer-binding.json" \
+            --binding-repo "$REPO" \
+            --binding-change-id "$PR_NUMBER" \
+            --binding-base-sha "$BASE_SHA" \
+            --binding-head-sha "$HEAD_SHA"
+          git -C "$CONSUMER" diff --no-ext-diff --no-textconv --binary \
+            "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/review-request/change.diff"
+          python3 - "$RUNNER_TEMP/review-request/request.json" "$RUNNER_TEMP/reviewer-binding.json" <<'PY'
           import json
           import os
-          import re
           import sys
 
-          def fail(message: str) -> None:
-              raise SystemExit("reviewer-evidence: " + message)
-
-          with open(os.environ["SUBJECT_EVIDENCE_JSON"], encoding="utf-8") as handle:
-              subject = json.load(handle)
-          if not isinstance(subject, dict):
-              fail("subject evidence must be a JSON object")
-          expected = {
-              "schema": "change-harness/subject-evidence/v0.1",
-              "baseline": "merge-base",
-              "base_input_sha": os.environ["BASE_SHA"],
-              "base_sha": os.environ["MERGE_BASE_SHA"],
-              "head_sha": os.environ["HEAD_SHA"],
-              "tree_sha": os.environ["TREE_SHA"],
-          }
-          for key, expected_value in expected.items():
-              if subject.get(key) != expected_value:
-                  fail(f"subject evidence {key} mismatch: {subject.get(key)!r} != {expected_value!r}")
-          with open(os.environ["DIFF_PATH"], "rb") as handle:
-              diff = handle.read()
-          if not diff:
-              fail("change.diff is empty")
-          if subject.get("patch_digest") != "sha256:" + hashlib.sha256(diff).hexdigest():
-              fail("change.diff does not match subject evidence patch_digest")
-          files = subject.get("files")
-          if not isinstance(files, list) or not files:
-              fail("subject evidence files must be a non-empty list")
-          status_pattern = re.compile(r"^[ADMTUXB](?:[0-9]+)?$")
-          paths = []
-          for item in files:
-              if not isinstance(item, dict):
-                  fail("subject evidence file entry must be an object")
-              if set(item) != {"path", "status"}:
-                  fail("subject evidence file entries must contain only path and status")
-              status = item.get("status")
-              if not isinstance(status, str) or status.startswith(("R", "C")):
-                  fail(f"rename/copy entries are not supported by the pinned enforce digest contract: {status!r}")
-              if not status_pattern.fullmatch(status):
-                  fail(f"invalid subject evidence status: {status!r}")
-              path = item.get("path")
-              if not isinstance(path, str) or not path:
-                  fail(f"invalid subject evidence path: {path!r}")
-              paths.append(path)
-          if not paths or paths != sorted(set(paths)):
-              fail("subject evidence paths must be sorted and unique")
-          # change-harness-enforce (pinned 83e35bb6) recomputes this exact
-          # projection from its own authoritative subject evidence and rejects
-          # any other evidence_bundle_digest as BINDING_MISMATCH. The
-          # projection commits the repository, PR, base/head commits, head tree
-          # and canonical changed paths; the validated diff matches
-          # subject.patch_digest and policy_digest is signed separately in the
-          # same reviewer attestation. Regenerate both sides if the upstream
-          # digest contract changes.
-          binding = {
-              "repo": os.environ["REPO"],
-              "change_id": os.environ["PR_NUMBER"],
-              "base_sha": os.environ["BASE_SHA"],
-              "head_sha": os.environ["HEAD_SHA"],
-              "tree_sha": os.environ["TREE_SHA"],
-              "paths": paths,
-          }
-          canonical = json.dumps(
-              binding, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-          ).encode("utf-8")
+          with open(sys.argv[2], encoding="utf-8") as handle:
+              binding = json.load(handle)
           document = {
               "schema": "change-harness/reviewer-request/v0.1",
               "repo": os.environ["REPO"],
@@ -161,7 +95,7 @@ jobs:
               "head_sha": os.environ["HEAD_SHA"],
               "tree_sha": os.environ["TREE_SHA"],
               "policy_digest": os.environ["POLICY_DIGEST"],
-              "evidence_bundle_digest": "sha256:" + hashlib.sha256(canonical).hexdigest(),
+              "evidence_bundle_digest": binding["evidence_bundle_digest"],
           }
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump(document, handle, indent=2, sort_keys=True)
@@ -246,49 +180,36 @@ jobs:
             --cosign /tmp/cosign \
             --signing-backend node
 
-      - name: Normalize signed reviewer attestation
+      - name: Normalize signed reviewer evidence
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP/reviewer-output/attestation.json" <<'PY'
           import base64
           import json
-          import pathlib
           import sys
+          from pathlib import Path
 
-          path = pathlib.Path(sys.argv[1])
+          path = Path(sys.argv[1])
           raw = json.loads(path.read_text(encoding="utf-8"))
-          if "payloadType" in raw or "payload" in raw:
-              if raw.get("payloadType") != "application/vnd.in-toto+json":
-                  raise SystemExit("reviewer attestation payloadType is not supported")
-              payload = raw.get("payload")
+          if isinstance(raw, dict) and raw.get("payloadType") and raw.get("payload"):
+              payload = json.loads(base64.b64decode(raw["payload"], validate=True))
               signatures = raw.get("signatures")
-              if not isinstance(payload, str):
-                  raise SystemExit("reviewer attestation payload is missing")
-              if not isinstance(signatures, list) or len(signatures) != 1:
-                  raise SystemExit("reviewer attestation must carry exactly one signature")
+              if not isinstance(signatures, list) or not signatures:
+                  raise SystemExit("signed attestation envelope has no signature")
               signature = signatures[0]
-              if not isinstance(signature, dict):
-                  raise SystemExit("reviewer attestation signature is invalid")
-              sig = signature.get("sig")
-              keyid = signature.get("keyid")
-              if not isinstance(sig, str) or not sig:
-                  raise SystemExit("reviewer attestation signature is empty")
-              decoded = json.loads(base64.b64decode(payload, validate=True))
-              if not isinstance(decoded, dict):
-                  raise SystemExit("reviewer attestation payload must be an object")
-              document = dict(decoded)
-              document["signature"] = sig
-              if isinstance(keyid, str) and keyid:
-                  document["key_id"] = keyid
-          elif "signature" in raw:
+              payload["signature"] = signature.get("sig", "")
+              if signature.get("keyid"):
+                  payload["key_id"] = signature["keyid"]
+              document = [payload]
+          elif isinstance(raw, list):
               document = raw
           else:
-              raise SystemExit("reviewer attestation has unsupported shape")
+              raise SystemExit("unsupported reviewer attestation shape")
           path.write_text(
-              json.dumps([document], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+              json.dumps(document, sort_keys=True, indent=2) + "\n",
+              encoding="utf-8",
           )
           PY
-
       - name: Upload signed reviewer evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -404,49 +325,36 @@ jobs:
             --cosign /tmp/cosign \
             --signing-backend node
 
-      - name: Normalize signed reviewer attestation
+      - name: Normalize signed reviewer evidence
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP/reviewer-output/attestation.json" <<'PY'
           import base64
           import json
-          import pathlib
           import sys
+          from pathlib import Path
 
-          path = pathlib.Path(sys.argv[1])
+          path = Path(sys.argv[1])
           raw = json.loads(path.read_text(encoding="utf-8"))
-          if "payloadType" in raw or "payload" in raw:
-              if raw.get("payloadType") != "application/vnd.in-toto+json":
-                  raise SystemExit("reviewer attestation payloadType is not supported")
-              payload = raw.get("payload")
+          if isinstance(raw, dict) and raw.get("payloadType") and raw.get("payload"):
+              payload = json.loads(base64.b64decode(raw["payload"], validate=True))
               signatures = raw.get("signatures")
-              if not isinstance(payload, str):
-                  raise SystemExit("reviewer attestation payload is missing")
-              if not isinstance(signatures, list) or len(signatures) != 1:
-                  raise SystemExit("reviewer attestation must carry exactly one signature")
+              if not isinstance(signatures, list) or not signatures:
+                  raise SystemExit("signed attestation envelope has no signature")
               signature = signatures[0]
-              if not isinstance(signature, dict):
-                  raise SystemExit("reviewer attestation signature is invalid")
-              sig = signature.get("sig")
-              keyid = signature.get("keyid")
-              if not isinstance(sig, str) or not sig:
-                  raise SystemExit("reviewer attestation signature is empty")
-              decoded = json.loads(base64.b64decode(payload, validate=True))
-              if not isinstance(decoded, dict):
-                  raise SystemExit("reviewer attestation payload must be an object")
-              document = dict(decoded)
-              document["signature"] = sig
-              if isinstance(keyid, str) and keyid:
-                  document["key_id"] = keyid
-          elif "signature" in raw:
+              payload["signature"] = signature.get("sig", "")
+              if signature.get("keyid"):
+                  payload["key_id"] = signature["keyid"]
+              document = [payload]
+          elif isinstance(raw, list):
               document = raw
           else:
-              raise SystemExit("reviewer attestation has unsupported shape")
+              raise SystemExit("unsupported reviewer attestation shape")
           path.write_text(
-              json.dumps([document], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+              json.dumps(document, sort_keys=True, indent=2) + "\n",
+              encoding="utf-8",
           )
           PY
-
       - name: Upload signed reviewer evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
