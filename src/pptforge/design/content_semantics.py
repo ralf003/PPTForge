@@ -1795,15 +1795,15 @@ def reconstruct_slide_atoms(
 
 
 MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
-_BODY_CODE_SUMMARY_UNITS, _BODY_STAT_VALUE_UNITS, _BODY_CARD_VALUE_UNITS = 46, 60, 26
+_CODE_SUMMARY_UNITS, _STAT_VALUE_UNITS, _CARD_VALUE_UNITS = 46, 60, 26
 _BODY_CARD_MANY_PAIRS, _BODY_CARD_LINES_MANY, _BODY_CARD_LINES_STD = 5, 2, 3
 _BODY_GAP_MIN, _BODY_ATTACH_GAP_MAX, _BODY_ATTACH_DATE_GAP_MAX = -0.05, 0.85, 0.9
-_BODY_ATTACH_MIN_TOP, _BODY_ATTACH_OVERLAP, _BODY_ATTACH_TIME_OVERLAP = 0.1, 0.45, 0.5
-_BODY_ATTACH_MAX_WIDTH_RATIO, _BODY_PLAIN_MERGE_OVERLAP = 1.45, 0.6
-_BODY_PLAIN_MERGE_GAP_MAX, _BODY_PLAIN_MERGE_SIZE_DIFF = 0.4, 2.5
-_BLOCK_ROW_TOP_TOL, _BLOCK_ROW_OVERLAP, _BLOCK_ROW_EDGE, _BLOCK_MIN_SIZE = 0.32, 0.45, 0.05, 0.01
-_STAT_LAYOUT_RATIO, _CALLOUT_CARD_LABEL_MAX = 0.5, 16
-_CALLOUT_CARD_TOP, _CALLOUT_CARD_ORDER = 999.0, 9999
+_ATTACH_MIN_TOP, _ATTACH_OVERLAP, _ATTACH_TIME_OV = 0.1, 0.45, 0.5
+_ATTACH_MAX_W, _MERGE_OVERLAP = 1.45, 0.6
+_MERGE_GAP_MAX, _MERGE_SIZE_DIFF = 0.4, 2.5
+_ROW_TOP_TOL, _ROW_OVERLAP, _BLOCK_ROW_EDGE, _BLOCK_MIN_SIZE = 0.32, 0.45, 0.05, 0.01
+_STAT_LAYOUT_RATIO, _CALLOUT_LABEL_MAX = 0.5, 16
+_CALLOUT_TOP, _CALLOUT_ORDER = 999.0, 9999
 
 
 @dataclass
@@ -1822,32 +1822,33 @@ class SemanticSlide:
 
 
 def _rec_attach_below(at, *, merged_flag):
-    ps = [a for a in at if a.kind == "plain" and not a.consumed and len(a.items) >= 1]
+    ps = [a for a in at if a.kind == "plain" and not a.consumed
+          and _rec_atom_any_text(a).strip()]
     cs = [a for a in at if a.kind in ("card", "stat", "code") and not a.consumed]
     for p in sorted(ps, key=lambda a: a.order):
         if p.consumed:
             continue
-        best, best_gap = None, 1e9
+        b, bg = None, 1e9
         for c in cs:
             if c.consumed:
                 continue
-            gap = p.top - c.bottom
-            if (gap < _BODY_GAP_MIN or gap > _BODY_ATTACH_GAP_MAX
-                    or p.top <= c.top + _BODY_ATTACH_MIN_TOP):
+            g = p.top - c.bottom
+            if (g < _BODY_GAP_MIN or g > _BODY_ATTACH_GAP_MAX
+                    or p.top <= c.top + _ATTACH_MIN_TOP):
                 continue
             if (min(p.right, c.right) - max(p.left, c.left)
-                    < min(p.width, c.width) * _BODY_ATTACH_OVERLAP
-                    or p.width > c.width * _BODY_ATTACH_MAX_WIDTH_RATIO):
+                    < min(p.width, c.width) * _ATTACH_OVERLAP
+                    or p.width > c.width * _ATTACH_MAX_W):
                 continue
-            if gap < best_gap:
-                best, best_gap = c, gap
-        if best is None:
+            if g < bg:
+                b, bg = c, g
+        if b is None:
             continue
-        ad = _join_parts(p.items, "；")
-        if best.kind == "stat":
-            best.note = _join_parts([best.note, ad], "；")
+        ad = _rec_atom_any_text(p)
+        if b.kind == "stat":
+            b.note = _join_parts([b.note, ad], "；")
         else:
-            best.value = _join_parts([best.value, ad], "；")
+            b.value = _join_parts([b.value, ad], "；")
         p.consumed = True
         merged_flag.append(1)
     dts = [a for a in cs
@@ -1855,23 +1856,23 @@ def _rec_attach_below(at, *, merged_flag):
     for dc in dts:
         if dc.consumed:
             continue
-        best, best_gap = None, 1e9
+        b, bg = None, 1e9
         for lo in sorted([a for a in at if a.kind in ("card", "code", "stat")
                           and not a.consumed], key=lambda a: (a.top, a.left, a.order)):
             if lo is dc or _REC_DATE_LABEL_RE.match(lo.label.strip()):
                 continue
-            gap = lo.top - dc.bottom
-            if (gap < _BODY_GAP_MIN or gap > _BODY_ATTACH_DATE_GAP_MAX
-                    or lo.top <= dc.top + _BODY_ATTACH_MIN_TOP):
+            g = lo.top - dc.bottom
+            if (g < _BODY_GAP_MIN or g > _BODY_ATTACH_DATE_GAP_MAX
+                    or lo.top <= dc.top + _ATTACH_MIN_TOP):
                 continue
             if (min(lo.right, dc.right) - max(lo.left, dc.left)
-                    < min(lo.width, dc.width) * _BODY_ATTACH_TIME_OVERLAP):
+                    < min(lo.width, dc.width) * _ATTACH_TIME_OV):
                 continue
-            if gap < best_gap:
-                best, best_gap = lo, gap
-        if best is not None:
-            dc.value = _join_parts([dc.value, _rec_atom_any_text(best)], "；")
-            best.consumed = True
+            if g < bg:
+                b, bg = lo, g
+        if b is not None:
+            dc.value = _join_parts([dc.value, _rec_atom_any_text(b)], "；")
+            b.consumed = True
             merged_flag.append(1)
     return [a for a in at if not a.consumed]
 
@@ -1879,117 +1880,116 @@ def _rec_attach_below(at, *, merged_flag):
 def _rec_merge_plain_lines(at, *, merged_flag):
     ps = sorted([a for a in at if a.kind == "plain" and not a.consumed],
                 key=lambda a: (a.top, a.left, a.order))
-    for index, first in enumerate(ps):
-        if first.consumed:
+    for index, f in enumerate(ps):
+        if f.consumed:
             continue
-        for second in ps[index + 1 :]:
-            if second.consumed:
+        for s in ps[index + 1 :]:
+            if s.consumed:
                 continue
-            if (min(first.right, second.right) - max(first.left, second.left)
-                    < min(first.width, second.width) * _BODY_PLAIN_MERGE_OVERLAP):
+            if (min(f.right, s.right) - max(f.left, s.left)
+                    < min(f.width, s.width) * _MERGE_OVERLAP):
                 continue
-            gap = second.top - first.bottom
-            if gap < _BODY_GAP_MIN or gap > _BODY_PLAIN_MERGE_GAP_MAX:
+            g = s.top - f.bottom
+            if g < _BODY_GAP_MIN or g > _MERGE_GAP_MAX:
                 continue
-            if (first.size > 0 and second.size > 0
-                    and abs(first.size - second.size) > _BODY_PLAIN_MERGE_SIZE_DIFF):
+            if (f.size > 0 and s.size > 0
+                    and abs(f.size - s.size) > _MERGE_SIZE_DIFF):
                 continue
-            first.items = (_rec_join_plain([*first.items, *second.items]),)
-            first.value = first.items[0]
-            first.height = max(first.bottom, second.bottom) - first.top
-            second.consumed = True
+            f.items = (_rec_join_plain([*f.items, *s.items]),)
+            f.value = f.items[0]
+            f.height = max(f.bottom, s.bottom) - f.top
+            s.consumed = True
             merged_flag.append(1)
     return [a for a in at if not a.consumed]
 
 
 def _rec_split_long_pairs(pairs):
     out = []
-    for pair in pairs:
-        chunks = _split_long_text(pair.value, MAX_ITEM_CHARS)
-        if len(chunks) <= 1:
-            out.append(pair)
+    for pr in pairs:
+        ck = _split_long_text(pr.value, MAX_ITEM_CHARS)
+        if len(ck) <= 1:
+            out.append(pr)
             continue
-        for index, chunk in enumerate(chunks):
-            if index == 0:
-                out.append(_new_label_value(label=pair.label, value=chunk, note=pair.note))
-            else:
-                suffix = "二三四五六"[index - 1] if 1 <= index <= 5 else str(index + 1)
-                out.append(_new_label_value(label=f"{pair.label}（续{suffix}）", value=chunk))
+        for index, chunk in enumerate(ck):
+            label = pr.label if index == 0 else f"{pr.label} {index + 1}"
+            out.append(_new_label_value(
+                label=label, value=chunk, note=pr.note if index == 0 else ""))
     return out
 
 
 def _compress_blocks_to_bullets(at, st=None):
-    blocks = [*[a for a in at if a.kind in ("card", "stat", "code")],
+    bk = [*[a for a in at if a.kind in ("card", "stat", "code")],
               *[a for a in at if a.kind == "plain"]]
-    rows = []
-    for a in sorted(blocks, key=lambda a: (a.top, a.left, a.order)):
-        for row in rows:
-            first = row[0]
-            same_y = abs(a.top - first.top) <= _BLOCK_ROW_TOP_TOL or (
-                min(a.bottom, first.bottom) - max(a.top, first.top)
-                > min(max(a.height, _BLOCK_MIN_SIZE), max(first.height, _BLOCK_MIN_SIZE))
-                * _BLOCK_ROW_OVERLAP
+    rw = []
+    for a in sorted(bk, key=lambda a: (a.top, a.left, a.order)):
+        for r in rw:
+            f = r[0]
+            same_y = abs(a.top - f.top) <= _ROW_TOP_TOL or (
+                min(a.bottom, f.bottom) - max(a.top, f.top)
+                > min(max(a.height, _BLOCK_MIN_SIZE), max(f.height, _BLOCK_MIN_SIZE))
+                * _ROW_OVERLAP
             )
-            disjoint = (a.right <= min(m.left for m in row) + _BLOCK_ROW_EDGE
-                        or a.left >= max(m.right for m in row) - _BLOCK_ROW_EDGE)
+            disjoint = (a.right <= min(m.left for m in r) + _BLOCK_ROW_EDGE
+                        or a.left >= max(m.right for m in r) - _BLOCK_ROW_EDGE)
             if same_y and disjoint:
-                row.append(a)
+                r.append(a)
                 break
         else:
-            rows.append([a])
+            rw.append([a])
     items = []
-    merged = 0
-    for row in rows:
-        row.sort(key=lambda a: (a.left, a.order))
-        values, contributed = [], 0
-        for m in row:
+    mg = 0
+    for r in rw:
+        r.sort(key=lambda a: (a.left, a.order))
+        vs, cn = [], 0
+        for m in r:
             text = _rec_atom_any_text(m)
             if text.strip():
-                values.append(text)
-                contributed += 1
+                vs.append(text)
+                cn += 1
             elif st is not None:
-                st.extra.append(
-                    _join_parts([m.label, m.value, m.note, *m.items], "；"))
-                st.ovu += 1
-        if len(row) == 1:
-            items.extend(values)
+                txt = _join_parts([m.label, m.value, m.note, *m.items], "；")
+                if txt.strip():
+                    st.ex.append(txt)
+                    st.ovu += 1
+        if len(r) == 1:
+            items.extend(vs)
         else:
-            joined = _join_parts(values, "；")
+            joined = _join_parts(vs, "；")
             if joined:
                 items.append(joined)
-        merged += max(0, contributed - 1)
-    return items, merged
+        mg += max(0, cn - 1)
+    return items, mg
 
 
-def _rec_ccv_score(line):
+def _rec_ccv_score(ln):
     score = 0
-    if re.search(r"\b(?:def|class|fn|func|function|struct|interface|type|impl|pub)\b", line):
+    if re.search(r"\b(?:def|class|fn|func|function|struct|interface|type|impl|pub)\b", ln):
         score += 3
-    if re.search(r"(?<![=!<>])=(?!=)|:=|->|=>|:", line):
+    if re.search(r"(?<![=!<>])=(?!=)|:=|->|=>|:", ln):
         score += 2
-    if line.endswith((";", "{", ",")):
+    if ln.endswith((";", "{", ",")):
         score += 1
-    if re.search(r"[A-Za-z_]\w*\s*\(", line):
+    if re.search(r"[A-Za-z_]\w*\s*\(", ln):
         score += 1
-    if line.startswith(("//", "#", "/*", "*")):
+    if ln.startswith(("//", "#", "/*", "*")):
         score -= 2
-    if line in ("{", "}") or line.endswith("}"):
+    if ln in ("{", "}") or ln.endswith("}"):
         score -= 1
     return score
 
 
 def _ccv(value, limit):
-    lines = [line.strip() for line in value.split("\n") if line.strip()]
+    lines = [ln.strip() for ln in value.split("\n") if ln.strip()]
     if not lines:
         return "", []
     candidates = lines
     ranked = sorted(candidates, key=lambda x: (-_rec_ccv_score(x), candidates.index(x)))
     picked = []
-    for line in ranked:
-        if picked and _rec_ccv_score(line) <= 0:
+    for ln in ranked:
+        if picked and _rec_ccv_score(ln) <= 0:
             continue
-        if _display_width("；".join([*picked, line])) <= limit or not picked:
-            picked.append(line)
+        if _display_width("；".join([*picked, ln])) <= limit or not picked:
+            picked.append(ln)
         if len(picked) >= 2:
             break
     candidate = "；".join(picked) if picked else lines[0]
@@ -2000,34 +2000,34 @@ def _ccv(value, limit):
         return visible, []
     consumed, dropped = {}, []
     if visible == candidate:
-        for line in picked:
-            consumed[line] = consumed.get(line, 0) + 1
+        for ln in picked:
+            consumed[ln] = consumed.get(ln, 0) + 1
     else:
-        prefix_len = 0
-        while (prefix_len < len(visible) and prefix_len < len(candidate)
-               and visible[prefix_len] == candidate[prefix_len]):
-            prefix_len += 1
-        if prefix_len == 0 and visible:
-            prefix_len = min(len(visible), len(candidate))
+        pl = 0
+        while (pl < len(visible) and pl < len(candidate)
+               and visible[pl] == candidate[pl]):
+            pl += 1
+        if pl == 0 and visible:
+            pl = min(len(visible), len(candidate))
         cursor = 0
-        for line in picked:
-            start = cursor
-            line_end = start + len(line)
+        for ln in picked:
+            i0 = cursor
+            line_end = i0 + len(ln)
             cursor = line_end + 1
-            if line_end <= prefix_len:
-                consumed[line] = consumed.get(line, 0) + 1
-            elif start < prefix_len:
-                cut = prefix_len - start
-                if line[:cut].rstrip("；;，,。 "):
-                    consumed[line] = consumed.get(line, 0) + 1
-                    remainder = line[cut:].strip()
+            if line_end <= pl:
+                consumed[ln] = consumed.get(ln, 0) + 1
+            elif i0 < pl:
+                cut = pl - i0
+                if ln[:cut].rstrip("；;，,。 "):
+                    consumed[ln] = consumed.get(ln, 0) + 1
+                    remainder = ln[cut:].strip()
                     if remainder:
                         dropped.append(remainder)
-    for line in lines:
-        if consumed.get(line, 0):
-            consumed[line] -= 1
+    for ln in lines:
+        if consumed.get(ln, 0):
+            consumed[ln] -= 1
             continue
-        dropped.append(line)
+        dropped.append(ln)
     return visible, dropped
 
 
@@ -2081,9 +2081,9 @@ def _cap_items(items, over):
 
 @dataclass
 class _BodyRenderState:
-    elements: list[SlideElement] = field(default_factory=list)
-    blocks: dict[str, int] = field(default_factory=dict)
-    extra: list[str] = field(default_factory=list)
+    els: list[SlideElement] = field(default_factory=list)
+    bk: dict[str, int] = field(default_factory=dict)
+    ex: list[str] = field(default_factory=list)
     ovu: int = 0
     overflow_lines: int = 0
     overflow_chunks: int = 0
@@ -2093,11 +2093,17 @@ class _BodyRenderState:
 
 
 def _rec_atom_any_text(a):
-    if a.items and a.kind in ("card", "stat", "code"):
-        return _join_parts([_rec_atom_bullet_text(a), *a.items], "；")
-    return _rec_atom_bullet_text(a) or _join_parts(
-        [a.label, a.value, a.note, *a.items], "；"
-    )
+    if a.kind == "plain":
+        return _join_parts([a.label, a.value, a.note, *a.items], "；")
+    text = _rec_atom_bullet_text(a)
+    if a.items:
+        text = _join_parts([text, *a.items], "；")
+    return text or _join_parts([a.label, a.value, a.note, *a.items], "；")
+
+
+def _rec_plain_items(a):
+    ex = _join_parts([a.label, a.value, a.note], "；")
+    return [*a.items, *([ex] if ex.strip() else [])]
 
 
 def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
@@ -2107,127 +2113,127 @@ def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
         shapes.setdefault(key, []).append(
             _RecParagraph(unit, unit.text, unit.size, unit.bullet_marked)
         )
-    atoms = [a for key, pars in shapes.items() for a in _rec_shape_atoms(key, pars)]
-    atoms = _rec_merge_fragment_atoms(atoms, merged_flag=merged_flag)
-    callout_records, atoms = _rec_extract_callout_lines(
-        atoms, slide_width=slide_width, slide_height=slide_height
+    ams = [a for key, pars in shapes.items() for a in _rec_shape_atoms(key, pars)]
+    ams = _rec_merge_fragment_atoms(ams, merged_flag=merged_flag)
+    callout_records, ams = _rec_extract_callout_lines(
+        ams, slide_width=slide_width, slide_height=slide_height
     )
-    callout_lines = [line.text for line in callout_records]
-    atoms = _rec_absorb_containers(atoms, merged_flag=merged_flag)
-    atoms = _rec_merge_plain_lines(atoms, merged_flag=merged_flag)
-    atoms = _rec_assign_headings(atoms, merged_flag=merged_flag)
-    atoms = _rec_attach_below(atoms, merged_flag=merged_flag)
-    return atoms, callout_lines
+    cl = [ln.text for ln in callout_records]
+    ams = _rec_absorb_containers(ams, merged_flag=merged_flag)
+    ams = _rec_merge_plain_lines(ams, merged_flag=merged_flag)
+    ams = _rec_assign_headings(ams, merged_flag=merged_flag)
+    ams = _rec_attach_below(ams, merged_flag=merged_flag)
+    return ams, cl
 
 
-def _rec_expand_callout_cards(cd, pi, callout_lines, max_cards):
-    if len(cd) == 3 and not pi and 2 <= len(callout_lines) <= max_cards - 2:
+def _rec_expand_callout_cards(cd, pi, cl, mc):
+    if len(cd) == 3 and not pi and 2 <= len(cl) <= mc - 2:
         extra_cards = []
-        for extra in callout_lines[1:]:
+        for ex in cl[1:]:
             match = re.match(
-                rf"^([^：:\n]{{1,{_CALLOUT_CARD_LABEL_MAX}}})\s*[：:]\s*(.+)$", extra.strip()
+                rf"^([^：:\n]{{1,{_CALLOUT_LABEL_MAX}}})\s*[：:]\s*(.+)$", ex.strip()
             )
             if match:
                 label, value = match.group(1).strip(), match.group(2).strip()
             else:
-                label, value = "补充结论", extra.strip()
+                label, value = "-", ex.strip()
             extra_cards.append(
                 SlideAtom(
-                    "card", label=label, value=value, left=0.0, top=_CALLOUT_CARD_TOP,
-                    width=1.0, height=0.1, order=_CALLOUT_CARD_ORDER,
+                    "card", label=label, value=value, left=0.0, top=_CALLOUT_TOP,
+                    width=1.0, height=0.1, order=_CALLOUT_ORDER,
                     element_id="callout-extra", size=10.0,
                 )
             )
-        return [*cd, *extra_cards], callout_lines[:1]
-    return cd, callout_lines
+        return [*cd, *extra_cards], cl[:1]
+    return cd, cl
 
 
-def _rec_prepare_callout_text(callout_lines, st):
-    if not callout_lines:
+def _rec_prepare_callout_text(cl, st):
+    if not cl:
         return ""
-    joined = " ".join(callout_lines)
-    chunks = _split_long_text(joined, MAX_CALLOUT_CHARS) if joined.strip() else []
-    if not chunks:
+    joined = " ".join(cl)
+    ck = _split_long_text(joined, MAX_CALLOUT_CHARS) if joined.strip() else []
+    if not ck:
         return ""
-    if len(chunks) > 1:
-        st.overflow_chunks += len(chunks) - 1
-        st.extra.extend(chunks[1:])
-    callout_text, tail = _complete_prefix(chunks[0], CALLOUT_UNITS, split_colon=False)
+    if len(ck) > 1:
+        st.overflow_chunks += len(ck) - 1
+        st.ex.extend(ck[1:])
+    ct, tail = _complete_prefix(ck[0], CALLOUT_UNITS, split_colon=False)
     if tail:
         st.tru += 1
-        st.extra.append(tail)
-    return callout_text
+        st.ex.append(tail)
+    return ct
 
 
-def _rec_is_stat_layout(stat_atoms, cd, plain_blocks, max_blocks):
+def _rec_is_stat_layout(sa, cd, plain_blocks, max_blocks):
     total = len(cd) + plain_blocks
     return (
-        len(stat_atoms) >= 2
-        and (len(stat_atoms) >= len(cd) - len(stat_atoms) or total <= max_blocks)
-        and len(stat_atoms) >= total * _STAT_LAYOUT_RATIO
+        len(sa) >= 2
+        and (len(sa) >= len(cd) - len(sa) or total <= max_blocks)
+        and len(sa) >= total * _STAT_LAYOUT_RATIO
     )
 
 
 def _rec_emit_bullets(items, st):
     return _bul(
-        st.elements, st.blocks, items, st.extra,
+        st.els, st.bk, items, st.ex,
         st.lbi,
     ) or "content"
 
 
 def _rec_emit_items(items, st):
-    items, overflowed = _cap_items(items, st.extra)
-    st.ovu += overflowed
-    items, trimmed = _trim_items_budget(items, trimmed_notes=st.extra)
-    st.tru += trimmed
+    items, ov = _cap_items(items, st.ex)
+    st.ovu += ov
+    items, tm = _trim_items_budget(items, trimmed_notes=st.ex)
+    st.tru += tm
     if len(items) == 1:
         return _one(
-            st.elements, st.blocks, items[0], st.extra,
+            st.els, st.bk, items[0], st.ex,
             st.lbi,
         ) or "content"
     return _rec_emit_bullets(items, st) if items else "content"
 
 
-def _rec_render_stat_branch(stat_atoms, other_atoms, pi, st, max_cards):
+def _rec_render_stat_branch(sa, oa, pi, st, mc):
     pairs = _rec_split_long_pairs([_new_label_value(
-        label=a.label or "数值", value=_join_parts([a.value, *a.items], "；"), note=a.note
-    ) for a in stat_atoms])
-    pairs, trimmed = _trim_pair_budget(
-        pairs, label_limit=STAT_LABEL_UNITS, value_limit=_BODY_STAT_VALUE_UNITS,
-        trimmed_notes=st.extra,
+        label=a.label or "-", value=_join_parts([a.value, *a.items], "；"), note=a.note
+    ) for a in sa])
+    pairs, tm = _trim_pair_budget(
+        pairs, label_limit=STAT_LABEL_UNITS, value_limit=_STAT_VALUE_UNITS,
+        trimmed_notes=st.ex,
     )
-    st.tru += trimmed
-    if len(pairs) > max_cards:
-        dropped = pairs[max_cards:]
+    st.tru += tm
+    if len(pairs) > mc:
+        dropped = pairs[mc:]
         st.ovu += len(dropped)
-        st.extra.extend(_pair_bullet_text(pair) for pair in dropped)
-        pairs = pairs[:max_cards]
-    context = _join_parts([*[_rec_atom_any_text(a) for a in other_atoms], *pi], "；")
-    chunks = _split_long_text(context, MAX_ITEM_CHARS) if context else []
-    stat_text = chunks[0] if chunks else ""
-    if len(chunks) > 1:
-        st.overflow_chunks += len(chunks) - 1
-        st.extra.extend(chunks[1:])
+        st.ex.extend(_pair_bullet_text(pr) for pr in dropped)
+        pairs = pairs[:mc]
+    context = _join_parts([*[_rec_atom_any_text(a) for a in oa], *pi], "；")
+    ck = _split_long_text(context, MAX_ITEM_CHARS) if context else []
+    stat_text = ck[0] if ck else ""
+    if len(ck) > 1:
+        st.overflow_chunks += len(ck) - 1
+        st.ex.extend(ck[1:])
     if stat_text:
         stat_text, remainder = _trim_to_width(stat_text, STAT_TEXT_UNITS)
         if remainder:
             st.tru += 1
-            st.extra.append(remainder)
-    if _add(st.elements, st.blocks, "stat", pairs=pairs, text=stat_text):
+            st.ex.append(remainder)
+    if _add(st.els, st.bk, "stat", pairs=pairs, text=stat_text):
         return "stat"
-    fallback, overflowed, trimmed = _fallback_bullet_items(
-        pairs, overflow_notes=st.extra,
+    fallback, ov, tm = _fallback_bullet_items(
+        pairs, overflow_notes=st.ex,
         extra_items=(stat_text,) if stat_text else (),
     )
-    st.ovu += overflowed
-    st.tru += trimmed
+    st.ovu += ov
+    st.tru += tm
     return _rec_emit_bullets(fallback, st)
 
 
-def _rec_is_timeline_layout(cd, pi, max_cards):
+def _rec_is_timeline_layout(cd, pi, mc):
     return (
         not pi
-        and 3 <= len(cd) <= max_cards
+        and 3 <= len(cd) <= mc
         and all(
             a.kind == "card" and _REC_DATE_LABEL_RE.match(a.label.strip())
             for a in cd
@@ -2236,67 +2242,67 @@ def _rec_is_timeline_layout(cd, pi, max_cards):
     )
 
 
-def _rec_render_timeline_branch(cd, st, max_cards):
+def _rec_render_timeline_branch(cd, st, mc):
     pairs = [_new_label_value(
         label=a.label, value=_join_parts([a.value, a.note, *a.items], "；")
-    ) for a in cd[:max_cards]]
-    pairs, trimmed = _trim_pair_budget(
+    ) for a in cd[:mc]]
+    pairs, tm = _trim_pair_budget(
         pairs, label_limit=CARD_LABEL_UNITS, value_limit=TIMELINE_VALUE_UNITS,
-        trimmed_notes=st.extra,
+        trimmed_notes=st.ex,
     )
-    st.tru += trimmed
-    if _add(st.elements, st.blocks, "timeline", pairs=pairs):
+    st.tru += tm
+    if _add(st.els, st.bk, "timeline", pairs=pairs):
         return "timeline"
-    fallback, overflowed, trimmed = _fallback_bullet_items(
-        pairs, overflow_notes=st.extra
+    fallback, ov, tm = _fallback_bullet_items(
+        pairs, overflow_notes=st.ex
     )
-    st.ovu += overflowed
-    st.tru += trimmed
+    st.ovu += ov
+    st.tru += tm
     return _rec_emit_bullets(fallback, st)
 
 
-def _rec_render_card_branch(cd, st, max_cards):
+def _rec_render_card_branch(cd, st, mc):
     pairs = []
     for a in cd:
         value, note = _join_parts([a.value, *a.items], "；"), a.note.strip()
         if not value:
             value, note = note, ""
         if a.kind == "code" and value:
-            value, dropped_lines = _ccv(value, _BODY_CODE_SUMMARY_UNITS)
-            st.overflow_lines += len(dropped_lines)
-            st.extra.extend(dropped_lines)
+            value, dl = _ccv(value, _CODE_SUMMARY_UNITS)
+            st.overflow_lines += len(dl)
+            st.ex.extend(dl)
         if not value.strip():
-            st.extra.extend(
+            st.ex.extend(
                 x for x in (a.label, a.note, *a.items) if x.strip()
             )
             st.ovu += 1
             continue
-        pairs.append(_new_label_value(label=a.label.strip() or "要点", value=value,
+        pairs.append(_new_label_value(label=a.label.strip() or "-", value=value,
                                       note=note))
     pairs = _rec_split_long_pairs(pairs)
-    if len(pairs) > max_cards:
-        dropped = pairs[max_cards:]
+    if len(pairs) > mc:
+        dropped = pairs[mc:]
         st.ovu += len(dropped)
-        st.extra.extend(_pair_bullet_text(pair) for pair in dropped)
-        pairs = pairs[:max_cards]
-    pair_count = len(pairs)
-    pairs, trimmed = _fit_card_pairs(
-        pairs, label_limit=CARD_LABEL_UNITS, value_limit=_BODY_CARD_VALUE_UNITS,
+        st.ex.extend(_pair_bullet_text(pr) for pr in dropped)
+        pairs = pairs[:mc]
+    pc = len(pairs)
+    pairs, tm = _fit_card_pairs(
+        pairs, label_limit=CARD_LABEL_UNITS, value_limit=_CARD_VALUE_UNITS,
         max_value_lines=(
-            _BODY_CARD_LINES_MANY if pair_count >= _BODY_CARD_MANY_PAIRS
+            _BODY_CARD_LINES_MANY if pc >= _BODY_CARD_MANY_PAIRS
             else _BODY_CARD_LINES_STD
         ),
-        trimmed_notes=st.extra,
+        trimmed_notes=st.ex,
     )
-    st.tru += trimmed
+    st.tru += tm
     if (
         len(pairs) >= 2
         and all(a.kind in ("card", "code") for a in cd)
-        and _add(st.elements, st.blocks, "cards", pairs=pairs)
+        and _add(st.els, st.bk, "cards", pairs=pairs)
     ):
         return "cards"
     return _rec_emit_items(
-        _split_items([_pair_bullet_text(pair) for pair in pairs]), st
+        _split_items([_pair_bullet_text(pr) for pr in pairs]), st
     )
 
 
@@ -2312,19 +2318,20 @@ def _rec_render_mixed_branch(
         items = []
         for a in sorted([*cd, *pa], key=lambda a: (a.top, a.left, a.order)):
             if a.kind == "plain":
-                items.extend(a.items)
+                items.extend(_rec_plain_items(a))
             else:
                 text = _rec_atom_any_text(a)
                 if text.strip():
                     items.append(text)
                 else:
-                    st.extra.append(_join_parts(
-                        [a.label, a.value, a.note, *a.items], "；"))
-                    st.ovu += 1
+                    txt = _join_parts([a.label, a.value, a.note, *a.items], "；")
+                    if txt.strip():
+                        st.ex.append(txt)
+                        st.ovu += 1
         items = _split_items(items)
     else:
-        items, merged = _compress_blocks_to_bullets([*cd, *pa], st)
-        merged_flag.append(merged)
+        items, mg = _compress_blocks_to_bullets([*cd, *pa], st)
+        merged_flag.append(mg)
         items = _split_items(items)
     return _rec_emit_items(items, st)
 
@@ -2333,81 +2340,131 @@ def _rec_identity_text(v):
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", v).casefold())
 
 
-def _rec_emitted_slots(elements):
-    sl = []
-    def add(value):
-        if isinstance(value, str):
-            if ident := _rec_identity_text(value):
-                sl.append(ident)
-        elif isinstance(value, Mapping):
-            if "label" in value or "value" in value:
-                ident = _rec_identity_text("".join(
-                    str(value.get(k, "")) for k in ("label", "value", "note")
-                ))
-                if ident:
-                    sl.append(ident)
-                return
-            for key, item in value.items():
-                if key != "kind":
-                    add(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                add(item)
+
+def _rec_token_ids(value, ws):
+    ids = []
+    for tok in re.findall(r"\w+", unicodedata.normalize("NFKC", str(value)).casefold()):
+        ids.append(len(ws))
+        ws.append(tok)
+    return ids
+
+
+def _rec_emitted_streams(elements):
+    ws, ss = [], []
+
+    def emit(value, *outs):
+        ids = _rec_token_ids(value, ws)
+        for out in outs:
+            out.extend(ids)
+
     for element in elements:
-        add(element.to_dict() if hasattr(element, "to_dict") else {})
-    return sl
+        data = element.to_dict() if hasattr(element, "to_dict") else {}
+        full, vals = [], []
+
+        def walk(v, full, vals):
+            if isinstance(v, str):
+                emit(v, full)
+            elif isinstance(v, Mapping):
+                if "label" in v or "value" in v:
+                    if isinstance(v.get("label"), str):
+                        emit(v["label"], full)
+                    for key in ("value", "note"):
+                        if isinstance(v.get(key), str):
+                            emit(v[key], full, vals)
+                    return
+                for key, item in v.items():
+                    if key != "kind":
+                        walk(item, full, vals)
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    walk(item, full, vals)
+
+        walk(data, full, vals)
+        if full:
+            ss.append(full)
+        if vals:
+            ss.append(vals)
+    return ws, ss
 
 
-def _rec_consume_slot_identity(ident, sl):
-    for exact in (True, False):
-        for i, slot in enumerate(sl):
-            if (slot == ident if exact else ident in slot):
-                sl[i] = "" if exact else slot.replace(ident, "", 1)
-                return True
-    return False
-
+def _rec_kept_units(units, ws, ss):
+    ac = [(i, idn) for i, u in enumerate(units)
+              if (idn := _rec_identity_text(u.text))]
+    ud, kp, pd = set(), set(), []
+    for i, idn in ac:
+        hit = next((tid for stream in ss for tid in stream
+                    if tid not in ud and ws[tid] == idn), None)
+        if hit is None:
+            pd.append((i, idn))
+        else:
+            ud.add(hit)
+            kp.add(i)
+    for i, idn in sorted(pd, key=lambda x: -len(x[1])):
+        hit = False
+        for stream in ss:
+            for i0, tid in enumerate(stream):
+                if tid in ud:
+                    continue
+                ac2 = ""
+                for j in range(i0, len(stream)):
+                    ww = stream[j]
+                    if ww in ud:
+                        break
+                    ac2 += ws[ww]
+                    if ac2 == idn:
+                        ud.update(stream[i0:j + 1])
+                        kp.add(i)
+                        hit = True
+                        break
+                    if not idn.startswith(ac2):
+                        break
+                if hit:
+                    break
+            if hit:
+                break
+    return kp
 
 def reconstruct_slide_body(
     units: Sequence[SemanticUnit], *, slide_index: int, slide_width: float,
     slide_height: float, title: str, kicker: str, raw_lines: Sequence[str] = (),
     skipped_counts: Mapping[str, int] | None = None, duplicate_count: int = 0,
 ) -> SemanticSlide:
-    skipped = dict(sorted((skipped_counts or {}).items()))
+    skp = dict(sorted((skipped_counts or {}).items()))
     merged_flag: list[int] = []
-    atoms, callout_lines = _rec_prepare_body(
+    ams, cl = _rec_prepare_body(
         units, slide_width=slide_width, slide_height=slide_height, merged_flag=merged_flag
     )
     st = _BodyRenderState()
-    supported_kinds = ("card", "stat", "code", "plain")
-    for a in atoms:
+    sk = ("card", "stat", "code", "plain")
+    for a in ams:
         if a.kind == "heading":
             text = _rec_atom_any_text(a)
             if text.strip():
                 st.meta.append(text)
-        elif a.kind not in supported_kinds:
+        elif a.kind not in sk:
             text = _rec_atom_any_text(a)
             if text.strip():
-                st.extra.append(text)
+                st.ex.append(text)
                 st.ovu += 1
-    render_atoms = [a for a in atoms if a.kind in supported_kinds]
+    ra = [a for a in ams if a.kind in sk]
     cd = sorted(
-        [a for a in render_atoms if a.kind in ("card", "stat", "code")],
+        [a for a in ra if a.kind in ("card", "stat", "code")],
         key=lambda a: (a.top, a.left, a.order),
     )
-    pa = [a for a in render_atoms if a.kind == "plain"]
-    pi = [item for a in pa for item in a.items]
-    cd, callout_lines = _rec_expand_callout_cards(
-        cd, pi, callout_lines, MAX_CARDS
+    pa = [a for a in ra if a.kind == "plain"]
+    pi = [item for a in pa for item in _rec_plain_items(a)]
+    cd, cl = _rec_expand_callout_cards(
+        cd, pi, cl, MAX_CARDS
     )
-    callout_text = _rec_prepare_callout_text(callout_lines, st)
+    ct = _rec_prepare_callout_text(cl, st)
     total = len(cd) + len(pa)
     role_hint = "content"
     if total > 0:
-        stat_atoms = [a for a in cd if a.kind == "stat"]
-        other_atoms = [a for a in cd if a.kind != "stat"]
-        if _rec_is_stat_layout(stat_atoms, cd, len(pa), MAX_PAGE_BLOCKS):
+        sa = [a for a in cd if a.kind == "stat"]
+        oa = [a for a in cd if a.kind != "stat"]
+        if _rec_is_stat_layout(sa, cd, len(pa), MAX_PAGE_BLOCKS):
             role_hint = _rec_render_stat_branch(
-                stat_atoms, other_atoms, pi, st, MAX_CARDS
+                sa, oa, pi, st, MAX_CARDS
             )
         elif _rec_is_timeline_layout(cd, pi, MAX_CARDS):
             role_hint = _rec_render_timeline_branch(cd, st, MAX_CARDS)
@@ -2419,65 +2476,63 @@ def reconstruct_slide_body(
             role_hint = _rec_render_mixed_branch(
                 cd, pa, pi, st, MAX_PAGE_BLOCKS, merged_flag
             )
-    if callout_text and not _add(
-        st.elements, st.blocks, "callout", text=callout_text
+    if ct and not _add(
+        st.els, st.bk, "callout", text=ct
     ):
-        st.extra.append(callout_text)
+        st.ex.append(ct)
         st.overflow_chunks += 1
     st.ovu += st.lbi[0]
     archive_lines = tuple(_extract_archive_lines(raw_lines))
-    if st.extra:
-        archive_lines = tuple(_extract_archive_lines(archive_lines, extra=st.extra))
-    sl = _rec_emitted_slots(st.elements)
-    sl.extend(ident for value in st.meta if (ident := _rec_identity_text(value)))
-    archived_identity = _rec_identity_text("".join(archive_lines))
-    active_units = 0
-    kept_units = 0
-    archived_units = 0
-    for unit in units:
-        identity = _rec_identity_text(unit.text)
-        if not identity:
-            continue
-        active_units += 1
-        if _rec_consume_slot_identity(identity, sl):
-            kept_units += 1
-        elif identity in archived_identity:
-            archived_identity = archived_identity.replace(identity, "", 1)
-            archived_units += 1
-    dropped_units = max(0, active_units - kept_units)
-    total_overflow = st.ovu + st.overflow_lines + st.overflow_chunks
+    if st.ex:
+        archive_lines = tuple(_extract_archive_lines(archive_lines, extra=st.ex))
+    ws, ss = _rec_emitted_streams(st.els)
+    for value in st.meta:
+        if ids := _rec_token_ids(value, ws):
+            ss.append(ids)
+    kept_ids = _rec_kept_units(units, ws, ss)
+    au = sum(1 for u in units if _rec_identity_text(u.text))
+    kept_units = len(kept_ids)
+    ai = _rec_identity_text("".join(archive_lines))
+    aru = 0
+    for i, u in enumerate(units):
+        idn = _rec_identity_text(u.text)
+        if idn and i not in kept_ids and idn in ai:
+            ai = ai.replace(idn, "", 1)
+            aru += 1
+    du = max(0, au - kept_units)
+    ovt = st.ovu + st.overflow_lines + st.overflow_chunks
     stats: dict[str, Any] = {
         "slide": slide_index,
         "source_units": len(units),
         "kept_units": kept_units,
-        "dropped_units": dropped_units,
-        "archived_units": archived_units,
+        "dropped_units": du,
+        "archived_units": aru,
         "archived_lines": len(archive_lines),
-        "skipped": skipped,
+        "skipped": skp,
         "duplicate_units": duplicate_count,
         "merged_units": sum(merged_flag),
         "overflow_units": st.ovu,
         "overflow_lines": st.overflow_lines,
         "overflow_chunks": st.overflow_chunks,
         "trimmed_units": st.tru,
-        "blocks": dict(st.blocks),
+        "blocks": dict(st.bk),
         "headings": list(st.meta),
     }
     needs_archive = bool(
-        skipped or duplicate_count or total_overflow or st.tru
-        or st.extra or dropped_units or archive_lines
+        skp or duplicate_count or ovt or st.tru
+        or st.ex or du or archive_lines
     )
     return SemanticSlide(
-        elements=tuple(st.elements),
+        elements=tuple(st.els),
         title=title,
         kicker=kicker,
         role_hint=role_hint,
-        block_counts=dict(st.blocks),
+        block_counts=dict(st.bk),
         stats=stats,
         warnings=tuple(_semantic_warning_lines(slide_index, stats)),
         archive_lines=archive_lines,
         needs_archive=needs_archive,
-        overflow_count=total_overflow,
+        overflow_count=ovt,
         headings=tuple(st.meta),
     )
 __all__ = [
