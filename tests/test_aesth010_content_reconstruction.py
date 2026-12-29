@@ -338,6 +338,7 @@ def test_reconstruct_body_core(monkeypatch):
         return len(m._rec_kept_units([U("x", "text", 0, 0, x, 12, 1, 1, 2, .4) for x in us], w, ss))
     assert kp(["a", "abc"], "abc") == 1 and kp(["abcd"], "ab", "cd") == 1
     assert kp(["1", "12"], "12") == 1 and kp(["ab"], "xa", "b") == 0
+    assert kp(["my_var", "a_"], "my_var", "a_") == 2
     p1 = P(("a",), 1, 1.5, 3, .4)
     p2 = P(("b",), 2, 1, 3, .4, 1)
     mp = []
@@ -379,6 +380,9 @@ def test_reconstruct_body_core(monkeypatch):
     ez = H([K("", "", 1, 1, 2, .5), P(("p",), 4, 1, 2, .5)],
         [U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
     assert ez.stats["overflow_units"] == 0 and not ez.archive_lines and not ez.needs_archive
+    ec = H([K("", "")], [U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
+    assert ec.stats["overflow_units"] == 0 and ec.overflow_count == 0
+    assert not ec.needs_archive and not ec.archive_lines
     cp = H([K("A", "v", 1, 1, 2, .5, 0, "n", ("i",)), K("", "", 4, 1, 2, .5, 1),
          *[P((f"p{i}",), 1 + i * 2, 3, 1.5, .4, 2 + i) for i in range(5)]],
         [u("x", "A: v", 12)])

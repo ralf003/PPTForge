@@ -1795,14 +1795,14 @@ def reconstruct_slide_atoms(
 
 
 MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
-_CODE_SUMMARY_UNITS, _STAT_VALUE_UNITS, _CARD_VALUE_UNITS = 46, 60, 26
-_CARD_MANY, _LINE_MANY, _LINE_STD = 5, 2, 3
-_GAP_MIN, _GAP_MAX, _DG = -0.05, 0.85, 0.9
-_ATTACH_MIN_TOP, _AO, _ATO = 0.1, 0.45, 0.5
+_CSU, _SVU, _CVU = 46, 60, 26
+_CM, _LM, _LSTD = 5, 2, 3
+_GM, _GMX, _DG = -0.05, 0.85, 0.9
+_AMT, _AO, _ATO = 0.1, 0.45, 0.5
 _AW, _MERGE_OVERLAP = 1.45, 0.6
-_MERGE_GAP_MAX, _MERGE_SIZE_DIFF = 0.4, 2.5
-_ROW_TOP_TOL, _ROW_OVERLAP, _EDGE, _MIN_SIZE = 0.32, 0.45, 0.05, 0.01
-_RATIO, _CALLOUT_LABEL_MAX = 0.5, 16
+_MGM, _MERGE_SIZE_DIFF = 0.4, 2.5
+_ROW_TOP_TOL, _ROW_OVERLAP, _ED, _MS = 0.32, 0.45, 0.05, 0.01
+_RT, _CALLOUT_LABEL_MAX = 0.5, 16
 _CT, _CO = 999.0, 9999
 
 
@@ -1833,8 +1833,8 @@ def _rec_attach_below(at, *, merged_flag):
             if c.consumed:
                 continue
             g = p.top - c.bottom
-            if (g < _GAP_MIN or g > _GAP_MAX
-                    or p.top <= c.top + _ATTACH_MIN_TOP):
+            if (g < _GM or g > _GMX
+                    or p.top <= c.top + _AMT):
                 continue
             if (min(p.right, c.right) - max(p.left, c.left)
                     < min(p.width, c.width) * _AO
@@ -1862,8 +1862,8 @@ def _rec_attach_below(at, *, merged_flag):
             if lo is dc or _REC_DATE_LABEL_RE.match(lo.label.strip()):
                 continue
             g = lo.top - dc.bottom
-            if (g < _GAP_MIN or g > _DG
-                    or lo.top <= dc.top + _ATTACH_MIN_TOP):
+            if (g < _GM or g > _DG
+                    or lo.top <= dc.top + _AMT):
                 continue
             if (min(lo.right, dc.right) - max(lo.left, dc.left)
                     < min(lo.width, dc.width) * _ATO):
@@ -1890,7 +1890,7 @@ def _rec_merge_plain_lines(at, *, merged_flag):
                     < min(f.width, s.width) * _MERGE_OVERLAP):
                 continue
             g = s.top - f.bottom
-            if g < _GAP_MIN or g > _MERGE_GAP_MAX:
+            if g < _GM or g > _MGM:
                 continue
             if (f.size > 0 and s.size > 0
                     and abs(f.size - s.size) > _MERGE_SIZE_DIFF):
@@ -1929,11 +1929,11 @@ def _compress_blocks_to_bullets(at, st=None):
             f = r[0]
             same_y = abs(a.top - f.top) <= _ROW_TOP_TOL or (
                 min(a.bottom, f.bottom) - max(a.top, f.top)
-                > min(max(a.height, _MIN_SIZE), max(f.height, _MIN_SIZE))
+                > min(max(a.height, _MS), max(f.height, _MS))
                 * _ROW_OVERLAP
             )
-            disjoint = (a.right <= min(m.left for m in r) + _EDGE
-                        or a.left >= max(m.right for m in r) - _EDGE)
+            disjoint = (a.right <= min(m.left for m in r) + _ED
+                        or a.left >= max(m.right for m in r) - _ED)
             if same_y and disjoint:
                 r.append(a)
                 break
@@ -2173,7 +2173,7 @@ def _rec_is_stat_layout(sa, cd, plain_blocks, max_blocks):
     return (
         len(sa) >= 2
         and (len(sa) >= len(cd) - len(sa) or total <= max_blocks)
-        and len(sa) >= total * _RATIO
+        and len(sa) >= total * _RT
     )
 
 
@@ -2202,7 +2202,7 @@ def _rec_render_stat_branch(sa, oa, pi, st, mc):
         label=a.label or "-", value=_join_parts([a.value, *a.items], "；"), note=a.note
     ) for a in sa])
     pairs, tm = _trim_pair_budget(
-        pairs, label_limit=STAT_LABEL_UNITS, value_limit=_STAT_VALUE_UNITS,
+        pairs, label_limit=STAT_LABEL_UNITS, value_limit=_SVU,
         trimmed_notes=st.ex,
     )
     st.tru += tm
@@ -2271,14 +2271,14 @@ def _rec_render_card_branch(cd, st, mc):
         if not value:
             value, note = note, ""
         if a.kind == "code" and value:
-            value, dl = _ccv(value, _CODE_SUMMARY_UNITS)
+            value, dl = _ccv(value, _CSU)
             st.overflow_lines += len(dl)
             st.ex.extend(dl)
         if not value.strip():
-            st.ex.extend(
-                x for x in (a.label, a.note, *a.items) if x.strip()
-            )
-            st.ovu += 1
+            arch = [x for x in (a.label, a.note, *a.items) if x.strip()]
+            if arch:
+                st.ex.extend(arch)
+                st.ovu += 1
             continue
         pairs.append(_new_label_value(label=a.label.strip() or "-", value=value,
                                       note=note))
@@ -2290,10 +2290,10 @@ def _rec_render_card_branch(cd, st, mc):
         pairs = pairs[:mc]
     pc = len(pairs)
     pairs, tm = _fit_card_pairs(
-        pairs, label_limit=CARD_LABEL_UNITS, value_limit=_CARD_VALUE_UNITS,
+        pairs, label_limit=CARD_LABEL_UNITS, value_limit=_CVU,
         max_value_lines=(
-            _LINE_MANY if pc >= _CARD_MANY
-            else _LINE_STD
+            _LM if pc >= _CM
+            else _LSTD
         ),
         trimmed_notes=st.ex,
     )
@@ -2340,7 +2340,7 @@ def _rec_render_mixed_branch(
 
 
 def _rec_identity_text(v):
-    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", v).casefold())
+    return re.sub(r"\W+", "", unicodedata.normalize("NFKC", v).casefold())
 
 
 
