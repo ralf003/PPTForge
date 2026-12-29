@@ -1589,13 +1589,22 @@ class _BaseStyle:
         min_px = min_size if min_size is not None else self.type["body"]
         max_h = max_px * line_height * max_lines
         size = self.fit(slide.title, w, max_h, max_px, min_px, line_height)
-        height = self.fit_height(slide.title, w, size, line_height, max_h=max_h)
+        title_text = slide.title
+        if _wrapped_line_count(title_text, w, float(size), 0.0) > 1:
+            title_text = self._wrap_title_text(title_text, w, size)
+            if self.est(title_text, w, size, line_height) > max_h:
+                size = self.fit(title_text, w, max_h, max_px, min_px, line_height)
+                title_text = self._wrap_title_text(slide.title, w, size)
+                while size > min_px and self.est(title_text, w, size, line_height) > max_h:
+                    size -= 1
+                    title_text = self._wrap_title_text(slide.title, w, size)
+        height = self.fit_height(title_text, w, size, line_height, max_h=max_h)
         s.text(
             x,
             y,
             w,
             height,
-            slide.title,
+            title_text,
             font=font or "display",
             size=size,
             color=color,
@@ -3078,58 +3087,83 @@ class _BaseStyle:
                             align="center", line_height=1.3, role="timeline-note",
                         )
             return
-        row_h = h / n
+        cols = 2 if w >= self.d(720) else 1
+        per_col = -(-n // cols)
+        usable_h = max(1.0, h - self.d(8))
+        row_h = usable_h / per_col
         mark = min(T["caption"] * 1.8, row_h * 0.55)
         ns = min(T["caption"], max(T["footnote"], _round_int(mark * 0.5)))
-        rail_x = x + mark / 2.0
-        s.shape(x, y, mark + self.d(16), h, fill="rule", role="timeline-band")
-        s.vline(rail_x, y + row_h / 2.0, h - row_h, "ink", max(2.0, lw), role="timeline-rule")
-        tx = x + mark + self.d(20)
-        tw = max(60.0, x + w - tx)
+        lane_w = w / cols
         lh = float(round(T["caption"] * 1.25))
-        for i, pair in enumerate(pairs):
-            cy = y + row_h * (i + 0.5)
-            first = i == 0
+        lane_gap = self.d(24) if cols > 1 else 0.0
+        for col in range(cols):
+            lane_x = x + col * lane_w
+            indices = [i for i in range(n) if i // per_col == col]
+            if not indices:
+                continue
+            rail_x = lane_x + mark / 2.0
+            first_row = indices[0] % per_col
+            last_row = indices[-1] % per_col
+            first_cy = y + row_h * (first_row + 0.5)
+            last_cy = y + row_h * (last_row + 0.5)
             s.shape(
-                rail_x - mark / 2.0, cy - mark / 2.0, mark, mark,
-                fill="accent" if first else "surface",
-                stroke="accent" if first else "ink", stroke_px=lw,
-                role="timeline-step-marker",
+                lane_x, y, mark + self.d(16), usable_h, fill="rule", role="timeline-band"
             )
-            s.text(
-                rail_x - mark / 2.0, cy - mark / 2.0, mark, mark, f"{i + 1:02d}",
-                font="mono",
-                size=ns,
-                color="on_accent" if first else "ink", weight=W["label"],
-                align="center", valign="middle", line_height=1.1, role="timeline-step",
-            )
-            nh = (
-                min(row_h * 0.28, self.est(pair.note, tw, T["footnote"], 1.3) + 2)
-                if pair.note else 0.0
-            )
-            vh = max(1.0, row_h - lh - self.d(4) - (nh + self.d(4) if pair.note else 0.0))
-            vs = self.fit(pair.value, tw, vh, T["body"], T["footnote"], 1.32)
-            va = min(vh, self.fit_height(pair.value, tw, vs, 1.32, max_h=vh))
-            block_h = lh + self.d(4) + va + (nh + self.d(4) if pair.note else 0.0)
-            top = cy - block_h / 2.0
-            s.text(
-                tx, top, tw, lh, pair.label, font="mono",
-                size=self.fit(
-                    pair.label, tw, lh, T["caption"], T["footnote"], 1.2,
-                    single_line=True,
-                ),
-                color="ink", weight=W["label"], line_height=1.2, role="timeline-time",
-            )
-            s.text(
-                tx, top + lh + self.d(4), tw, va, pair.value, font="body", size=vs,
-                color="ink", weight=W["body"], line_height=1.32, role="timeline-body",
-            )
-            if pair.note:
-                s.text(
-                    tx, top + lh + self.d(4) + va + self.d(4), tw, nh, pair.note,
-                    font="mono", size=T["footnote"], color="muted", weight=W["body"],
-                    line_height=1.3, role="timeline-note",
+            if last_cy > first_cy:
+                s.vline(
+                    rail_x, first_cy, last_cy - first_cy, "ink", max(2.0, lw),
+                    role="timeline-rule",
                 )
+            tx = lane_x + mark + self.d(20)
+            tw = max(60.0, lane_x + lane_w - lane_gap - tx)
+            for i in indices:
+                pair = pairs[i]
+                row = i % per_col
+                cy = y + row_h * (row + 0.5)
+                first = i == 0
+                s.shape(
+                    rail_x - mark / 2.0, cy - mark / 2.0, mark, mark,
+                    fill="accent" if first else "surface",
+                    stroke="accent" if first else "ink", stroke_px=lw,
+                    role="timeline-step-marker",
+                )
+                s.text(
+                    rail_x - mark / 2.0, cy - mark / 2.0, mark, mark, f"{i + 1:02d}",
+                    font="mono", size=ns,
+                    color="on_accent" if first else "ink", weight=W["label"],
+                    align="center", valign="middle", line_height=1.1, role="timeline-step",
+                )
+                nh = (
+                    min(row_h * 0.28, self.est(pair.note, tw, T["footnote"], 1.3) + 2)
+                    if pair.note else 0.0
+                )
+                vh = max(
+                    1.0, row_h - lh - self.d(4) - (nh + self.d(4) if pair.note else 0.0)
+                )
+                vs = self.fit(pair.value, tw, vh, T["body"], T["footnote"], 1.32)
+                va = min(vh, self.fit_height(pair.value, tw, vs, 1.32, max_h=vh))
+                block_h = lh + self.d(4) + va + (nh + self.d(4) if pair.note else 0.0)
+                top = cy - block_h / 2.0
+                s.text(
+                    tx, top, tw, lh, pair.label, font="mono",
+                    size=self.fit(
+                        pair.label, tw, lh, T["caption"], T["footnote"], 1.2,
+                        single_line=True,
+                    ),
+                    color="ink", weight=W["label"], line_height=1.2,
+                    role="timeline-time",
+                )
+                s.text(
+                    tx, top + lh + self.d(4), tw, va, pair.value, font="body", size=vs,
+                    color="ink", weight=W["body"], line_height=1.32,
+                    role="timeline-body",
+                )
+                if pair.note:
+                    s.text(
+                        tx, top + lh + self.d(4) + va + self.d(4), tw, nh, pair.note,
+                        font="mono", size=T["footnote"], color="muted",
+                        weight=W["body"], line_height=1.3, role="timeline-note",
+                    )
 
     def _timeline_cell(
         self,
@@ -3334,12 +3368,30 @@ def _draw_panel(
                 style.type["footnote"],
                 1.35,
             )
+            body_text = body
+            if _wrapped_line_count(body, inner_w, float(body_size), 0.0) > 1:
+                body_text = style._wrap_title_text(body, inner_w, body_size)
+                if style.est(body_text, inner_w, body_size, 1.35) > value_h:
+                    body_size = style.fit(
+                        body_text, inner_w, value_h, style.type["body"],
+                        style.type["footnote"], 1.35,
+                    )
+                    body_text = style._wrap_title_text(body, inner_w, body_size)
+                    while (
+                        body_size > style.type["footnote"]
+                        and style.est(body_text, inner_w, body_size, 1.35) > value_h
+                    ):
+                        body_size -= 1
+                        body_text = style._wrap_title_text(body, inner_w, body_size)
+            body_h_final = min(
+                value_h, style.fit_height(body_text, inner_w, body_size, 1.35, max_h=value_h)
+            )
             s.text(
                 x + pad,
                 value_top,
                 inner_w,
-                value_h,
-                body,
+                body_h_final,
+                body_text,
                 font="body",
                 size=body_size,
                 color=text_color,
