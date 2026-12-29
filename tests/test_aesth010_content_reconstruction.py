@@ -273,6 +273,36 @@ def test_reconstruct_body_core(monkeypatch):
     assert "tC" in its[-1]
     sm, dr = cs._ccv("fn a() {\nlet x = 1;\nlet y = 2;\n}", 20)
     assert sm and cs._display_width(sm) <= 20 and any("let y" in x for x in dr)
+    monkeypatch.setattr(cs, "_new_slide_element", orig)
+    ok_stat = br(st)
+    assert ok_stat.elements[0].kind == "stat" and ok_stat.role_hint == "stat"
+    assert isinstance(ok_stat.archive_lines, tuple)
+    sm2, dr2 = cs._ccv("a = 1;\na = 1;\na = 1;\n", 12)
+    assert sm2.count("a = 1;") + sum(x.count("a = 1;") for x in dr2) == 3
+    seen: list[str] = []
+    orig_mfa = cs._rec_merge_fragment_atoms
+
+    def capture(atoms, *, merged_flag):
+        seen.extend(a.element_id for a in atoms)
+        return orig_mfa(atoms, merged_flag=merged_flag)
+
+    monkeypatch.setattr(cs, "_rec_merge_fragment_atoms", capture)
+    br([U("", "text", 0, 0, "甲", 12, 1, 1, 2, .4),
+        U("", "text", 1, 1, "乙", 12, 4, 1, 2, .4)])
+    assert len({x for x in seen if x}) >= 2
+    monkeypatch.setattr(cs, "_rec_merge_fragment_atoms", orig_mfa)
+    orig_shape = cs._rec_shape_atoms
+
+    def heading_atoms(sid, pars):
+        return [at("heading", "H", "lostHeadingText", items=("lostHeadingText",),
+                   element_id=sid)]
+
+    monkeypatch.setattr(cs, "_rec_shape_atoms", heading_atoms)
+    lost = br([bu("x", "lostHeadingText", 12)])
+    assert any("lostHeadingText" in line for line in lost.archive_lines)
+    assert lost.stats["overflow_units"] >= 1 and lost.stats["kept_units"] == 0
+    assert lost.stats["dropped_units"] >= 1 and lost.needs_archive
+    monkeypatch.setattr(cs, "_rec_shape_atoms", orig_shape)
 
 
 def test_reconstruct_body_archive_extra():
@@ -283,3 +313,5 @@ def test_reconstruct_body_archive_extra():
     assert any("ovfP" in x for x in res.archive_lines) and res.stats["overflow_units"] >= 1
     assert res.stats["dropped_units"] >= 1 and res.stats["archived_lines"] >= 1
     assert res.stats["kept_units"] < res.stats["source_units"]
+    assert isinstance(res.archive_lines, tuple) and res.stats["archived_lines"] == len(
+        res.archive_lines)
