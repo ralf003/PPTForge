@@ -26,6 +26,14 @@ from typing import Any
 
 from pptx import Presentation
 
+from pptforge.design.content_semantics import (
+    NoiseProfile,
+    SemanticSlide,
+    SemanticUnit,
+    build_noise_profile,
+    clean_slide_units,
+    reconstruct_slide_body,
+)
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.html_template import (
     ChartSeries,
@@ -40,7 +48,7 @@ from pptforge.refine.extract import extract_deck
 from pptforge.refine.ir import SourceElement, SourceSlide
 
 CONTENT_OUTLINE_SCHEMA_VERSION = 1
-CONTENT_OUTLINE_ENGINE_VERSION = "1.0.0"
+CONTENT_OUTLINE_ENGINE_VERSION = "1.2.0"
 DEFAULT_ASSET_PREFIX = "assets"
 DEFAULT_DOCUMENT_ITEMS_PER_PAGE = 5
 MAX_CHART_VALUE = 1e12
@@ -104,7 +112,6 @@ class ContentOutlineResult:
     provenance: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     unsupported: tuple[UnsupportedElement, ...] = ()
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "outline": self.outline.to_dict(),
@@ -322,6 +329,90 @@ class _TextUnit:
     size: float
     top: float
     left: float
+    width: float = 0.0
+    height: float = 0.0
+    bullet_marked: bool = False
+    paragraph_index: int = 0
+
+
+def _to_semantic_unit(unit: _TextUnit) -> SemanticUnit:
+    return SemanticUnit(
+        element_id=unit.element_id,
+        source_kind=unit.source_kind,
+        order=unit.order,
+        paragraph_index=unit.paragraph_index,
+        text=unit.text,
+        size=unit.size,
+        left=unit.left,
+        top=unit.top,
+        width=unit.width,
+        height=unit.height,
+        bullet_marked=unit.bullet_marked,
+    )
+
+
+def _from_semantic_unit(unit: SemanticUnit) -> _TextUnit:
+    return _TextUnit(
+        element_id=unit.element_id,
+        source_kind=unit.source_kind,
+        order=unit.order,
+        text=unit.text,
+        size=unit.size,
+        top=unit.top,
+        left=unit.left,
+        width=unit.width,
+        height=unit.height,
+        bullet_marked=unit.bullet_marked,
+        paragraph_index=unit.paragraph_index,
+    )
+
+
+def _iter_leaf_elements(elements: Sequence[SourceElement]) -> list[SourceElement]:
+    leaves: list[SourceElement] = []
+    for element in elements:
+        if element.kind == "group":
+            leaves.extend(_iter_leaf_elements(element.children))
+        else:
+            leaves.append(element)
+    return leaves
+
+
+def _prescan_units(source_slide: SourceSlide) -> list[SemanticUnit]:
+    units: list[SemanticUnit] = []
+    order = 0
+    for element in _iter_leaf_elements(source_slide.elements):
+        if element.kind not in ("text", "autoshape"):
+            continue
+        top = element.top_in if element.top_in is not None else 1e9
+        left = element.left_in if element.left_in is not None else 1e9
+        width_raw = getattr(element, "width_in", None)
+        height_raw = getattr(element, "height_in", None)
+        width = width_raw if width_raw is not None else 0.0
+        height = height_raw if height_raw is not None else 0.0
+        for paragraph_index, paragraph in enumerate(element.paragraphs):
+            text = _clean(paragraph.text)
+            if not text:
+                continue
+            bullet_marked = bool(getattr(paragraph, "bullet_char", None)) or bool(
+                re.match(r"^\s*(?:[·•●▪◦‣]|[-–—*]\s+)", text)
+            )
+            units.append(
+                SemanticUnit(
+                    element_id=element.id,
+                    source_kind=element.kind,
+                    order=order,
+                    paragraph_index=paragraph_index,
+                    text=text,
+                    size=_paragraph_size(paragraph),
+                    top=float(top),
+                    left=float(left),
+                    width=float(width),
+                    height=float(height),
+                    bullet_marked=bullet_marked,
+                )
+            )
+            order += 1
+    return units
 
 
 def _paragraph_size(paragraph: Any) -> float:
@@ -354,11 +445,27 @@ def _walk_leaf_elements(
     return leaves
 
 
+def _is_metric_only_text(text: str) -> bool:
+    candidate = text.strip()
+    if _METRIC_ONLY_RE.match(candidate):
+        return True
+    if re.fullmatch(r"(?:毫秒|秒|分钟|小时|天|年|万|亿)级?", candidate):
+        return True
+    return bool(
+        re.fullmatch(
+            r"[-+\d][\d\s.,%％+\-−×xX/()（）]*"
+            r"(?:MB|GB|KB|TB|ms|s|分钟|小时|秒|个|步|倍|万|亿|元)?",
+            candidate,
+            re.IGNORECASE,
+        )
+    )
+
+
 def _pick_title_unit(units: list[_TextUnit]) -> _TextUnit | None:
     if not units:
         return None
     non_metric = [
-        unit for unit in units if not _METRIC_ONLY_RE.match(unit.text.strip())
+        unit for unit in units if not _is_metric_only_text(unit.text)
     ]
     pool_all = non_metric or list(units)
     max_size = max(unit.size for unit in pool_all)
@@ -789,6 +896,9 @@ def _map_pptx_slide(
     asset_dir: Path | None,
     asset_prefix: str,
     report: _Report,
+    noise_profile: NoiseProfile | None = None,
+    slide_width: float = 13.333,
+    slide_height: float = 7.5,
 ) -> _MappedSlide:
     index = source_slide.index
     leaves = _walk_leaf_elements(source_slide.elements, slide_index=index, report=report)
@@ -829,12 +939,19 @@ def _map_pptx_slide(
                     reason="decoration_not_preserved",
                     detail="源形状主题/颜色等装饰样式未保留，文本内容保留",
                 )
-            for paragraph in element.paragraphs:
+            for paragraph_index, paragraph in enumerate(element.paragraphs):
                 text = _clean(paragraph.text)
                 if not text:
                     continue
                 top = element.top_in if element.top_in is not None else 1e9
                 left = element.left_in if element.left_in is not None else 1e9
+                width_raw = getattr(element, "width_in", None)
+                height_raw = getattr(element, "height_in", None)
+                width = width_raw if width_raw is not None else 0.0
+                height = height_raw if height_raw is not None else 0.0
+                bullet_marked = bool(getattr(paragraph, "bullet_char", None)) or bool(
+                    re.match(r"^\s*(?:[·•●▪◦‣]|[-–—*]\s+)", text)
+                )
                 text_units.append(
                     _TextUnit(
                         element_id=element.id,
@@ -844,6 +961,10 @@ def _map_pptx_slide(
                         size=_paragraph_size(paragraph),
                         top=float(top),
                         left=float(left),
+                        width=float(width),
+                        height=float(height),
+                        bullet_marked=bullet_marked,
+                        paragraph_index=paragraph_index,
                     )
                 )
                 unit_order += 1
@@ -903,20 +1024,27 @@ def _map_pptx_slide(
             )
             add_target(element.id, element.kind, "unsupported")
 
-    title_unit = _pick_title_unit(text_units)
-    title_pos = text_units.index(title_unit) if title_unit is not None else None
+    cleaned_slide = clean_slide_units(
+        [_to_semantic_unit(unit) for unit in text_units],
+        slide_index=index,
+        profile=noise_profile or NoiseProfile(),
+        slide_width=slide_width,
+        slide_height=slide_height,
+    )
+    cleaned_units = [_from_semantic_unit(unit) for unit in cleaned_slide.kept]
+    title_unit = _pick_title_unit(cleaned_units)
+    title_pos = cleaned_units.index(title_unit) if title_unit is not None else None
     kicker_units: list[_TextUnit] = []
     if title_pos is not None and title_pos > 0:
-        leading = text_units[:title_pos]
+        leading = cleaned_units[:title_pos]
         if all(len(unit.text) <= 40 and "\n" not in unit.text for unit in leading):
             kicker_units = leading
     body_units = [
         unit
-        for unit in text_units
+        for unit in cleaned_units
         if unit is not title_unit and unit not in kicker_units
     ]
     kicker_text = " · ".join(unit.text for unit in kicker_units) if kicker_units else ""
-
     notes = _clean(source_slide.notes)
     if failed_alts:
         additions = [f"图片描述：{alt}" for alt in failed_alts]
@@ -926,6 +1054,8 @@ def _map_pptx_slide(
     subtitle_text = ""
     cover_author_hint = ""
     role = "content"
+    title_override = ""
+    kicker_override = ""
 
     def append_data_elements(offset: int) -> None:
         for position, (data_element, source_id, source_kind, _extra) in enumerate(data_entries):
@@ -1085,25 +1215,31 @@ def _map_pptx_slide(
         )
         return _MappedSlide(slide=slide_spec, record=record)
 
-    text_element = None
-    text_units_in_element: list[_TextUnit] = []
+    semantic_result: SemanticSlide | None = None
     if body_units:
-        parsed_body = [_parse_pair(unit.text) for unit in body_units]
-        if all(item is not None for item in parsed_body):
-            pairs_tuple = tuple(
-                LabelValue(label=item[0], value=item[1])
-                for item in parsed_body
-                if item is not None
-            )
-            text_element = SlideElement(kind="cards", pairs=pairs_tuple)
-        elif len(body_units) == 1:
-            text_element = SlideElement(kind="text", text=body_units[0].text)
+        semantic_result = reconstruct_slide_body(
+            [_to_semantic_unit(unit) for unit in body_units],
+            slide_index=index,
+            slide_width=slide_width,
+            slide_height=slide_height,
+            title=title_unit.text if title_unit is not None else "",
+            kicker=kicker_text,
+            raw_lines=cleaned_slide.raw_lines,
+            skipped_counts=cleaned_slide.skipped_counts,
+            duplicate_count=cleaned_slide.duplicate_count,
+        )
+        body_target_kind = "bullets"
+        if semantic_result.elements:
+            elements.extend(semantic_result.elements)
+            body_target_kind = semantic_result.elements[0].kind
+            append_data_elements(len(elements))
         else:
-            text_element = SlideElement(kind="bullets", items=tuple(u.text for u in body_units))
-        text_units_in_element = body_units
-        elements.append(text_element)
-        assign_text_targets(text_units_in_element, 0, text_element.kind)
-        append_data_elements(1)
+            append_data_elements(0)
+        assign_text_targets(body_units, 0, body_target_kind)
+        if semantic_result.title:
+            title_override = semantic_result.title
+        if semantic_result.kicker:
+            kicker_override = semantic_result.kicker
     else:
         append_data_elements(0)
 
@@ -1141,6 +1277,10 @@ def _map_pptx_slide(
                         fallback_from_data = candidate
                         break
     title_text = title_unit.text if title_unit is not None else ""
+    if title_override:
+        title_text = title_override
+    if kicker_override:
+        kicker_text = kicker_override
     if not title_text:
         if fallback_from_data:
             title_text = fallback_from_data
@@ -1156,6 +1296,10 @@ def _map_pptx_slide(
 
     mapped_has_chart = any(element.kind == "chart" for element in elements)
     mapped_has_table = any(element.kind == "table" for element in elements)
+    semantic_primary = [element for element in elements if element.kind != "callout"]
+    has_media_elements = any(
+        element.kind in ("table", "chart", "image") for element in elements
+    )
     if not elements:
         role = "section"
     elif source_slide.role_hint == "summary" or (
@@ -1168,6 +1312,14 @@ def _map_pptx_slide(
         role = "chart"
     elif mapped_has_table:
         role = "table"
+    elif (
+        not has_media_elements
+        and semantic_result is not None
+        and semantic_result.role_hint in ("cards", "key-points", "timeline")
+        and len(semantic_primary) == 1
+        and semantic_primary[0].kind not in ("table", "chart", "image")
+    ):
+        role = semantic_result.role_hint
     elif len(elements) == 1 and elements[0].kind == "cards":
         role = "cards"
     elif (
@@ -1300,6 +1452,12 @@ def outline_from_pptx(
     if not ir.slides:
         raise ValueError("源 PPTX 不含任何幻灯片，无法生成大纲")
 
+    slide_width = float(getattr(ir, "slide_width_in", None) or 13.333)
+    slide_height = float(getattr(ir, "slide_height_in", None) or 7.5)
+    prescanned = [_prescan_units(source_slide) for source_slide in ir.slides]
+    noise_profile = build_noise_profile(
+        prescanned, slide_width=slide_width, slide_height=slide_height
+    )
     report = _Report()
     mapped: list[_MappedSlide] = []
     total = len(ir.slides)
@@ -1313,6 +1471,9 @@ def outline_from_pptx(
                 asset_dir=Path(asset_dir) if asset_dir is not None else None,
                 asset_prefix=normalized_prefix,
                 report=report,
+                noise_profile=noise_profile,
+                slide_width=slide_width,
+                slide_height=slide_height,
             )
         )
     slides = [item.slide for item in mapped if item.slide is not None]
