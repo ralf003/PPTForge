@@ -19,3 +19,4 @@
 - 覆盖：严格边缘带/重复页脚/高正文保留/skipped 原文 `raw_lines`；同 shape 去重与 KPI；数字 KPI/页码规则；列表标记/叙事 dash/大小写归一卷页重复；grapheme/ZWJ/keycap/flag/组合 mark 宽度与切分；换行宽度与 prefix/remainder 守恒；归档 extra 优先与行/字符预算。
 - A2a/b：14 函数，全量 1061 passed；拟合/配对/预算/fallback 导出 public API，B1/B2 接重建；保边界空白/span 平衡/引号/inch。
 - B2a/b：正文语义映射、notes 归档、语义统计/脱敏、LLM 占位与回归；集成 5 项，全量 1079 passed。
+- Part C + v4fix：全量源行归档/来源 fallback/三风格隐私（8 项回归）；v4 布局修复（timeline/标题/cover 面板/editorial 4 bullets 双栏，4 项回归）；全量 1094 passed。

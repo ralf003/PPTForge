@@ -1056,6 +1056,7 @@ def _map_pptx_slide(
             )
             add_target(element.id, element.kind, "unsupported")
 
+    raw_lines = tuple(unit.text.strip() for unit in text_units if unit.text.strip())
     cleaned_slide = clean_slide_units(
         [_to_semantic_unit(unit) for unit in text_units],
         slide_index=index,
@@ -1180,7 +1181,7 @@ def _map_pptx_slide(
                     semantic_stats=dict(semantic_base_stats),
                 )
         notes = _append_clean_archive_note(
-            notes, index=index, cleaned_slide=cleaned_slide
+            notes, index=index, cleaned_slide=cleaned_slide, raw_lines=raw_lines
         )
         try:
             slide_spec = SlideSpec(
@@ -1251,7 +1252,7 @@ def _map_pptx_slide(
             report.warn(f"P{index}: 源页无标题文本，以结构标题「{fallback_title}」占位")
             title_text = fallback_title
         notes = _append_clean_archive_note(
-            notes, index=index, cleaned_slide=cleaned_slide
+            notes, index=index, cleaned_slide=cleaned_slide, raw_lines=raw_lines
         )
         try:
             slide_spec = SlideSpec(
@@ -1346,14 +1347,15 @@ def _map_pptx_slide(
                 f"溢出 {semantic_result.overflow_count}；来源：PPTX P{index}"
             ]
             archive_note_lines.append("原文：")
-            archive_note_lines.extend(semantic_result.archive_lines)
+            full_archive = archive_lines_from_raw(raw_lines)
+            archive_note_lines.extend(full_archive or semantic_result.archive_lines)
             notes = "\n".join(
                 part for part in [notes, *archive_note_lines] if part
             )
     else:
         append_data_elements(0)
         notes = _append_clean_archive_note(
-            notes, index=index, cleaned_slide=cleaned_slide
+            notes, index=index, cleaned_slide=cleaned_slide, raw_lines=raw_lines
         )
     extra_semantic_warnings = (
         semantic_result.warnings if semantic_result is not None else ()
@@ -1510,12 +1512,18 @@ def _map_pptx_slide(
     )
 
 
-def _append_clean_archive_note(notes: str, *, index: int, cleaned_slide: CleanedSlide) -> str:
+def _append_clean_archive_note(
+    notes: str,
+    *,
+    index: int,
+    cleaned_slide: CleanedSlide,
+    raw_lines: Sequence[str] | None = None,
+) -> str:
     skipped = dict(cleaned_slide.skipped_counts or {})
     duplicate_count = int(cleaned_slide.duplicate_count or 0)
     if not skipped and not duplicate_count:
         return notes
-    archive = archive_lines_from_raw(cleaned_slide.raw_lines)
+    archive = archive_lines_from_raw(cleaned_slide.raw_lines if raw_lines is None else raw_lines)
     if not archive:
         return notes
     noise_total = sum(int(count or 0) for count in skipped.values())
