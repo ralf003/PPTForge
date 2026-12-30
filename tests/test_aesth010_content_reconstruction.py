@@ -371,13 +371,15 @@ def test_stat_card(monkeypatch):
     r=_b1b2_shape(monkeypatch,[at("card","",""),
                               _b1b2_atom("code","","x=1;\ny=2;\n"+"z"*80)],[_u("x","1",12)])
     assert (r.stats["overflow_units"]>=1 and r.stats["overflow_lines"]>=1
+            and r.stats["overflow_chunks"]>=1
             and any("overflow_to_notes" in w for w in r.warnings) and r.archive_lines)
     monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",[]))
     st=_b1b2_branch([at("card","",""),code])
-    assert "L；x=1;；N" in st.ex and st.ovu>=1
+    assert "L；x=1;；N" in st.ex and st.ovu>=1 and st.overflow_chunks>=1
     monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",["DROP"]))
     st=_b1b2_branch([at("card","",""),code])
-    assert st.ex==["L；x=1;；N"] and st.ovu==1 and st.overflow_lines==0
+    assert (st.ex==["L；x=1;；N"] and st.ovu==1 and st.overflow_lines==0
+            and st.overflow_chunks==1)
     class PlainEl:
         text="Vis"
         _private="Hid"
@@ -410,10 +412,15 @@ def test_heading(monkeypatch):
     r=_b1b2_shape(monkeypatch,[at("heading","","")],[_b1b2_eu])
     assert ( not r.archive_lines and r.stats["overflow_units"]==0 and not r.needs_archive
             and not any("overflow_to_notes" in w for w in r.warnings))
-def test_attach():
+def test_attach(monkeypatch):
     dc,lo=_b1b2_atom("card","2026","d",h=.3),_b1b2_atom("card","K","V",1,1.4,o=1,n="U")
     attached,got=_b1b2_att([dc,lo])
-    assert len(attached)==1 and "U" in attached[0].value and got==[1]
+    assert len(attached)==1 and all(x in attached[0].value for x in ("K","V","U"))
+    assert got==[1]
+    with monkeypatch.context() as mp:
+        r=_b1b2_shape(mp,[_b1b2_atom("card","2026","d",h=.3),
+                          _b1b2_atom("card","K","V",1,1.4,2,.4,1,"U")],[_u("x","1",12)])
+        assert r.elements and _b1b2_has(r,"K：V","U")
     block=_b1b2_atom("card","K","V")
     below=_b1b2_atom("plain","","补充",1,1.5,o=1)
     attached,pm=_b1b2_att([block,below])
@@ -437,3 +444,7 @@ def test_attach():
     assert (r.stats["kept_units"]==2 and r.stats["dropped_units"]==0
             and r.stats["trimmed_units"]==0 and not r.needs_archive
             and r.stats["merged_units"]>=1)
+    tall_block=_b1b2_atom("card","K","V")
+    tall_plain=_b1b2_atom("plain","","tall",1,1.5,2,2)
+    kept,tm=_b1b2_att([tall_block,tall_plain])
+    assert len(kept)==2 and tm==[] and not tall_plain.consumed and tall_block.value=="V"

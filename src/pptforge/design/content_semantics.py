@@ -2085,11 +2085,13 @@ def _rec_render_card_branch(cd, st, mc):
                             st.overflow_lines+=len(dl)
                             st.ex.extend(dl)
                             st.ovu+=len(dl)
+                            st.overflow_chunks+=len(dl)
                         items.append(val)
                     else:
                         if raw not in st.ex:
                             st.ex.append(raw)
                         st.ovu+=1
+                        st.overflow_chunks+=1
             elif t:=_rec_atom_any_text(a).strip():
                 items.append(t)
         if not items:
@@ -2225,7 +2227,7 @@ def _rec_attach_below(at,*,merged_flag):
     ps=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
     for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
         p=pick(ps,b,_AG_MAX,_A_OV,_AW_R)
-        if not p:
+        if not p or p.height>b.height*_AD_HR:
             continue
         if b.kind in ("stat","code"):
             b.note=_join_parts([b.note,_rec_atom_any_text(p)],"；")
