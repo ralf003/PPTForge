@@ -1794,7 +1794,7 @@ def reconstruct_slide_atoms(
     return atoms, lines, sum(merges)
 
 
-MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
+MAX_CARDS = 6
 _CODE_SUMMARY_UNITS = 46
 _CARD_VALUE_UNITS = 26
 _CARD_LINES_MANY = 2
@@ -1804,20 +1804,13 @@ _MERGE_GAP_MIN = -0.05
 _MERGE_GAP_MAX = 0.4
 _MERGE_SIZE_DIFF = 2.5
 _CALLOUT_LABEL_MAX = 16
-_ATTACH_GAP_MIN = -0.05
-_ATTACH_GAP_MAX = 0.85
-_ATTACH_DATE_GAP_MAX = 0.9
-_ATTACH_MIN_TOP = 0.1
-_ATTACH_OVERLAP = 0.45
-_ATTACH_TIME_OVERLAP = 0.5
-_ATTACH_DATE_HEIGHT_RATIO = 2.0
-_ATTACH_MAX_WIDTH_RATIO = 1.45
-_COMPRESS_ROW_TOP_TOL = 0.32
-_COMPRESS_ROW_OVERLAP = 0.45
-_COMPRESS_ROW_EDGE = 0.05
-_COMPRESS_MIN_SIZE = 0.01
-_STAT_LAYOUT_RATIO = 0.5
-_STAT_VALUE_UNITS = 60
+_ATTACH_GAP_MIN,_ATTACH_GAP_MAX,_ATTACH_DATE_GAP_MAX=-0.05,0.85,0.9
+_ATTACH_MIN_TOP,_ATTACH_OVERLAP,_ATTACH_TIME_OVERLAP=0.1,0.45,0.5
+_ATTACH_DATE_HEIGHT_RATIO,_ATTACH_MAX_WIDTH_RATIO=2.0,1.45
+_COMPRESS_ROW_TOP_TOL,_COMPRESS_ROW_OVERLAP=0.32,0.45
+_COMPRESS_ROW_EDGE,_COMPRESS_MIN_SIZE=0.05,0.01
+_STAT_LAYOUT_RATIO,_STAT_VALUE_UNITS=0.5,60
+MAX_PAGE_BLOCKS=6
 
 
 @dataclass
@@ -1832,7 +1825,7 @@ class SemanticSlide:
     archive_lines: tuple[str, ...] = ()
     needs_archive: bool = False
     overflow_count: int = 0
-    headings: tuple[str, ...] = ()
+    headings:tuple[str,...]=()
 
 
 def _rec_merge_plain_lines(at, *, merged_flag):
@@ -2002,7 +1995,7 @@ class _BodyRenderState:
     overflow_chunks: int = 0
     tru: int = 0
     lbi: list[int] = field(default_factory=lambda: [0])
-    meta: list[str] = field(default_factory=list)
+    meta:list[str]=field(default_factory=list)
 
 
 def _rec_atom_any_text(a):
@@ -2088,25 +2081,28 @@ def _rec_render_plain_branch(pi, st):
     return _rec_emit_items(_split_items(pi), st)
 
 
+_join,_text,_trim=_join_parts,_rec_atom_any_text,_trim_pair_budget
+_fallback,_new_lv,_bullets=_fallback_bullet_items,_new_label_value,_rec_emit_bullets
+
+
 def _rec_render_card_branch(cd, st, mc):
     if any(not a.label.strip() for a in cd):
         items=[]
         for a in cd:
             if a.kind=="code":
-                val=_join_parts([a.label,a.value,a.note,*a.items],"；")
-                if val:
-                    raw=val
-                    val,dl=_ccv(val,_CODE_SUMMARY_UNITS)
+                raw=_join([a.label,a.value,a.note,*a.items],"；")
+                if raw:
+                    val,dl=_ccv(raw,_CODE_SUMMARY_UNITS)
                     st.overflow_lines+=len(dl)
                     st.ex.extend(dl)
-                    if (val:=val.strip()):
+                    if val:=val.strip():
                         items.append(val)
-                    elif raw:
+                    else:
                         if raw not in st.ex:
                             st.ex.append(raw)
                         st.ovu+=1
-            elif(text:=_rec_atom_any_text(a)).strip():
-                items.append(text)
+            elif t:=_text(a).strip():
+                items.append(t)
         if not items:
             return "content"
         return _rec_emit_items(_split_items(items),st)
@@ -2146,101 +2142,94 @@ def _rec_render_card_branch(cd, st, mc):
 
 def _rec_attach_below(at,*,merged_flag):
     def pick(src,base,gap,ov,wr):
-        ok=[c for c in src if not c.consumed and c is not base
+        ok=[c for c in src if not c.consumed
             and _ATTACH_GAP_MIN<=c.top-base.bottom<=gap and c.top>base.top+_ATTACH_MIN_TOP
             and min(c.right,base.right)-max(c.left,base.left)>=min(c.width,base.width)*ov
             and c.width<=base.width*wr]
         return min(ok,key=lambda c:c.top-base.bottom) if ok else None
     cs=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
-    ps=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
+    ps=[a for a in at if a.kind=="plain" and not a.consumed and _text(a).strip()]
     for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
         p=pick(ps,b,_ATTACH_GAP_MAX,_ATTACH_OVERLAP,_ATTACH_MAX_WIDTH_RATIO)
-        if p is None:
+        if not p:
             continue
-        ad=_rec_atom_any_text(p)
         if b.kind=="stat":
-            b.note=_join_parts([b.note,ad],"；")
+            b.note=_join([b.note,_text(p)],"；")
         else:
-            b.value=_join_parts([b.value,ad],"；")
+            b.value=_join([b.value,_text(p)],"；")
         p.consumed=True
-        merged_flag.append(1)
+        merged_flag+=[1]
     src=[a for a in at if a.kind in ("card","code") and not a.consumed
          and not _REC_DATE_LABEL_RE.match(a.label.strip())]
-    for dc in [a for a in cs if a.kind=="card" and not a.consumed
-               and _REC_DATE_LABEL_RE.match(a.label.strip())]:
-        b=None if dc.consumed else pick(src,dc,_ATTACH_DATE_GAP_MAX,_ATTACH_TIME_OVERLAP,
-                                        _ATTACH_MAX_WIDTH_RATIO)
-        if b is not None and dc.height>0 and b.height>dc.height*_ATTACH_DATE_HEIGHT_RATIO:
-            b=None
-        if b is not None:
-            dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
+    for dc in [a for a in cs if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]:
+        b=pick(src,dc,_ATTACH_DATE_GAP_MAX,_ATTACH_TIME_OVERLAP,_ATTACH_MAX_WIDTH_RATIO)
+        if b and ( not dc.height or b.height<=dc.height*_ATTACH_DATE_HEIGHT_RATIO):
+            dc.value=_join([dc.value,_text(b)],"；")
             b.consumed=True
-            merged_flag.append(1)
+            merged_flag+=[1]
     return [a for a in at if not a.consumed]
 
-
 def _rec_compress_blocks_to_bullets(at,st=None):
-    rws=[]
-    src=sorted([*[a for a in at if a.kind in ("card","stat","code")],
-                *[a for a in at if a.kind=="plain"]],key=lambda a:(a.top,a.left,a.order))
-    for a in src:
-        for r in rws:
-            f=r[0]
-            if (abs(a.top-f.top)<=_COMPRESS_ROW_TOP_TOL
-                    or min(a.bottom,f.bottom)-max(a.top,f.top)
-                    >min(max(a.height,_COMPRESS_MIN_SIZE),max(f.height,_COMPRESS_MIN_SIZE))
-                    *_COMPRESS_ROW_OVERLAP) and (
-                    a.right<=min(m.left for m in r)+_COMPRESS_ROW_EDGE
-                    or a.left>=max(m.right for m in r)-_COMPRESS_ROW_EDGE):
-                r.append(a)
-                break
-        else:
-            rws.append([a])
     items,mg=[],0
-    for r in rws:
-        r.sort(key=lambda a:(a.left,a.order))
-        vs=[tx for m in r if (tx:=_rec_atom_any_text(m)).strip()]
-        if st:
+    for row in _rec_group_rows([a for a in at if a.kind in ("card","stat","code","plain")]):
+        rws=[]
+        for a in row:
+            for r in rws:
+                if a.left>=max(m.right for m in r)-_COMPRESS_ROW_EDGE:
+                    r.append(a)
+                    break
+            else:
+                rws.append([a])
+        for r in rws:
+            vs=[]
             for m in r:
-                if not _rec_atom_any_text(m).strip():
-                    tx=_join_parts([m.label,m.value,m.note,*m.items],"；")
+                tx=_text(m)
+                if tx.strip():
+                    vs.append(tx)
+                elif st:
+                    tx=_join([m.label,m.value,m.note,*m.items],"；")
                     if tx.strip():
                         st.ex.append(tx)
                         st.ovu+=1
-        if len(r)==1:
-            items.extend(vs)
-        elif joined:=_join_parts(vs,"；"):
-            items.append(joined)
-        mg+=max(0,len(vs)-1)
+            if len(r)==1:
+                items.extend(vs)
+            elif vs and (joined:=_join(vs,"；")):
+                items.append(joined)
+            mg+=max(0,len(vs)-1)
     return items,mg
 
+def _rec_is_stat_layout(sa,cd,p,m):
+    t=len(cd)+p
+    return len(sa)>=2 and (len(sa)>=len(cd)-len(sa) or t<=m) and len(sa)>t*_STAT_LAYOUT_RATIO
 
-def _rec_is_stat_layout(sa,cd,plain_blocks,max_blocks):
-    total=len(cd)+plain_blocks
-    return (len(sa)>=2 and (len(sa)>=len(cd)-len(sa) or total<=max_blocks)
-            and len(sa)>total*_STAT_LAYOUT_RATIO)
-
+def _rec_emit_pairs(st,kind,ps,text=""):
+    if _add(st.els,st.bk,kind,pairs=ps,text=text):
+        return kind
+    fb,ov,tm=_fallback(ps,overflow_notes=st.ex,extra_items=(text,) if text else ())
+    st.ovu+=ov
+    st.tru+=tm
+    return _bullets(fb,st)
 
 def _rec_render_stat_branch(sa,oa,pi,st,mc):
-    pairs,extras=[],[]
+    ps,xs=[],[]
     for a in sa:
-        val=_join_parts([a.value,*a.items],"；")
-        label=a.label.strip() or a.note.strip()
-        note="" if not a.label.strip() and a.note.strip() else a.note
-        if label and val:
-            pairs.append(_new_label_value(label=label,value=val,note=note))
-        elif text:=_join_parts([label,note,val],"；"):
-            extras.append(text)
-    pairs=_rec_split_long_pairs(pairs)
-    pairs,tm=_trim_pair_budget(pairs,label_limit=STAT_LABEL_UNITS,
-                               value_limit=_STAT_VALUE_UNITS,trimmed_notes=st.ex)
+        v=_join([a.value,*a.items],"；")
+        lb=a.label.strip() or a.note.strip()
+        nt="" if not a.label.strip() and a.note.strip() else a.note
+        if lb and v:
+            ps.append(_new_lv(lb,v,nt))
+        elif t:=_join([lb,nt,v],"；"):
+            xs.append(t)
+    ps=_rec_split_long_pairs(ps)
+    ps,tm=_trim(ps,label_limit=STAT_LABEL_UNITS,value_limit=_STAT_VALUE_UNITS,
+                trimmed_notes=st.ex)
     st.tru+=tm
-    if len(pairs)>mc:
-        dp=pairs[mc:]
+    if len(ps)>mc:
+        dp=ps[mc:]
         st.ovu+=len(dp)
         st.ex.extend(_pair_bullet_text(pr) for pr in dp)
-        pairs=pairs[:mc]
-    ctx=_join_parts([*extras,*[_rec_atom_any_text(a) for a in oa],*pi],"；")
+        ps=ps[:mc]
+    ctx=_join([*xs,*[_text(a) for a in oa],*pi],"；")
     ck=_split_long_text(ctx,MAX_ITEM_CHARS) if ctx else []
     tx=ck[0] if ck else ""
     if len(ck)>1:
@@ -2250,53 +2239,37 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
     if tail:
         st.tru+=1
         st.ex.append(tail)
-    if _add(st.els,st.bk,"stat",pairs=pairs,text=tx):
-        return "stat"
-    fallback,ov,tm=_fallback_bullet_items(
-        pairs,overflow_notes=st.ex,extra_items=(tx,) if tx else ())
-    st.ovu+=ov
-    st.tru+=tm
-    return _rec_emit_bullets(fallback,st)
-
+    return _rec_emit_pairs(st,"stat",ps,tx)
 
 def _rec_is_timeline_layout(cd,pi,mc):
-    return ( not pi and 3<=len(cd)<=mc and all(
-        a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip()) for a in cd)
-        and len(_rec_group_rows(cd))==1)
-
+    return not pi and 3<=len(cd)<=mc and all(a.kind=="card" and _REC_DATE_LABEL_RE.match(
+        a.label.strip()) for a in cd) and len(_rec_group_rows(cd))==1
 
 def _rec_render_timeline_branch(cd,st,mc):
-    pairs=[_new_label_value(a.label,_join_parts([a.value,a.note,*a.items],"；")) for a in cd]
-    if len(pairs)>mc:
-        for pr in pairs[mc:]:
+    ps=[_new_lv(a.label,_join([a.value,a.note,*a.items],"；")) for a in cd]
+    if len(ps)>mc:
+        for pr in ps[mc:]:
             st.ovu+=1
             st.ex.append(_pair_bullet_text(pr))
-        pairs=pairs[:mc]
-    pairs,tm=_trim_pair_budget(pairs,label_limit=CARD_LABEL_UNITS,
-                               value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
+        ps=ps[:mc]
+    ps,tm=_trim(ps,label_limit=CARD_LABEL_UNITS,value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
     st.tru+=tm
-    if _add(st.els,st.bk,"timeline",pairs=pairs):
-        return "timeline"
-    fallback,ov,tm=_fallback_bullet_items(pairs,overflow_notes=st.ex)
-    st.ovu+=ov
-    st.tru+=tm
-    return _rec_emit_bullets(fallback,st)
+    return _rec_emit_pairs(st,"timeline",ps)
 
-
-def _rec_render_mixed_branch(cd,pa,pi,st,max_blocks,merged_flag):
-    if len(cd)+len(pa)<=max_blocks:
+def _rec_render_mixed_branch(cd,pa,pi,st,mb,mf):
+    if len(cd)+len(pa)<=mb:
         items=[]
         for a in sorted([*cd,*pa],key=lambda a:(a.top,a.left,a.order)):
             if a.kind=="plain":
                 items.extend(_rec_plain_items(a))
-            elif(text:=_rec_atom_any_text(a)).strip():
-                items.append(text)
-            elif(txt:=_join_parts([a.label,a.value,a.note,*a.items],"；")).strip():
-                st.ex.append(txt)
+            elif t:=_text(a).strip():
+                items.append(t)
+            elif t:=_join([a.label,a.value,a.note,*a.items],"；"):
+                st.ex.append(t)
                 st.ovu+=1
     else:
         items,mg=_rec_compress_blocks_to_bullets([*cd,*pa],st)
-        merged_flag.append(mg)
+        mf.append(mg)
     return _rec_emit_items(_split_items(items),st)
 
 
@@ -2320,15 +2293,14 @@ def _rec_emitted_streams(elements):
         for out in outs:
             out.extend(ids)
 
-    text_fields=("kind","title","text","caption","items","pairs","headers","rows",
-                 "categories","series","image_path","alt","diagram")
     for el in elements:
         if hasattr(el,"to_dict"):
             dt=el.to_dict()
         elif isinstance(el,str):
             dt={"text":el}
         else:
-            dt={key:getattr(el,key) for key in text_fields if hasattr(el,key)}
+            dt={k:getattr(el,k) for k in ("title","text","caption","items","pairs")
+                if hasattr(el,k)}
         fl, vals = [], []
 
         def walk(v, fl, vals):
@@ -2410,12 +2382,9 @@ def reconstruct_slide_body(
     st = _BodyRenderState()
     supported = ("card", "stat", "code", "plain")
     for a in ams:
-        text=_rec_atom_any_text(a)
-        if not text.strip():
-            continue
-        if a.kind=="heading":
-            st.meta.append(text)
-        if a.kind=="heading" or a.kind not in supported:
+        text=_text(a)
+        if text.strip() and (a.kind=="heading" or a.kind not in supported):
+            st.meta.extend([text] if a.kind=="heading" else [])
             st.ex.append(text)
             st.ovu+=1
     ra = [a for a in ams if a.kind in supported]
@@ -2511,7 +2480,6 @@ __all__ = [
     "SlideAtom",
     "SlideTextLine",
     "reconstruct_slide_atoms",
-    "MAX_PAGE_BLOCKS",
     "MAX_CARDS",
     "SemanticSlide",
     "reconstruct_slide_body",

@@ -1,11 +1,6 @@
-import itertools
-
-import pytest
-
 from pptforge.design import content_semantics as cs
 from pptforge.design.content_semantics import SemanticUnit as U
 from pptforge.design.content_semantics import SlideAtom as A
-from pptforge.design.errors import DesignValidationError
 
 rec = cs.reconstruct_slide_atoms
 
@@ -266,219 +261,166 @@ def test_reconstruct_slide_body_core(monkeypatch):
     assert all(p.label != "-" for e in st.els for p in e.pairs)
 
 
-def _body(us,**kw):
-    return cs.reconstruct_slide_body(us,slide_index=1,slide_width=13.333,slide_height=7.5,
-                                     title="T",kicker="",**kw)
-
-
-@pytest.fixture
-def unit():
-    seq=itertools.count()
-
-    def make(e,text,z=12,x=1,y=1,w=4,h=.4):
-        return U(e,"text",next(seq),0,text,z,x,y,w,h)
-
-    return make
-
-
-def _card(lb="",v="",x=1,t=1,w=2,h=.5,o=0,n="",it=()):
-    return at("card",lb,v,items=it,left=x,top=t,width=w,height=h,order=o,note=n)
-
-
-def _stat(lb="",v="",x=1,t=1,w=2,h=.5,o=0,n="",it=()):
-    return at("stat",lb,v,items=it,left=x,top=t,width=w,height=h,order=o,note=n)
-
-
-def _plain(it=(),x=1,t=1,w=2,h=.4,o=0,lb="",v="",n=""):
-    return at("plain",lb,v,items=it,left=x,top=t,width=w,height=h,order=o,note=n)
-
-
-def _json(r):
+body=B
+EU=_u("e","",12,1,1,2,.4)
+def el(kind,lb="",v="",x=1,t=1,w=2,h=.5,o=0,n="",it=()):
+    return at(kind,lb,v,items=it,left=x,top=t,width=w,height=h,order=o,note=n)
+def json(r):
     return str([e.to_dict() for e in r.elements])
-
-
-def _has(r,*xs):
-    return all(x in _json(r) for x in xs)
-
-
-def _shape(mp,atoms,units):
+def has(r,*xs):
+    return all(x in json(r) for x in xs)
+def shape(mp,atoms,units):
     mp.setattr(cs,"_rec_shape_atoms", lambda _e,_p:list(atoms))
-    return _body(units)
-
-
-def _reject(mp,kinds):
+    return body(units)
+def reject(mp,kinds):
     old=cs._new_slide_element
-
     def reject(**kw):
         if kw.get("kind") in kinds:
-            raise DesignValidationError("rejected")
+            raise cs.DesignValidationError("x")
         return old(**kw)
-
     mp.setattr(cs,"_new_slide_element",reject)
-
-
-def test_rejected_element_fallbacks(monkeypatch,unit):
-    _reject(monkeypatch,{"stat","timeline"})
-    st=[unit("s1","x",11),unit("s1","4%",32),unit("s2","y",11),unit("s2","3%",32)]
-    tl=[x for k,(a,b) in enumerate((("Q1","A"),("Q2","B"),("Q3","C")))
-          for x in (unit(f"t{k}",a,16),unit(f"t{k}",b,18))]
-    for us,want in ((st,("4%","3%")),(tl,("Q1","Q3","A"))):
-        r=_body(us)
-        assert r.elements[0].kind=="bullets" and r.role_hint=="key-points" and _has(r,*want), (
-            "fallback bullets")
-    _reject(monkeypatch,{"text","bullets"})
-    r=_body([unit("b","tT",20)])
-    assert not r.elements and r.needs_archive and any("tT" in x for x in r.archive_lines)
-
-
-def test_overflow_and_archive_budget(unit):
-    r=_body([x for i in range(6) for x in (unit(f"c{i}",f"k{i}",14),
-                                             unit(f"c{i}","甲"*27+f"xA{i}",10))])
+def check_layout(r,kind,labels,n):
     e=r.elements[0]
-    assert e.kind=="cards" and len(e.pairs)<=6 and r.stats["trimmed_units"]>=1
-    assert any("xA" in x for x in r.archive_lines)
-    for us,tag in (([unit("c","c",14),unit("o","结论："+"丙"*40+"tC",11)],"tC"),
-                    ([unit("s1","x",11),unit("s1","4%",32),unit("s2","y",11),
-                      unit("s2","3%",32),unit("ctx","EX",14),
-                      unit("ctx","甲"*41+"tD",10)],"tD")):
-        r=_body(us)
+    assert len(r.elements)==1 and e.kind==kind
+    if labels is not None:
+        assert [p.label for p in e.pairs]==labels
+    assert len(e.pairs)==n and (r.role_hint,r.block_counts.get(kind))==(kind,n)
+def branch(atoms):
+    st=cs._BodyRenderState()
+    cs._rec_render_card_branch(atoms,st,6)
+    return st
+def att(atoms):
+    m=[]
+    return cs._rec_attach_below(atoms,merged_flag=m),m
+def test_fallback(monkeypatch):
+    reject(monkeypatch,{"stat","timeline"})
+    st=[_u("s1","x",11),_u("s1","4%",32),_u("s2","y",11),_u("s2","3%",32)]
+    tl=[_u(f"t{i//2}",s,16+i%2*2) for i,s in enumerate("Q1 A Q2 B Q3 C".split())]
+    for us,want in ((st,("4%","3%")),(tl,("Q1","Q3","A"))):
+        r=body(us)
+        assert r.elements[0].kind=="bullets" and r.role_hint=="key-points" and has(r,*want)
+    reject(monkeypatch,{"text","bullets"})
+    r=body([_u("b","tT",20)])
+    assert not r.elements and r.needs_archive and any("tT" in x for x in r.archive_lines)
+def test_overflow():
+    r=body([x for i in range(6) for x in (_u(f"c{i}",f"k{i}",14),
+                                             _u(f"c{i}","甲"*27+f"xA{i}",10))])
+    e=r.elements[0]
+    assert (e.kind=="cards" and len(e.pairs)<=6 and r.stats["trimmed_units"]>=1
+            and any("xA" in x for x in r.archive_lines))
+    for us,tag in (([_u("c","c",14),_u("o","结论："+"丙"*40+"tC",11)],"tC"),
+                    ([_u("s1","x",11),_u("s1","4%",32),_u("s2","y",11),
+                      _u("s2","3%",32),_u("ctx","EX",14),
+                      _u("ctx","甲"*41+"tD",10)],"tD")):
+        r=body(us)
         s=r.stats
-        assert (tag not in _json(r) and any(tag in x for x in r.archive_lines)
+        assert (tag not in json(r) and any(tag in x for x in r.archive_lines)
                 and (s["trimmed_units"],s["archived_lines"])>=(1,1)
-                and s["kept_units"]<s["source_units"]),f"{tag} archived"
-    ts=["a。","b。","c。","d。","v","f。","g。","h。"]
-    r=_body([unit("p",t,16,1,1,6,4) for t in ts],
+                and s["kept_units"]<s["source_units"]),tag
+    r=body([_u("p",t,16,1,1,6,4) for t in "a。 b。 c。 d。 v f。 g。 h。".split()],
               raw_lines=tuple(f"r{i:03d}" for i in range(125)))
     arc,s=r.archive_lines,r.stats
     assert (r.needs_archive and len(arc)<=cs.MAX_ARCHIVE_LINES and any("v" in x for x in arc)
             and s["overflow_units"]>=1 and (s["dropped_units"],s["archived_lines"])>=(1,1))
-
-
-def test_card_limits_and_layouts(monkeypatch,unit):
-    monkeypatch.setattr(cs,"MAX_CARDS",4)
-    r=_body([*[unit(f"c{i}",f"k{i}:v{i}",14) for i in range(3)],
-               *[unit(f"o{i}",f"c{i} note tl{i}。",11,.8,4+i*.5,10.5,.35)
+def test_layout(monkeypatch):
+    ms=monkeypatch.setattr
+    ms(cs,"MAX_CARDS",4)
+    r=body([*[_u(f"c{i}",f"k{i}:v{i}",14) for i in range(3)],
+               *[_u(f"o{i}",f"c{i} note tl{i}。",11,1,4,10.5,.4)
                  for i in range(3)]])
-    assert all(f"tl{i}" in _json(r)+"".join(r.archive_lines) for i in range(3))
-    monkeypatch.setattr(cs,"MAX_CARDS",1)
-    r=_body([unit("q0","k0",11),unit("q0","1%",24),unit("q1","k1",11),
-               unit("q1","2%",24),unit("q1","nN1",10)])
+    assert all(f"tl{i}" in json(r)+"".join(r.archive_lines) for i in range(3))
+    ms(cs,"MAX_CARDS",1)
+    r=body([_u("q0","k0",11),_u("q0","1%",24),_u("q1","2%",24),_u("q1","nN1",10)])
     assert any("nN1" in x for x in r.archive_lines)
-    monkeypatch.setattr(cs,"MAX_CARDS",6)
-    r=_body([unit(f"d{i}",f"Q{i + 1}: x",14,.6+i*4.1,1,3.8,.6) for i in range(3)])
-    e=r.elements[0]
-    assert (len(r.elements)==1 and e.kind=="timeline" and [p.label for p in e.pairs]
-            ==["Q1","Q2","Q3"] and (r.role_hint,r.block_counts.get("timeline"))==("timeline",3))
-    r=_body([unit(f"g{i}",f"K{i}: {i}",14,.6+i%3*4.1,1+i//3*1.2,3.8,.8)
-               for i in range(6)])
-    e=r.elements[0]
-    assert (len(r.elements)==1 and e.kind=="cards" and len(e.pairs)==6
-            and (r.role_hint,r.block_counts.get("cards"))==("cards",6))
-    r=_body([unit("one","k: v",14,1,1,2,.6)])
+    ms(cs,"MAX_CARDS",6)
+    r=body([_u(f"d{i}",f"Q{i+1}:x",14,1+i*4,1,3,.6) for i in range(3)])
+    check_layout(r,"timeline",["Q1","Q2","Q3"],3)
+    r=body([_u(f"g{i}",f"K{i}:{i}",14,1+i%3*4,1+i//3*2,3,.7) for i in range(6)])
+    check_layout(r,"cards",None,6)
+    r=body([_u("one","k: v",14,1,1,2,.6)])
     assert (r.elements and r.elements[0].kind!="cards" and r.block_counts.get("cards",0)==0
             and r.role_hint in ("content","key-points"))
     got,old=[],cs._rec_merge_fragment_atoms
-
     def capture(atoms,*,merged_flag):
         got.extend(a.element_id for a in atoms)
         return old(atoms,merged_flag=merged_flag)
-
-    monkeypatch.setattr(cs,"_rec_merge_fragment_atoms",capture)
-    _body([U("","text",0,0,"甲",12,1,1,2,.4),U("","text",1,1,"乙",12,4,1,2,.4)])
+    ms(cs,"_rec_merge_fragment_atoms",capture)
+    body([U("","text",0,0,"甲",12,1,1,2,.4),U("","text",1,1,"乙",12,4,1,2,.4)])
     assert len({x for x in got if x})>=2
-
-
-def test_shape_fallback_paths(monkeypatch,unit):
-    r=_shape(monkeypatch,[_plain((),1,1,2,.4,0,"","P","N")],[unit("x","P",12)])
-    assert _has(r,"P","N") and r.stats["kept_units"]==1
+def test_shape(monkeypatch):
+    r=shape(monkeypatch,[el("plain","","P",h=.4,n="N")],[_u("x","P",12)])
+    assert has(r,"P","N") and r.stats["kept_units"]==1
     monkeypatch.setattr(cs,"_rec_shape_atoms",
-                        lambda e,_p:[_card("K","V",0,0,2,.6,0,"N",("I",))]
+                        lambda e,_p:[el("card","K","V",n="N",it=("I",))]
                         if e=="e" else [at("u","","")])
-    r=_body([unit("e","K: V",12,1,1,2,.6),unit("l","cards",12,1,2,2,.5)])
-    assert (r.stats["kept_units"],r.stats["dropped_units"])==(1,1) and _has(r,"I","N")
-    r=_shape(monkeypatch,[_card("K","V",1,1,2,.5,0,"o",("p",)),
-                             _plain(("pp",),4,1,2,.5)],[unit("x","K: V",12)])
-    assert _has(r,"p","o","pp")
-    r=_shape(monkeypatch,[_card("","")],[unit("e","",12,1,1,2,.4)])
+    r=body([_u("e","K: V",12,1,1,2,.6),_u("l","cards",12,1,2,2,.5)])
+    assert (r.stats["kept_units"],r.stats["dropped_units"])==(1,1) and has(r,"I","N")
+    r=shape(monkeypatch,[el("card","K","V",n="o",it=("p",)),
+                             el("plain","","",4,it=("pp",))],[_u("x","K: V",12)])
+    assert has(r,"p","o","pp")
+    r=shape(monkeypatch,[el("card","","")],[EU])
     assert (not r.elements and not r.needs_archive and not r.archive_lines
-            and r.stats["overflow_units"]==r.overflow_count==0),"empty card clean"
-
-
-def test_heading_archives(monkeypatch,unit):
-    r=_shape(monkeypatch,[at("heading","H","hm",items=("hm",))],[unit("h","hm",12)])
+            and r.stats["overflow_units"]==r.overflow_count==0)
+def test_heading(monkeypatch):
+    r=shape(monkeypatch,[at("heading","H","hm",items=("hm",))],[_u("h","hm",12)])
     s=r.stats
-    assert (r.headings,s["headings"])==(("hm",),["hm"]) and not r.elements and r.needs_archive
-    assert (any("hm" in x for x in r.archive_lines) and s["kept_units"]==0
+    assert ((r.headings,s["headings"])==(("hm",),["hm"]) and not r.elements and r.needs_archive
+            and any("hm" in x for x in r.archive_lines) and s["kept_units"]==0
             and s["dropped_units"]>=1 and s["archived_units"]>=1 and s["overflow_units"]>=1)
-    r=_shape(monkeypatch,[at("heading","","",note="保留")],[unit("e","",12,1,1,2,.4)])
+    r=shape(monkeypatch,[at("heading","","",note="保留")],[EU])
     assert r.headings==("保留",) and any("保留" in x for x in r.archive_lines)
-    r=_shape(monkeypatch,[at("heading","","")],[unit("e","",12,1,1,2,.4)])
+    r=shape(monkeypatch,[at("heading","","")],[EU])
     assert (not r.archive_lines and r.stats["overflow_units"]==0 and not r.needs_archive
             and not any("overflow_to_notes" in w for w in r.warnings))
-
-
-def test_stat_and_card_edges(monkeypatch,unit):
-    r=_shape(monkeypatch,[_stat("","42%",1,1),_stat("","58%",1,1.6,1)],
-               [unit("s","42%",24)])
-    out=_json(r)+"".join(r.archive_lines)
-    assert out.count("42%")==1 and out.count("58%")==1,"value renders once"
-    r=_shape(monkeypatch,[_stat("指标","",1,1,2,.5,0,"说明"),_stat("B","2",1,1.6,2,.5,1)],
-               [unit("s","1",24)])
-    assert r.elements and r.elements[0].kind=="stat" and _has(r,"指标","说明"), "stat note kept"
-    state=cs._BodyRenderState()
-    cs._rec_render_card_branch([at("card","","v"),at("code","L","x=1;",note="N",order=1)],
-                               state,6)
-    out=str([e.to_dict() for e in state.els])+"".join(state.ex)
+def test_stat_card(monkeypatch):
+    r=shape(monkeypatch,[el("stat","","42%"),el("stat","","58%",o=1)],[_u("s","42%",24)])
+    out=json(r)+"".join(r.archive_lines)
+    assert out.count("42%")==1 and out.count("58%")==1
+    r=shape(monkeypatch,[el("stat","指标","",n="说明"),el("stat","B","2",o=1)],
+               [_u("s","1",24)])
+    assert r.elements and r.elements[0].kind=="stat" and has(r,"指标","说明")
+    code=at("code","L","x=1;",note="N",order=1)
+    st=branch([at("card","","v"),code])
+    out=str([e.to_dict() for e in st.els])+"".join(st.ex)
     assert all(x in out for x in ("L","N"))
     monkeypatch.setattr(cs,"_ccv",lambda value,limit:("",[]))
-    state=cs._BodyRenderState()
-    cs._rec_render_card_branch([at("card","",""),at("code","L","x=1;",note="N",order=1)],
-                               state,6)
-    assert "L；x=1;；N" in state.ex and state.ovu>=1, "empty ccv archive"
+    st=branch([at("card","",""),code])
+    assert "L；x=1;；N" in st.ex and st.ovu>=1
     class PlainEl:
         text="Visible"
         _private="Hidden"
         extra="Noise"
     ws,_=cs._rec_emitted_streams([PlainEl()])
     assert "visible" in ws and "hidden" not in ws and "noise" not in ws
-    state=cs._BodyRenderState()
+    st=cs._BodyRenderState()
     items,merged=cs._rec_compress_blocks_to_bullets(
-        [_card("A","v",1,1),_card("","",4,1),_plain(("p",),7,1)],state)
-    assert items==["A：v；p"] and merged==1,"empty block not text merge"
-    empty=cs._BodyRenderState()
-    cs._rec_render_card_branch([at("card","","")],empty,6)
-    assert not empty.els and empty.bk=={},"empty card emits no element"
-
-
-def test_attach_and_stat_layout():
-    got=[]
-    dc=_card("2026","d",1,1,2,.3)
-    lo=_card("K","V",1,1.4,2,.4,1,"U")
-    attached=cs._rec_attach_below([dc,lo],merged_flag=got)
+        [el("card","A","v"),el("card","","",4),el("plain","","",7,it=("p",))],st)
+    assert items==["A：v；p"] and merged==1
+    empty=branch([at("card","","")])
+    assert not empty.els and empty.bk=={}
+def test_attach():
+    layout=cs._rec_is_stat_layout
+    dc,lo=el("card","2026","d",h=.3),el("card","K","V",1,1.4,o=1,n="U")
+    attached,got=att([dc,lo])
     assert len(attached)==1 and "U" in attached[0].value and got==[1]
-    block=_card("K","V",1,1,2,.4)
-    below=_plain((),1,1.5,2,.4,1,"","补充")
-    plain_merged=[]
-    attached=cs._rec_attach_below([block,below],merged_flag=plain_merged)
-    assert len(attached)==1 and attached[0] is block and "补充" in block.value
-    assert plain_merged==[1] and below.consumed, "plain below block attaches"
-    above=_plain((),1,.4,2,.4,0,"","上方")
-    guard=_card("K","V",1,1,2,.4,1)
-    untouched=cs._rec_attach_below([above,guard],merged_flag=[])
-    assert len(untouched)==2 and untouched[0] is above and guard.value=="V", "above detached"
-    no_date_merge=[]
-    date2=_card("2027","x",1,1.4,2,.4,1)
-    stat2=_stat("K","V",4,1.4,2,.4,2)
-    kept=cs._rec_attach_below([_card("2026","d",1,1,2,.3),date2,stat2],
-                              merged_flag=no_date_merge)
-    assert len(kept)==3 and not no_date_merge, "date does not swallow sibling block"
-    a,b=_stat("A","1"),_stat("B","2")
-    assert cs._rec_is_stat_layout([a,b],[a,b],1,6)
-    stats=[_stat(f"S{i}","1%",1,1+i) for i in range(3)]
-    cards=[_card(f"C{i}","v",4,1+i,2,.5,i) for i in range(2)]
-    assert not cs._rec_is_stat_layout(stats,stats+cards,1,6)
-    tl=[_card(f"Q{i+1}","v",1,1+i,2,.5,i) for i in range(3)]
-    state=cs._BodyRenderState()
-    cs._rec_render_timeline_branch(tl,state,2)
-    assert len(state.els)==1 and len(state.els[0].pairs)==2
-    assert any("Q3" in x for x in state.ex) and state.ovu>=1
+    block=el("card","K","V")
+    below=el("plain","","补充",1,1.5,o=1)
+    attached,pm=att([block,below])
+    assert (len(attached)==1 and attached[0] is block and "补充" in block.value
+            and pm==[1] and below.consumed)
+    above,guard=el("plain","","上方",1,.4),el("card","K","V",o=1)
+    untouched,_=att([above,guard])
+    assert len(untouched)==2 and untouched[0] is above and guard.value=="V"
+    date2,stat2=el("card","2027","x",o=1),el("stat","K","V",o=2)
+    kept,no_date_merge=att([el("card","2026","d",h=.3),date2,stat2])
+    assert len(kept)==3 and not no_date_merge
+    a,b=el("stat","A","1"),el("stat","B","2")
+    assert layout([a,b],[a,b],1,6)
+    stats=[el("stat",f"S{i}","1%",o=i) for i in range(3)]
+    cards=[el("card",f"C{i}","v",o=i) for i in range(2)]
+    assert not layout(stats,stats+cards,1,6)
+    st=cs._BodyRenderState()
+    cs._rec_render_timeline_branch(
+        [el("card",f"Q{i+1}","v",o=i) for i in range(3)],st,2)
+    assert len(st.els)==1 and len(st.els[0].pairs)==2
+    assert any("Q3" in x for x in st.ex) and st.ovu>=1
