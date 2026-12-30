@@ -297,11 +297,24 @@ def test_layout(monkeypatch):
     check_layout(r,"timeline",["Q1","Q2","Q3"],3)
     r=body([_u(f"g{i}",f"K{i}:{i}",14,1+i%3*4,1+i//3*2,3,.7) for i in range(6)])
     check_layout(r,"cards",None,6)
+    assert (r.role_hint,r.block_counts.get("cards"),len(r.elements[0].pairs))==("cards",6,6)
     st=cs._BodyRenderState()
     cs._rec_render_timeline_branch(
         [el("card",f"Q{i+1}","v",o=i) for i in range(3)],st,2)
     assert len(st.els)==1 and len(st.els[0].pairs)==2
-    assert any("Q3" in x for x in st.ex) and st.ovu>=1
+    assert any("Q3" in x for x in st.ex) and st.ovu>=1 and st.overflow_chunks>=1
+    st=cs._BodyRenderState()
+    role=cs._rec_render_timeline_branch([el("card","Q1"),el("card","Q2")],st,6)
+    assert role=="key-points" and st.els and st.els[0].kind in ("text","bullets")
+    assert not st.els[0].pairs
+    r=shape(monkeypatch,[el("card","Q1"),el("card","Q2"),el("card","Q3")],
+            [_u("x","",12,1,1,2,.4)])
+    assert not r.elements and all(x in "".join(r.archive_lines) for x in ("Q1","Q2","Q3"))
+    st=cs._BodyRenderState()
+    role=cs._rec_render_timeline_branch(
+        [el("card","Q1"),el("card","Q2","v"),el("card","Q3","w")],st,6)
+    assert role=="timeline" and [p.value for p in st.els[0].pairs]==["v","w"]
+    assert "Q1" in str(st.els[0].to_dict())
 def test_stat_card(monkeypatch):
     r=shape(monkeypatch,[el("stat","","42%"),el("stat","","58%",o=1)],[_u("s","42%",24)])
     out=json(r)+"".join(r.archive_lines)
@@ -315,3 +328,8 @@ def test_stat_card(monkeypatch):
     stats=[el("stat",f"S{i}","1%",o=i) for i in range(3)]
     cards=[el("card",f"C{i}","v",o=i) for i in range(2)]
     assert not layout(stats,stats+cards,1,6)
+    big=[el("stat",f"T{i}","1%",o=i) for i in range(4)]
+    assert layout(big,big,2,6) and not layout(big,big,3,6)
+    st=cs._BodyRenderState()
+    cs._rec_render_stat_branch([el("stat","A","1"),el("stat","B","2")],[],[],st,1)
+    assert st.ovu>=1 and st.overflow_chunks>=1 and st.ex

@@ -2113,44 +2113,41 @@ _SL_R,_SV_U=0.5,60
 MAX_PAGE_BLOCKS=6
 
 
-_join,_text,_trim=_join_parts,_rec_atom_any_text,_trim_pair_budget
-_fallback,_new_lv,_bullets=_fallback_bullet_items,_new_label_value,_rec_emit_bullets
-
-
 def _rec_is_stat_layout(sa,cd,p,m):
     t=len(cd)+p
-    return len(sa)>=2 and (len(sa)>=len(cd)-len(sa) or t<=m) and len(sa)>t*_SL_R
+    return len(sa)>=2 and t<=m and len(sa)>t*_SL_R
 
 
-def _rec_ep(st,kind,ps,text=""):
+def _rec_emit_pairs(st,kind,ps,text=""):
     if _add(st.els,st.bk,kind,pairs=ps,text=text):
         return kind
-    fb,ov,tm=_fallback(ps,overflow_notes=st.ex,extra_items=(text,) if text else ())
+    fb,ov,tm=_fallback_bullet_items(ps,overflow_notes=st.ex,extra_items=(text,) if text else ())
     st.ovu+=ov
     st.tru+=tm
-    return _bullets(fb,st)
+    return _rec_emit_bullets(fb,st)
 
 
 def _rec_render_stat_branch(sa,oa,pi,st,mc):
     ps,xs=[],[]
     for a in sa:
-        v=_join([a.value,*a.items],"；")
+        v=_join_parts([a.value,*a.items],"；")
         lb=a.label.strip() or a.note.strip()
         nt="" if not a.label.strip() and a.note.strip() else a.note
         if lb and v:
-            ps.append(_new_lv(lb,v,nt))
-        elif t:=_join([lb,nt,v],"；"):
+            ps.append(_new_label_value(lb,v,nt))
+        elif t:=_join_parts([lb,nt,v],"；"):
             xs.append(t)
     ps=_rec_split_long_pairs(ps)
-    ps,tm=_trim(ps,label_limit=STAT_LABEL_UNITS,value_limit=_SV_U,
+    ps,tm=_trim_pair_budget(ps,label_limit=STAT_LABEL_UNITS,value_limit=_SV_U,
                 trimmed_notes=st.ex)
     st.tru+=tm
     if len(ps)>mc:
         dp=ps[mc:]
         st.ovu+=len(dp)
+        st.overflow_chunks+=len(dp)
         st.ex.extend(_pair_bullet_text(pr) for pr in dp)
         ps=ps[:mc]
-    ctx=_join([*xs,*[_text(a) for a in oa],*pi],"；")
+    ctx=_join_parts([*xs,*[_rec_atom_any_text(a) for a in oa],*pi],"；")
     ck=_split_long_text(ctx,MAX_ITEM_CHARS) if ctx else []
     tx=ck[0] if ck else ""
     if len(ck)>1:
@@ -2160,24 +2157,34 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
     if tail:
         st.tru+=1
         st.ex.append(tail)
-    return _rec_ep(st,"stat",ps,tx)
+    return _rec_emit_pairs(st,"stat",ps,tx)
 
 
 def _rec_is_timeline_layout(cd,pi,mc):
-    return not pi and 3<=len(cd)<=mc and all(a.kind=="card" and _REC_DATE_LABEL_RE.match(
-        a.label.strip()) for a in cd) and len(_rec_group_rows(cd))==1
+    return not pi and 3<=len(cd)<=mc and all(
+        a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())
+        and _join_parts([a.value,a.note,*a.items],"；") for a in cd) and len(_rec_group_rows(cd))==1
 
 
 def _rec_render_timeline_branch(cd,st,mc):
-    ps=[_new_lv(a.label,_join([a.value,a.note,*a.items],"；")) for a in cd]
+    ps,xs=[],[]
+    for a in cd:
+        v=_join_parts([a.value,a.note,*a.items],"；")
+        if v:
+            ps.append(_new_label_value(a.label,v))
+        else:
+            xs.append(a.label)
     if len(ps)>mc:
         for pr in ps[mc:]:
             st.ovu+=1
+            st.overflow_chunks+=1
             st.ex.append(_pair_bullet_text(pr))
         ps=ps[:mc]
-    ps,tm=_trim(ps,label_limit=CARD_LABEL_UNITS,value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
+    ps,tm=_trim_pair_budget(ps,label_limit=CARD_LABEL_UNITS,value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
     st.tru+=tm
-    return _rec_ep(st,"timeline",ps)
+    if not ps:
+        return _rec_emit_bullets(xs,st) if xs else "content"
+    return _rec_emit_pairs(st,"timeline",ps,_join_parts(xs,"；"))
 
 def _rec_identity_text(v):
     return re.sub(r"\W+", "", unicodedata.normalize("NFKC", v).casefold())
