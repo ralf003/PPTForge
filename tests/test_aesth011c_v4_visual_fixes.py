@@ -67,6 +67,42 @@ def test_long_page_title_breaks_explicitly_within_width_and_box() -> None:
         assert end == round(100.0 + title.h)
 
 
+def test_editorial_four_bullets_adapt_columns_to_content_width() -> None:
+    style = _style("editorial")
+    short = _canvas()
+    style.el_bullets(
+        short,
+        SlideElement(
+            kind="bullets",
+            items=("现在：424 MB；关掉 18 个插件", "拆开之后：3.5 MB", "为什么调不动", "只改配置"),
+        ),
+        100.0,
+        100.0,
+        1680.0,
+        584.0,
+    )
+    nums = [t for t in short.texts if t.role == "bullet-number"]
+    assert len({round(t.x, 1) for t in nums}) == 2
+    assert len({round(t.y, 1) for t in nums}) == 2
+    assert all(t.valign == "middle" for t in short.texts if t.role.startswith("bullet"))
+    long = _canvas()
+    style.el_bullets(
+        long,
+        SlideElement(kind="bullets", items=("甲" * 60, "乙" * 60, "丙" * 60, "丁" * 60)),
+        100.0,
+        100.0,
+        1680.0,
+        584.0,
+    )
+    long_nums = [t for t in long.texts if t.role == "bullet-number"]
+    assert len({round(t.x, 1) for t in long_nums}) == 1
+    assert all(
+        100.0 <= t.x and t.x + t.w <= 100.0 + 1680.0 + 0.5
+        and 100.0 <= t.y and t.y + t.h <= 100.0 + 584.0 + 0.5
+        for t in long.texts
+    )
+
+
 def test_cover_panel_body_wraps_inside_panel() -> None:
     for style_id in ("editorial", "swiss", "technical"):
         style = _style(style_id)

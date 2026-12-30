@@ -3994,9 +3994,19 @@ class _EditorialStyle(_BaseStyle):
                     top += item_h + flow_gap
                 start_index += len(items)
             return
-        cols = 2 if n > 6 else 1
-        rows = math.ceil(n / cols)
         col_gap = self.ctx.layout_gap("column_gap_px")
+        cols = 2 if n > 6 else 1
+        centered = False
+        if n == 4:
+            half_w = (w - col_gap) / 2
+            half_body = max(40.0, half_w - min(64.0, half_w * 0.14) - self.d(14))
+            if all(
+                _line_width_px(item, self.type["body"]) <= half_body * 1.1
+                for item in element.items
+            ):
+                cols = 2
+                centered = True
+        rows = math.ceil(n / cols)
         col_w = (w - col_gap * (cols - 1)) / cols
         row_h = h / rows
         for idx, item in enumerate(element.items):
@@ -4029,6 +4039,7 @@ class _EditorialStyle(_BaseStyle):
                 weight=self.weights["display"],
                 italic=True,
                 line_height=1.05,
+                valign="middle" if centered else "top",
                 role="bullet-number",
             )
             body_x = cx + num_w + self.d(14)
@@ -4046,6 +4057,7 @@ class _EditorialStyle(_BaseStyle):
                 color="ink",
                 weight=self.weights["body"],
                 line_height=1.4,
+                valign="middle" if centered else "top",
                 role="bullet",
             )
 
