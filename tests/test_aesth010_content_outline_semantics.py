@@ -115,4 +115,48 @@ def test_provenance_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "_new_slide_element", reject)
     res = outline_from_pptx(src)
     rec = next(x for x in res.provenance["slide_map"] if x["slide"] == 2)
-    assert "elements[0:bullets]" in [t for m in rec["mappings"] for t in m["targets"]]
+    assert not any(
+        t.startswith("elements[") for m in rec["mappings"] for t in m["targets"]
+    )
+
+
+def _deck(tmp_path, name, title, bodies):
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    b = prs.slide_layouts[6]
+    for texts in (("封面",), (title, *bodies)):
+        s = prs.slides.add_slide(b)
+        for i, text in enumerate(texts):
+            _txt(s, text, .8, .4 + i * 1.2, 9, .8, 28 if i == 0 else 14)
+    p = tmp_path / name
+    prs.save(str(p))
+    return p
+
+
+def test_numeric_titles_survive_metric_filter(tmp_path):
+    for i, title in enumerate(("2026", "12/14")):
+        res = outline_from_pptx(_deck(tmp_path, f"n{i}.pptx", title, ("正文内容",)))
+        assert res.outline.to_dict()["slides"][1]["title"] == title
+
+
+def test_semantic_provenance_elements(tmp_path, monkeypatch):
+    from pptforge.design import content_outline as co
+    from pptforge.design.content_semantics import SemanticSlide
+    from pptforge.design.html_template import SlideElement
+
+    src = _deck(tmp_path, "p.pptx", "正文标题", ("甲", "乙", "丙"))
+
+    def targets(result):
+        monkeypatch.setattr(co, "reconstruct_slide_body", lambda *a, **k: result)
+        rec = next(x for x in outline_from_pptx(src).provenance["slide_map"]
+                   if x["slide"] == 2)
+        return [t for m in rec["mappings"] for t in m["targets"]]
+
+    ts = targets(SemanticSlide(
+        elements=(SlideElement(kind="callout", text="提示"),
+                  SlideElement(kind="bullets", items=("A", "B"))),
+        element_units=((0,), (1, 2))))
+    assert ts.count("elements[0:callout]") == 1
+    assert ts.count("elements[1:bullets]") == 2
+    ts = targets(SemanticSlide())
+    assert not any(t.startswith("elements[") for t in ts)

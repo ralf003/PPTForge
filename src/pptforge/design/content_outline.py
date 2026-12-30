@@ -447,6 +447,10 @@ def _walk_leaf_elements(
 
 def _is_metric_only_text(text: str) -> bool:
     candidate = text.strip()
+    if re.fullmatch(r"(?:19|20)\d{2}(?:年)?", candidate):
+        return False
+    if re.fullmatch(r"\d{1,2}/\d{1,2}", candidate):
+        return False
     if _METRIC_ONLY_RE.match(candidate):
         return True
     if re.fullmatch(r"(?:毫秒|秒|分钟|小时|天|年|万|亿)级?", candidate):
@@ -464,9 +468,7 @@ def _is_metric_only_text(text: str) -> bool:
 def _pick_title_unit(units: list[_TextUnit]) -> _TextUnit | None:
     if not units:
         return None
-    non_metric = [
-        unit for unit in units if not _is_metric_only_text(unit.text)
-    ]
+    non_metric = [unit for unit in units if not _is_metric_only_text(unit.text)]
     pool_all = non_metric or list(units)
     max_size = max(unit.size for unit in pool_all)
     if max_size <= 0:
@@ -1228,14 +1230,19 @@ def _map_pptx_slide(
             skipped_counts=cleaned_slide.skipped_counts,
             duplicate_count=cleaned_slide.duplicate_count,
         )
-        body_target_kind = "bullets"
         if semantic_result.elements:
+            offset = len(elements)
             elements.extend(semantic_result.elements)
-            body_target_kind = semantic_result.elements[0].kind
+            groups = semantic_result.element_units
+            for i, part in enumerate(semantic_result.elements):
+                group = groups[i] if i < len(groups) else ()
+                if group:
+                    assign_text_targets(
+                        [body_units[j] for j in group if 0 <= j < len(body_units)],
+                        offset + i, part.kind)
             append_data_elements(len(elements))
         else:
             append_data_elements(0)
-        assign_text_targets(body_units, 0, body_target_kind)
         if semantic_result.title:
             title_override = semantic_result.title
         if semantic_result.kicker:
