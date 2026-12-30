@@ -1355,6 +1355,12 @@ def _map_pptx_slide(
         notes = _append_clean_archive_note(
             notes, index=index, cleaned_slide=cleaned_slide
         )
+    extra_semantic_warnings = (
+        semantic_result.warnings if semantic_result is not None else ()
+    )
+    semantic_warnings_for_slide = tuple(
+        dict.fromkeys((*base_semantic_warnings, *extra_semantic_warnings))
+    )
 
     if title_unit is not None:
         add_target(title_unit.element_id, title_unit.source_kind, "title")
@@ -1415,11 +1421,7 @@ def _map_pptx_slide(
             return _MappedSlide(
                 slide=None,
                 record=record,
-                semantic_warnings=(
-                    tuple(semantic_result.warnings)
-                    if semantic_result is not None
-                    else base_semantic_warnings
-                ),
+                semantic_warnings=semantic_warnings_for_slide,
                 semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
             )
 
@@ -1488,11 +1490,7 @@ def _map_pptx_slide(
         return _MappedSlide(
             slide=None,
             record=record,
-            semantic_warnings=(
-                tuple(semantic_result.warnings)
-                if semantic_result is not None
-                else base_semantic_warnings
-            ),
+            semantic_warnings=semantic_warnings_for_slide,
             semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
         )
     record = _build_slide_record(
@@ -1507,11 +1505,7 @@ def _map_pptx_slide(
     return _MappedSlide(
         slide=slide_spec,
         record=record,
-        semantic_warnings=(
-            tuple(semantic_result.warnings)
-            if semantic_result is not None
-            else base_semantic_warnings
-        ),
+        semantic_warnings=semantic_warnings_for_slide,
         semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
     )
 

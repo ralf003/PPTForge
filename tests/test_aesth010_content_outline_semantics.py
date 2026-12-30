@@ -327,3 +327,34 @@ def test_core_llm_placeholder(tmp_path):
     llm = res.semantic_stats["llm"]
     assert (llm["enabled"], llm["available"], llm["applied"]) == (False, False, 0)
     assert any("AESTH-010b" in w for w in res.warnings)
+
+
+def test_body_cleaning_warnings_merged(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from pptforge.design import content_outline as co
+
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    b = prs.slide_layouts[6]
+    cover = prs.slides.add_slide(b)
+    _txt(cover, "封面", .8, 1.4, 8, 1, 36)
+    body = prs.slides.add_slide(b)
+    _txt(body, "正文标题", .8, .5, 8, 1, 28)
+    _txt(body, ["重复要点", "重复要点"], .8, 2, 8, 1.2, 16)
+    _txt(body, ["要点甲 12%", "要点乙 34%"], .8, 3.4, 8, 1.2, 16)
+    _txt(body, "2", 12, 7.15, 1, .25, 9)
+    src = tmp_path / "warnings.pptx"
+    prs.save(str(src))
+    original = co.reconstruct_slide_body
+
+    def without_warnings(*args, **kwargs):
+        return replace(original(*args, **kwargs), warnings=())
+
+    monkeypatch.setattr(co, "reconstruct_slide_body", without_warnings)
+    res = outline_from_pptx(src)
+    assert res.semantic_stats["noise_skipped"]["page_number"] == 1
+    assert res.semantic_stats["duplicate_units"] == 1
+    assert "P2: noise_skipped[page_number=1]" in res.semantic_warnings
+    assert "P2: duplicate_units=1" in res.semantic_warnings
+    assert set(res.semantic_warnings) <= set(res.warnings)
