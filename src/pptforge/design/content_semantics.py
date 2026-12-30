@@ -2260,7 +2260,7 @@ def _rec_attach_below(at,*,merged_flag):
 
 def _rec_compress_blocks_to_bullets(at,st=None):
     items,mg=[],0
-    for row in _rec_group_rows([a for a in at if a.kind in ("card","stat","code","plain")]):
+    for row in _rec_group_rows(at):
         rws=[]
         for a in row:
             for r in rws:
@@ -2280,14 +2280,18 @@ def _rec_compress_blocks_to_bullets(at,st=None):
                     if tx.strip():
                         st.ex.append(tx)
                         st.ovu+=1
+                        st.overflow_chunks+=1
             if len(r)==1:
-                items.extend(vs)
-            elif vs and (joined:=_join_parts(vs,"；")):
-                items.append(joined)
-            mg+=max(0,len(vs)-1)
+                row_items=_split_items(vs)
+            else:
+                joined=_join_parts(vs,"；")
+                row_items=_split_items([joined]) if joined else []
+                if row_items:
+                    mg+=max(0,len(r)-len(row_items))
+            items.extend(row_items)
     return items,mg
 
-def _rec_render_mixed_branch(cd,pa,pi,st,mb,mf):
+def _rec_render_mixed_branch(cd,pa,st,mb,mf):
     if len(cd)+len(pa)<=mb:
         items=[]
         for a in sorted([*cd,*pa],key=lambda a:(a.top,a.left,a.order)):
@@ -2296,8 +2300,7 @@ def _rec_render_mixed_branch(cd,pa,pi,st,mb,mf):
             elif t:=_rec_atom_any_text(a).strip():
                 items.append(t)
             elif t:=_join_parts([a.label,a.value,a.note,*a.items],"；"):
-                st.ex.append(t)
-                st.ovu+=1
+                items.append(t)
     else:
         items,mg=_rec_compress_blocks_to_bullets([*cd,*pa],st)
         if mg:
@@ -2448,7 +2451,7 @@ def reconstruct_slide_body(
             role_hint = _rec_render_plain_branch(pi, st)
         else:
             role_hint=_rec_render_mixed_branch(
-                cd,pa,pi,st,MAX_PAGE_BLOCKS,merged_flag)
+                cd,pa,st,MAX_PAGE_BLOCKS,merged_flag)
     if ct and not _add(st.els, st.bk, "callout", text=ct):
         st.ex.append(ct)
         st.overflow_chunks += 1
