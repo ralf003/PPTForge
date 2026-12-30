@@ -9,3 +9,5 @@
 - `SlideElement(kind="diagram")` → 原生 shapes/lines/texts（含边终点箭头，不嵌 SVG/图片）；单 diagram 内容页即 architecture canvas。
 - 非卡片版式：statement split（content role + 无 title/caption/text 的 kv≤4）；process timeline（`el_timeline` 单一实现，≤4 步横轨 / >4 步竖轨）。
 - 回归：`tests/test_aesth011_wiring.py`、`test_aesth011_layouts3.py`
+
+> Temporary provider probe note.
