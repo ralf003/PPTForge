@@ -1818,6 +1818,7 @@ class SemanticSlide:
     archive_lines: tuple[str, ...] = ()
     needs_archive: bool = False
     overflow_count: int = 0
+    headings:tuple[str,...]=()
 
 
 def _rec_merge_plain_lines(at, *, merged_flag):
@@ -2073,7 +2074,29 @@ def _rec_render_plain_branch(pi, st):
 
 def _rec_render_card_branch(cd, st, mc):
     if any(not a.label.strip() for a in cd):
-        return _rec_emit_items(_split_items([_rec_atom_any_text(a) for a in cd]), st)
+        items=[]
+        for a in cd:
+            if a.kind=="code":
+                raw=_join_parts([a.label,a.value,a.note,*a.items],"；")
+                if raw:
+                    val,dl=_ccv(raw,_CODE_SUMMARY_UNITS)
+                    if val:=val.strip():
+                        if dl:
+                            st.ex.extend(dl)
+                            st.overflow_lines+=len(dl)
+                            st.ovu+=1
+                            st.overflow_chunks+=1
+                        items.append(val)
+                    else:
+                        if raw not in st.ex:
+                            st.ex.append(raw)
+                            st.ovu+=1
+                            st.overflow_chunks+=1
+            elif t:=_rec_atom_any_text(a).strip():
+                items.append(t)
+        if not items:
+            return "content"
+        return _rec_emit_items(_split_items(items),st)
     pairs = []
     for a in cd:
         value, note = _join_parts([a.value, *a.items], "；"), a.note.strip()
@@ -2186,6 +2209,54 @@ def _rec_render_timeline_branch(cd,st,mc):
         return _rec_emit_bullets(xs,st) if xs else "content"
     return _rec_emit_pairs(st,"timeline",ps,_join_parts(xs,"；"))
 
+
+_AG_MIN,_AG_MAX,_AD_MAX=-0.05,0.85,0.9
+_AM_TOP,_A_OV,_AT_OV=0.1,0.45,0.5
+_AD_HR,_AW_R=2.0,1.45
+_CR_ED=0.05
+
+
+def _rec_attach_below(at,*,merged_flag):
+    def blocked(b,t):
+        return any(x is not b and x is not t and not x.consumed
+                   and b.bottom<x.top<t.top
+                   and min(x.right,b.right)>max(x.left,b.left)
+                   for x in at)
+    def pairs(bases,src,hi,ov,wr):
+        out=[]
+        for b in bases:
+            for t in src:
+                if b.consumed or t.consumed or not b.height or t.height>b.height*_AD_HR:
+                    continue
+                gap=t.top-b.bottom
+                if (gap<_AG_MIN or gap>hi or t.top<=b.top+_AM_TOP
+                        or min(t.right,b.right)-max(t.left,b.left)<min(t.width,b.width)*ov
+                        or t.width>b.width*wr or blocked(b,t)):
+                    continue
+                out.append((gap,b.order,t.order,b,t))
+        return sorted(out,key=lambda x:(x[0],x[1],x[2]))
+    bases=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
+    src=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
+    for _gap,_,_,b,p in pairs(bases,src,_AG_MAX,_A_OV,_AW_R):
+        if b.consumed or p.consumed:
+            continue
+        if b.kind in ("stat","code"):
+            b.note=_join_parts([b.note,_rec_atom_any_text(p)],"；")
+        else:
+            b.value=_join_parts([b.value,_rec_atom_any_text(p)],"；")
+        p.consumed=True
+        merged_flag+=[1]
+    dates=[a for a in bases if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]
+    cards=[a for a in at if a.kind=="card" and not a.consumed
+           and not _REC_DATE_LABEL_RE.match(a.label.strip())]
+    for _gap,_,_,dc,b in pairs(dates,cards,_AD_MAX,_AT_OV,_AW_R):
+        if dc.consumed or b.consumed:
+            continue
+        dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
+        b.consumed=True
+        merged_flag+=[1]
+    return [a for a in at if not a.consumed]
+
 def _rec_identity_text(v):
     return re.sub(r"\W+", "", unicodedata.normalize("NFKC", v).casefold())
 
@@ -2207,7 +2278,19 @@ def _rec_emitted_streams(elements):
             out.extend(ids)
 
     for el in elements:
-        dt = el.to_dict() if hasattr(el, "to_dict") else {}
+        if hasattr(el,"to_dict"):
+            dt=el.to_dict()
+        elif isinstance(el,Mapping):
+            dt=dict(el)
+        elif isinstance(el,str):
+            dt={"text":el}
+        else:
+            dt={}
+            for k in ("title","text","caption","items","pairs"):
+                if hasattr(el,k):
+                    v=getattr(el,k)
+                    if not callable(v):
+                        dt[k]=v
         fl, vals = [], []
 
         def walk(v, fl, vals):
@@ -2286,14 +2369,16 @@ def reconstruct_slide_body(
     merged_flag: list[int] = []
     ams, lines = _rec_prepare_body(
         units, slide_width=slide_width, slide_height=slide_height, merged_flag=merged_flag)
+    ams=_rec_attach_below(ams,merged_flag=merged_flag)
     st = _BodyRenderState()
+    meta=[]
     supported = ("card", "stat", "code", "plain")
     for a in ams:
-        if a.kind not in supported:
-            text = _rec_atom_any_text(a)
-            if text.strip():
-                st.ex.append(text)
-                st.ovu += 1
+        text=_rec_atom_any_text(a)
+        if text.strip() and (a.kind=="heading" or a.kind not in supported):
+            meta.extend([text] if a.kind=="heading" else [])
+            st.ex.append(text)
+            st.ovu+=1
     ra = [a for a in ams if a.kind in supported]
     cd = sorted([a for a in ra if a.kind in ("card", "stat", "code")],
                 key=lambda a: (a.top, a.left, a.order))
@@ -2353,13 +2438,15 @@ def reconstruct_slide_body(
         "overflow_chunks": st.overflow_chunks,
         "trimmed_units": st.tru,
         "blocks": dict(st.bk),
+        "headings":list(meta),
     }
     na = bool(skp or duplicate_count or ovt or st.tru or st.ex or du or al)
     return SemanticSlide(
         elements=tuple(st.els), title=title, kicker=kicker, role_hint=role_hint,
         block_counts=dict(st.bk), stats=stats,
         warnings=tuple(_semantic_warning_lines(slide_index, stats)),
-        archive_lines=al, needs_archive=na, overflow_count=ovt)
+        archive_lines=al,needs_archive=na,overflow_count=ovt,
+        headings=tuple(meta))
 
 
 __all__ = [

@@ -318,6 +318,16 @@ def test_layout(monkeypatch):
                               _b1b2_atom("card","Q3","w")],[_u("x","",12,1,1,2,.4)])
     assert r.elements[0].kind=="timeline" and [p.value for p in r.elements[0].pairs]==["v","w"]
     assert "Q1" in str(r.elements[0].to_dict())
+
+_b1b2_eu=_u("e","",12,1,1,2,.4)
+def _b1b2_branch(atoms,mc=6):
+    st=cs._BodyRenderState()
+    cs._rec_render_card_branch(atoms,st,mc)
+    return st
+def _b1b2_att(atoms):
+    m=[]
+    return cs._rec_attach_below(atoms,merged_flag=m),m
+
 def test_stat_card(monkeypatch):
     r=_b1b2_shape(monkeypatch,[_b1b2_atom("stat","","42%"),_b1b2_atom("stat","","58%",o=1)],[_u("s","42%",24)])
     out=_b1b2_dump(r)+"".join(r.archive_lines)
@@ -354,3 +364,119 @@ def test_stat_card(monkeypatch):
     st=cs._BodyRenderState()
     cs._rec_render_stat_branch([_b1b2_atom("stat","A","1"),_b1b2_atom("stat","B","2")],[],[],st,1)
     assert st.ovu>=1 and st.overflow_chunks>=1 and st.ex and seen==[["A"]]
+    code=at("code","L","x=1;",note="N",order=1)
+    st=_b1b2_branch([at("card","","v"),code])
+    out=str([e.to_dict() for e in st.els])+"".join(st.ex)
+    assert all(x in out for x in ("L","N"))
+    r=_b1b2_shape(monkeypatch,[at("card","",""),
+                              _b1b2_atom("code","","x=1;\ny=2;\n"+"z"*80)],[_u("x","1",12)])
+    assert (r.stats["overflow_units"]>=1 and r.stats["overflow_lines"]>=1
+            and r.stats["overflow_chunks"]>=1
+            and any("overflow_to_notes" in w for w in r.warnings) and r.archive_lines)
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",[]))
+    st=_b1b2_branch([at("card","",""),code])
+    assert "L；x=1;；N" in st.ex and st.ovu>=1 and st.overflow_chunks>=1
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",["DROP"]))
+    st=_b1b2_branch([at("card","",""),code])
+    assert (st.ex==["L；x=1;；N"] and st.ovu==1 and st.overflow_lines==0
+            and st.overflow_chunks==1)
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("SUM",["D1","D2"]))
+    st=_b1b2_branch([at("card","",""),code])
+    assert (st.ex==["D1","D2"] and st.ovu==1 and st.overflow_chunks==1
+            and st.overflow_lines==2)
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",[]))
+    st=cs._BodyRenderState()
+    st.ex=["L；x=1;；N"]
+    cs._rec_render_card_branch([at("card","",""),code],st,6)
+    assert (st.ex==["L；x=1;；N"] and st.ovu==0 and st.overflow_chunks==0
+            and st.overflow_lines==0)
+    class PlainEl:
+        text="Vis"
+        _private="Hid"
+        extra="Noi"
+        def items(self):
+            return ["Cal"]
+    ws,_=cs._rec_emitted_streams([PlainEl()])
+    assert "vis" in ws and all(x not in ws for x in ("hid","noi","cal"))
+    ws,_=cs._rec_emitted_streams([{"text":"DT","items":["DI"]}])
+    assert "dt" in ws and "di" in ws
+    empty=_b1b2_branch([at("card","","")])
+    assert not empty.els and empty.bk=={}
+
+
+def test_shape(monkeypatch):
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("card","","")],[_b1b2_eu])
+    assert ( not r.elements and not r.needs_archive and not r.archive_lines
+            and r.stats["overflow_units"]==r.overflow_count==0)
+def test_heading(monkeypatch):
+    r=_b1b2_shape(monkeypatch,[at("heading","H","hm",items=("hm",))],[_u("h","hm",12)])
+    s=r.stats
+    assert ((r.headings,s["headings"])==(("hm",),["hm"]) and not r.elements and r.needs_archive
+            and any("hm" in x for x in r.archive_lines) and s["kept_units"]==0
+            and s["dropped_units"]>=1 and s["archived_units"]>=1 and s["overflow_units"]>=1)
+    r=_b1b2_shape(monkeypatch,[at("heading","","",note="保留")],[_b1b2_eu])
+    assert r.headings==("保留",) and any("保留" in x for x in r.archive_lines)
+    from dataclasses import asdict
+    snap=asdict(r)
+    assert snap["headings"]==("保留",) and snap["stats"]["headings"]==["保留"]
+    r=_b1b2_shape(monkeypatch,[at("heading","","")],[_b1b2_eu])
+    assert ( not r.archive_lines and r.stats["overflow_units"]==0 and not r.needs_archive
+            and not any("overflow_to_notes" in w for w in r.warnings))
+def test_attach(monkeypatch):
+    dc,lo=_b1b2_atom("card","2026","d",h=.3),_b1b2_atom("card","K","V",1,1.4,o=1,n="U")
+    attached,got=_b1b2_att([dc,lo])
+    assert len(attached)==1 and all(x in attached[0].value for x in ("K","V","U"))
+    assert got==[1]
+    with monkeypatch.context() as mp:
+        r=_b1b2_shape(mp,[_b1b2_atom("card","2026","d",h=.3),
+                          _b1b2_atom("card","K","V",1,1.4,2,.4,1,"U")],[_u("x","1",12)])
+        assert r.elements and _b1b2_has(r,"K：V","U")
+    block=_b1b2_atom("card","K","V")
+    below=_b1b2_atom("plain","","补充",1,1.5,o=1)
+    attached,pm=_b1b2_att([block,below])
+    assert (len(attached)==1 and attached[0] is block and "补充" in block.value
+            and pm==[1] and below.consumed)
+    above,guard=_b1b2_atom("plain","","上方",1,.4),_b1b2_atom("card","K","V",o=1)
+    untouched,_=_b1b2_att([above,guard])
+    assert len(untouched)==2 and untouched[0] is above and guard.value=="V"
+    date2,stat2=_b1b2_atom("card","2027","x",o=1),_b1b2_atom("stat","K","V",o=2)
+    kept,no_date_merge=_b1b2_att([_b1b2_atom("card","2026","d",h=.3),date2,stat2])
+    assert len(kept)==3 and not no_date_merge
+    code=_b1b2_atom("code","L","x=1;")
+    caption=_b1b2_atom("plain","","caption",1,1.5,o=1)
+    attached,cm=_b1b2_att([code,caption])
+    assert (len(attached)==1 and code.value=="x=1;" and "caption" in code.note
+            and cm==[1])
+    date,code2=_b1b2_atom("card","2026","d",h=.3),_b1b2_atom("code","L","x=1;",1,1.4,2,.5,o=1)
+    kept,nm=_b1b2_att([date,code2])
+    assert len(kept)==2 and nm==[] and not code2.consumed and code2.value=="x=1;"
+    r=_b1b2_body([_u("b","K: V",14,1,1,4,.5),_u("p","caption below",12,1,1.5,4,.4)])
+    assert (r.stats["kept_units"]==2 and r.stats["dropped_units"]==0
+            and r.stats["trimmed_units"]==0 and not r.needs_archive
+            and r.stats["merged_units"]>=1)
+    tall_block=_b1b2_atom("card","K","V")
+    tall_plain=_b1b2_atom("plain","","tall",1,1.5,2,2)
+    kept,tm=_b1b2_att([tall_block,tall_plain])
+    assert len(kept)==2 and tm==[] and not tall_plain.consumed and tall_block.value=="V"
+    upper=_b1b2_atom("card","U","u",1,1,2,.4,o=0)
+    lower=_b1b2_atom("card","L","l",1,1.5,2,.4,o=1)
+    cap=_b1b2_atom("plain","","cap",1,2.0,2,.4,o=2)
+    kept,st_m=_b1b2_att([upper,lower,cap])
+    assert len(kept)==2 and st_m==[1] and "cap" in lower.value
+    assert "cap" not in upper.value and cap.consumed
+    dc_data=_b1b2_atom("card","2026","d",1,1,2,.3,o=0)
+    mid_stat=_b1b2_atom("stat","M","m",1,1.4,2,.4,o=1)
+    far_card=_b1b2_atom("card","X","x",1,2.1,2,.4,o=2)
+    kept,dm=_b1b2_att([dc_data,mid_stat,far_card])
+    assert len(kept)==3 and dm==[] and not far_card.consumed
+    first=_b1b2_body([_u("b","K: V",14,1,1,4,.5), _u("p","caption below",12,1,1.5,4,.4)])
+    second=_b1b2_body([_u("b2","K: V",14,1,1,4,.5), _u("p2","caption below",12,1,1.5,4,.4)])
+    assert first.stats["merged_units"]==second.stats["merged_units"]==1
+    zero_card=_b1b2_atom("card","K","V",1,1,2,0)
+    zero_plain=_b1b2_atom("plain","","cap",1,1.2,2,0)
+    kept,zm=_b1b2_att([zero_card,zero_plain])
+    assert len(kept)==2 and zm==[] and not zero_plain.consumed
+    zero_date=_b1b2_atom("card","2026","d",1,1,2,0)
+    detail=_b1b2_atom("card","K","V",1,1.4,2,.4)
+    kept,dm=_b1b2_att([zero_date,detail])
+    assert len(kept)==2 and dm==[] and not detail.consumed
