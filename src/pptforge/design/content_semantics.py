@@ -1818,6 +1818,7 @@ class SemanticSlide:
     archive_lines: tuple[str, ...] = ()
     needs_archive: bool = False
     overflow_count: int = 0
+    headings:tuple[str,...]=()
 
 
 def _rec_merge_plain_lines(at, *, merged_flag):
@@ -2020,7 +2021,7 @@ def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
 
 
 def _rec_expand_callout_cards(cd, pi, lines, mc):
-    if not (len(cd) == 3 and not pi and 2 <= len(lines) <= mc - 2):
+    if not (cd and not pi and 2<=len(lines)<=mc-len(cd)+1):
         return cd, lines
     extras = []
     for ix, line in enumerate(lines[1:], 1):
@@ -2033,7 +2034,7 @@ def _rec_expand_callout_cards(cd, pi, lines, mc):
             left=line.left, top=line.top, width=line.width, height=line.height,
             order=line.order, element_id=f"{line.element_id or 'callout'}-extra-{ix}",
             size=line.size))
-    return [*cd, *extras], lines[:1]
+    return sorted([*cd,*extras],key=lambda a:(a.top,a.left,a.order)),lines[:1]
 
 
 def _rec_prepare_callout_text(lines, st):
@@ -2073,7 +2074,25 @@ def _rec_render_plain_branch(pi, st):
 
 def _rec_render_card_branch(cd, st, mc):
     if any(not a.label.strip() for a in cd):
-        return _rec_emit_items(_split_items([_rec_atom_any_text(a) for a in cd]), st)
+        items=[]
+        for a in cd:
+            if a.kind=="code":
+                raw=_join_parts([a.label,a.value,a.note,*a.items],"；")
+                if raw:
+                    val,dl=_ccv(raw,_CODE_SUMMARY_UNITS)
+                    st.overflow_lines+=len(dl)
+                    st.ex.extend(dl)
+                    if val:=val.strip():
+                        items.append(val)
+                    else:
+                        if raw not in st.ex:
+                            st.ex.append(raw)
+                        st.ovu+=1
+            elif t:=_rec_atom_any_text(a).strip():
+                items.append(t)
+        if not items:
+            return "content"
+        return _rec_emit_items(_split_items(items),st)
     pairs = []
     for a in cd:
         value, note = _join_parts([a.value, *a.items], "；"), a.note.strip()
@@ -2186,6 +2205,87 @@ def _rec_render_timeline_branch(cd,st,mc):
         return _rec_emit_bullets(xs,st) if xs else "content"
     return _rec_emit_pairs(st,"timeline",ps,_join_parts(xs,"；"))
 
+
+_AG_MIN,_AG_MAX,_AD_MAX=-0.05,0.85,0.9
+_AM_TOP,_A_OV,_AT_OV=0.1,0.45,0.5
+_AD_HR,_AW_R=2.0,1.45
+_CR_ED=0.05
+
+
+def _rec_attach_below(at,*,merged_flag):
+    def pick(src,base,gap,ov,wr):
+        ok=[c for c in src if not c.consumed
+            and _AG_MIN<=c.top-base.bottom<=gap and c.top>base.top+_AM_TOP
+            and min(c.right,base.right)-max(c.left,base.left)>=min(c.width,base.width)*ov
+            and c.width<=base.width*wr]
+        return min(ok,key=lambda c:c.top-base.bottom) if ok else None
+    cs=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
+    ps=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
+    for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
+        p=pick(ps,b,_AG_MAX,_A_OV,_AW_R)
+        if not p:
+            continue
+        if b.kind=="stat":
+            b.note=_join_parts([b.note,_rec_atom_any_text(p)],"；")
+        else:
+            b.value=_join_parts([b.value,_rec_atom_any_text(p)],"；")
+        p.consumed=True
+        merged_flag+=[1]
+    src=[a for a in at if a.kind in ("card","code") and not a.consumed
+         and not _REC_DATE_LABEL_RE.match(a.label.strip())]
+    for dc in [a for a in cs if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]:
+        b=pick(src,dc,_AD_MAX,_AT_OV,_AW_R)
+        if b and ( not dc.height or b.height<=dc.height*_AD_HR):
+            dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
+            b.consumed=True
+            merged_flag+=[1]
+    return [a for a in at if not a.consumed]
+
+def _rec_compress_blocks_to_bullets(at,st=None):
+    items,mg=[],0
+    for row in _rec_group_rows([a for a in at if a.kind in ("card","stat","code","plain")]):
+        rws=[]
+        for a in row:
+            for r in rws:
+                if a.left>=max(m.right for m in r)-_CR_ED:
+                    r.append(a)
+                    break
+            else:
+                rws.append([a])
+        for r in rws:
+            vs=[]
+            for m in r:
+                tx=_rec_atom_any_text(m)
+                if tx.strip():
+                    vs.append(tx)
+                elif st:
+                    tx=_join_parts([m.label,m.value,m.note,*m.items],"；")
+                    if tx.strip():
+                        st.ex.append(tx)
+                        st.ovu+=1
+            if len(r)==1:
+                items.extend(vs)
+            elif vs and (joined:=_join_parts(vs,"；")):
+                items.append(joined)
+            mg+=max(0,len(vs)-1)
+    return items,mg
+
+def _rec_render_mixed_branch(cd,pa,pi,st,mb,mf):
+    if len(cd)+len(pa)<=mb:
+        items=[]
+        for a in sorted([*cd,*pa],key=lambda a:(a.top,a.left,a.order)):
+            if a.kind=="plain":
+                items.extend(_rec_plain_items(a))
+            elif t:=_rec_atom_any_text(a).strip():
+                items.append(t)
+            elif t:=_join_parts([a.label,a.value,a.note,*a.items],"；"):
+                st.ex.append(t)
+                st.ovu+=1
+    else:
+        items,mg=_rec_compress_blocks_to_bullets([*cd,*pa],st)
+        mf.append(mg)
+    return _rec_emit_items(_split_items(items),st)
+
 def _rec_identity_text(v):
     return re.sub(r"\W+", "", unicodedata.normalize("NFKC", v).casefold())
 
@@ -2207,7 +2307,13 @@ def _rec_emitted_streams(elements):
             out.extend(ids)
 
     for el in elements:
-        dt = el.to_dict() if hasattr(el, "to_dict") else {}
+        if hasattr(el,"to_dict"):
+            dt=el.to_dict()
+        elif isinstance(el,str):
+            dt={"text":el}
+        else:
+            dt = {k: getattr(el, k) for k in ("title", "text", "caption", "items", "pairs")
+                  if hasattr(el, k)}
         fl, vals = [], []
 
         def walk(v, fl, vals):
@@ -2286,14 +2392,16 @@ def reconstruct_slide_body(
     merged_flag: list[int] = []
     ams, lines = _rec_prepare_body(
         units, slide_width=slide_width, slide_height=slide_height, merged_flag=merged_flag)
+    ams=_rec_attach_below(ams,merged_flag=merged_flag)
     st = _BodyRenderState()
+    meta=[]
     supported = ("card", "stat", "code", "plain")
     for a in ams:
-        if a.kind not in supported:
-            text = _rec_atom_any_text(a)
-            if text.strip():
-                st.ex.append(text)
-                st.ovu += 1
+        text=_rec_atom_any_text(a)
+        if text.strip() and (a.kind=="heading" or a.kind not in supported):
+            meta.extend([text] if a.kind=="heading" else [])
+            st.ex.append(text)
+            st.ovu+=1
     ra = [a for a in ams if a.kind in supported]
     cd = sorted([a for a in ra if a.kind in ("card", "stat", "code")],
                 key=lambda a: (a.top, a.left, a.order))
@@ -2301,23 +2409,22 @@ def reconstruct_slide_body(
     pi = [item for a in pa for item in _rec_plain_items(a)]
     cd, lines = _rec_expand_callout_cards(cd, pi, lines, MAX_CARDS)
     ct = _rec_prepare_callout_text(lines, st)
+    total=len(cd)+len(pa)
     role_hint = "content"
-    if cd or pi:
+    if total>0:
         sa=[a for a in cd if a.kind=="stat"]
         oa=[a for a in cd if a.kind!="stat"]
         if _rec_is_stat_layout(sa,cd,len(pa),MAX_PAGE_BLOCKS):
             role_hint=_rec_render_stat_branch(sa,oa,pi,st,MAX_CARDS)
         elif _rec_is_timeline_layout(cd,pi,MAX_CARDS):
             role_hint=_rec_render_timeline_branch(cd,st,MAX_CARDS)
-        elif cd and pi:
-            items: list[str] = []
-            for a in sorted([*cd, *pa], key=lambda a: (a.top, a.left, a.order)):
-                items.extend(_rec_plain_items(a) if a.kind == "plain" else [_rec_atom_any_text(a)])
-            role_hint = _rec_emit_items(_split_items(items), st)
-        elif cd:
+        elif not pi and 1<=len(cd)<=MAX_CARDS:
             role_hint = _rec_render_card_branch(cd, st, MAX_CARDS)
-        else:
+        elif not cd and pi:
             role_hint = _rec_render_plain_branch(pi, st)
+        else:
+            role_hint = _rec_render_mixed_branch(
+                cd, pa, pi, st, MAX_PAGE_BLOCKS, merged_flag)
     if ct and not _add(st.els, st.bk, "callout", text=ct):
         st.ex.append(ct)
         st.overflow_chunks += 1
@@ -2353,13 +2460,15 @@ def reconstruct_slide_body(
         "overflow_chunks": st.overflow_chunks,
         "trimmed_units": st.tru,
         "blocks": dict(st.bk),
+        "headings":list(meta),
     }
     na = bool(skp or duplicate_count or ovt or st.tru or st.ex or du or al)
     return SemanticSlide(
         elements=tuple(st.els), title=title, kicker=kicker, role_hint=role_hint,
         block_counts=dict(st.bk), stats=stats,
         warnings=tuple(_semantic_warning_lines(slide_index, stats)),
-        archive_lines=al, needs_archive=na, overflow_count=ovt)
+        archive_lines=al,needs_archive=na,overflow_count=ovt,
+        headings=tuple(meta))
 
 
 __all__ = [
