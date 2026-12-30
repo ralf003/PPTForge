@@ -27,12 +27,17 @@ from typing import Any
 from pptx import Presentation
 
 from pptforge.design.content_semantics import (
+    SEMANTIC_ENGINE_VERSION,
+    SEMANTIC_SCHEMA_VERSION,
+    CleanedSlide,
     NoiseProfile,
     SemanticSlide,
     SemanticUnit,
+    archive_lines_from_raw,
     build_noise_profile,
     clean_slide_units,
     reconstruct_slide_body,
+    semantic_warning_lines,
 )
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.html_template import (
@@ -112,6 +117,8 @@ class ContentOutlineResult:
     provenance: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     unsupported: tuple[UnsupportedElement, ...] = ()
+    semantic_warnings: tuple[str, ...] = ()
+    semantic_stats: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +126,10 @@ class ContentOutlineResult:
             "provenance": _sanitize_report_value(self.provenance),
             "warnings": [_report_text(item, _MAX_REPORT_TEXT) for item in self.warnings],
             "unsupported": [item.to_dict() for item in self.unsupported],
+            "semantic_warnings": [
+                _report_text(item, _MAX_REPORT_TEXT) for item in self.semantic_warnings
+            ],
+            "semantic_stats": _sanitize_report_value(self.semantic_stats),
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -904,6 +915,8 @@ class _MappedSlide:
     slide: SlideSpec | None
     record: dict[str, Any]
     cover_author_hint: str = ""
+    semantic_warnings: tuple[str, ...] = ()
+    semantic_stats: dict[str, Any] = field(default_factory=dict)
 
 
 def _map_pptx_slide(
@@ -1064,6 +1077,14 @@ def _map_pptx_slide(
         if unit is not title_unit and unit not in kicker_units
     ]
     kicker_text = " · ".join(unit.text for unit in kicker_units) if kicker_units else ""
+    semantic_base_stats: dict[str, Any] = {
+        "slide": index,
+        "source_units": len(text_units),
+        "kept_units": len(cleaned_units),
+        "skipped": dict(cleaned_slide.skipped_counts),
+        "duplicate_units": cleaned_slide.duplicate_count,
+    }
+    base_semantic_warnings = tuple(semantic_warning_lines(index, semantic_base_stats))
 
     notes = _clean(source_slide.notes)
     if failed_alts:
@@ -1150,8 +1171,17 @@ def _map_pptx_slide(
                     source_extras,
                     targets,
                     "empty_cover_slide",
+                    semantic=semantic_base_stats,
                 )
-                return _MappedSlide(slide=None, record=record)
+                return _MappedSlide(
+                    slide=None,
+                    record=record,
+                    semantic_warnings=base_semantic_warnings,
+                    semantic_stats=dict(semantic_base_stats),
+                )
+        notes = _append_clean_archive_note(
+            notes, index=index, cleaned_slide=cleaned_slide
+        )
         try:
             slide_spec = SlideSpec(
                 role=role,
@@ -1177,13 +1207,29 @@ def _map_pptx_slide(
                 source_extras,
                 targets,
                 "cover_validation_failed",
+                semantic=semantic_base_stats,
             )
-            return _MappedSlide(slide=None, record=record)
+            return _MappedSlide(
+                slide=None,
+                record=record,
+                semantic_warnings=base_semantic_warnings,
+                semantic_stats=dict(semantic_base_stats),
+            )
         record = _build_slide_record(
-            index, source_slide, slide_spec, source_kinds, source_extras, targets
+            index,
+            source_slide,
+            slide_spec,
+            source_kinds,
+            source_extras,
+            targets,
+            semantic=semantic_base_stats,
         )
         return _MappedSlide(
-            slide=slide_spec, record=record, cover_author_hint=cover_author_hint
+            slide=slide_spec,
+            record=record,
+            cover_author_hint=cover_author_hint,
+            semantic_warnings=base_semantic_warnings,
+            semantic_stats=dict(semantic_base_stats),
         )
 
     if (
@@ -1204,6 +1250,9 @@ def _map_pptx_slide(
         if not title_text:
             report.warn(f"P{index}: 源页无标题文本，以结构标题「{fallback_title}」占位")
             title_text = fallback_title
+        notes = _append_clean_archive_note(
+            notes, index=index, cleaned_slide=cleaned_slide
+        )
         try:
             slide_spec = SlideSpec(
                 role=role,
@@ -1228,12 +1277,29 @@ def _map_pptx_slide(
                 source_extras,
                 targets,
                 "section_validation_failed",
+                semantic=semantic_base_stats,
             )
-            return _MappedSlide(slide=None, record=record)
+            return _MappedSlide(
+                slide=None,
+                record=record,
+                semantic_warnings=base_semantic_warnings,
+                semantic_stats=dict(semantic_base_stats),
+            )
         record = _build_slide_record(
-            index, source_slide, slide_spec, source_kinds, source_extras, targets
+            index,
+            source_slide,
+            slide_spec,
+            source_kinds,
+            source_extras,
+            targets,
+            semantic=semantic_base_stats,
         )
-        return _MappedSlide(slide=slide_spec, record=record)
+        return _MappedSlide(
+            slide=slide_spec,
+            record=record,
+            semantic_warnings=base_semantic_warnings,
+            semantic_stats=dict(semantic_base_stats),
+        )
 
     semantic_result: SemanticSlide | None = None
     if body_units:
@@ -1272,8 +1338,29 @@ def _map_pptx_slide(
             title_override = semantic_result.title
         if semantic_result.kicker:
             kicker_override = semantic_result.kicker
+        if semantic_result.needs_archive and semantic_result.archive_lines:
+            noise_total = sum(cleaned_slide.skipped_counts.values())
+            archive_note_lines = [
+                "语义重构："
+                f"去噪 {noise_total}；合并 {int(semantic_result.stats.get('merged_units', 0))}；"
+                f"溢出 {semantic_result.overflow_count}；来源：PPTX P{index}"
+            ]
+            archive_note_lines.append("原文：")
+            archive_note_lines.extend(semantic_result.archive_lines)
+            notes = "\n".join(
+                part for part in [notes, *archive_note_lines] if part
+            )
     else:
         append_data_elements(0)
+        notes = _append_clean_archive_note(
+            notes, index=index, cleaned_slide=cleaned_slide
+        )
+    extra_semantic_warnings = (
+        semantic_result.warnings if semantic_result is not None else ()
+    )
+    semantic_warnings_for_slide = tuple(
+        dict.fromkeys((*base_semantic_warnings, *extra_semantic_warnings))
+    )
 
     if title_unit is not None:
         add_target(title_unit.element_id, title_unit.source_kind, "title")
@@ -1322,9 +1409,21 @@ def _map_pptx_slide(
             report.warn(f"P{index}: 源页无标题文本，以结构标题「{title_text}」占位")
         else:
             record = _build_slide_record(
-                index, source_slide, None, source_kinds, source_extras, targets, "empty_slide"
+                index,
+                source_slide,
+                None,
+                source_kinds,
+                source_extras,
+                targets,
+                "empty_slide",
+                semantic=_semantic_record_stats(semantic_result, semantic_base_stats),
             )
-            return _MappedSlide(slide=None, record=record)
+            return _MappedSlide(
+                slide=None,
+                record=record,
+                semantic_warnings=semantic_warnings_for_slide,
+                semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
+            )
 
     mapped_has_chart = any(element.kind == "chart" for element in elements)
     mapped_has_table = any(element.kind == "table" for element in elements)
@@ -1386,12 +1485,66 @@ def _map_pptx_slide(
             source_extras,
             targets,
             "slide_validation_failed",
+            semantic=_semantic_record_stats(semantic_result, semantic_base_stats),
         )
-        return _MappedSlide(slide=None, record=record)
+        return _MappedSlide(
+            slide=None,
+            record=record,
+            semantic_warnings=semantic_warnings_for_slide,
+            semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
+        )
     record = _build_slide_record(
-        index, source_slide, slide_spec, source_kinds, source_extras, targets
+        index,
+        source_slide,
+        slide_spec,
+        source_kinds,
+        source_extras,
+        targets,
+        semantic=_semantic_record_stats(semantic_result, semantic_base_stats),
     )
-    return _MappedSlide(slide=slide_spec, record=record)
+    return _MappedSlide(
+        slide=slide_spec,
+        record=record,
+        semantic_warnings=semantic_warnings_for_slide,
+        semantic_stats=_semantic_record_stats(semantic_result, semantic_base_stats),
+    )
+
+
+def _append_clean_archive_note(notes: str, *, index: int, cleaned_slide: CleanedSlide) -> str:
+    skipped = dict(cleaned_slide.skipped_counts or {})
+    duplicate_count = int(cleaned_slide.duplicate_count or 0)
+    if not skipped and not duplicate_count:
+        return notes
+    archive = archive_lines_from_raw(cleaned_slide.raw_lines)
+    if not archive:
+        return notes
+    noise_total = sum(int(count or 0) for count in skipped.values())
+    header = (
+        f"语义重构：去噪 {noise_total}；去重 {duplicate_count}；合并 0；溢出 0；"
+        f"来源：PPTX P{index}"
+    )
+    block_lines = [header, "原文：", *archive]
+    return "\n".join(part for part in [notes, *block_lines] if part)
+
+
+def _semantic_record_stats(
+    semantic_result: SemanticSlide | None, base_stats: Mapping[str, Any]
+) -> dict[str, Any]:
+    if semantic_result is not None:
+        stats = dict(base_stats)
+        for key, value in semantic_result.stats.items():
+            if key in ("source_units", "kept_units"):
+                continue
+            stats[key] = value
+        stats["source_units"] = int(
+            base_stats.get("source_units", semantic_result.stats.get("source_units", 0))
+        )
+        stats["kept_units"] = int(
+            base_stats.get("kept_units", semantic_result.stats.get("kept_units", 0))
+        )
+        stats["blocks"] = dict(semantic_result.block_counts)
+        return stats
+    return dict(base_stats)
 
 
 def _build_slide_record(
@@ -1402,6 +1555,7 @@ def _build_slide_record(
     source_extras: Mapping[str, Mapping[str, Any]],
     targets: Mapping[str, list[str]],
     skip_reason: str | None = None,
+    semantic: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     mappings: list[dict[str, Any]] = []
     for source_id, source_kind in source_kinds.items():
@@ -1427,6 +1581,8 @@ def _build_slide_record(
     }
     if skip_reason:
         record["skip_reason"] = skip_reason
+    if semantic:
+        record["semantic"] = _sanitize_report_value(dict(semantic))
     return record
 
 
@@ -1447,6 +1603,8 @@ def outline_from_pptx(
     *,
     asset_dir: str | Path | None = None,
     asset_prefix: str = DEFAULT_ASSET_PREFIX,
+    semantic_llm: bool | None = None,
+    llm_backend: Any | None = None,
 ) -> ContentOutlineResult:
     """把既有 PPTX 只读映射为 STYLE-002 DeckOutline + provenance/warnings。
 
@@ -1490,7 +1648,13 @@ def outline_from_pptx(
     noise_profile = build_noise_profile(
         prescanned, slide_width=slide_width, slide_height=slide_height
     )
+    del llm_backend
+    llm_on = False
+    resolved_backend = None
+    llm_error_code = ""
     report = _Report()
+    if semantic_llm:
+        report.warn("语义重构：LLM 路径位于 AESTH-010b，本核心版忽略 semantic_llm")
     mapped: list[_MappedSlide] = []
     total = len(ir.slides)
     for position, source_slide in enumerate(ir.slides):
@@ -1537,6 +1701,61 @@ def outline_from_pptx(
         author=author,
         slides=tuple(slides),
     )
+    semantic_warnings: list[str] = []
+    noise_totals: dict[str, int] = {}
+    aggregate_blocks: dict[str, int] = {}
+    merged_total = 0
+    duplicate_total = 0
+    overflow_total = 0
+    trimmed_total = 0
+    source_total = 0
+    kept_total = 0
+    llm_counts = {"applied": 0, "fallback": 0, "rejected": 0}
+    for item in mapped:
+        for warning in item.semantic_warnings:
+            if warning not in semantic_warnings:
+                semantic_warnings.append(warning)
+        stats = item.semantic_stats or {}
+        skipped = stats.get("skipped") or {}
+        if isinstance(skipped, Mapping):
+            for code, count in skipped.items():
+                noise_totals[str(code)] = noise_totals.get(str(code), 0) + int(count or 0)
+        blocks = stats.get("blocks") or {}
+        if isinstance(blocks, Mapping):
+            for kind, count in blocks.items():
+                aggregate_blocks[str(kind)] = aggregate_blocks.get(str(kind), 0) + int(
+                    count or 0
+                )
+        merged_total += int(stats.get("merged_units", 0) or 0)
+        duplicate_total += int(stats.get("duplicate_units", 0) or 0)
+        overflow_total += int(stats.get("overflow_units", 0) or 0)
+        trimmed_total += int(stats.get("trimmed_units", 0) or 0)
+        source_total += int(stats.get("source_units", 0) or 0)
+        kept_total += int(stats.get("kept_units", 0) or 0)
+        llm_status = str(stats.get("llm_status", "not_used"))
+        if llm_status in llm_counts:
+            llm_counts[llm_status] += 1
+    for warning in semantic_warnings:
+        report.warnings.append(_report_text(warning, _MAX_REPORT_TEXT))
+    semantic_stats = {
+        "schema_version": SEMANTIC_SCHEMA_VERSION,
+        "engine_version": SEMANTIC_ENGINE_VERSION,
+        "max_page_blocks": 6,
+        "source_units": source_total,
+        "kept_units": kept_total,
+        "noise_skipped": dict(sorted(noise_totals.items())),
+        "duplicate_units": duplicate_total,
+        "merged_units": merged_total,
+        "overflow_units": overflow_total,
+        "trimmed_units": trimmed_total,
+        "blocks": dict(sorted(aggregate_blocks.items())),
+        "llm": {
+            "enabled": bool(llm_on),
+            "available": bool(resolved_backend is not None),
+            "error_code": llm_error_code or "",
+            **llm_counts,
+        },
+    }
     provenance = {
         "schema_version": CONTENT_OUTLINE_SCHEMA_VERSION,
         "generator": {
@@ -1553,12 +1772,18 @@ def outline_from_pptx(
         },
         "slide_map": [item.record for item in mapped],
         "media": report.media,
+        "semantic": {
+            "stats": semantic_stats,
+            "warnings": [_report_text(item, _MAX_REPORT_TEXT) for item in semantic_warnings],
+        },
     }
     return ContentOutlineResult(
         outline=outline,
         provenance=provenance,
         warnings=tuple(report.warnings),
         unsupported=tuple(report.unsupported),
+        semantic_warnings=tuple(semantic_warnings),
+        semantic_stats=semantic_stats,
     )
 
 
