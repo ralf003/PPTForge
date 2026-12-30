@@ -2217,17 +2217,28 @@ _CR_ED=0.05
 
 
 def _rec_attach_below(at,*,merged_flag):
-    def pick(src,base,gap,ov,wr):
-        ok=[c for c in src if not c.consumed
-            and _AG_MIN<=c.top-base.bottom<=gap and c.top>base.top+_AM_TOP
-            and min(c.right,base.right)-max(c.left,base.left)>=min(c.width,base.width)*ov
-            and c.width<=base.width*wr]
-        return min(ok,key=lambda c:c.top-base.bottom) if ok else None
-    cs=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
-    ps=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
-    for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
-        p=pick(ps,b,_AG_MAX,_A_OV,_AW_R)
-        if not p or not b.height or p.height>b.height*_AD_HR:
+    def blocked(b,t):
+        return any(x is not b and x is not t and not x.consumed
+                   and b.bottom<x.top<t.top
+                   and min(x.right,b.right)>max(x.left,b.left)
+                   for x in at)
+    def pairs(bases,src,hi,ov,wr):
+        out=[]
+        for b in bases:
+            for t in src:
+                if b.consumed or t.consumed or not b.height or t.height>b.height*_AD_HR:
+                    continue
+                gap=t.top-b.bottom
+                if (gap<_AG_MIN or gap>hi or t.top<=b.top+_AM_TOP
+                        or min(t.right,b.right)-max(t.left,b.left)<min(t.width,b.width)*ov
+                        or t.width>b.width*wr or blocked(b,t)):
+                    continue
+                out.append((gap,b.order,t.order,b,t))
+        return sorted(out,key=lambda x:(x[0],x[1],x[2]))
+    bases=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
+    src=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
+    for _gap,_,_,b,p in pairs(bases,src,_AG_MAX,_A_OV,_AW_R):
+        if b.consumed or p.consumed:
             continue
         if b.kind in ("stat","code"):
             b.note=_join_parts([b.note,_rec_atom_any_text(p)],"；")
@@ -2235,14 +2246,15 @@ def _rec_attach_below(at,*,merged_flag):
             b.value=_join_parts([b.value,_rec_atom_any_text(p)],"；")
         p.consumed=True
         merged_flag+=[1]
-    src=[a for a in at if a.kind=="card" and not a.consumed
-         and not _REC_DATE_LABEL_RE.match(a.label.strip())]
-    for dc in [a for a in cs if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]:
-        b=pick(src,dc,_AD_MAX,_AT_OV,_AW_R)
-        if b and dc.height and b.height<=dc.height*_AD_HR:
-            dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
-            b.consumed=True
-            merged_flag+=[1]
+    dates=[a for a in bases if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]
+    cards=[a for a in at if a.kind=="card" and not a.consumed
+           and not _REC_DATE_LABEL_RE.match(a.label.strip())]
+    for _gap,_,_,dc,b in pairs(dates,cards,_AD_MAX,_AT_OV,_AW_R):
+        if dc.consumed or b.consumed:
+            continue
+        dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
+        b.consumed=True
+        merged_flag+=[1]
     return [a for a in at if not a.consumed]
 
 def _rec_identity_text(v):

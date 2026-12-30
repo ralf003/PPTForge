@@ -458,6 +458,20 @@ def test_attach(monkeypatch):
     tall_plain=_b1b2_atom("plain","","tall",1,1.5,2,2)
     kept,tm=_b1b2_att([tall_block,tall_plain])
     assert len(kept)==2 and tm==[] and not tall_plain.consumed and tall_block.value=="V"
+    upper=_b1b2_atom("card","U","u",1,1,2,.4,o=0)
+    lower=_b1b2_atom("card","L","l",1,1.5,2,.4,o=1)
+    cap=_b1b2_atom("plain","","cap",1,2.0,2,.4,o=2)
+    kept,st_m=_b1b2_att([upper,lower,cap])
+    assert len(kept)==2 and st_m==[1] and "cap" in lower.value
+    assert "cap" not in upper.value and cap.consumed
+    dc_data=_b1b2_atom("card","2026","d",1,1,2,.3,o=0)
+    mid_stat=_b1b2_atom("stat","M","m",1,1.4,2,.4,o=1)
+    far_card=_b1b2_atom("card","X","x",1,2.1,2,.4,o=2)
+    kept,dm=_b1b2_att([dc_data,mid_stat,far_card])
+    assert len(kept)==3 and dm==[] and not far_card.consumed
+    first=_b1b2_body([_u("b","K: V",14,1,1,4,.5), _u("p","caption below",12,1,1.5,4,.4)])
+    second=_b1b2_body([_u("b2","K: V",14,1,1,4,.5), _u("p2","caption below",12,1,1.5,4,.4)])
+    assert first.stats["merged_units"]==second.stats["merged_units"]==1
     zero_card=_b1b2_atom("card","K","V",1,1,2,0)
     zero_plain=_b1b2_atom("plain","","cap",1,1.2,2,0)
     kept,zm=_b1b2_att([zero_card,zero_plain])
