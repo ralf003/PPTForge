@@ -410,6 +410,8 @@ def test_heading_archives(monkeypatch,unit):
     assert (r.headings,s["headings"])==(("hm",),["hm"]) and not r.elements and r.needs_archive
     assert (any("hm" in x for x in r.archive_lines) and s["kept_units"]==0
             and s["dropped_units"]>=1 and s["archived_units"]>=1 and s["overflow_units"]>=1)
+    r=_shape(monkeypatch,[at("heading","","",note="保留")],[unit("e","",12,1,1,2,.4)])
+    assert r.headings==("保留",) and any("保留" in x for x in r.archive_lines)
     r=_shape(monkeypatch,[at("heading","","")],[unit("e","",12,1,1,2,.4)])
     assert (not r.archive_lines and r.stats["overflow_units"]==0 and not r.needs_archive
             and not any("overflow_to_notes" in w for w in r.warnings))
@@ -428,6 +430,21 @@ def test_stat_and_card_edges(monkeypatch,unit):
                                state,6)
     out=str([e.to_dict() for e in state.els])+"".join(state.ex)
     assert all(x in out for x in ("L","N"))
+    monkeypatch.setattr(cs,"_ccv",lambda value,limit:("",[]))
+    state=cs._BodyRenderState()
+    cs._rec_render_card_branch([at("card","",""),at("code","L","x=1;",note="N",order=1)],
+                               state,6)
+    assert "L；x=1;；N" in state.ex and state.ovu>=1, "empty ccv archive"
+    class PlainEl:
+        text="Visible"
+        _private="Hidden"
+        extra="Noise"
+    ws,_=cs._rec_emitted_streams([PlainEl()])
+    assert "visible" in ws and "hidden" not in ws and "noise" not in ws
+    state=cs._BodyRenderState()
+    items,merged=cs._rec_compress_blocks_to_bullets(
+        [_card("A","v",1,1),_card("","",4,1),_plain(("p",),7,1)],state)
+    assert items==["A：v；p"] and merged==1,"empty block not text merge"
     empty=cs._BodyRenderState()
     cs._rec_render_card_branch([at("card","","")],empty,6)
     assert not empty.els and empty.bk=={},"empty card emits no element"
@@ -449,5 +466,19 @@ def test_attach_and_stat_layout():
     guard=_card("K","V",1,1,2,.4,1)
     untouched=cs._rec_attach_below([above,guard],merged_flag=[])
     assert len(untouched)==2 and untouched[0] is above and guard.value=="V", "above detached"
+    no_date_merge=[]
+    date2=_card("2027","x",1,1.4,2,.4,1)
+    stat2=_stat("K","V",4,1.4,2,.4,2)
+    kept=cs._rec_attach_below([_card("2026","d",1,1,2,.3),date2,stat2],
+                              merged_flag=no_date_merge)
+    assert len(kept)==3 and not no_date_merge, "date does not swallow sibling block"
     a,b=_stat("A","1"),_stat("B","2")
     assert cs._rec_is_stat_layout([a,b],[a,b],1,6)
+    stats=[_stat(f"S{i}","1%",1,1+i) for i in range(3)]
+    cards=[_card(f"C{i}","v",4,1+i,2,.5,i) for i in range(2)]
+    assert not cs._rec_is_stat_layout(stats,stats+cards,1,6)
+    tl=[_card(f"Q{i+1}","v",1,1+i,2,.5,i) for i in range(3)]
+    state=cs._BodyRenderState()
+    cs._rec_render_timeline_branch(tl,state,2)
+    assert len(state.els)==1 and len(state.els[0].pairs)==2
+    assert any("Q3" in x for x in state.ex) and state.ovu>=1

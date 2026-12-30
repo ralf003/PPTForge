@@ -1794,7 +1794,7 @@ def reconstruct_slide_atoms(
     return atoms, lines, sum(merges)
 
 
-MAX_PAGE_BLOCKS,MAX_CARDS=6,6
+MAX_PAGE_BLOCKS, MAX_CARDS = 6, 6
 _CODE_SUMMARY_UNITS = 46
 _CARD_VALUE_UNITS = 26
 _CARD_LINES_MANY = 2
@@ -1804,19 +1804,20 @@ _MERGE_GAP_MIN = -0.05
 _MERGE_GAP_MAX = 0.4
 _MERGE_SIZE_DIFF = 2.5
 _CALLOUT_LABEL_MAX = 16
-_ATTACH_GAP_MIN=-0.05
-_ATTACH_GAP_MAX=0.85
-_ATTACH_DATE_GAP_MAX=0.9
-_ATTACH_MIN_TOP=0.1
-_ATTACH_OVERLAP=0.45
-_ATTACH_TIME_OVERLAP=0.5
-_ATTACH_MAX_WIDTH_RATIO=1.45
-_COMPRESS_ROW_TOP_TOL=0.32
-_COMPRESS_ROW_OVERLAP=0.45
-_COMPRESS_ROW_EDGE=0.05
-_COMPRESS_MIN_SIZE=0.01
-_STAT_LAYOUT_RATIO=0.5
-_STAT_VALUE_UNITS=60
+_ATTACH_GAP_MIN = -0.05
+_ATTACH_GAP_MAX = 0.85
+_ATTACH_DATE_GAP_MAX = 0.9
+_ATTACH_MIN_TOP = 0.1
+_ATTACH_OVERLAP = 0.45
+_ATTACH_TIME_OVERLAP = 0.5
+_ATTACH_DATE_HEIGHT_RATIO = 2.0
+_ATTACH_MAX_WIDTH_RATIO = 1.45
+_COMPRESS_ROW_TOP_TOL = 0.32
+_COMPRESS_ROW_OVERLAP = 0.45
+_COMPRESS_ROW_EDGE = 0.05
+_COMPRESS_MIN_SIZE = 0.01
+_STAT_LAYOUT_RATIO = 0.5
+_STAT_VALUE_UNITS = 60
 
 
 @dataclass
@@ -1831,7 +1832,7 @@ class SemanticSlide:
     archive_lines: tuple[str, ...] = ()
     needs_archive: bool = False
     overflow_count: int = 0
-    headings:tuple[str,...]=()
+    headings: tuple[str, ...] = ()
 
 
 def _rec_merge_plain_lines(at, *, merged_flag):
@@ -2001,7 +2002,7 @@ class _BodyRenderState:
     overflow_chunks: int = 0
     tru: int = 0
     lbi: list[int] = field(default_factory=lambda: [0])
-    meta:list[str]=field(default_factory=list)
+    meta: list[str] = field(default_factory=list)
 
 
 def _rec_atom_any_text(a):
@@ -2094,11 +2095,16 @@ def _rec_render_card_branch(cd, st, mc):
             if a.kind=="code":
                 val=_join_parts([a.label,a.value,a.note,*a.items],"；")
                 if val:
+                    raw=val
                     val,dl=_ccv(val,_CODE_SUMMARY_UNITS)
                     st.overflow_lines+=len(dl)
                     st.ex.extend(dl)
                     if (val:=val.strip()):
                         items.append(val)
+                    elif raw:
+                        if raw not in st.ex:
+                            st.ex.append(raw)
+                        st.ovu+=1
             elif(text:=_rec_atom_any_text(a)).strip():
                 items.append(text)
         if not items:
@@ -2158,11 +2164,14 @@ def _rec_attach_below(at,*,merged_flag):
             b.value=_join_parts([b.value,ad],"；")
         p.consumed=True
         merged_flag.append(1)
-    src=[a for a in at if a.kind in ("card","code","stat") and not a.consumed
+    src=[a for a in at if a.kind in ("card","code") and not a.consumed
          and not _REC_DATE_LABEL_RE.match(a.label.strip())]
     for dc in [a for a in cs if a.kind=="card" and not a.consumed
                and _REC_DATE_LABEL_RE.match(a.label.strip())]:
-        b=None if dc.consumed else pick(src,dc,_ATTACH_DATE_GAP_MAX,_ATTACH_TIME_OVERLAP,99.0)
+        b=None if dc.consumed else pick(src,dc,_ATTACH_DATE_GAP_MAX,_ATTACH_TIME_OVERLAP,
+                                        _ATTACH_MAX_WIDTH_RATIO)
+        if b is not None and dc.height>0 and b.height>dc.height*_ATTACH_DATE_HEIGHT_RATIO:
+            b=None
         if b is not None:
             dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
             b.consumed=True
@@ -2209,7 +2218,7 @@ def _rec_compress_blocks_to_bullets(at,st=None):
 def _rec_is_stat_layout(sa,cd,plain_blocks,max_blocks):
     total=len(cd)+plain_blocks
     return (len(sa)>=2 and (len(sa)>=len(cd)-len(sa) or total<=max_blocks)
-            and len(sa)>=total*_STAT_LAYOUT_RATIO)
+            and len(sa)>total*_STAT_LAYOUT_RATIO)
 
 
 def _rec_render_stat_branch(sa,oa,pi,st,mc):
@@ -2257,10 +2266,14 @@ def _rec_is_timeline_layout(cd,pi,mc):
 
 
 def _rec_render_timeline_branch(cd,st,mc):
-    pairs,tm=_trim_pair_budget(
-        [_new_label_value(a.label,_join_parts([a.value,a.note,*a.items],"；"))
-         for a in cd[:mc]],label_limit=CARD_LABEL_UNITS,
-        value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
+    pairs=[_new_label_value(a.label,_join_parts([a.value,a.note,*a.items],"；")) for a in cd]
+    if len(pairs)>mc:
+        for pr in pairs[mc:]:
+            st.ovu+=1
+            st.ex.append(_pair_bullet_text(pr))
+        pairs=pairs[:mc]
+    pairs,tm=_trim_pair_budget(pairs,label_limit=CARD_LABEL_UNITS,
+                               value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
     st.tru+=tm
     if _add(st.els,st.bk,"timeline",pairs=pairs):
         return "timeline"
@@ -2307,8 +2320,15 @@ def _rec_emitted_streams(elements):
         for out in outs:
             out.extend(ids)
 
+    text_fields=("kind","title","text","caption","items","pairs","headers","rows",
+                 "categories","series","image_path","alt","diagram")
     for el in elements:
-        dt=el.to_dict() if hasattr(el,"to_dict") else getattr(el,"__dict__",{"text":str(el)})
+        if hasattr(el,"to_dict"):
+            dt=el.to_dict()
+        elif isinstance(el,str):
+            dt={"text":el}
+        else:
+            dt={key:getattr(el,key) for key in text_fields if hasattr(el,key)}
         fl, vals = [], []
 
         def walk(v, fl, vals):
