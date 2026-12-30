@@ -2381,7 +2381,8 @@ def _rec_element_unit_groups(units, ws, ss, bounds=None):
           [(ei, s) for ei, (a, b) in enumerate(bounds) for s in ss[a:b]])
     fields = [(i, n) for i, u in enumerate(units)
               if (n := _rec_identity_text(u.text))]
-    used, out, pending = set(), [[] for _ in es], []
+    out = [[] for _ in range(len(bounds))] if bounds is not None else [[]]
+    used, pending = set(), []
     for i, n in fields:
         hit = next(((t, ei) for ei, s in es for t in s
                     if t not in used and ws[t] == n), None)

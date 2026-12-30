@@ -112,6 +112,7 @@ class ContentOutlineResult:
     provenance: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     unsupported: tuple[UnsupportedElement, ...] = ()
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "outline": self.outline.to_dict(),
@@ -276,6 +277,22 @@ def _parse_pair(text: str) -> tuple[str, str] | None:
     if _SCHEME_RE.match(label) or _SCHEME_RE.match(value):
         return None
     return label, value
+
+
+def _fallback_body_element(units: Sequence[_TextUnit]) -> SlideElement | None:
+    if not units:
+        return None
+    parsed = [_parse_pair(unit.text) for unit in units]
+    if all(item is not None for item in parsed):
+        pairs = tuple(
+            LabelValue(label=item[0], value=item[1])
+            for item in parsed
+            if item is not None
+        )
+        return SlideElement(kind="cards", pairs=pairs)
+    if len(units) == 1:
+        return SlideElement(kind="text", text=units[0].text)
+    return SlideElement(kind="bullets", items=tuple(unit.text for unit in units))
 
 
 class _Report:
@@ -1047,6 +1064,7 @@ def _map_pptx_slide(
         if unit is not title_unit and unit not in kicker_units
     ]
     kicker_text = " · ".join(unit.text for unit in kicker_units) if kicker_units else ""
+
     notes = _clean(source_slide.notes)
     if failed_alts:
         additions = [f"图片描述：{alt}" for alt in failed_alts]
@@ -1242,7 +1260,14 @@ def _map_pptx_slide(
                         offset + i, part.kind)
             append_data_elements(len(elements))
         else:
-            append_data_elements(0)
+            fallback = _fallback_body_element(body_units)
+            if fallback is not None:
+                elements.append(fallback)
+                assign_text_targets(body_units, 0, fallback.kind)
+                append_data_elements(len(elements))
+                report.warn(f"P{index}: 语义重建未产出元素，已回退正文映射")
+            else:
+                append_data_elements(0)
         if semantic_result.title:
             title_override = semantic_result.title
         if semantic_result.kicker:

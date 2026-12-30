@@ -99,8 +99,12 @@ def test_small_numeric_units_archived(tmp_path):
     _txt(su, "继续推进 20 个业务域", .8, 1.8, 8.5, .8, 20)
     src = tmp_path / "small_kpi.pptx"
     prs.save(str(src))
-    txt = "\n".join(_coll(outline_from_pptx(src).outline.to_dict()))
-    assert "8" in txt and "12/14" in txt and "覆盖 12 个业务域" in txt
+    res = outline_from_pptx(src)
+    content = res.outline.to_dict()["slides"][1]
+    assert content["role"] == "key-points"
+    assert content["elements"] == [
+        {"kind": "bullets", "items": ["覆盖 12 个业务域", "可用性 99.95%", "8", "12/14"]}
+    ]
 
 
 def test_provenance_fallback(tmp_path, monkeypatch):
@@ -114,17 +118,21 @@ def test_provenance_fallback(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cs, "_new_slide_element", reject)
     res = outline_from_pptx(src)
+    content = res.outline.to_dict()["slides"][1]
+    items = [item for element in content["elements"] for item in element.get("items", [])]
+    assert "层与层之间只有两个契约：" in items
     rec = next(x for x in res.provenance["slide_map"] if x["slide"] == 2)
-    assert not any(
-        t.startswith("elements[") for m in rec["mappings"] for t in m["targets"]
-    )
+    element_targets = [t for m in rec["mappings"] for t in m["targets"]
+                       if t.startswith("elements[")]
+    assert element_targets and all(t.startswith("elements[0:bullets]") for t in element_targets)
+    assert any("回退正文映射" in w for w in res.warnings)
 
 
 def _deck(tmp_path, name, title, bodies):
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     b = prs.slide_layouts[6]
-    for texts in (("封面",), (title, *bodies)):
+    for texts in (("封面",), (title, *bodies), ("总结",)):
         s = prs.slides.add_slide(b)
         for i, text in enumerate(texts):
             _txt(s, text, .8, .4 + i * 1.2, 9, .8, 28 if i == 0 else 14)
@@ -159,4 +167,44 @@ def test_semantic_provenance_elements(tmp_path, monkeypatch):
     assert ts.count("elements[0:callout]") == 1
     assert ts.count("elements[1:bullets]") == 2
     ts = targets(SemanticSlide())
-    assert not any(t.startswith("elements[") for t in ts)
+    assert ts.count("elements[0:bullets]") == 3
+
+
+def test_element_unit_groups_align_empty_and_multi_stream():
+    from types import SimpleNamespace
+
+    from pptforge.design import content_semantics as cs
+
+    units = [SimpleNamespace(text=text) for text in ("甲", "乙", "丙")]
+    els = [
+        {"label": "甲", "value": "乙"},
+        {"text": ""},
+        {"kind": "image"},
+        {"text": "丙"},
+    ]
+    bounds = []
+    ws, streams = cs._rec_emitted_streams(els, bounds=bounds)
+    groups = cs._rec_element_unit_groups(units, ws, streams, bounds)
+    assert len(groups) == len(bounds) == len(els)
+    assert groups == [[0, 1], [], [], [2]]
+
+
+def test_semantic_roles_accepted_downstream(tmp_path, monkeypatch):
+    from pptforge.design import content_outline as co
+    from pptforge.design import content_semantics as cs
+    from pptforge.design import html_template as ht
+
+    src = _deck(tmp_path, "roles.pptx", "正文标题", ("甲", "乙"))
+    for role, element in (
+        ("cards", ht.SlideElement(kind="cards", pairs=(
+            ht.LabelValue(label="甲", value="乙"),))),
+        ("key-points", ht.SlideElement(kind="bullets", items=("甲", "乙"))),
+        ("timeline", ht.SlideElement(kind="timeline", pairs=(
+            ht.LabelValue(label="Q1", value="甲"),))),
+    ):
+        result = cs.SemanticSlide(elements=(element,), role_hint=role,
+                                  element_units=((0, 1),))
+        monkeypatch.setattr(co, "reconstruct_slide_body", lambda *a, _r=result, **k: _r)
+        res = co.outline_from_pptx(src)
+        assert res.outline.slides[1].role == role
+        assert ht.render_html_deck(res.outline, "swiss").html
