@@ -1593,10 +1593,10 @@ class _BaseStyle:
         if _wrapped_line_count(title_text, w, float(size), 0.0) > 1:
             title_text = self._wrap_title_text(title_text, w, size)
             if self.est(title_text, w, size, line_height) > max_h:
-                size = self.fit(title_text, w, max_h, max_px, min_px, line_height)
+                size = self.fit(slide.title, w, max_h, max_px, min_px, line_height)
                 title_text = self._wrap_title_text(slide.title, w, size)
                 while size > min_px and self.est(title_text, w, size, line_height) > max_h:
-                    size -= 1
+                    size = max(min_px, size - 1)
                     title_text = self._wrap_title_text(slide.title, w, size)
         height = self.fit_height(title_text, w, size, line_height, max_h=max_h)
         s.text(
@@ -3087,7 +3087,7 @@ class _BaseStyle:
                             align="center", line_height=1.3, role="timeline-note",
                         )
             return
-        cols = 2 if w >= self.d(720) else 1
+        cols = 2 if (w >= self.d(720) and n >= 5) else 1
         per_col = -(-n // cols)
         usable_h = max(1.0, h - self.d(8))
         row_h = usable_h / per_col
@@ -3373,7 +3373,7 @@ def _draw_panel(
                 body_text = style._wrap_title_text(body, inner_w, body_size)
                 if style.est(body_text, inner_w, body_size, 1.35) > value_h:
                     body_size = style.fit(
-                        body_text, inner_w, value_h, style.type["body"],
+                        body, inner_w, value_h, style.type["body"],
                         style.type["footnote"], 1.35,
                     )
                     body_text = style._wrap_title_text(body, inner_w, body_size)
@@ -3381,7 +3381,7 @@ def _draw_panel(
                         body_size > style.type["footnote"]
                         and style.est(body_text, inner_w, body_size, 1.35) > value_h
                     ):
-                        body_size -= 1
+                        body_size = max(style.type["footnote"], body_size - 1)
                         body_text = style._wrap_title_text(body, inner_w, body_size)
             body_h_final = min(
                 value_h, style.fit_height(body_text, inner_w, body_size, 1.35, max_h=value_h)

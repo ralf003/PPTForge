@@ -67,6 +67,44 @@ def test_long_page_title_breaks_explicitly_within_width_and_box() -> None:
         assert end == round(100.0 + title.h)
 
 
+def test_timeline_few_steps_stay_single_lane() -> None:
+    style = _style("swiss")
+    for n in (2, 3, 4):
+        cv, pairs = _canvas(), tuple(LabelValue(f"P{i}", "阶段说明") for i in range(n))
+        style.el_timeline(cv, SlideElement(kind="timeline", pairs=pairs), 100, 100, 1680, 588)
+        assert sum(s.role == "timeline-band" for s in cv.shapes) == 1
+        assert sum(s.role == "timeline-step-marker" for s in cv.shapes) == n
+        assert any(s.role == "timeline-rule" for s in (*cv.shapes, *cv.lines))
+        assert all(100 <= o.x and o.x + o.w <= 1780.5 and 100 <= o.y and o.y + o.h <= 688.5
+                   for o in (*cv.texts, *cv.shapes))
+
+
+def test_title_and_panel_shrink_respect_floor_and_original_text() -> None:
+    style, calls = _style("editorial"), []
+
+    def fake(text, w, h, mx, mn, lh=1.3, **kw):
+        calls.append(text)
+        return mn + 0.4
+
+    style.fit = fake
+    cv, title = _canvas(), "超长标题" * 30
+    slide = SlideSpec(
+        role="content", title=title, elements=(SlideElement(kind="text", text="正文"),)
+    )
+    style._add_title_block(cv, slide, 100, 100, 180, max_lines=1.0)
+    t = next(x for x in cv.texts if x.role == "title")
+    assert t.size_px == style.type["body"] and calls[1] == title
+    calls.clear()
+    pc, body = _canvas(), "很长的正文内容" * 30
+    ht._draw_panel(
+        style, pc, SlideElement(kind="text", text=body), 100, 100, 360, 180,
+        fill="surface", stroke=None, text_color="ink", label_color="accent",
+        line_color="rule", default_label="L",
+    )
+    b = next(x for x in pc.texts if x.role == "panel-body")
+    assert b.size_px == style.type["footnote"] and calls[1] == body
+
+
 def test_editorial_four_bullets_adapt_columns_to_content_width() -> None:
     style = _style("editorial")
     short = _canvas()
