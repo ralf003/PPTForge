@@ -2257,6 +2257,56 @@ def _rec_attach_below(at,*,merged_flag):
         merged_flag+=[1]
     return [a for a in at if not a.consumed]
 
+
+def _rec_compress_blocks_to_bullets(at,st=None):
+    items,mg=[],0
+    for row in _rec_group_rows(at):
+        rws=[]
+        for a in row:
+            for r in rws:
+                if a.left>=max(m.right for m in r)-_CR_ED:
+                    r.append(a)
+                    break
+            else:
+                rws.append([a])
+        for r in rws:
+            vs=[]
+            for m in r:
+                tx=_rec_atom_any_text(m)
+                if tx.strip():
+                    vs.append(tx)
+                elif st:
+                    tx=_join_parts([m.label,m.value,m.note,*m.items],"；")
+                    if tx.strip():
+                        st.ex.append(tx)
+                        st.ovu+=1
+                        st.overflow_chunks+=1
+            if len(r)==1:
+                row_items=_split_items(vs)
+            else:
+                joined=_join_parts(vs,"；")
+                row_items=_split_items([joined]) if joined else []
+                if row_items:
+                    mg+=max(0,len(r)-len(row_items))
+            items.extend(row_items)
+    return items,mg
+
+def _rec_render_mixed_branch(cd,pa,st,mb,mf):
+    if len(cd)+len(pa)<=mb:
+        items=[]
+        for a in sorted([*cd,*pa],key=lambda a:(a.top,a.left,a.order)):
+            if a.kind=="plain":
+                items.extend(_rec_plain_items(a))
+            elif t:=_rec_atom_any_text(a).strip():
+                items.append(t)
+            elif t:=_join_parts([a.label,a.value,a.note,*a.items],"；"):
+                items.append(t)
+    else:
+        items,mg=_rec_compress_blocks_to_bullets([*cd,*pa],st)
+        if mg:
+            mf.append(mg)
+    return _rec_emit_items(_split_items(items),st)
+
 def _rec_identity_text(v):
     return re.sub(r"\W+", "", unicodedata.normalize("NFKC", v).casefold())
 
@@ -2386,23 +2436,22 @@ def reconstruct_slide_body(
     pi = [item for a in pa for item in _rec_plain_items(a)]
     cd, lines = _rec_expand_callout_cards(cd, pi, lines, MAX_CARDS)
     ct = _rec_prepare_callout_text(lines, st)
+    total=len(cd)+len(pa)
     role_hint = "content"
-    if cd or pi:
+    if total>0:
         sa=[a for a in cd if a.kind=="stat"]
         oa=[a for a in cd if a.kind!="stat"]
         if _rec_is_stat_layout(sa,cd,len(pa),MAX_PAGE_BLOCKS):
             role_hint=_rec_render_stat_branch(sa,oa,pi,st,MAX_CARDS)
         elif _rec_is_timeline_layout(cd,pi,MAX_CARDS):
             role_hint=_rec_render_timeline_branch(cd,st,MAX_CARDS)
-        elif cd and pi:
-            items: list[str] = []
-            for a in sorted([*cd, *pa], key=lambda a: (a.top, a.left, a.order)):
-                items.extend(_rec_plain_items(a) if a.kind == "plain" else [_rec_atom_any_text(a)])
-            role_hint = _rec_emit_items(_split_items(items), st)
-        elif cd:
+        elif not pi and cd:
             role_hint = _rec_render_card_branch(cd, st, MAX_CARDS)
-        else:
+        elif not cd and pi:
             role_hint = _rec_render_plain_branch(pi, st)
+        else:
+            role_hint=_rec_render_mixed_branch(
+                cd,pa,st,MAX_PAGE_BLOCKS,merged_flag)
     if ct and not _add(st.els, st.bk, "callout", text=ct):
         st.ex.append(ct)
         st.overflow_chunks += 1
