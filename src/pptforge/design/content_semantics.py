@@ -2109,13 +2109,12 @@ def _rec_render_card_branch(cd, st, mc):
 
 
 
-_SL_R,_SV_U=0.5,60
+_SV_U=60
 MAX_PAGE_BLOCKS=6
 
 
 def _rec_is_stat_layout(sa,cd,p,m):
-    t=len(cd)+p
-    return len(sa)>=2 and t<=m and len(sa)>t*_SL_R
+    return len(sa)>=2 and p==0 and len(sa)==len(cd) and len(sa)<=m
 
 
 def _rec_emit_pairs(st,kind,ps,text=""):
@@ -2138,15 +2137,15 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
         elif t:=_join_parts([lb,nt,v],"；"):
             xs.append(t)
     ps=_rec_split_long_pairs(ps)
-    ps,tm=_trim_pair_budget(ps,label_limit=STAT_LABEL_UNITS,value_limit=_SV_U,
-                trimmed_notes=st.ex)
-    st.tru+=tm
     if len(ps)>mc:
         dp=ps[mc:]
         st.ovu+=len(dp)
         st.overflow_chunks+=len(dp)
         st.ex.extend(_pair_bullet_text(pr) for pr in dp)
         ps=ps[:mc]
+    ps,tm=_trim_pair_budget(ps,label_limit=STAT_LABEL_UNITS,value_limit=_SV_U,
+                trimmed_notes=st.ex)
+    st.tru+=tm
     ctx=_join_parts([*xs,*[_rec_atom_any_text(a) for a in oa],*pi],"；")
     ck=_split_long_text(ctx,MAX_ITEM_CHARS) if ctx else []
     tx=ck[0] if ck else ""
@@ -2162,8 +2161,9 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
 
 def _rec_is_timeline_layout(cd,pi,mc):
     return not pi and 3<=len(cd)<=mc and all(
-        a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())
-        and _join_parts([a.value,a.note,*a.items],"；") for a in cd) and len(_rec_group_rows(cd))==1
+        a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip()) for a in cd
+    ) and any(_join_parts([a.value,a.note,*a.items],"；") for a in cd
+    ) and len(_rec_group_rows(cd))==1
 
 
 def _rec_render_timeline_branch(cd,st,mc):
