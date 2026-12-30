@@ -1804,13 +1804,6 @@ _MERGE_GAP_MIN = -0.05
 _MERGE_GAP_MAX = 0.4
 _MERGE_SIZE_DIFF = 2.5
 _CALLOUT_LABEL_MAX = 16
-_ATTACH_GAP_MIN,_ATTACH_GAP_MAX,_ATTACH_DATE_GAP_MAX=-0.05,0.85,0.9
-_ATTACH_MIN_TOP,_ATTACH_OVERLAP,_ATTACH_TIME_OVERLAP=0.1,0.45,0.5
-_ATTACH_DATE_HEIGHT_RATIO,_ATTACH_MAX_WIDTH_RATIO=2.0,1.45
-_COMPRESS_ROW_TOP_TOL,_COMPRESS_ROW_OVERLAP=0.32,0.45
-_COMPRESS_ROW_EDGE,_COMPRESS_MIN_SIZE=0.05,0.01
-_STAT_LAYOUT_RATIO,_STAT_VALUE_UNITS=0.5,60
-MAX_PAGE_BLOCKS=6
 
 
 @dataclass
@@ -1995,7 +1988,6 @@ class _BodyRenderState:
     overflow_chunks: int = 0
     tru: int = 0
     lbi: list[int] = field(default_factory=lambda: [0])
-    meta:list[str]=field(default_factory=list)
 
 
 def _rec_atom_any_text(a):
@@ -2025,7 +2017,6 @@ def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
     ams = _rec_absorb_containers(ams, merged_flag=merged_flag)
     ams = _rec_merge_plain_lines(ams, merged_flag=merged_flag)
     ams = _rec_assign_headings(ams, merged_flag=merged_flag)
-    ams=_rec_attach_below(ams,merged_flag=merged_flag)
     return ams, lines
 
 
@@ -2140,17 +2131,26 @@ def _rec_render_card_branch(cd, st, mc):
     return _rec_emit_items(_split_items([_pair_bullet_text(pr) for pr in pairs]), st)
 
 
+_AG_MIN,_AG_MAX,_AD_MAX=-0.05,0.85,0.9
+_AM_TOP,_A_OV,_AT_OV=0.1,0.45,0.5
+_AD_HR,_AW_R=2.0,1.45
+_CR_TOL,_CR_OV=0.32,0.45
+_CR_ED,_C_MIN=0.05,0.01
+_SL_R,_SV_U=0.5,60
+MAX_PAGE_BLOCKS=6
+
+
 def _rec_attach_below(at,*,merged_flag):
     def pick(src,base,gap,ov,wr):
         ok=[c for c in src if not c.consumed
-            and _ATTACH_GAP_MIN<=c.top-base.bottom<=gap and c.top>base.top+_ATTACH_MIN_TOP
+            and _AG_MIN<=c.top-base.bottom<=gap and c.top>base.top+_AM_TOP
             and min(c.right,base.right)-max(c.left,base.left)>=min(c.width,base.width)*ov
             and c.width<=base.width*wr]
         return min(ok,key=lambda c:c.top-base.bottom) if ok else None
     cs=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
     ps=[a for a in at if a.kind=="plain" and not a.consumed and _text(a).strip()]
     for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
-        p=pick(ps,b,_ATTACH_GAP_MAX,_ATTACH_OVERLAP,_ATTACH_MAX_WIDTH_RATIO)
+        p=pick(ps,b,_AG_MAX,_A_OV,_AW_R)
         if not p:
             continue
         if b.kind=="stat":
@@ -2162,8 +2162,8 @@ def _rec_attach_below(at,*,merged_flag):
     src=[a for a in at if a.kind in ("card","code") and not a.consumed
          and not _REC_DATE_LABEL_RE.match(a.label.strip())]
     for dc in [a for a in cs if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]:
-        b=pick(src,dc,_ATTACH_DATE_GAP_MAX,_ATTACH_TIME_OVERLAP,_ATTACH_MAX_WIDTH_RATIO)
-        if b and ( not dc.height or b.height<=dc.height*_ATTACH_DATE_HEIGHT_RATIO):
+        b=pick(src,dc,_AD_MAX,_AT_OV,_AW_R)
+        if b and ( not dc.height or b.height<=dc.height*_AD_HR):
             dc.value=_join([dc.value,_text(b)],"；")
             b.consumed=True
             merged_flag+=[1]
@@ -2175,7 +2175,7 @@ def _rec_compress_blocks_to_bullets(at,st=None):
         rws=[]
         for a in row:
             for r in rws:
-                if a.left>=max(m.right for m in r)-_COMPRESS_ROW_EDGE:
+                if a.left>=max(m.right for m in r)-_CR_ED:
                     r.append(a)
                     break
             else:
@@ -2200,9 +2200,9 @@ def _rec_compress_blocks_to_bullets(at,st=None):
 
 def _rec_is_stat_layout(sa,cd,p,m):
     t=len(cd)+p
-    return len(sa)>=2 and (len(sa)>=len(cd)-len(sa) or t<=m) and len(sa)>t*_STAT_LAYOUT_RATIO
+    return len(sa)>=2 and (len(sa)>=len(cd)-len(sa) or t<=m) and len(sa)>t*_SL_R
 
-def _rec_emit_pairs(st,kind,ps,text=""):
+def _rec_ep(st,kind,ps,text=""):
     if _add(st.els,st.bk,kind,pairs=ps,text=text):
         return kind
     fb,ov,tm=_fallback(ps,overflow_notes=st.ex,extra_items=(text,) if text else ())
@@ -2221,7 +2221,7 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
         elif t:=_join([lb,nt,v],"；"):
             xs.append(t)
     ps=_rec_split_long_pairs(ps)
-    ps,tm=_trim(ps,label_limit=STAT_LABEL_UNITS,value_limit=_STAT_VALUE_UNITS,
+    ps,tm=_trim(ps,label_limit=STAT_LABEL_UNITS,value_limit=_SV_U,
                 trimmed_notes=st.ex)
     st.tru+=tm
     if len(ps)>mc:
@@ -2239,7 +2239,7 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
     if tail:
         st.tru+=1
         st.ex.append(tail)
-    return _rec_emit_pairs(st,"stat",ps,tx)
+    return _rec_ep(st,"stat",ps,tx)
 
 def _rec_is_timeline_layout(cd,pi,mc):
     return not pi and 3<=len(cd)<=mc and all(a.kind=="card" and _REC_DATE_LABEL_RE.match(
@@ -2254,7 +2254,7 @@ def _rec_render_timeline_branch(cd,st,mc):
         ps=ps[:mc]
     ps,tm=_trim(ps,label_limit=CARD_LABEL_UNITS,value_limit=TIMELINE_VALUE_UNITS,trimmed_notes=st.ex)
     st.tru+=tm
-    return _rec_emit_pairs(st,"timeline",ps)
+    return _rec_ep(st,"timeline",ps)
 
 def _rec_render_mixed_branch(cd,pa,pi,st,mb,mf):
     if len(cd)+len(pa)<=mb:
@@ -2379,12 +2379,14 @@ def reconstruct_slide_body(
     merged_flag: list[int] = []
     ams, lines = _rec_prepare_body(
         units, slide_width=slide_width, slide_height=slide_height, merged_flag=merged_flag)
+    ams=_rec_attach_below(ams,merged_flag=merged_flag)
     st = _BodyRenderState()
+    meta=[]
     supported = ("card", "stat", "code", "plain")
     for a in ams:
         text=_text(a)
         if text.strip() and (a.kind=="heading" or a.kind not in supported):
-            st.meta.extend([text] if a.kind=="heading" else [])
+            meta.extend([text] if a.kind=="heading" else [])
             st.ex.append(text)
             st.ovu+=1
     ra = [a for a in ams if a.kind in supported]
@@ -2444,7 +2446,7 @@ def reconstruct_slide_body(
         "overflow_chunks": st.overflow_chunks,
         "trimmed_units": st.tru,
         "blocks": dict(st.bk),
-        "headings":list(st.meta),
+        "headings":list(meta),
     }
     na = bool(skp or duplicate_count or ovt or st.tru or st.ex or du or al)
     return SemanticSlide(
@@ -2452,7 +2454,7 @@ def reconstruct_slide_body(
         block_counts=dict(st.bk), stats=stats,
         warnings=tuple(_semantic_warning_lines(slide_index, stats)),
         archive_lines=al,needs_archive=na,overflow_count=ovt,
-        headings=tuple(st.meta))
+        headings=tuple(meta))
 
 __all__ = [
     "SEMANTIC_SCHEMA_VERSION",

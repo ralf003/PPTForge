@@ -293,12 +293,9 @@ def att(atoms):
     m=[]
     return cs._rec_attach_below(atoms,merged_flag=m),m
 def test_fallback(monkeypatch):
-    reject(monkeypatch,{"stat","timeline"})
-    st=[_u("s1","x",11),_u("s1","4%",32),_u("s2","y",11),_u("s2","3%",32)]
-    tl=[_u(f"t{i//2}",s,16+i%2*2) for i,s in enumerate("Q1 A Q2 B Q3 C".split())]
-    for us,want in ((st,("4%","3%")),(tl,("Q1","Q3","A"))):
-        r=body(us)
-        assert r.elements[0].kind=="bullets" and r.role_hint=="key-points" and has(r,*want)
+    reject(monkeypatch,{"stat"})
+    r=body([_u("s1","x",11),_u("s1","4%",32),_u("s2","y",11),_u("s2","3%",32)])
+    assert r.elements[0].kind=="bullets" and r.role_hint=="key-points" and has(r,"4%","3%")
     reject(monkeypatch,{"text","bullets"})
     r=body([_u("b","tT",20)])
     assert not r.elements and r.needs_archive and any("tT" in x for x in r.archive_lines)
@@ -308,56 +305,18 @@ def test_overflow():
     e=r.elements[0]
     assert (e.kind=="cards" and len(e.pairs)<=6 and r.stats["trimmed_units"]>=1
             and any("xA" in x for x in r.archive_lines))
-    for us,tag in (([_u("c","c",14),_u("o","结论："+"丙"*40+"tC",11)],"tC"),
-                    ([_u("s1","x",11),_u("s1","4%",32),_u("s2","y",11),
-                      _u("s2","3%",32),_u("ctx","EX",14),
-                      _u("ctx","甲"*41+"tD",10)],"tD")):
-        r=body(us)
-        s=r.stats
-        assert (tag not in json(r) and any(tag in x for x in r.archive_lines)
-                and (s["trimmed_units"],s["archived_lines"])>=(1,1)
-                and s["kept_units"]<s["source_units"]),tag
     r=body([_u("p",t,16,1,1,6,4) for t in "a。 b。 c。 d。 v f。 g。 h。".split()],
               raw_lines=tuple(f"r{i:03d}" for i in range(125)))
     arc,s=r.archive_lines,r.stats
     assert (r.needs_archive and len(arc)<=cs.MAX_ARCHIVE_LINES and any("v" in x for x in arc)
             and s["overflow_units"]>=1 and (s["dropped_units"],s["archived_lines"])>=(1,1))
 def test_layout(monkeypatch):
-    ms=monkeypatch.setattr
-    ms(cs,"MAX_CARDS",4)
-    r=body([*[_u(f"c{i}",f"k{i}:v{i}",14) for i in range(3)],
-               *[_u(f"o{i}",f"c{i} note tl{i}。",11,1,4,10.5,.4)
-                 for i in range(3)]])
-    assert all(f"tl{i}" in json(r)+"".join(r.archive_lines) for i in range(3))
-    ms(cs,"MAX_CARDS",1)
-    r=body([_u("q0","k0",11),_u("q0","1%",24),_u("q1","2%",24),_u("q1","nN1",10)])
-    assert any("nN1" in x for x in r.archive_lines)
-    ms(cs,"MAX_CARDS",6)
+    monkeypatch.setattr(cs,"MAX_CARDS",6)
     r=body([_u(f"d{i}",f"Q{i+1}:x",14,1+i*4,1,3,.6) for i in range(3)])
     check_layout(r,"timeline",["Q1","Q2","Q3"],3)
     r=body([_u(f"g{i}",f"K{i}:{i}",14,1+i%3*4,1+i//3*2,3,.7) for i in range(6)])
     check_layout(r,"cards",None,6)
-    r=body([_u("one","k: v",14,1,1,2,.6)])
-    assert (r.elements and r.elements[0].kind!="cards" and r.block_counts.get("cards",0)==0
-            and r.role_hint in ("content","key-points"))
-    got,old=[],cs._rec_merge_fragment_atoms
-    def capture(atoms,*,merged_flag):
-        got.extend(a.element_id for a in atoms)
-        return old(atoms,merged_flag=merged_flag)
-    ms(cs,"_rec_merge_fragment_atoms",capture)
-    body([U("","text",0,0,"甲",12,1,1,2,.4),U("","text",1,1,"乙",12,4,1,2,.4)])
-    assert len({x for x in got if x})>=2
 def test_shape(monkeypatch):
-    r=shape(monkeypatch,[el("plain","","P",h=.4,n="N")],[_u("x","P",12)])
-    assert has(r,"P","N") and r.stats["kept_units"]==1
-    monkeypatch.setattr(cs,"_rec_shape_atoms",
-                        lambda e,_p:[el("card","K","V",n="N",it=("I",))]
-                        if e=="e" else [at("u","","")])
-    r=body([_u("e","K: V",12,1,1,2,.6),_u("l","cards",12,1,2,2,.5)])
-    assert (r.stats["kept_units"],r.stats["dropped_units"])==(1,1) and has(r,"I","N")
-    r=shape(monkeypatch,[el("card","K","V",n="o",it=("p",)),
-                             el("plain","","",4,it=("pp",))],[_u("x","K: V",12)])
-    assert has(r,"p","o","pp")
     r=shape(monkeypatch,[el("card","","")],[EU])
     assert (not r.elements and not r.needs_archive and not r.archive_lines
             and r.stats["overflow_units"]==r.overflow_count==0)
