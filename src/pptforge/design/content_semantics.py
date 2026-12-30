@@ -2147,9 +2147,9 @@ def _rec_attach_below(at,*,merged_flag):
         return min(ok,key=lambda c:c.top-base.bottom) if ok else None
     cs=[a for a in at if a.kind in ("card","stat","code") and not a.consumed]
     ps=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
-    for p in sorted(ps,key=lambda a:a.order):
-        b=pick(cs,p,_ATTACH_GAP_MAX,_ATTACH_OVERLAP,_ATTACH_MAX_WIDTH_RATIO)
-        if b is None:
+    for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
+        p=pick(ps,b,_ATTACH_GAP_MAX,_ATTACH_OVERLAP,_ATTACH_MAX_WIDTH_RATIO)
+        if p is None:
             continue
         ad=_rec_atom_any_text(p)
         if b.kind=="stat":
@@ -2220,8 +2220,8 @@ def _rec_render_stat_branch(sa,oa,pi,st,mc):
         note="" if not a.label.strip() and a.note.strip() else a.note
         if label and val:
             pairs.append(_new_label_value(label=label,value=val,note=note))
-        elif label or val.strip():
-            extras.append(label or val)
+        elif text:=_join_parts([label,note,val],"；"):
+            extras.append(text)
     pairs=_rec_split_long_pairs(pairs)
     pairs,tm=_trim_pair_budget(pairs,label_limit=STAT_LABEL_UNITS,
                                value_limit=_STAT_VALUE_UNITS,trimmed_notes=st.ex)

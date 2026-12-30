@@ -420,6 +420,9 @@ def test_stat_and_card_edges(monkeypatch,unit):
                [unit("s","42%",24)])
     out=_json(r)+"".join(r.archive_lines)
     assert out.count("42%")==1 and out.count("58%")==1,"value renders once"
+    r=_shape(monkeypatch,[_stat("指标","",1,1,2,.5,0,"说明"),_stat("B","2",1,1.6,2,.5,1)],
+               [unit("s","1",24)])
+    assert r.elements and r.elements[0].kind=="stat" and _has(r,"指标","说明"), "stat note kept"
     state=cs._BodyRenderState()
     cs._rec_render_card_branch([at("card","","v"),at("code","L","x=1;",note="N",order=1)],
                                state,6)
@@ -436,5 +439,15 @@ def test_attach_and_stat_layout():
     lo=_card("K","V",1,1.4,2,.4,1,"U")
     attached=cs._rec_attach_below([dc,lo],merged_flag=got)
     assert len(attached)==1 and "U" in attached[0].value and got==[1]
+    block=_card("K","V",1,1,2,.4)
+    below=_plain((),1,1.5,2,.4,1,"","补充")
+    plain_merged=[]
+    attached=cs._rec_attach_below([block,below],merged_flag=plain_merged)
+    assert len(attached)==1 and attached[0] is block and "补充" in block.value
+    assert plain_merged==[1] and below.consumed, "plain below block attaches"
+    above=_plain((),1,.4,2,.4,0,"","上方")
+    guard=_card("K","V",1,1,2,.4,1)
+    untouched=cs._rec_attach_below([above,guard],merged_flag=[])
+    assert len(untouched)==2 and untouched[0] is above and guard.value=="V", "above detached"
     a,b=_stat("A","1"),_stat("B","2")
     assert cs._rec_is_stat_layout([a,b],[a,b],1,6)
