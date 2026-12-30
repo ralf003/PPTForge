@@ -368,6 +368,10 @@ def test_stat_card(monkeypatch):
     st=_b1b2_branch([at("card","","v"),code])
     out=str([e.to_dict() for e in st.els])+"".join(st.ex)
     assert all(x in out for x in ("L","N"))
+    r=_b1b2_shape(monkeypatch,[at("card","",""),
+                              _b1b2_atom("code","","x=1;\ny=2;\n"+"z"*80)],[_u("x","1",12)])
+    assert (r.stats["overflow_units"]>=1 and r.stats["overflow_lines"]>=1
+            and any("overflow_to_notes" in w for w in r.warnings) and r.archive_lines)
     monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",[]))
     st=_b1b2_branch([at("card","",""),code])
     assert "L；x=1;；N" in st.ex and st.ovu>=1
@@ -375,8 +379,18 @@ def test_stat_card(monkeypatch):
         text="Visible"
         _private="Hidden"
         extra="Noise"
+        def items(self):
+            return ["CallableNoise"]
     ws,_=cs._rec_emitted_streams([PlainEl()])
-    assert "visible" in ws and "hidden" not in ws and "noise" not in ws
+    assert "visible" in ws and all(x not in ws for x in ("hidden","noise","callablenoise"))
+    ws,_=cs._rec_emitted_streams([{"text":"DictText","items":["DictItem"]}])
+    assert "dicttext" in ws and "dictitem" in ws
+    for atoms,want in (([_b1b2_atom("card","","",1,1),_b1b2_atom("card","","",4,1)],[]),
+                       ([_b1b2_atom("card","A","v",1,1),_b1b2_atom("card","B","w",4,1)],[1])):
+        mf=[]
+        st=cs._BodyRenderState()
+        cs._rec_render_mixed_branch(atoms,[],[],st,0,mf)
+        assert mf==want and sum(mf)==sum(want)
     st=cs._BodyRenderState()
     items,merged=cs._rec_compress_blocks_to_bullets(
         [_b1b2_atom("card","A","v"),_b1b2_atom("card","","",4),
@@ -397,6 +411,20 @@ def test_overflow():
     arc,s=r.archive_lines,r.stats
     assert (r.needs_archive and len(arc)<=cs.MAX_ARCHIVE_LINES and any("v" in x for x in arc)
             and s["overflow_units"]>=1 and (s["dropped_units"],s["archived_lines"])>=(1,1))
+    r=_b1b2_body([_u(f"h{i}",f"K{i}: v{i}",14,1+i%3*4,1+i//3*2,3,.7)
+                  for i in range(7)])
+    e=r.elements[0]
+    assert e.kind=="cards" and len(e.pairs)<=6
+    assert r.stats["overflow_units"]>=1 and r.archive_lines
+    st=cs._BodyRenderState()
+    cs._rec_render_card_branch(
+        [_b1b2_atom("card",f"T{i}","甲"*40,1+i,1,2,.5,i) for i in range(7)],st,6)
+    assert st.ovu>=1 and st.tru>=1 and st.ex
+    cl0=cs.SlideTextLine("first",0,4,10.5,.4,0,"c0",11)
+    cl1=cs.SlideTextLine("Op: Extra one",0,5,10.5,.4,1,"c1",11)
+    one=[at("card","A","1",element_id="card0")]
+    ex,rem=cs._rec_expand_callout_cards(one,[],[cl0,cl1],6)
+    assert ex==one and rem==[cl0,cl1]
 def test_shape(monkeypatch):
     r=_b1b2_shape(monkeypatch,[_b1b2_atom("card","","")],[_b1b2_eu])
     assert (not r.elements and not r.needs_archive and not r.archive_lines

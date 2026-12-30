@@ -2021,7 +2021,7 @@ def _rec_prepare_body(units, *, slide_width, slide_height, merged_flag):
 
 
 def _rec_expand_callout_cards(cd, pi, lines, mc):
-    if not (cd and not pi and 2<=len(lines)<=mc-len(cd)+1):
+    if not (len(cd) == 3 and not pi and 2 <= len(lines) <= mc - 2):
         return cd, lines
     extras = []
     for ix, line in enumerate(lines[1:], 1):
@@ -2034,7 +2034,7 @@ def _rec_expand_callout_cards(cd, pi, lines, mc):
             left=line.left, top=line.top, width=line.width, height=line.height,
             order=line.order, element_id=f"{line.element_id or 'callout'}-extra-{ix}",
             size=line.size))
-    return sorted([*cd,*extras],key=lambda a:(a.top,a.left,a.order)),lines[:1]
+    return [*cd, *extras], lines[:1]
 
 
 def _rec_prepare_callout_text(lines, st):
@@ -2082,6 +2082,8 @@ def _rec_render_card_branch(cd, st, mc):
                     val,dl=_ccv(raw,_CODE_SUMMARY_UNITS)
                     st.overflow_lines+=len(dl)
                     st.ex.extend(dl)
+                    if dl:
+                        st.ovu+=len(dl)
                     if val:=val.strip():
                         items.append(val)
                     else:
@@ -2283,7 +2285,8 @@ def _rec_render_mixed_branch(cd,pa,pi,st,mb,mf):
                 st.ovu+=1
     else:
         items,mg=_rec_compress_blocks_to_bullets([*cd,*pa],st)
-        mf.append(mg)
+        if mg:
+            mf.append(mg)
     return _rec_emit_items(_split_items(items),st)
 
 def _rec_identity_text(v):
@@ -2309,11 +2312,17 @@ def _rec_emitted_streams(elements):
     for el in elements:
         if hasattr(el,"to_dict"):
             dt=el.to_dict()
+        elif isinstance(el,Mapping):
+            dt=dict(el)
         elif isinstance(el,str):
             dt={"text":el}
         else:
-            dt = {k: getattr(el, k) for k in ("title", "text", "caption", "items", "pairs")
-                  if hasattr(el, k)}
+            dt={}
+            for k in ("title","text","caption","items","pairs"):
+                if hasattr(el,k):
+                    v=getattr(el,k)
+                    if not callable(v):
+                        dt[k]=v
         fl, vals = [], []
 
         def walk(v, fl, vals):
@@ -2418,13 +2427,13 @@ def reconstruct_slide_body(
             role_hint=_rec_render_stat_branch(sa,oa,pi,st,MAX_CARDS)
         elif _rec_is_timeline_layout(cd,pi,MAX_CARDS):
             role_hint=_rec_render_timeline_branch(cd,st,MAX_CARDS)
-        elif not pi and 1<=len(cd)<=MAX_CARDS:
+        elif not pi and cd:
             role_hint = _rec_render_card_branch(cd, st, MAX_CARDS)
         elif not cd and pi:
             role_hint = _rec_render_plain_branch(pi, st)
         else:
-            role_hint = _rec_render_mixed_branch(
-                cd, pa, pi, st, MAX_PAGE_BLOCKS, merged_flag)
+            role_hint=_rec_render_mixed_branch(
+                cd,pa,pi,st,MAX_PAGE_BLOCKS,merged_flag)
     if ct and not _add(st.els, st.bk, "callout", text=ct):
         st.ex.append(ct)
         st.overflow_chunks += 1
