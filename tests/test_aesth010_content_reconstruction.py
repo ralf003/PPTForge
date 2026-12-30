@@ -380,6 +380,16 @@ def test_stat_card(monkeypatch):
     st=_b1b2_branch([at("card","",""),code])
     assert (st.ex==["L；x=1;；N"] and st.ovu==1 and st.overflow_lines==0
             and st.overflow_chunks==1)
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("SUM",["D1","D2"]))
+    st=_b1b2_branch([at("card","",""),code])
+    assert (st.ex==["D1","D2"] and st.ovu==1 and st.overflow_chunks==1
+            and st.overflow_lines==2)
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",[]))
+    st=cs._BodyRenderState()
+    st.ex=["L；x=1;；N"]
+    cs._rec_render_card_branch([at("card","",""),code],st,6)
+    assert (st.ex==["L；x=1;；N"] and st.ovu==0 and st.overflow_chunks==0
+            and st.overflow_lines==0)
     class PlainEl:
         text="Vis"
         _private="Hid"
@@ -448,3 +458,11 @@ def test_attach(monkeypatch):
     tall_plain=_b1b2_atom("plain","","tall",1,1.5,2,2)
     kept,tm=_b1b2_att([tall_block,tall_plain])
     assert len(kept)==2 and tm==[] and not tall_plain.consumed and tall_block.value=="V"
+    zero_card=_b1b2_atom("card","K","V",1,1,2,0)
+    zero_plain=_b1b2_atom("plain","","cap",1,1.2,2,0)
+    kept,zm=_b1b2_att([zero_card,zero_plain])
+    assert len(kept)==2 and zm==[] and not zero_plain.consumed
+    zero_date=_b1b2_atom("card","2026","d",1,1,2,0)
+    detail=_b1b2_atom("card","K","V",1,1.4,2,.4)
+    kept,dm=_b1b2_att([zero_date,detail])
+    assert len(kept)==2 and dm==[] and not detail.consumed

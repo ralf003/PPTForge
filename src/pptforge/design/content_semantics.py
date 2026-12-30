@@ -2082,16 +2082,16 @@ def _rec_render_card_branch(cd, st, mc):
                     val,dl=_ccv(raw,_CODE_SUMMARY_UNITS)
                     if val:=val.strip():
                         if dl:
-                            st.overflow_lines+=len(dl)
                             st.ex.extend(dl)
-                            st.ovu+=len(dl)
-                            st.overflow_chunks+=len(dl)
+                            st.overflow_lines+=len(dl)
+                            st.ovu+=1
+                            st.overflow_chunks+=1
                         items.append(val)
                     else:
                         if raw not in st.ex:
                             st.ex.append(raw)
-                        st.ovu+=1
-                        st.overflow_chunks+=1
+                            st.ovu+=1
+                            st.overflow_chunks+=1
             elif t:=_rec_atom_any_text(a).strip():
                 items.append(t)
         if not items:
@@ -2227,7 +2227,7 @@ def _rec_attach_below(at,*,merged_flag):
     ps=[a for a in at if a.kind=="plain" and not a.consumed and _rec_atom_any_text(a).strip()]
     for b in sorted(cs,key=lambda a:(a.top,a.left,a.order)):
         p=pick(ps,b,_AG_MAX,_A_OV,_AW_R)
-        if not p or p.height>b.height*_AD_HR:
+        if not p or not b.height or p.height>b.height*_AD_HR:
             continue
         if b.kind in ("stat","code"):
             b.note=_join_parts([b.note,_rec_atom_any_text(p)],"；")
@@ -2239,7 +2239,7 @@ def _rec_attach_below(at,*,merged_flag):
          and not _REC_DATE_LABEL_RE.match(a.label.strip())]
     for dc in [a for a in cs if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]:
         b=pick(src,dc,_AD_MAX,_AT_OV,_AW_R)
-        if b and ( not dc.height or b.height<=dc.height*_AD_HR):
+        if b and dc.height and b.height<=dc.height*_AD_HR:
             dc.value=_join_parts([dc.value,_rec_atom_any_text(b)],"；")
             b.consumed=True
             merged_flag+=[1]
