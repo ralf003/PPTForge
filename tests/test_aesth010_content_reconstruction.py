@@ -259,3 +259,98 @@ def test_reconstruct_slide_body_core(monkeypatch):
     e = st.els[0]
     assert e.kind in ("text", "bullets") and "V" in (e.text or "") + "".join(e.items or ())
     assert all(p.label != "-" for e in st.els for p in e.pairs)
+
+
+_b1b2_body=B
+def _b1b2_atom(kind,lb="",v="",x=1,t=1,w=2,h=.5,o=0,n="",it=()):
+    return at(kind,lb,v,items=it,left=x,top=t,width=w,height=h,order=o,note=n)
+def _b1b2_dump(r):
+    return str([e.to_dict() for e in r.elements])
+def _b1b2_has(r,*xs):
+    return all(x in _b1b2_dump(r) for x in xs)
+def _b1b2_shape(mp,atoms,units):
+    mp.setattr(cs,"_rec_shape_atoms", lambda _e,_p:list(atoms))
+    return _b1b2_body(units)
+def _b1b2_reject(mp,kinds):
+    old=cs._new_slide_element
+    def reject_impl(**kw):
+        if kw.get("kind") in kinds:
+            raise cs.DesignValidationError("x")
+        return old(**kw)
+    mp.setattr(cs,"_new_slide_element",reject_impl)
+def _b1b2_layout(r,kind,labels,n):
+    e=r.elements[0]
+    assert len(r.elements)==1 and e.kind==kind
+    if labels is not None:
+        assert [p.label for p in e.pairs]==labels
+    assert len(e.pairs)==n and (r.role_hint,r.block_counts.get(kind))==(kind,n)
+def test_fallback(monkeypatch):
+    _b1b2_reject(monkeypatch,{"stat"})
+    r=_b1b2_body([_u("s1","x",11),_u("s1","4%",32),_u("s2","y",11),_u("s2","3%",32)])
+    assert r.elements[0].kind=="bullets" and r.role_hint=="key-points" and _b1b2_has(r,"4%","3%")
+    _b1b2_reject(monkeypatch,{"text","bullets"})
+    r=_b1b2_body([_u("b","tT",20)])
+    assert not r.elements and r.needs_archive and any("tT" in x for x in r.archive_lines)
+def test_layout(monkeypatch):
+    r=_b1b2_body([_u(f"d{i}",f"Q{i+1}:x",14,1+i*4,1,3,.6) for i in range(3)])
+    _b1b2_layout(r,"timeline",["Q1","Q2","Q3"],3)
+    r=_b1b2_body([_u(f"g{i}",f"K{i}:{i}",14,1+i%3*4,1+i//3*2,3,.7) for i in range(6)])
+    _b1b2_layout(r,"cards",None,6)
+    assert (r.role_hint,r.block_counts.get("cards"),len(r.elements[0].pairs))==("cards",6,6)
+    st=cs._BodyRenderState()
+    cs._rec_render_timeline_branch(
+        [_b1b2_atom("card",f"Q{i+1}","v",o=i) for i in range(3)],st,2)
+    assert len(st.els)==1 and len(st.els[0].pairs)==2
+    assert any("Q3" in x for x in st.ex) and st.ovu>=1 and st.overflow_chunks>=1
+    st=cs._BodyRenderState()
+    role=cs._rec_render_timeline_branch([_b1b2_atom("card","Q1"),_b1b2_atom("card","Q2")],st,6)
+    assert role=="key-points" and st.els and st.els[0].kind in ("text","bullets")
+    assert not st.els[0].pairs
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("card","Q1"),_b1b2_atom("card","Q2"),_b1b2_atom("card","Q3")],
+            [_u("x","",12,1,1,2,.4)])
+    assert not r.elements and all(x in "".join(r.archive_lines) for x in ("Q1","Q2","Q3"))
+    st=cs._BodyRenderState()
+    role=cs._rec_render_timeline_branch(
+        [_b1b2_atom("card","Q1"),_b1b2_atom("card","Q2","v"),_b1b2_atom("card","Q3","w")],st,6)
+    assert role=="timeline" and [p.value for p in st.els[0].pairs]==["v","w"]
+    assert "Q1" in str(st.els[0].to_dict())
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("card","Q1"),_b1b2_atom("card","Q2","v"),
+                              _b1b2_atom("card","Q3","w")],[_u("x","",12,1,1,2,.4)])
+    assert r.elements[0].kind=="timeline" and [p.value for p in r.elements[0].pairs]==["v","w"]
+    assert "Q1" in str(r.elements[0].to_dict())
+def test_stat_card(monkeypatch):
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("stat","","42%"),_b1b2_atom("stat","","58%",o=1)],[_u("s","42%",24)])
+    out=_b1b2_dump(r)+"".join(r.archive_lines)
+    assert out.count("42%")==1 and out.count("58%")==1
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("stat","指标","",n="说明"),_b1b2_atom("stat","B","2",o=1)],
+               [_u("s","1",24)])
+    assert r.elements and r.elements[0].kind=="stat" and _b1b2_has(r,"指标","说明")
+    layout=cs._rec_is_stat_layout
+    a,b=_b1b2_atom("stat","A","1"),_b1b2_atom("stat","B","2")
+    assert layout([a,b],[a,b],0,6) and not layout([a,b],[a,b],1,6)
+    stats=[_b1b2_atom("stat",f"S{i}","1%",o=i) for i in range(3)]
+    cards=[_b1b2_atom("card",f"C{i}","v",o=i) for i in range(2)]
+    assert not layout(stats,stats+cards,0,6)
+    big=[_b1b2_atom("stat",f"T{i}","1%",o=i) for i in range(4)]
+    huge=[_b1b2_atom("stat",f"U{i}","1%",o=i) for i in range(7)]
+    assert layout(big,big,0,6) and not layout(huge,huge,0,6) and layout(huge,huge,0,7)
+    monkeypatch.setattr(cs,"MAX_PAGE_BLOCKS",2)
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("stat","A","1"),_b1b2_atom("stat","B","2"),
+                              _b1b2_atom("stat","C","3")],[_u("x","1",24)])
+    assert r.elements and r.elements[0].kind!="stat"
+    monkeypatch.setattr(cs,"MAX_PAGE_BLOCKS",6)
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("stat","A","1"),_b1b2_atom("stat","B","2"),
+                              _b1b2_atom("stat","C","3")],[_u("x","1",24)])
+    assert r.elements[0].kind=="stat"
+    r=_b1b2_shape(monkeypatch,[_b1b2_atom("stat","A","1"),_b1b2_atom("stat","B","2"),
+                              _b1b2_atom("card","C","3")],[_u("x","1",24)])
+    assert r.elements[0].kind!="stat" and r.elements[0].items==("A：1","B：2","C：3")
+    seen=[]
+    orig=cs._trim_pair_budget
+    def spy(ps,**kw):
+        seen.append([p.label for p in ps])
+        return orig(ps,**kw)
+    monkeypatch.setattr(cs,"_trim_pair_budget",spy)
+    st=cs._BodyRenderState()
+    cs._rec_render_stat_branch([_b1b2_atom("stat","A","1"),_b1b2_atom("stat","B","2")],[],[],st,1)
+    assert st.ovu>=1 and st.overflow_chunks>=1 and st.ex and seen==[["A"]]
