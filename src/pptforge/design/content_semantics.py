@@ -2080,11 +2080,11 @@ def _rec_render_card_branch(cd, st, mc):
                 raw=_join_parts([a.label,a.value,a.note,*a.items],"；")
                 if raw:
                     val,dl=_ccv(raw,_CODE_SUMMARY_UNITS)
-                    st.overflow_lines+=len(dl)
-                    st.ex.extend(dl)
-                    if dl:
-                        st.ovu+=len(dl)
                     if val:=val.strip():
+                        if dl:
+                            st.overflow_lines+=len(dl)
+                            st.ex.extend(dl)
+                            st.ovu+=len(dl)
                         items.append(val)
                     else:
                         if raw not in st.ex:
@@ -2227,13 +2227,13 @@ def _rec_attach_below(at,*,merged_flag):
         p=pick(ps,b,_AG_MAX,_A_OV,_AW_R)
         if not p:
             continue
-        if b.kind=="stat":
+        if b.kind in ("stat","code"):
             b.note=_join_parts([b.note,_rec_atom_any_text(p)],"；")
         else:
             b.value=_join_parts([b.value,_rec_atom_any_text(p)],"；")
         p.consumed=True
         merged_flag+=[1]
-    src=[a for a in at if a.kind in ("card","code") and not a.consumed
+    src=[a for a in at if a.kind=="card" and not a.consumed
          and not _REC_DATE_LABEL_RE.match(a.label.strip())]
     for dc in [a for a in cs if a.kind=="card" and _REC_DATE_LABEL_RE.match(a.label.strip())]:
         b=pick(src,dc,_AD_MAX,_AT_OV,_AW_R)

@@ -375,6 +375,9 @@ def test_stat_card(monkeypatch):
     monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",[]))
     st=_b1b2_branch([at("card","",""),code])
     assert "L；x=1;；N" in st.ex and st.ovu>=1
+    monkeypatch.setattr(cs,"_ccv", lambda value,limit:("",["DROP"]))
+    st=_b1b2_branch([at("card","",""),code])
+    assert st.ex==["L；x=1;；N"] and st.ovu==1 and st.overflow_lines==0
     class PlainEl:
         text="Vis"
         _private="Hid"
@@ -401,6 +404,9 @@ def test_heading(monkeypatch):
             and s["dropped_units"]>=1 and s["archived_units"]>=1 and s["overflow_units"]>=1)
     r=_b1b2_shape(monkeypatch,[at("heading","","",note="保留")],[_b1b2_eu])
     assert r.headings==("保留",) and any("保留" in x for x in r.archive_lines)
+    from dataclasses import asdict
+    snap=asdict(r)
+    assert snap["headings"]==("保留",) and snap["stats"]["headings"]==["保留"]
     r=_b1b2_shape(monkeypatch,[at("heading","","")],[_b1b2_eu])
     assert ( not r.archive_lines and r.stats["overflow_units"]==0 and not r.needs_archive
             and not any("overflow_to_notes" in w for w in r.warnings))
@@ -419,3 +425,15 @@ def test_attach():
     date2,stat2=_b1b2_atom("card","2027","x",o=1),_b1b2_atom("stat","K","V",o=2)
     kept,no_date_merge=_b1b2_att([_b1b2_atom("card","2026","d",h=.3),date2,stat2])
     assert len(kept)==3 and not no_date_merge
+    code=_b1b2_atom("code","L","x=1;")
+    caption=_b1b2_atom("plain","","caption",1,1.5,o=1)
+    attached,cm=_b1b2_att([code,caption])
+    assert (len(attached)==1 and code.value=="x=1;" and "caption" in code.note
+            and cm==[1])
+    date,code2=_b1b2_atom("card","2026","d",h=.3),_b1b2_atom("code","L","x=1;",1,1.4,2,.5,o=1)
+    kept,nm=_b1b2_att([date,code2])
+    assert len(kept)==2 and nm==[] and not code2.consumed and code2.value=="x=1;"
+    r=_b1b2_body([_u("b","K: V",14,1,1,4,.5),_u("p","caption below",12,1,1.5,4,.4)])
+    assert (r.stats["kept_units"]==2 and r.stats["dropped_units"]==0
+            and r.stats["trimmed_units"]==0 and not r.needs_archive
+            and r.stats["merged_units"]>=1)
