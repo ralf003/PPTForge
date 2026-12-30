@@ -1,3 +1,4 @@
+# ruff: noqa:E501,E702,E704,E731,UP034
 from pptforge.design import content_semantics as cs
 from pptforge.design.content_semantics import SemanticUnit as U
 from pptforge.design.content_semantics import SlideAtom as A
@@ -260,179 +261,27 @@ def test_reconstruct_slide_body_core(monkeypatch):
     assert e.kind in ("text", "bullets") and "V" in (e.text or "") + "".join(e.items or ())
     assert all(p.label != "-" for e in st.els for p in e.pairs)
 
-_bc = iter(range(10**6))
 
-
-def u(e, tx, z=12, x=1, y=1, w=4, h=.4):
-    return U(e, "text", next(_bc), 0, tx, z, x, y, w, h)
-
-
-def bs(r):
-    return str([e.to_dict() for e in r.elements])
-
-
-def h(r, *xs):
-    return all(x in bs(r) for x in xs)
-
-
-def K(lb, v, x=1, t=1, w=2, h=.5, o=0, note="", items=()):
-    return at("card", lb, v, left=x, top=t, width=w, height=h, order=o, note=note, items=items)
-
-
-def S(lb, v, x=1, t=1, w=2, h=.5, o=0, note="", items=()):
-    return at("stat", lb, v, left=x, top=t, width=w, height=h, order=o, note=note, items=items)
-
-
-def P(it=(), x=1, t=1, w=2, h=.4, o=0, lb="", v="", note=""):
-    return at("plain", lb, v, items=it, left=x, top=t, width=w, height=h, order=o, note=note)
-
-
-def test_reconstruct_slide_body_advanced(monkeypatch):
-    from pptforge.design.errors import DesignValidationError as DV
-    ms, m = monkeypatch.setattr, cs
-    def H(fn, us):
-        ms(m, "_rec_shape_atoms", fn if callable(fn) else lambda s, p: fn)
-        return B(us)
-    st = [u("s1", "x", 11), u("s1", "4%", 32), u("s2", "y", 11),
-          u("s2", "3%", 32)]
-    tl = [z for k, (a, b) in enumerate((("Q1", "A"), ("Q2", "B"), ("Q3", "C")))
-          for z in (u(f"t{k}", a, 16), u(f"t{k}", b, 18))]
-    og, ks = m._new_slide_element, {"stat", "timeline"}
-    def bad(*a, **kw):
-        if kw.get("kind") in ks:
-            raise DV("x")
+def z(c):assert c
+_bc=iter(range(10**6))
+def u(e,tx,z=12,x=1,y=1,w=4,h=0.4): return U(e,'text',next(_bc),0,tx,z,x,y,w,h)
+def bs(r): return str([e.to_dict()for e in r.elements])
+def h(r,*xs): return all(x in bs(r)for x in xs)
+def F(k): return lambda lb,v,x=1,t=1,w=2,h=0.5,o=0,n='',it=():at(k,lb,v,left=x,top=t,width=w,height=h,order=o,note=n,items=it)
+K,S=(F('card'),F('stat'))
+def P(it=(),x=1,t=1,w=2,h=0.4,o=0,lb='',v='',n=''): return at('plain',lb,v,items=it,left=x,top=t,width=w,height=h,order=o,note=n)
+def test_advanced(monkeypatch):
+    ms,m=(monkeypatch.setattr,cs)
+    def H(fn,us): ms(m,'_rec_shape_atoms',fn if callable(fn)else lambda s,p:fn);return B(us)
+    q=lambda r:r.elements[0];A0=lambda r:r.archive_lines;N0=lambda r:r.needs_archive;T0=lambda r:r.stats;TX='text';CA='cards';BU='bullets';TL='timeline';ST='stat';CD='code';KP='key-points';em=lambda:u('e','',w=2);NK='_new_slide_element';up=lambda i,t:U('p',TX,i,i,t,16,1,1,6,4);rc=m._rec_render_card_branch;BS=m._BodyRenderState;ku,du,au,al,ou,tu,su=('kept_units','dropped_units','archived_units','archived_lines','overflow_units','trimmed_units','source_units');st=[u('s1','x',11),u('s1','4%',32),u('s2','y',11),u('s2','3%',32)];tl=[z for k,(a,b)in enumerate((('Q1','A'),('Q2','B'),('Q3','C')))for z in(u(f't{k}',a,16),u(f't{k}',b,18))];og,ks=(m._new_slide_element,{ST,TL})
+    def bad(*a,**kw):
+        if kw.get('kind')in ks:
+            raise m.DesignValidationError('x')
         return og(**kw)
-    ms(m, "_new_slide_element", bad)
-    for us, xs in ((st, ("4%", "3%")), (tl, ("Q1", "Q3", "A"))):
-        r = B(us)
-        assert r.elements[0].kind == "bullets" and r.role_hint == "key-points" and h(r, *xs)
-    r = B([u("s", "x", 11), u("s", "4%", 32), u("s", "N", 10),
-            u("c", "A", 14), u("c", "B", 10)])
-    assert r.elements[0].kind == "bullets" and h(r, "N")
-    r = B([z for i in range(6)
-            for z in (u(f"c{i}", f"k{i}", 14), u(f"c{i}", "甲" * 27 + f"xA{i}", 10))])
-    assert r.elements[0].kind == "cards" and len(r.elements[0].pairs) <= 6
-    assert r.stats["trimmed_units"] >= 1 and any("xA" in x for x in r.archive_lines)
-    for us, tag in (([u("b", "甲" * 76 + "tA", 20)], "tA"),
-        ([u("c", "c", 14), u("o", "结论：" + "丙" * 40 + "tC", 11)], "tC"),
-        ([u("s1", "x", 11), u("s1", "4%", 32), u("s2", "y", 11),
-          u("s2", "3%", 32), u("ctx", "EX", 14),
-          u("ctx", "甲" * 41 + "tD", 10)], "tD")):
-        r = B(us)
-        assert tag not in bs(r) and any(tag in x for x in r.archive_lines)
-        assert (r.stats["trimmed_units"], r.stats["archived_lines"]) >= (1, 1)
-        assert r.stats["kept_units"] < r.stats["source_units"]
-    ms(m, "MAX_CARDS", 4)
-    r = B([*[u(f"c{i}", f"k{i}:v{i}", 14) for i in range(3)],
-            *[u(f"o{i}", f"c{i} note tl{i}。", 11, .8, 4 + i * .5, 10.5, .35)
-              for i in range(3)]])
-    assert all(f"tl{i}" in bs(r) + "".join(r.archive_lines) for i in range(3))
-    ms(m, "MAX_CARDS", 1)
-    r = B([u("q0", "k0", 11), u("q0", "1%", 24), u("q1", "k1", 11),
-            u("q1", "2%", 24), u("q1", "nN1", 10)])
-    assert any("nN1" in x for x in r.archive_lines)
-    ks.update(("text", "bullets"))
-    r = B([u("b", "tT", 20)])
-    assert not r.elements and any("tT" in x for x in r.archive_lines)
-    ks.clear()
-    ms(m, "MAX_CARDS", 6)
-    ws = B([u("o", " " * 70, 11, .8, 4, 10.5, .35)])
-    s = ws.stats
-    assert not ws.elements and s["kept_units"] == 0 and s["dropped_units"] == 0
-    assert not ws.needs_archive
-    d = B([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(["d。"] * 5)])
-    s = d.stats
-    assert (s["kept_units"], s["dropped_units"], s["archived_units"]) == (4, 1, 1)
-    assert d.needs_archive
-    dt = B([u(f"d{i}", f"Q{i + 1}: x", 14, .6 + i * 4.1, 1, 3.8, .6) for i in range(3)])
-    assert len(dt.elements) == 1 and dt.elements[0].kind == "timeline"
-    assert [p.label for p in dt.elements[0].pairs] == ["Q1", "Q2", "Q3"]
-    assert dt.role_hint == "timeline" and dt.block_counts.get("timeline") == 3
-    gr = B([u(f"g{i}", f"K{i}: {i}", 14, .6 + (i % 3) * 4.1,
-                1 + (i // 3) * 1.2, 3.8, .8) for i in range(6)])
-    assert len(gr.elements) == 1 and gr.elements[0].kind == "cards"
-    assert len(gr.elements[0].pairs) == 6 and gr.role_hint == "cards"
-    assert gr.block_counts.get("cards") == 6
-    o = B([u("one", "k: v", 14, 1, 1, 2, .6)])
-    assert o.elements and o.elements[0].kind != "cards"
-    assert o.block_counts.get("cards", 0) == 0 and o.role_hint in ("content", "key-points")
-    r = B([u("code", "a=1;", 12), u("code", "b=2;", 12), u("code", "c=3;", 12)])
-    out = bs(r) + "".join(r.archive_lines)
-    assert r.elements and all(x in out for x in ("a=1;", "b=2;", "c=3;"))
-    assert r.stats["archived_lines"] >= 1 and r.needs_archive
-    ms(m, "_new_slide_element", og)
-    ok = B(st)
-    assert ok.elements[0].kind == "stat" and ok.role_hint == "stat"
-    assert isinstance(ok.archive_lines, tuple)
-    sn = []
-    of = m._rec_merge_fragment_atoms
-    ms(m, "_rec_merge_fragment_atoms",
-       lambda atoms, *, merged_flag: (sn.extend(a.element_id for a in atoms),
-                                      of(atoms, merged_flag=merged_flag))[1])
-    B([U("", "text", 0, 0, "甲", 12, 1, 1, 2, .4),
-        U("", "text", 1, 1, "乙", 12, 4, 1, 2, .4)])
-    assert len({x for x in sn if x}) >= 2
-    osh = m._rec_shape_atoms
-    px = H([P((), 1, 1, 2, .4, 0, "", "P", "N")], [u("x", "P", 12)])
-    assert h(px, "P", "N") and px.stats["kept_units"] == 1
-    nl = H([K("", "V", 1, 1, 2, .6)], [u("x", "V", 12)])
-    assert "要点" not in bs(nl) and "-" not in [p.label for e in nl.elements for p in e.pairs]
-    ll = H([at("u", "H", "lt", items=("lt",))], [u("x", "lt", 12)])
-    s = ll.stats
-    assert any("lt" in line for line in ll.archive_lines)
-    assert s["overflow_units"] >= 1 and s["kept_units"] == 0
-    assert s["dropped_units"] >= 1 and ll.needs_archive
-    hd = H([at("heading", "H", "hm", items=("hm",))], [u("h", "hm", 12)])
-    assert (hd.stats["kept_units"], hd.stats["dropped_units"]) == (1, 0)
-    assert hd.headings == ("hm",) and hd.stats["headings"] == ["hm"]
-    assert hd.stats["overflow_units"] == 0 and not hd.archive_lines and not hd.needs_archive
-    emp = H([at("heading", "", "")], [U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
-    assert not emp.archive_lines and emp.stats["overflow_units"] == 0
-    assert not emp.needs_archive and not any("overflow_to_notes" in w for w in emp.warnings)
-    sub = H(lambda s, p: [K("K", "V", 0, 0, 2, .6, 0, "N", ("I",))]
-              if s == "e" else [at("u", "", "")],
-              [u("e", "K: V", 12, 1, 1, 2, .6), u("l", "cards", 12, 1, 2, 2, .5)])
-    assert (sub.stats["kept_units"], sub.stats["dropped_units"]) == (1, 1) and h(sub, "I", "N")
-    w = B([u("x", "o", 12)], raw_lines=("r",))
-    assert w.needs_archive and "r" in w.archive_lines
-    dc = K("2026", "d", 1, 1, 2, .3)
-    lo = K("K", "V", 1, 1.4, 2, .4, 1, "U")
-    m3 = []
-    att = m._rec_attach_below([dc, lo], merged_flag=m3)
-    assert len(att) == 1 and "U" in att[0].value and m3 == [1]
-    a, b = S("A", "1"), S("B", "2")
-    assert m._rec_is_stat_layout([a, b], [a, b], 1, 6)
-    si = H([S("A", "1", 1, 1, 2, .5, 0, "n", ("i",)), S("B", "2", 4, 1, 2, .5, 1),
-         K("C", "v", 7, 1, 2, .5, 2, "o", ("p",))], [u("x", "A: 1", 12)])
-    assert si.elements[0].kind == "stat" and h(si, "i", "n", "o", "p")
-    mx = H([K("K", "V", 1, 1, 2, .5, 0, "o", ("p",)), P(("pp",), 4, 1, 2, .5)],
-        [u("x", "K: V", 12)])
-    assert h(mx, "p", "o", "pp")
-    ez = H([K("", "", 1, 1, 2, .5), P(("p",), 4, 1, 2, .5)],
-        [U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
-    assert ez.stats["overflow_units"] == 0 and not ez.archive_lines and not ez.needs_archive
-    ec = H([K("", "")], [U("e", "text", 0, 0, "", 12, 1, 1, 2, .4)])
-    assert ec.stats["overflow_units"] == 0 and ec.overflow_count == 0
-    assert not ec.needs_archive and not ec.archive_lines
-    cp = H([K("A", "v", 1, 1, 2, .5, 0, "n", ("i",)), K("", "", 4, 1, 2, .5, 1),
-         *[P((f"p{i}",), 1 + i * 2, 3, 1.5, .4, 2 + i) for i in range(5)]],
-        [u("x", "A: v", 12)])
-    assert h(cp, "i", "n") and cp.stats["overflow_units"] == 0
-    assert cp.stats["merged_units"] == 4 and not cp.needs_archive
-    ms(m, "_rec_shape_atoms", osh)
-    s2 = m._BodyRenderState()
-    m._rec_render_card_branch([at("card", "", "x=1;\n" * 80)], s2, 6)
-    assert s2.els[0].kind == "bullets" and len(s2.els[0].items) >= 2
-    s3 = m._BodyRenderState()
-    m._rec_render_card_branch(
-        [at("card", "", "v"), at("code", "L", "x=1;", note="N", order=1)], s3, 6)
-    assert all(k in str([e.to_dict() for e in s3.els]) + "".join(s3.ex)
-               for k in ("L", "N"))
-    ts = ["a。", "b。", "c。", "d。", "v", "f。", "g。", "h。"]
-    r = B([U("p", "text", i, i, t, 16, 1, 1, 6, 4) for i, t in enumerate(ts)],
-           raw_lines=tuple(f"r{i:03d}" for i in range(125)))
-    assert r.needs_archive and len(r.archive_lines) <= cs.MAX_ARCHIVE_LINES
-    assert any("v" in x for x in r.archive_lines) and r.stats["overflow_units"] >= 1
-    assert (r.stats["dropped_units"], r.stats["archived_lines"]) >= (1, 1)
-    assert r.stats["kept_units"] < r.stats["source_units"] and isinstance(r.archive_lines, tuple)
-    assert r.stats["archived_lines"] == len(r.archive_lines)
+    ms(m,NK,bad)
+    for us,xs in((st,('4%','3%')),(tl,('Q1','Q3','A'))):
+        r=B(us);z(q(r).kind==BU and r.role_hint==KP and h(r,*xs))
+    r=B([u('s','x',11),u('s','4%',32),u('s','N',10),u('c','A',14),u('c','B',10)]);z(q(r).kind==BU and h(r,'N'));r=B([z for i in range(6)for z in(u(f'c{i}',f'k{i}',14),u(f'c{i}','甲'*27+f'xA{i}',10))]);e=q(r);z(e.kind==CA and len(e.pairs)<=6);z(T0(r)[tu]>=1 and any('xA' in x for x in A0(r)))
+    for us,tag in(([u('b','甲'*76+'tA',20)],'tA'),([u('c','c',14),u('o','结论：'+'丙'*40+'tC',11)],'tC'),([u('s1','x',11),u('s1','4%',32),u('s2','y',11),u('s2','3%',32),u('ctx','EX',14),u('ctx','甲'*41+'tD',10)],'tD')):
+        r=B(us);z(tag not in bs(r)and any(tag in x for x in A0(r)));z((T0(r)[tu],T0(r)[al])>=(1,1)and T0(r)[ku]<T0(r)[su])
+    ms(m,'MAX_CARDS',4);r=B([*[u(f'c{i}',f'k{i}:v{i}',14)for i in range(3)],*[u(f'o{i}',f'c{i} note tl{i}。',11,0.8,4+i*0.5,10.5,0.35)for i in range(3)]]);z(all(f'tl{i}' in bs(r)+''.join(A0(r))for i in range(3)));ms(m,'MAX_CARDS',1);r=B([u('q0','k0',11),u('q0','1%',24),u('q1','k1',11),u('q1','2%',24),u('q1','nN1',10)]);z(any('nN1' in x for x in A0(r)));ks.update((TX,BU));r=B([u('b','tT',20)]);z(not r.elements and any('tT' in x for x in A0(r)));ks.clear();ms(m,'MAX_CARDS',6);ws=B([u('o',' '*70,11,0.8,4,10.5,0.35)]);s=T0(ws);z(not ws.elements and s[ku]==0 and(s[du]==0)and(not N0(ws)));d=B([up(i,t)for i,t in enumerate(['d。']*5)]);s=T0(d);z((s[ku],s[du],s[au])==(4,1,1)and N0(d));dt=B([u(f'd{i}',f'Q{i + 1}: x',14,0.6+i*4.1,1,3.8,0.6)for i in range(3)]);z(len(dt.elements)==1 and q(dt).kind==TL);z([p.label for p in q(dt).pairs]==['Q1','Q2','Q3']);z(dt.role_hint==TL and dt.block_counts.get(TL)==3);gr=B([u(f'g{i}',f'K{i}: {i}',14,0.6+i%3*4.1,1+i//3*1.2,3.8,0.8)for i in range(6)]);z(len(gr.elements)==1 and q(gr).kind==CA);z(len(q(gr).pairs)==6 and gr.role_hint==CA and(gr.block_counts.get(CA)==6));o=B([u('one','k: v',14,1,1,2,0.6)]);z(o.elements and q(o).kind!=CA);z(o.block_counts.get(CA,0)==0 and o.role_hint in('content',KP));r=B([u(CD,'a=1;',12),u(CD,'b=2;',12),u(CD,'c=3;',12)]);out=bs(r)+''.join(A0(r));z(r.elements and all(x in out for x in('a=1;','b=2;','c=3;')));z(T0(r)[al]>=1 and N0(r));ms(m,NK,og);ok=B(st);z(q(ok).kind==ST and ok.role_hint==ST and isinstance(A0(ok),tuple));sn=[];of=m._rec_merge_fragment_atoms;ms(m,'_rec_merge_fragment_atoms',lambda atoms,*,merged_flag:(sn.extend((a.element_id for a in atoms)),of(atoms,merged_flag=merged_flag))[1]);B([U('',TX,0,0,'甲',12,1,1,2,0.4),U('',TX,1,1,'乙',12,4,1,2,0.4)]);z(len({x for x in sn if x})>=2);osh=m._rec_shape_atoms;px=H([P((),1,1,2,0.4,0,'','P','N')],[u('x','P',12)]);z(h(px,'P','N')and T0(px)[ku]==1);nl=H([K('','V',1,1,2,0.6)],[u('x','V',12)]);z('要点' not in bs(nl)and '-' not in[p.label for e in nl.elements for p in e.pairs]);ll=H([at('u','H','lt',items=('lt',))],[u('x','lt',12)]);s=T0(ll);z(any('lt' in x for x in A0(ll))and s[ou]>=1 and(s[ku]==0));z(s[du]>=1 and N0(ll));hd=H([at('heading','H','hm',items=('hm',))],[u('h','hm',12)]);z((T0(hd)[ku],T0(hd)[du])==(1,0)and hd.headings==('hm',));z(T0(hd)['headings']==['hm']and T0(hd)[ou]==0);z(not A0(hd) and(not N0(hd)));emp=H([at('heading','','')],[em()]);z(not A0(emp) and T0(emp)[ou]==0 and(not N0(emp)));z(not any('overflow_to_notes' in w for w in emp.warnings));sub=H(lambda s,p:[K('K','V',0,0,2,0.6,0,'N',('I',))]if s=='e' else[at('u','','')],[u('e','K: V',12,1,1,2,0.6),u('l',CA,12,1,2,2,0.5)]);z((T0(sub)[ku],T0(sub)[du])==(1,1)and h(sub,'I','N'));w=B([u('x','o',12)],raw_lines=('r',));z(N0(w) and 'r' in A0(w));dc=K('2026','d',1,1,2,0.3);lo=K('K','V',1,1.4,2,0.4,1,'U');m3=[];att=m._rec_attach_below([dc,lo],merged_flag=m3);z(len(att)==1 and 'U' in att[0].value and(m3==[1]));a,b=(S('A','1'),S('B','2'));z(m._rec_is_stat_layout([a,b],[a,b],1,6));si=H([S('A','1',1,1,2,0.5,0,'n',('i',)),S('B','2',4,1,2,0.5,1),K('C','v',7,1,2,0.5,2,'o',('p',))],[u('x','A: 1',12)]);z(q(si).kind==ST and h(si,'i','n','o','p'));mx=H([K('K','V',1,1,2,0.5,0,'o',('p',)),P(('pp',),4,1,2,0.5)],[u('x','K: V',12)]);z(h(mx,'p','o','pp'));ez=H([K('','',1,1,2,0.5),P(('p',),4,1,2,0.5)],[em()]);z(T0(ez)[ou]==0 and(not A0(ez))and(not N0(ez)));ec=H([K('','')],[em()]);z(T0(ec)[ou]==0 and ec.overflow_count==0 and(not N0(ec))and(not A0(ec)));cp=H([K('A','v',1,1,2,0.5,0,'n',('i',)),K('','',4,1,2,0.5,1),*[P((f'p{i}',),1+i*2,3,1.5,0.4,2+i)for i in range(5)]],[u('x','A: v',12)]);z(h(cp,'i','n')and T0(cp)[ou]==0);z(T0(cp)['merged_units']==4 and(not N0(cp)));ms(m,'_rec_shape_atoms',osh);s2=BS();rc([at('card','','x=1;\n'*80)],s2,6);z(s2.els[0].kind==BU and len(s2.els[0].items)>=2);s3=BS();rc([at('card','','v'),at(CD,'L','x=1;',note='N',order=1)],s3,6);z(all(k in str([e.to_dict()for e in s3.els])+''.join(s3.ex)for k in('L','N')));ts=['a。','b。','c。','d。','v','f。','g。','h。'];r=B([up(i,t)for i,t in enumerate(ts)],raw_lines=tuple(f'r{i:03d}' for i in range(125)));a=A0(r);s=T0(r);z(N0(r) and len(a)<=cs.MAX_ARCHIVE_LINES);z(any('v' in x for x in a)and s[ou]>=1);z((s[du],s[al])>=(1,1));z(s[ku]<s[su]and isinstance(a,tuple));z(s[al]==len(a))
