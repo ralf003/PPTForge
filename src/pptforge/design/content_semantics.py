@@ -1819,6 +1819,7 @@ class SemanticSlide:
     needs_archive: bool = False
     overflow_count: int = 0
     headings:tuple[str,...]=()
+    element_units:tuple[tuple[int,...],...]=()
 
 
 def _rec_merge_plain_lines(at, *, merged_flag):
@@ -2319,7 +2320,7 @@ def _rec_token_ids(value, ws):
     return ids
 
 
-def _rec_emitted_streams(elements):
+def _rec_emitted_streams(elements, bounds=None):
     ws, ss = [], []
 
     def emit(value, *outs):
@@ -2328,6 +2329,7 @@ def _rec_emitted_streams(elements):
             out.extend(ids)
 
     for el in elements:
+        start=len(ss)
         if hasattr(el,"to_dict"):
             dt=el.to_dict()
         elif isinstance(el,Mapping):
@@ -2369,45 +2371,54 @@ def _rec_emitted_streams(elements):
             ss.append(fl)
         if vals:
             ss.append(vals)
+        if bounds is not None:
+            bounds.append((start,len(ss)))
     return ws, ss
 
 
-def _rec_kept_units(units, ws, ss):
-    active = [(i, idn) for i, u in enumerate(units)
-              if (idn := _rec_identity_text(u.text))]
-    used, kept, pending = set(), set(), []
-    for i, idn in active:
-        hit = next((tid for stream in ss for tid in stream
-                    if tid not in used and ws[tid] == idn), None)
+def _rec_element_unit_groups(units, ws, ss, bounds=None):
+    es = ([(0, s) for s in ss] if bounds is None else
+          [(ei, s) for ei, (a, b) in enumerate(bounds) for s in ss[a:b]])
+    fields = [(i, n) for i, u in enumerate(units)
+              if (n := _rec_identity_text(u.text))]
+    out = [[] for _ in range(len(bounds))] if bounds is not None else [[]]
+    used, pending = set(), []
+    for i, n in fields:
+        hit = next(((t, ei) for ei, s in es for t in s
+                    if t not in used and ws[t] == n), None)
         if hit is None:
-            pending.append((i, idn))
+            pending.append((i, n))
         else:
-            used.add(hit)
-            kept.add(i)
-    for i, idn in sorted(pending, key=lambda x: -len(x[1])):
+            used.add(hit[0])
+            out[hit[1]].append(i)
+    for i, n in sorted(pending, key=lambda x: -len(x[1])):
         hit = False
-        for stream in ss:
-            for i0, tid in enumerate(stream):
-                if tid in used:
+        for ei, s in es:
+            for i0, t in enumerate(s):
+                if t in used:
                     continue
                 acc = ""
-                for j in range(i0, len(stream)):
-                    cur = stream[j]
+                for j in range(i0, len(s)):
+                    cur = s[j]
                     if cur in used:
                         break
                     acc += ws[cur]
-                    if acc == idn:
-                        used.update(stream[i0:j + 1])
-                        kept.add(i)
+                    if acc == n:
+                        used.update(s[i0:j + 1])
+                        out[ei].append(i)
                         hit = True
                         break
-                    if not idn.startswith(acc):
+                    if not n.startswith(acc):
                         break
                 if hit:
                     break
             if hit:
                 break
-    return kept
+    return [sorted(g) for g in out]
+
+
+def _rec_kept_units(units, ws, ss):
+    return {i for g in _rec_element_unit_groups(units, ws, ss) for i in g}
 
 
 def reconstruct_slide_body(
@@ -2459,8 +2470,10 @@ def reconstruct_slide_body(
     al = tuple(_extract_archive_lines(raw_lines))
     if st.ex:
         al = tuple(_extract_archive_lines(al, extra=st.ex))
-    ws, ss = _rec_emitted_streams(st.els)
-    kept_ids = _rec_kept_units(units, ws, ss)
+    bounds: list[tuple[int, int]] = []
+    ws, ss = _rec_emitted_streams(st.els, bounds=bounds)
+    groups = _rec_element_unit_groups(units, ws, ss, bounds)
+    kept_ids = {i for g in groups for i in g}
     au = sum(1 for u in units if _rec_identity_text(u.text))
     ku = len(kept_ids)
     ai = _rec_identity_text("".join(al))
@@ -2495,7 +2508,7 @@ def reconstruct_slide_body(
         block_counts=dict(st.bk), stats=stats,
         warnings=tuple(_semantic_warning_lines(slide_index, stats)),
         archive_lines=al,needs_archive=na,overflow_count=ovt,
-        headings=tuple(meta))
+        headings=tuple(meta),element_units=tuple(tuple(g) for g in groups))
 
 
 __all__ = [
