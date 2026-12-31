@@ -36,6 +36,11 @@ from pptforge.design.errors import DesignInputError, DesignValidationError
 from pptforge.design.models import DEFAULT_PROFILE_ID, DesignModel, DesignProfile
 from pptforge.design.profiles import list_profiles, load_profile
 from pptforge.design.stylepacks import StylePack, get_stylepack, resolve_stylepack
+from pptforge.design.template_master import (
+    default_master_blueprint,
+    extract_master_blueprint,
+    normalize_master_blueprint,
+)
 from pptforge.design.tokens import (
     DESIGN_TOKENS_SCHEMA_VERSION,
     TemplateTokens,
@@ -222,6 +227,7 @@ class SourceMetadata(DesignModel):
     inherited_logo: bool = False
     inherited_canvas: bool = False
     layout_rebuilt: bool = True
+    master: dict[str, Any] = field(default_factory=default_master_blueprint)
     schema_version: int = SOURCE_METADATA_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -257,6 +263,8 @@ class SourceMetadata(DesignModel):
                     for key, item in self.theme_fonts.items()
                 },
             )
+        if isinstance(self.master, dict):
+            object.__setattr__(self, "master", normalize_master_blueprint(self.master))
         super().__post_init__()
 
     def validate(self) -> None:
@@ -330,6 +338,7 @@ class SourceMetadata(DesignModel):
             raise DesignValidationError(
                 "logo.media_sha256 数量不得超过 logo.count", field="logo.media_sha256"
             )
+        normalize_master_blueprint(self.master)
         for attr in (
             "inherited_theme_colors",
             "inherited_fonts",
@@ -372,6 +381,7 @@ class SourceMetadata(DesignModel):
             "inherited_logo": self.inherited_logo,
             "inherited_canvas": self.inherited_canvas,
             "layout_rebuilt": self.layout_rebuilt,
+            "master": dict(self.master),
         }
         cleaned = sanitize_json_value(payload, "metadata")
         if not isinstance(cleaned, dict):
@@ -402,6 +412,7 @@ class SourceMetadata(DesignModel):
             "inherited_logo",
             "inherited_canvas",
             "layout_rebuilt",
+            "master",
         )
         ensure_keys(mapping, "metadata", allowed=allowed)
 
@@ -505,6 +516,7 @@ class SourceMetadata(DesignModel):
             layout_rebuilt=ensure_bool(
                 mapping.get("layout_rebuilt", True), "metadata.layout_rebuilt"
             ),
+            master=normalize_master_blueprint(mapping.get("master")),
         )
 
 
@@ -695,6 +707,7 @@ class _Inspection:
     logo: dict[str, Any]
     theme: _ThemeData
     brand_detected: bool
+    master: dict[str, Any]
 
 
 def _local_name(tag: str) -> str:
@@ -1027,6 +1040,13 @@ def _inspect_pptx(path: str | Path, role: str) -> _Inspection:
     theme = _extract_theme(prs)
     brand_detected = bool(theme.available and not theme.office_default)
     logo = _extract_logo_metadata(prs)
+    try:
+        master_bp = extract_master_blueprint(prs, theme.slots, width_in, height_in)
+    except Exception as exc:
+        master_bp = default_master_blueprint()
+        master_bp["limitations"] = [
+            f"master_extraction_failed:{type(exc).__name__[:40]}"
+        ]
     return _Inspection(
         sha256=sha256,
         size_bytes=size,
@@ -1039,6 +1059,7 @@ def _inspect_pptx(path: str | Path, role: str) -> _Inspection:
         logo=logo,
         theme=theme,
         brand_detected=brand_detected,
+        master=master_bp,
     )
 
 
@@ -1228,6 +1249,7 @@ def _metadata_from_inspection(
     inherited_logo: bool = False,
     inherited_canvas: bool = False,
     layout_rebuilt: bool = True,
+    master: dict[str, Any] | None = None,
 ) -> SourceMetadata:
     return SourceMetadata(
         source_kind=source_kind,
@@ -1249,6 +1271,11 @@ def _metadata_from_inspection(
         inherited_logo=inherited_logo,
         inherited_canvas=inherited_canvas,
         layout_rebuilt=layout_rebuilt,
+        master=(
+            normalize_master_blueprint(master)
+            if master is not None
+            else default_master_blueprint()
+        ),
     )
 
 
@@ -1321,6 +1348,7 @@ def _resolve_from_template(
         inherited_logo=bool(template.logo["present"]),
         inherited_canvas=True,
         layout_rebuilt=not layouts_inherited,
+        master=template.master,
     )
     return DesignSource(
         origin=DesignOrigin.user_template,
@@ -1358,6 +1386,7 @@ def _resolve_from_style(
             inherited_logo=bool(source.logo["present"]),
             inherited_canvas=False,
             layout_rebuilt=True,
+            master=None,
         )
     else:
         metadata = _empty_metadata()
@@ -1392,6 +1421,7 @@ def _resolve_from_source_or_preset(
             source_kind="source_deck",
             brand_detected=source.brand_detected,
             layout_rebuilt=True,
+            master=None,
         )
         return DesignSource(
             origin=DesignOrigin.preset_style,
@@ -1435,6 +1465,7 @@ def _resolve_from_source_or_preset(
             inherited_logo=bool(source.logo["present"]),
             inherited_canvas=True,
             layout_rebuilt=True,
+            master=source.master,
         )
         return DesignSource(
             origin=DesignOrigin.source_theme,
@@ -1464,6 +1495,7 @@ def _resolve_from_source_or_preset(
         source_kind="source_deck",
         brand_detected=False,
         layout_rebuilt=True,
+        master=None,
     )
     return DesignSource(
         origin=DesignOrigin.preset_style,
