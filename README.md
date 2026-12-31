@@ -41,8 +41,8 @@ done
 ## 限制与安全边界
 
 - 默认离线只读；仅 `review --critic vlm` 需 `PPTFORGE_VISION_*` 联网。
-- 模板/源品牌能力与限制以 CLI 帮助及 `docs/design/design-template-priority.md` 为准；本 PR 不新增模板能力声明。
-- 图片占位、图表原生重绘、默认 `wide`；Heuristic 通常 `needs_human`（Golden 未通过）；VLM 未校准，PyPI 未发布，0.x。
+- 模板/源品牌能力与限制见 CLI 帮助与设计文档。
+- 图片占位、图表原生重绘、默认 `wide`；复杂版式/图表自动识别、真实视觉模型校准等仍有边界，详见 docs；PyPI 未发布，0.x。
 
 ## 为什么做这个
 
