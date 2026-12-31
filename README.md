@@ -6,6 +6,44 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](#30-秒跑通)
 
+## 产品速览
+
+PPTForge：本地离线 PPT 工具链：语义→确定性布局→原生 PPTX→质量门。
+
+| 入口 | 用途 |
+| --- | --- |
+| `pptforge redesign` | 文档/PPT → 三风格 HTML+PPTX |
+| `pptforge review` | PPTX 设计评审/语义门 |
+| `pptforge generate` / `build` | 文档包/YAML 出片 |
+
+> 画廊 [`examples/gallery/README.md`](examples/gallery/README.md)：**不提交 PPTX/PNG**，一条命令生成到 `out/`。
+
+## 安装
+
+Python ≥ 3.11：
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .
+pptforge --help && pptforge doctor
+```
+
+渲染需 `soffice`/`pdftoppm`，缺失失败；离线结构可用 `review --no-render`。
+
+## 本地演示与画廊
+
+```bash
+for style in editorial swiss technical; do
+  pptforge redesign examples/gallery/demo_brief.md --style "$style" --out "out/gallery-$style" --preview
+done
+```
+
+## 限制与安全边界
+
+- 默认离线只读；仅 `review --critic vlm` 需 `PPTFORGE_VISION_*` 联网。
+- 模板/源品牌能力与限制见 CLI 帮助与设计文档。
+- 图片占位、图表原生重绘、默认 `wide`；复杂版式/图表自动识别、真实视觉模型校准等仍有边界，详见 docs；PyPI 未发布，0.x。
+
 ## 为什么做这个
 
 做 PPT 最难的不是排版，而是它把两种完全不同的认知活压在一起：**想清楚内容**，和**设计好视觉**。
