@@ -21,4 +21,4 @@
 - B2a/b：正文语义映射、notes 归档、语义统计/脱敏、LLM 占位与回归；集成 5 项，全量 1079 passed。
 - Part C + v4fix：全量源行归档/来源 fallback/三风格隐私（8 项回归）；v4 布局修复（timeline/标题/cover 面板/editorial 4 bullets 双栏，4 项回归）；全量 1094 passed。
 - 010c-1：可见摘要优先分句/标点/词边界、不切数字千分位/英文术语；完整原文仍在 notes/archive；全量 1097 passed。
-- 010c-2：默认离线 opt-in LLM 精炼（显式 `semantic_refine=True` + 注入 backend；`semantic_llm=True` 保留旧占位兼容并告警 AESTH-010b，二者同 True 时 `semantic_refine` 优先；schema/grounding/容量/拟合后校验、空输入/异常回退、element_units 与 notes/archive 保留）；新增 5 项回归，全量 1103 passed。
+- 010c-2：默认离线 opt-in LLM 精炼（`semantic_refine=True` + 注入 backend；`semantic_llm=True` 旧占位兼容并告警 AESTH-010b，双 True 时 semantic_refine 优先；CJK/notes grounding、prompt UNTRUSTED 隔离与超时、block/item 统计分离、element_units 分区、notes 总限 800、原标题/kicker 归档）；新增 9 项回归，全量 1107 passed。

@@ -6,11 +6,13 @@
 
 | 接口 | 行为 |
 | --- | --- |
-| `outline_from_pptx(path, *, asset_dir=None, asset_prefix="assets", semantic_refine=False, llm_backend=None) -> ContentOutlineResult` | 只读源 PPTX（经 `refine.extract.extract_deck` 提取 IR + python-pptx 只读读取核心属性），映射为 STYLE-002 合法 `DeckOutline`；可选把源图片资产导出到 `asset_dir` 并以相对路径 `asset_prefix/filename` 引用；默认离线，`semantic_refine=True` + 注入 `llm_backend` 才启用可选精炼；`semantic_llm=True` 仅旧占位兼容（忽略并告警 AESTH-010b），同时 True 时 `semantic_refine` 优先 |
+| `outline_from_pptx(path, *, asset_dir=None, asset_prefix="assets") -> ContentOutlineResult` | 只读源 PPTX（经 `refine.extract.extract_deck` 提取 IR + python-pptx 只读读取核心属性），映射为 STYLE-002 合法 `DeckOutline`；可选把源图片资产导出到 `asset_dir` 并以相对路径 `asset_prefix/filename` 引用 |
 | `outline_from_document(path, *, title=None, author=None, max_items_per_page=5) -> ContentOutlineResult` | 经 `io.ingest.ingest_document` 离线解析 md/txt/docx/pdf，映射为 `cover → agenda? → section/content/key-points → summary` 的合法 `DeckOutline`；无 LLM/网络 |
 | `ContentOutlineResult(outline, provenance, warnings, unsupported)` | 结果载体：`.outline` 为 STYLE-002 `DeckOutline`；`.provenance`、`.warnings`、`.unsupported` 为脱敏报告；提供 `to_dict()` / `to_json(indent=2)`（`sort_keys=True`，无时间戳） |
 | `UnsupportedElement(slide, element_id, source_kind, reason, detail="")` | 单个未支持元素/属性的结构化记录；`to_dict()` 省略空 `detail` |
 | 常量 | `CONTENT_OUTLINE_SCHEMA_VERSION=1`、`CONTENT_OUTLINE_ENGINE_VERSION="1.0.0"`、`DEFAULT_ASSET_PREFIX="assets"`、`DEFAULT_DOCUMENT_ITEMS_PER_PAGE=5` |
+
+可选离线精炼：`outline_from_pptx(..., semantic_refine=True, llm_backend=...)`；`semantic_llm=True` 仅保留旧占位兼容并告警 `AESTH-010b`，两者同为 True 时 `semantic_refine` 优先。
 
 结果契约：
 
