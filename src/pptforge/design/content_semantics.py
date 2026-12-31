@@ -501,6 +501,8 @@ def _split_top_level(
             if last_occurrence.get(closing, -1) > index:
                 quote_close = closing
         if not stack and not quote_close and ch in delimiters:
+            if ch == "," and _is_thousands_comma(text, index):
+                continue
             pieces.append("".join(buffer))
             buffer = []
     if buffer:
@@ -528,6 +530,116 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
         total += width
         consumed += len(cluster)
     return "".join(parts), text[consumed:]
+
+
+_SUMMARY_PUNCT = set("，,；;。.！？!?：:、|｜）)】]》”’")
+
+
+def _ascii_digit(ch: str) -> bool:
+    return ch.isascii() and ch.isdigit()
+
+
+def _is_thousands_comma(text: str, index: int) -> bool:
+    if (
+        index <= 0
+        or index >= len(text) - 1
+        or text[index] != ","
+        or not (_ascii_digit(text[index - 1]) and _ascii_digit(text[index + 1]))
+    ):
+        return False
+    left, right = index, index + 1
+    while left > 0 and (
+        _ascii_digit(text[left - 1]) or text[left - 1] == ","
+    ):
+        left -= 1
+    while right < len(text) and (
+        _ascii_digit(text[right]) or text[right] == ","
+    ):
+        right += 1
+    chunk = text[left:right].strip(",")
+    return re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+", chunk) is not None
+
+
+def _ascii_token_char(text: str, i: int) -> bool:
+    if i < 0 or i >= len(text):
+        return False
+    ch = text[i]
+    if ch.isascii() and (ch.isalnum() or ch in "_%"):
+        return True
+    if ch == ",":
+        return _is_thousands_comma(text, i)
+    return (
+        ch in "./:?&=#-+~@"
+        and 0 < i < len(text) - 1
+        and text[i - 1].isascii()
+        and not text[i - 1].isspace()
+        and text[i + 1].isascii()
+        and not text[i + 1].isspace()
+    )
+
+
+def _summary_prefix(text: str, limit: int) -> tuple[str, str]:
+    bounded, tail = _bounded_grapheme_prefix(text, limit)
+    if not bounded or not tail:
+        return bounded, tail
+    cut = len(bounded)
+    if not (_ascii_token_char(text, cut - 1) and _ascii_token_char(text, cut)):
+        return bounded, tail
+    found = False
+    for i in range(cut - 1, -1, -1):
+        ch = text[i]
+        if ch in _SUMMARY_PUNCT:
+            if _ascii_token_char(text, i):
+                continue
+            cut = i + 1
+            found = True
+            break
+        if ch.isspace():
+            cut = i
+            found = True
+            break
+    if not found:
+        start = cut - 1
+        while start > 0 and _ascii_token_char(text, start - 1):
+            start -= 1
+        if start <= 0:
+            return bounded, tail
+        cut = start
+    if cut <= 0 or cut >= len(text):
+        return bounded, tail
+    prefix = text[:cut].rstrip()
+    if not prefix:
+        return bounded, tail
+    return prefix, text[len(prefix) :]
+
+
+def _splits_ascii_token(text: str, prefix: str) -> bool:
+    cut = len(prefix)
+    return (
+        0 < cut < len(text)
+        and _ascii_token_char(text, cut - 1)
+        and _ascii_token_char(text, cut)
+    )
+
+
+def _unwrap_visible(text: str) -> str:
+    if "\n" not in text:
+        return text
+    out: list[str] = []
+    for i, ch in enumerate(text):
+        if ch != "\n":
+            out.append(ch)
+            continue
+        prev = text[i - 1] if i else ""
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if prev and nxt and prev in "，,；;：:、。.！？!?|｜":
+            if not nxt.isspace() and (
+                prev in ",.;:!?" or (nxt.isascii() and (nxt.isalnum() or nxt == "_"))
+            ):
+                out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 def _can_join_boundary(left: str, right: str) -> bool:
@@ -598,8 +710,10 @@ def _complete_prefix(
     if not visible and pieces:
         first = pieces[0]
         if size(first) > limit:
-            bounded, tail = _bounded_grapheme_prefix(
-                first, limit, char_mode=char_mode
+            bounded, tail = (
+                _bounded_grapheme_prefix(first, limit, char_mode=True)
+                if char_mode
+                else _summary_prefix(first, limit)
             )
             if not bounded:
                 return "", cleaned
@@ -958,8 +1072,8 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             if len(o) < max_lines:
                 op.append((None, limit))
             for tg, spc in op:
-                a, b = _bounded_grapheme_prefix(u, spc)
-                if not a:
+                a, b = _summary_prefix(u, spc)
+                if not a or (any(o) and _splits_ascii_token(u, a)):
                     continue
                 li = a if tg is None else o[tg] + a
                 if not ok(li) or (b and not ok(b)):
@@ -1119,11 +1233,15 @@ def trim_items_budget(
         if not item.strip():
             trimmed += 1
             continue
-        visible, tail = _fit_card_value(item, limit, 1)
+        display = _unwrap_visible(item)
+        visible, tail = _fit_card_value(display, limit, 1)
         if tail:
             trimmed += 1
+        if display != item:
             if trimmed_notes is not None:
-                trimmed_notes.append(tail)
+                trimmed_notes.append(item)
+        elif tail and trimmed_notes is not None:
+            trimmed_notes.append(tail)
         if visible:
             out.append(visible)
     return out, trimmed
