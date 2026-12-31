@@ -8,46 +8,43 @@
 
 ## 产品速览
 
-PPTForge 是面向 AI Agent 与工程团队的本地 PPT 生产工具链：声明式语义 → 确定性布局 → 原生可编辑 PPTX → 可执行质量门，替代在线黑盒与截图式 AI PPT。
+PPTForge：面向 AI Agent/工程团队的离线 PPT 工具链：语义 → 确定性布局 → 原生可编辑 PPTX → 质量门。
 
 | 入口 | 用途 |
 | --- | --- |
-| `pptforge redesign` | PPT/md/txt/docx/pdf → 三风格 HTML + 原生 PPTX（主线）；`pptforge redesign source.md --style swiss --out out/r --preview` |
-| `pptforge review` | PPTX 设计评审/可编辑语义门（默认真实渲染+离线 heuristic）；`pptforge review deck.pptx --profile consulting --report out/review.json` |
-| `pptforge generate` / `build` | 文档→交付包（保留管线）与声明式 YAML→PPTX；`pptforge generate --from brief.md --out delivery/ --preview` · `pptforge build examples/sample_spec.yaml -o out.pptx` |
+| `pptforge redesign` | 文档/旧 PPT → 三风格 HTML+原生 PPTX |
+| `pptforge review` | PPTX 设计评审/可编辑语义门 |
+| `pptforge generate` / `build` | 文档交付包 / YAML 出片 |
 
-> 公开三风格画廊：[`examples/gallery/README.md`](examples/gallery/README.md)（合成公开源稿+可编辑 PPTX+contact sheet，全离线、无私有素材）。
+> 公开画廊 [`examples/gallery/README.md`](examples/gallery/README.md)：**不提交 PPTX/PNG 二进制**，按命令生成到 `out/`（合成公开源稿，无私有素材）。
 
 ## 安装
 
-Python ≥ 3.11；当前源码安装（PyPI 未发布）：
+Python ≥ 3.11：
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e .            # 开发/CI：pip install -e ".[dev]"
+pip install -e .   # 开发：pip install -e ".[dev]"
 pptforge --help && pptforge doctor
 ```
 
-真实渲染/视觉门需本机 `soffice`（LibreOffice）与 `pdftoppm`（poppler），缺失时 `--preview`/默认渲染 `review` 显式失败；离线结构路径可用 `review --no-render`。
+渲染需 `soffice`/`pdftoppm`，缺失显式失败；离线结构可用 `review --no-render`。
 
 ## 本地演示与画廊
 
-- 画廊与复现命令：[`examples/gallery/README.md`](examples/gallery/README.md) · 源稿 [`demo_brief.md`](examples/gallery/demo_brief.md)
-- 公开合成丑稿 `examples/product/ugly_decks/` · 角色 demo `examples/role_demo/` · 样例 `examples/sample_spec.yaml`
+- 画廊：[`README.md`](examples/gallery/README.md) · [`manifest.json`](examples/gallery/manifest.json) · [`demo_brief.md`](examples/gallery/demo_brief.md)；另有 `examples/product/ugly_decks/` 等样例
 
 ```bash
 for style in editorial swiss technical; do
   pptforge redesign examples/gallery/demo_brief.md --style "$style" --out "out/gallery-$style" --preview
 done
-pptforge review out/gallery-swiss/deck.pptx --profile swiss --report out/review-swiss.json
 ```
 
 ## 限制与安全边界
 
-- **离线与只读**：默认不联网/不调 LLM，仅 `review --critic vlm` 需显式 `PPTFORGE_VISION_*` 并可发起网络请求；输入只读、失败原子回滚不产假交付、报告递归脱敏。
-- **模板/品牌**：按「用户模板 > 显式风格 > 源稿品牌 > 内置预设」注入主题色/字体策略/画布/Logo 元数据（AESTH-009）；不完整克隆母版/任意版式几何/图片资产，边界写入 `report.json.limitations`。
-- **内容/视觉**：图片为占位框+相对路径（不内嵌源图）；图表按原生形状重绘；默认 `wide` 20×11.25in，标准 13.333×7.5in 密集页有限制；PowerPoint 桌面端未核验。
-- **评审与发布**：Heuristic 评审通常 `needs_human`（advisory，不代表人工签收或 Golden 通过）；真实 VLM 未校准；PyPI 未发布；接口 0.x 不承诺稳定。不提交私有稿、素材、字体或密钥。
+- 默认离线/只读；仅 `review --critic vlm` 需 `PPTFORGE_VISION_*` 联网；失败原子回滚。
+- 模板/品牌按「模板 > 显式风格 > 源稿品牌 > 预设」注入色/字体/画布/Logo 元数据（AESTH-009），不完整克隆母版/版式/图片。
+- 图片占位框、图表原生重绘、默认 `wide`、PowerPoint 未核验；Heuristic 通常 `needs_human`（advisory，Golden 未通过）；VLM 未校准，PyPI 未发布，0.x。
 
 ## 为什么做这个
 
