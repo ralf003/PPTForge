@@ -325,9 +325,8 @@ def test_core_llm_placeholder(tmp_path):
 
     res = outline_from_pptx(src, semantic_llm=True, llm_backend=Boom())
     llm = res.semantic_stats["llm"]
-    assert (llm["enabled"], llm["available"], llm["applied"]) == (True, True, 0)
-    assert llm["fallback"] >= 1
-    assert any("request_error_AssertionError" in w for w in res.semantic_warnings)
+    assert (llm["enabled"], llm["available"], llm["applied"]) == (False, False, 0)
+    assert any("AESTH-010b" in w for w in res.warnings)
 
 
 def test_body_cleaning_warnings_merged(tmp_path, monkeypatch):

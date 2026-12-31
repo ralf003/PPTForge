@@ -37,7 +37,7 @@ def run(us, rp, ls=()):
 
 def test_llm_ok_archive_groups_trim():
     f = Fake(REPLY)
-    g = co.outline_from_pptx(SRC, semantic_llm=True, llm_backend=f)
+    g = co.outline_from_pptx(SRC, semantic_refine=True, llm_backend=f)
     sl = g.outline.slides[1]
     assert f.calls == 4 and g.outline.slides[0].role == "cover"
     assert sl.title == AT and [e.kind for e in sl.elements] == ["bullets", "callout"]
@@ -61,13 +61,13 @@ def test_llm_fallbacks():
     for kw, needle in (({"response": "not-json"}, "json_invalid"),
                        ({"exc": TimeoutError()}, "llm_fallback(timeout)"),
                        ({"exc": RuntimeError()}, "request_error_RuntimeError")):
-        g = co.outline_from_pptx(SRC, semantic_llm=True, llm_backend=Fake(**kw))
+        g = co.outline_from_pptx(SRC, semantic_refine=True, llm_backend=Fake(**kw))
         assert g.outline.slides[1].title == T and any(needle in w for w in g.semantic_warnings)
     off = Fake("x")
     d = co.outline_from_pptx(SRC, llm_backend=off)
     llm = d.semantic_stats["llm"]
     assert off.calls == 0 and llm["enabled"] is False and llm["error_code"] == ""
-    un = co.outline_from_pptx(SRC, semantic_llm=True)
+    un = co.outline_from_pptx(SRC, semantic_refine=True)
     llm = un.semantic_stats["llm"]
     assert llm["error_code"] == "llm_unavailable" and llm["fallback"] == 1
     assert un.warnings.count("llm_unavailable") == 1
@@ -97,3 +97,16 @@ def test_llm_codes_warnings():
     assert resolve(None, enabled=True) == (None, "llm_unavailable")
     line = warn(3, {"llm_status": "\n" * 100, "llm_reason": " " * 250})[0]
     assert len(line) < 260 and " " not in line.split(": ", 1)[1] and "\n" not in line
+
+
+def test_llm_legacy_placeholder_and_refine_precedence():
+    off = Fake("x")
+    d = co.outline_from_pptx(SRC, semantic_llm=True, llm_backend=off)
+    llm = d.semantic_stats["llm"]
+    assert off.calls == 0 and llm["enabled"] is False and llm["available"] is False
+    assert llm["applied"] == 0 and any("AESTH-010b" in w for w in d.warnings)
+    f = Fake(REPLY)
+    both = co.outline_from_pptx(
+        SRC, semantic_llm=True, semantic_refine=True, llm_backend=f)
+    assert both.semantic_stats["llm"]["applied"] == 1 and f.calls == 4
+    assert not any("AESTH-010b" in w for w in both.warnings)
