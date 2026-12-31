@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "title": "PPTForge 三风格公开演示画廊",
+  "source": {
+    "path": "examples/gallery/demo_brief.md",
+    "sha256": "f16b12749542f3f88c16562da15983575d4055e0d0fd927007b6e9ff9af18843"
+  },
+  "styles": [
+    {
+      "style_id": "editorial",
+      "slide_count": 14,
+      "quality_ok": true,
+      "visual_ok": true,
+      "review_verdict": "needs_human",
+      "review_score": 100.0,
+      "deck": "examples/gallery/editorial/deck.pptx",
+      "contact_sheet": "examples/gallery/editorial/contact-sheet.png",
+      "sha256": {
+        "deck": "8c786737236fcf6e94c337ec184fb5838e630e6e4dc7dc2d127974cf8a58cea4",
+        "contact_sheet": "30599880909b9222c6bff224e93b6944db984e84a7c95daf437d6e0ef86a4c0f"
+      },
+      "regenerate": "pptforge redesign examples/gallery/demo_brief.md --style editorial --out examples/gallery/editorial --preview"
+    },
+    {
+      "style_id": "swiss",
+      "slide_count": 14,
+      "quality_ok": true,
+      "visual_ok": true,
+      "review_verdict": "needs_human",
+      "review_score": 98.2,
+      "deck": "examples/gallery/swiss/deck.pptx",
+      "contact_sheet": "examples/gallery/swiss/contact-sheet.png",
+      "sha256": {
+        "deck": "bc9f778e85e0eb614b4db0f82400070702c2e316af9edafc23a50d9fc4a5ffbc",
+        "contact_sheet": "f57f22f0e08e04ed2886febb005c6c09b57b3bb666956c01e992a7e662b5fffc"
+      },
+      "regenerate": "pptforge redesign examples/gallery/demo_brief.md --style swiss --out examples/gallery/swiss --preview"
+    },
+    {
+      "style_id": "technical",
+      "slide_count": 14,
+      "quality_ok": true,
+      "visual_ok": true,
+      "review_verdict": "needs_human",
+      "review_score": 100.0,
+      "deck": "examples/gallery/technical/deck.pptx",
+      "contact_sheet": "examples/gallery/technical/contact-sheet.png",
+      "sha256": {
+        "deck": "dee4652abe4c14ddbbaba31348572277f3f9105c9a0b78740e435a3b5bc310d6",
+        "contact_sheet": "f25a6073923fd35bbf0bf979a42883f01e8e8dd3a3ccbfa02730d3cfe19a4e06"
+      },
+      "regenerate": "pptforge redesign examples/gallery/demo_brief.md --style technical --out examples/gallery/technical --preview"
+    }
+  ]
+}
