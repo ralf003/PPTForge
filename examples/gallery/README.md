@@ -1,11 +1,8 @@
 # PPTForge 公开演示画廊（三风格，文本清单）
 
-公开合成源稿 [`demo_brief.md`](demo_brief.md)（城市冷链运营复盘，无私有数据）可离线生成三风格交付包。
-**仓库不提交 PPTX/PNG 二进制**（不用 LFS，避免二进制评审 diff）；仅保留源稿、文本清单
-[`manifest.json`](manifest.json) 与本地生成命令。
-
-风格：editorial（14 页，100.0）/ swiss（14 页，98.2）/ technical（14 页，100.0）；三风格质量/视觉门均通过
-（0 issues），设计评审均为 `needs_human`（advisory）。
+公开合成源稿 [`demo_brief.md`](demo_brief.md)（城市冷链复盘，无私有数据）可离线生成三风格交付包。
+**不提交 PPTX/PNG 二进制**（不用 LFS）；仅保留源稿、[`manifest.json`](manifest.json) 与命令。
+风格：editorial/swiss/technical（各 14 页，质量/视觉门 0 issues；评审 needs_human advisory，100.0/98.2/100.0）。
 
 ```bash
 pptforge doctor
@@ -14,6 +11,5 @@ for style in editorial swiss technical; do
 done
 ```
 
-输出 `out/gallery-<style>/` 的 `deck.pptx`/`deck.html`/`contact-sheet.png`/`preview/*` 与报告（依赖 Python ≥3.11、
-`pip install -e .`、`soffice`、`pdftoppm`）；单稿评审：
-`pptforge review out/gallery-swiss/deck.pptx --profile swiss --report out/review-swiss.json`。
+输出 `out/gallery-<style>/`（deck.pptx/deck.html/contact-sheet.png/preview/report；需 Python≥3.11、`pip install -e .`、
+soffice、pdftoppm）。全离线；图片占位、图表原生重绘、模板仅注入色/字体/画布/Logo 元数据；Heuristic 非人工签收/Golden。
