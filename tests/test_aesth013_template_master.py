@@ -54,6 +54,9 @@ def _deck(path, mbg=None, lbg=None, slides=0):
     sh.fill.fore_color.rgb = RGBColor(0xC8, 0x10, 0x2E)
     sh.line.color.rgb = RGBColor(0x11, 0x22, 0x33)
     el = copy.deepcopy(sh._element)
+    ln = el.find(".//" + qn("a:ln"))
+    if ln is not None:
+        ln.attrib.pop("w", None)
     prs.slides._sldIdLst.remove(prs.slides._sldIdLst[-1])
     el.find(".//" + qn("p:cNvPr")).set("id", "900")
     prs.slide_masters[0].shapes._spTree.append(el)
@@ -84,13 +87,14 @@ def test_master_render_native_priority_degrade(tmp_path):
     assert (
         m["roles"]["cover"]["background"] == "E8F1EC" and m["logo"]["shape_kind"] == "rounded_rect"
     )
-    assert m["logo"]["fill"] and set(m["typography"]) == {"title", "body", "emphasis"}
+    assert m["logo"]["fill"] and m["logo"]["line_width_pt"] == 0.75
+    assert set(m["typography"]) == {"title", "body", "emphasis"}
     snap = outline_to_snapshot(_outline(), "swiss", brand_tokens=ds)
     p0, p1 = snap["pages"]
-    assert any(x["fill"] == "#E8F1EC" for x in p0["shapes"])
-    assert any(x["fill"] == "#FDF6E3" for x in p1["shapes"])
+    assert p0["shapes"][0]["fill"] == "#E8F1EC"
+    assert p1["shapes"][0]["fill"] == "#FDF6E3"
     logo = [s for s in p0["shapes"] if s["line_color"] and s["kind"] == "rounded_rect"]
-    assert len(logo) == 1 and logo[0]["fill"]
+    assert len(logo) == 1 and logo[0]["fill"] and logo[0]["line_width_px"] > 0
     html = render_html_deck(_outline(), "swiss", brand_tokens=ds)
     assert (
         "brand-logo" in html.html

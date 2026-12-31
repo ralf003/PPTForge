@@ -1246,6 +1246,7 @@ def _metadata_from_inspection(
     inherited_logo: bool = False,
     inherited_canvas: bool = False,
     layout_rebuilt: bool = True,
+    master: dict[str, Any] | None = None,
 ) -> SourceMetadata:
     return SourceMetadata(
         source_kind=source_kind,
@@ -1267,7 +1268,11 @@ def _metadata_from_inspection(
         inherited_logo=inherited_logo,
         inherited_canvas=inherited_canvas,
         layout_rebuilt=layout_rebuilt,
-        master=dict(inspection.master) if inherited_master else default_master_blueprint(),
+        master=(
+            normalize_master_blueprint(master)
+            if master is not None
+            else default_master_blueprint()
+        ),
     )
 
 
@@ -1340,6 +1345,7 @@ def _resolve_from_template(
         inherited_logo=bool(template.logo["present"]),
         inherited_canvas=True,
         layout_rebuilt=not layouts_inherited,
+        master=template.master,
     )
     return DesignSource(
         origin=DesignOrigin.user_template,
@@ -1377,6 +1383,7 @@ def _resolve_from_style(
             inherited_logo=bool(source.logo["present"]),
             inherited_canvas=False,
             layout_rebuilt=True,
+            master=None,
         )
     else:
         metadata = _empty_metadata()
@@ -1411,6 +1418,7 @@ def _resolve_from_source_or_preset(
             source_kind="source_deck",
             brand_detected=source.brand_detected,
             layout_rebuilt=True,
+            master=None,
         )
         return DesignSource(
             origin=DesignOrigin.preset_style,
@@ -1454,6 +1462,7 @@ def _resolve_from_source_or_preset(
             inherited_logo=bool(source.logo["present"]),
             inherited_canvas=True,
             layout_rebuilt=True,
+            master=source.master,
         )
         return DesignSource(
             origin=DesignOrigin.source_theme,
@@ -1483,6 +1492,7 @@ def _resolve_from_source_or_preset(
         source_kind="source_deck",
         brand_detected=False,
         layout_rebuilt=True,
+        master=None,
     )
     return DesignSource(
         origin=DesignOrigin.preset_style,

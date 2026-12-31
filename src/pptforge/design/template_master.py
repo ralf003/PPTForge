@@ -79,18 +79,17 @@ def _box(s, wi, hi):
     )
 
 
-def _bg(el, slots, lim):
+def _bg(el, slots):
     try:
         bg = next(el.iter(qn("p:bg")), None)
     except Exception:
-        return None
+        return None, False
     pr = bg.find(qn("p:bgPr")) if bg is not None else None
     if pr is None:
-        return None
+        return None, False
     if pr.find(qn("a:blipFill")) is not None:
-        lim.append("background_image_unsupported")
-        return None
-    return _color(pr.find(qn("a:solidFill")), slots)
+        return None, True
+    return _color(pr.find(qn("a:solidFill")), slots), False
 
 
 def _cols(s, slots):
@@ -102,10 +101,11 @@ def _cols(s, slots):
     fill, line, width, dashed = _color(sp.find(qn("a:solidFill")), slots), None, 0.0, False
     if ln is not None:
         line = _color(ln.find(qn("a:solidFill")), slots)
+        raw_w = ln.get("w")
         try:
-            width = max(0.0, round(float(ln.get("w", "0")) / 12700.0, 2))
+            width = 0.75 if raw_w is None else max(0.0, round(float(raw_w) / 12700.0, 2))
         except (TypeError, ValueError):
-            width = 0.0
+            width = 0.75 if raw_w is None else 0.0
         d = ln.find(qn("a:prstDash"))
         dashed = d is not None and (d.get("val") or "solid") != "solid"
     return fill, line, width, dashed
@@ -118,11 +118,11 @@ def _kind(s):
     return _KINDS.get((g.get("prst") if g is not None else "") or "")
 
 
-def _logo(shapes, slots, wi, hi, lim):
+def _logo(shapes, slots, wi, hi):
     try:
         items = list(shapes)
     except Exception:
-        return None
+        return None, None
     best = None
     for s in items:
         try:
@@ -140,11 +140,12 @@ def _logo(shapes, slots, wi, hi, lim):
             continue
         name = str(getattr(s, "name", "")).casefold()
         corner = (x <= 0.12 or x + w >= 0.88) and (y <= 0.15 or y + h >= 0.85)
+        rec_lim = None
         if st == MSO_SHAPE_TYPE.PICTURE:
             if not ("logo" in name or corner or len(items) == 1):
                 continue
             rec = {"kind": "placeholder", "x": x, "y": y, "w": w, "h": h}
-            lim.append("picture_logo_safe_degrade")
+            rec_lim = "picture_logo_safe_degrade"
         elif "logo" in name or "brand" in name or (corner and area <= 0.09):
             k = _kind(s)
             fill, line, width, dashed = _cols(s, slots)
@@ -165,8 +166,8 @@ def _logo(shapes, slots, wi, hi, lim):
         else:
             continue
         if best is None or area < best[0]:
-            best = (area, rec)
-    return best[1] if best else None
+            best = (area, rec, rec_lim)
+    return (best[1], best[2]) if best else (None, None)
 
 
 def _tc(el, slots, style):
@@ -211,8 +212,14 @@ def extract_master_blueprint(
     except Exception:
         return res
     el = getattr(master, "_element", None)
-    res["background"] = _bg(el, slots, lim)
-    res["logo"] = _logo(master.shapes, slots, wi, hi, lim)
+    bg, bg_img = _bg(el, slots)
+    if bg_img:
+        lim.append("background_image_unsupported")
+    res["background"] = bg
+    logo, logo_lim = _logo(master.shapes, slots, wi, hi)
+    if logo_lim:
+        lim.append(logo_lim)
+    res["logo"] = logo
     typo = {
         "title": _tc(el, slots, "titleStyle") or slots.get("tx1") or slots.get("dk1"),
         "body": _tc(el, slots, "bodyStyle") or slots.get("tx1") or slots.get("dk1"),
@@ -232,10 +239,16 @@ def extract_master_blueprint(
             continue
         layout = choices[role][1]
         entry: dict[str, Any] = {}
-        if bg := _bg(getattr(layout, "_element", None), slots, lim):
-            entry["background"] = bg
-        if logo := _logo(layout.shapes, slots, wi, hi, lim):
-            entry["logo"] = logo
+        layout_bg, layout_img = _bg(getattr(layout, "_element", None), slots)
+        if layout_img:
+            lim.append("background_image_unsupported")
+        if layout_bg:
+            entry["background"] = layout_bg
+        layout_logo, layout_logo_lim = _logo(layout.shapes, slots, wi, hi)
+        if layout_logo_lim:
+            lim.append(layout_logo_lim)
+        if layout_logo:
+            entry["logo"] = layout_logo
         if entry:
             res["roles"][role] = entry
     res["limitations"] = sorted(set(lim))
@@ -258,6 +271,9 @@ def _norm_logo(raw, field):
         raise _err("master.logo 坐标越界", field)
     if raw.get("kind") == "placeholder":
         return {"kind": "placeholder", "x": x, "y": y, "w": w, "h": h}
+    dashed = raw.get("dashed", False)
+    if not isinstance(dashed, bool):
+        raise _err("master.logo dashed 必须是布尔值", field)
     sk, wr = raw.get("shape_kind"), raw.get("line_width_pt", 0.0)
     if raw.get("kind") != "shape" or sk not in ("rect", "rounded_rect", "circle", "line"):
         raise _err("master.logo kind/shape_kind 非法", field)
@@ -278,7 +294,7 @@ def _norm_logo(raw, field):
         "fill": _hex(raw.get("fill"), f"{field}.fill"),
         "line": _hex(raw.get("line"), f"{field}.line"),
         "line_width_pt": round(float(wr), 2),
-        "dashed": bool(raw.get("dashed", False)),
+        "dashed": dashed,
     }
 
 

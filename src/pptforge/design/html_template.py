@@ -7229,6 +7229,7 @@ def _apply_master_inheritance(layouts, ctx) -> None:
         if bg:
             cv.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
                      fill=_hx(bg), role="brand-background")
+            cv.shapes.insert(0, cv.shapes.pop())
         eff = _hx(bg if bg else ctx.palette["background"])
         logo = entry.get("logo") or master.get("logo")
         if isinstance(logo, Mapping):
@@ -7243,7 +7244,10 @@ def _apply_master_inheritance(layouts, ctx) -> None:
                 kind = str(logo.get("shape_kind", "rect"))
                 fill = _hx(str(logo["fill"])) if logo.get("fill") else None
                 line = _hx(str(logo["line"])) if logo.get("line") else None
-                width = float(logo.get("line_width_pt", 0.0)) * ctx.px_per_pt
+                pt = float(logo.get("line_width_pt", 0.0))
+                if line and pt <= 0:
+                    pt = 0.75
+                width = pt * ctx.px_per_pt
                 dashed = bool(logo.get("dashed"))
                 if kind == "line":
                     cv.line(x, y, x + w, y + h, line or fill or ctx.palette["rule"],
@@ -7571,6 +7575,8 @@ def _css_font_stack(families: Sequence[str]) -> str:
 
 def _color_var(token: str) -> str:
     if token.startswith("#"):
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", token):
+            raise DesignValidationError("颜色必须是 #RRGGBB", field="color")
         return token
     if token not in PALETTE_KEYS:
         raise DesignValidationError(f"未知 palette token {token!r}", field="color")
