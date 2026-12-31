@@ -501,6 +501,13 @@ def _split_top_level(
             if last_occurrence.get(closing, -1) > index:
                 quote_close = closing
         if not stack and not quote_close and ch in delimiters:
+            if (
+                ch == ","
+                and 0 < index < len(text) - 1
+                and text[index - 1].isdigit()
+                and text[index + 1].isdigit()
+            ):
+                continue
             pieces.append("".join(buffer))
             buffer = []
     if buffer:
@@ -528,6 +535,76 @@ def _bounded_grapheme_prefix(text: str, limit: int, *, char_mode: bool = False) 
         total += width
         consumed += len(cluster)
     return "".join(parts), text[consumed:]
+
+
+_SUMMARY_PUNCT = set("，,；;。.！？!?：:、|｜）)】]》”’")
+
+
+def _ascii_token_char(text: str, i: int) -> bool:
+    if i < 0 or i >= len(text):
+        return False
+    ch = text[i]
+    if ch.isascii() and (ch.isalnum() or ch in "_%"):
+        return True
+    return (
+        ch in ",."
+        and 0 < i < len(text) - 1
+        and text[i - 1].isdigit()
+        and text[i + 1].isdigit()
+    )
+
+
+def _summary_prefix(text: str, limit: int) -> tuple[str, str]:
+    bounded, tail = _bounded_grapheme_prefix(text, limit)
+    if not bounded or not tail:
+        return bounded, tail
+    cut = len(bounded)
+    if not (_ascii_token_char(text, cut - 1) and _ascii_token_char(text, cut)):
+        return bounded, tail
+    for i in range(cut - 1, -1, -1):
+        ch = text[i]
+        if ch in _SUMMARY_PUNCT:
+            if (
+                ch in ",."
+                and 0 < i < len(text) - 1
+                and text[i - 1].isdigit()
+                and text[i + 1].isdigit()
+            ):
+                continue
+            cut = i + 1
+            break
+        if ch.isspace():
+            cut = i
+            break
+    else:
+        cut = len(bounded)
+    if cut == len(bounded):
+        start = cut - 1
+        while start > 0 and _ascii_token_char(text, start - 1):
+            start -= 1
+        cut = start
+    if cut <= 0 or cut >= len(text):
+        return "", text
+    prefix = text[:cut].rstrip()
+    if not prefix:
+        return "", text
+    return prefix, text[len(prefix) :]
+
+
+def _unwrap_visible(text: str) -> str:
+    if "\n" not in text:
+        return text
+    out: list[str] = []
+    for i, ch in enumerate(text):
+        if ch != "\n":
+            out.append(ch)
+            continue
+        prev = text[i - 1] if i else ""
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if prev and nxt and prev in "，,；;：:、。.！？!?|｜":
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 def _can_join_boundary(left: str, right: str) -> bool:
@@ -598,8 +675,10 @@ def _complete_prefix(
     if not visible and pieces:
         first = pieces[0]
         if size(first) > limit:
-            bounded, tail = _bounded_grapheme_prefix(
-                first, limit, char_mode=char_mode
+            bounded, tail = (
+                _bounded_grapheme_prefix(first, limit, char_mode=True)
+                if char_mode
+                else _summary_prefix(first, limit)
             )
             if not bounded:
                 return "", cleaned
@@ -958,7 +1037,7 @@ def _fit_card_value(text: str, limit: int, max_lines: int) -> tuple[str, str]:
             if len(o) < max_lines:
                 op.append((None, limit))
             for tg, spc in op:
-                a, b = _bounded_grapheme_prefix(u, spc)
+                a, b = _summary_prefix(u, spc)
                 if not a:
                     continue
                 li = a if tg is None else o[tg] + a
@@ -1119,7 +1198,7 @@ def trim_items_budget(
         if not item.strip():
             trimmed += 1
             continue
-        visible, tail = _fit_card_value(item, limit, 1)
+        visible, tail = _fit_card_value(_unwrap_visible(item), limit, 1)
         if tail:
             trimmed += 1
             if trimmed_notes is not None:
@@ -1130,10 +1209,10 @@ def trim_items_budget(
 
 
 def pair_bullet_text(pair: LabelValue) -> str:
-    text = f"{pair.label}：{pair.value}" if pair.label and pair.value else (
-        pair.label or pair.value
-    )
-    return _join_parts([text, pair.note], "；") if pair.note else text
+    label, value = _unwrap_visible(pair.label), _unwrap_visible(pair.value)
+    note = _unwrap_visible(pair.note)
+    text = f"{label}：{value}" if label and value else (label or value)
+    return _join_parts([text, note], "；") if note else text
 
 
 def fallback_bullet_items(
