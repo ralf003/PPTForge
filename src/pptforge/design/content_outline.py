@@ -36,7 +36,9 @@ from pptforge.design.content_semantics import (
     archive_lines_from_raw,
     build_noise_profile,
     clean_slide_units,
+    is_llm_enabled,
     reconstruct_slide_body,
+    resolve_llm_backend,
     semantic_warning_lines,
 )
 from pptforge.design.errors import DesignValidationError
@@ -931,6 +933,8 @@ def _map_pptx_slide(
     noise_profile: NoiseProfile | None = None,
     slide_width: float = 13.333,
     slide_height: float = 7.5,
+    semantic_llm: bool = False,
+    llm_backend: Any | None = None,
 ) -> _MappedSlide:
     index = source_slide.index
     leaves = _walk_leaf_elements(source_slide.elements, slide_index=index, report=report)
@@ -1314,6 +1318,8 @@ def _map_pptx_slide(
             raw_lines=cleaned_slide.raw_lines,
             skipped_counts=cleaned_slide.skipped_counts,
             duplicate_count=cleaned_slide.duplicate_count,
+            llm_enabled=semantic_llm,
+            llm_backend=llm_backend,
         )
         if semantic_result.elements:
             offset = len(elements)
@@ -1656,13 +1662,14 @@ def outline_from_pptx(
     noise_profile = build_noise_profile(
         prescanned, slide_width=slide_width, slide_height=slide_height
     )
-    del llm_backend
-    llm_on = False
-    resolved_backend = None
-    llm_error_code = ""
+    llm_on = is_llm_enabled(semantic_llm)
+    resolved_backend, llm_error_code = resolve_llm_backend(
+        llm_backend, enabled=llm_on
+    )
+    effective_llm = bool(llm_on and resolved_backend is not None)
     report = _Report()
-    if semantic_llm:
-        report.warn("语义重构：LLM 路径位于 AESTH-010b，本核心版忽略 semantic_llm")
+    if llm_on and llm_error_code:
+        report.warn(f"语义重构：LLM 后端不可用，回退确定性结果（{llm_error_code}）")
     mapped: list[_MappedSlide] = []
     total = len(ir.slides)
     for position, source_slide in enumerate(ir.slides):
@@ -1678,6 +1685,8 @@ def outline_from_pptx(
                 noise_profile=noise_profile,
                 slide_width=slide_width,
                 slide_height=slide_height,
+                semantic_llm=effective_llm,
+                llm_backend=resolved_backend,
             )
         )
     slides = [item.slide for item in mapped if item.slide is not None]
