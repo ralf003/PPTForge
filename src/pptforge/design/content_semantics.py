@@ -788,6 +788,14 @@ def archive_lines_from_raw(raw_lines: Sequence[str]) -> tuple[str, ...]:
     return _extract_archive_lines(raw_lines)
 
 
+_MAX_WARNING_CODE = 64
+_MAX_WARNING_REASON = 128
+
+
+def _safe_warning_token(value: Any, limit: int) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", str(value or ""))[:limit]
+
+
 def _safe_int(value: Any) -> int:
     try:
         return int(value)
@@ -804,7 +812,7 @@ def _semantic_warning_lines(
     if isinstance(skipped, Mapping) and skipped:
         parts: list[str] = []
         for code, count in sorted(skipped.items(), key=lambda item: str(item[0])):
-            safe_code = re.sub(r"[^A-Za-z0-9_]", "_", str(code))
+            safe_code = _safe_warning_token(code, _MAX_WARNING_CODE)
             safe_count = _safe_int(count)
             if safe_count:
                 parts.append(f"{safe_code}={safe_count}")
@@ -822,11 +830,10 @@ def _semantic_warning_lines(
     trimmed = _safe_int(stats.get("trimmed_units", 0))
     if trimmed:
         lines.append(f"P{safe_slide}: trimmed_to_notes={trimmed}")
-    status = re.sub(
-        r"[^A-Za-z0-9_]", "_", str(stats.get("llm_status", "not_used") or "not_used")
-    )
+    status = _safe_warning_token(stats.get("llm_status", "not_used") or "not_used",
+                                 _MAX_WARNING_CODE)
     if status != "not_used":
-        reason = re.sub(r"[^A-Za-z0-9_]", "_", str(stats.get("llm_reason", "") or ""))
+        reason = _safe_warning_token(stats.get("llm_reason", ""), _MAX_WARNING_REASON)
         suffix = f"({reason})" if reason else ""
         lines.append(f"P{safe_slide}: llm_{status}{suffix}")
     return lines
@@ -1946,6 +1953,7 @@ class SemanticSlide:
     overflow_count: int = 0
     headings:tuple[str,...]=()
     element_units:tuple[tuple[int,...],...]=()
+    llm_notes: str = ""
 
 
 def _rec_merge_plain_lines(at, *, merged_flag):
@@ -2554,208 +2562,262 @@ class _Reject(Exception):
     pass
 
 
+_GROUND_NUM_RE = re.compile(
+    r"\d+(?:[.,:]\d+)*(?:[%％]|(?:MB|GB|KB|TB|ms|s|分钟|小时|步|个|倍|万|亿))?"
+)
+_GROUND_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_./:%-]{1,}")
+_GROUND_STOP = frozenset({
+    "the", "and", "for", "with", "kind", "pairs", "items", "label", "value",
+    "note", "title", "text", "cards", "bullets", "callout",
+})
+
+
 def is_llm_enabled(explicit: bool | None) -> bool:
     return bool(explicit) if explicit is not None else False
 
 
 def resolve_llm_backend(
     explicit_backend: Any | None, *, enabled: bool
-) -> tuple[Any | None, str | None]:
+) -> tuple[Any | None, str]:
     if not enabled:
-        return None, None
-    return (explicit_backend, None) if explicit_backend is not None else (None, "llm_unavailable")
+        return None, ""
+    return (explicit_backend, "") if explicit_backend is not None else (None, "llm_unavailable")
 
 
-def _txt(value: Any, code: str, n: int | None = None, w: int | None = None,
-         empty: bool = False) -> str:
-    if not isinstance(value, str):
+def _ground_tokens(text: str) -> set[str]:
+    norm = unicodedata.normalize("NFKC", text)
+    out = {_compact(m) for m in _GROUND_NUM_RE.findall(norm)}
+    for m in _GROUND_WORD_RE.findall(norm):
+        token = _compact(m)
+        if token not in _GROUND_STOP:
+            out.add(token)
+    return out
+
+
+def _llm_element_groups(
+    elements: Sequence[SlideElement], units: Sequence[SemanticUnit]
+) -> tuple[tuple[int, ...], ...]:
+    if not elements:
+        return ()
+    if not units:
+        return tuple(() for _ in elements)
+    et = [_ground_tokens(json.dumps(e.to_dict(), ensure_ascii=False)) for e in elements]
+    groups: list[list[int]] = [[] for _ in elements]
+    for i, unit in enumerate(units):
+        ut = _ground_tokens(unit.text)
+        scores = [len(ut & t) for t in et]
+        best = max(range(len(scores)), key=scores.__getitem__)
+        groups[best if scores[best] else i % len(elements)].append(i)
+    for j, group in enumerate(groups):
+        if not group:
+            group.append(j % len(units))
+    return tuple(tuple(group) for group in groups)
+
+
+def _llm_post_fit_ok(es: Sequence[SlideElement]) -> bool:
+    total = 0
+    for e in es:
+        e.validate()
+        if e.kind == "cards":
+            if not 1 <= len(e.pairs) <= MAX_CARDS:
+                return False
+            mx = 2 if len(e.pairs) >= 5 else 3
+            for p in e.pairs:
+                lines = p.value.split("\n")
+                if len(lines) > mx or any(_display_width(x) > 26 for x in lines):
+                    return False
+            total += len(e.pairs)
+        elif e.kind == "bullets":
+            if not 1 <= len(e.items) <= MAX_BULLETS:
+                return False
+            total += len(e.items)
+        elif e.kind == "callout":
+            if _display_width(e.text) > CALLOUT_UNITS:
+                return False
+            total += 1
+        else:
+            return False
+    return 1 <= total <= MAX_PAGE_BLOCKS
+
+
+def merge_notes_bounded(base: str, llm_notes: str) -> str:
+    existing = base or ""
+    clean = re.sub(r"\s+", " ", llm_notes or "").strip()[:600]
+    if not clean or clean in existing:
+        return existing
+    return f"{existing}\nLLM 语义备注：{clean}" if existing else f"LLM 语义备注：{clean}"
+
+
+def _txt(v: Any, c: str, n: int | None = None, w: int | None = None,
+         e: bool = False) -> str:
+    if not isinstance(v, str):
         raise _Reject("schema_invalid")
-    text = re.sub(r"\s+", " ", value).strip()
-    if (not text and not empty) or (n is not None and len(text) > n) or (
-        w is not None and _display_width(text) > w
+    t = re.sub(r"\s+", " ", v).strip()
+    if (not t and not e) or (n is not None and len(t) > n) or (
+        w is not None and _display_width(t) > w
     ):
-        raise _Reject(code)
-    return text
+        raise _Reject(c)
+    return t
+
+
+def _llm_ok(ok: object, reason: str) -> None:
+    if not ok:
+        raise _Reject(reason)
 
 
 def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    S, IT, TI = "schema_invalid", "item_invalid", "title_invalid"
+    C, TM, EO = "capacity_exceeded", "too_many_elements", "element_order_invalid"
     try:
-        if not isinstance(payload, Mapping) or not set(payload) <= {
-            "title", "kicker", "elements", "notes"
-        }:
-            raise _Reject("schema_invalid")
-        title = _txt(payload.get("title", ""), "title_invalid", n=120)
-        kicker = _txt(payload.get("kicker", ""), "schema_invalid", n=80, empty=True)
-        notes = _txt(payload.get("notes", ""), "schema_invalid", n=600, empty=True)
+        _llm_ok(isinstance(payload, Mapping) and set(payload) <= {
+            "title", "kicker", "elements", "notes"}, S)
+        title = _txt(payload.get("title", ""), TI, 120)
+        kicker = _txt(payload.get("kicker", ""), S, 80, e=True)
+        notes = _txt(payload.get("notes", ""), S, 600, e=True)
         raw = payload.get("elements")
         if not isinstance(raw, list) or not 1 <= len(raw) <= 3:
-            raise _Reject("schema_invalid")
+            raise _Reject(S)
         els: list[dict[str, Any]] = []
         primary = callout = total = 0
         for it in raw:
-            if not isinstance(it, Mapping):
-                raise _Reject("schema_invalid")
+            _llm_ok(isinstance(it, Mapping), S)
             kind = it.get("kind")
             if kind in ("cards", "bullets"):
-                if primary:
-                    raise _Reject("too_many_elements")
+                _llm_ok(not primary, TM)
                 primary = 1
                 key = "pairs" if kind == "cards" else "items"
-                if not {"kind", key} <= set(it) <= {"kind", key, "title"}:
-                    raise _Reject("schema_invalid")
+                _llm_ok({"kind", key} <= set(it) <= {"kind", key, "title"}, S)
                 vals = it.get(key)
-                if not isinstance(vals, list) or not vals:
-                    raise _Reject("schema_invalid")
-                t = _txt(it.get("title", ""), "title_invalid", n=120, empty=True)
+                _llm_ok(isinstance(vals, list) and bool(vals), S)
+                t = _txt(it.get("title", ""), TI, 120, e=True)
                 if kind == "cards":
                     ps: list[dict[str, str]] = []
-                    for pair in vals:
-                        if not isinstance(pair, Mapping) or not {"label", "value"} <= set(
-                            pair
-                        ) <= {"label", "value", "note"}:
-                            raise _Reject("schema_invalid")
-                        ps.append({
-                            "label": _txt(pair.get("label"), "item_invalid", w=CARD_LABEL_UNITS),
-                            "value": _txt(pair.get("value"), "item_invalid", w=78),
-                            "note": _txt(pair.get("note", ""), "item_invalid",
-                                         w=STAT_NOTE_UNITS, empty=True),
-                        })
-                    if len(ps) > MAX_CARDS:
-                        raise _Reject("capacity_exceeded")
-                    total += len(ps)
+                    for p in vals:
+                        _llm_ok(isinstance(p, Mapping) and {"label", "value"} <= set(p) <= {
+                            "label", "value", "note"}, S)
+                        ps.append({"label": _txt(p.get("label"), IT, None, CARD_LABEL_UNITS),
+                                   "value": _txt(p.get("value"), IT, None, 78),
+                                   "note": _txt(p.get("note", ""), IT, None,
+                                                STAT_NOTE_UNITS, True)})
+                    _llm_ok(len(ps) <= MAX_CARDS, C)
                     els.append({"kind": kind, "pairs": ps, "title": t})
+                    total += len(ps)
                 else:
-                    xs = [_txt(x, "item_invalid", w=bullet_limit(MAX_BULLETS)) for x in vals]
-                    if len(xs) > MAX_BULLETS:
-                        raise _Reject("capacity_exceeded")
-                    total += len(xs)
+                    xs = [_txt(x, IT, None, bullet_limit(MAX_BULLETS)) for x in vals]
+                    _llm_ok(len(xs) <= MAX_BULLETS, C)
                     els.append({"kind": kind, "items": xs, "title": t})
+                    total += len(xs)
             elif kind == "callout":
-                if not primary:
-                    raise _Reject("element_order_invalid")
-                if callout:
-                    raise _Reject("too_many_elements")
-                if set(it) != {"kind", "text"}:
-                    raise _Reject("schema_invalid")
+                _llm_ok(bool(primary), EO)
+                _llm_ok(not callout, TM)
+                _llm_ok(set(it) == {"kind", "text"}, S)
                 callout = 1
-                els.append({"kind": kind, "text": _txt(
-                    it.get("text"), "item_invalid", w=CALLOUT_UNITS)})
+                total += 1
+                els.append({"kind": kind, "text": _txt(it.get("text"), IT, None, CALLOUT_UNITS)})
             else:
                 raise _Reject("unsupported_element")
-        if primary != 1:
-            raise _Reject("schema_invalid")
-        if not 1 <= total <= MAX_PAGE_BLOCKS:
-            raise _Reject("capacity_exceeded")
-        return {"title": title, "kicker": kicker, "elements": els,
-                "notes": notes, "block_total": total}, ""
+        _llm_ok(primary == 1, S)
+        _llm_ok(1 <= total <= MAX_PAGE_BLOCKS, C)
+        return {"title": title, "kicker": kicker, "elements": els, "notes": notes}, ""
     except _Reject as exc:
         return None, str(exc)
 
 
-def _build_llm_prompt(
-    *, units: Sequence[SemanticUnit], deterministic: SemanticSlide
-) -> str:
-    payload = {
+def _build_llm_prompt(*, units: Sequence[SemanticUnit],
+                      deterministic: SemanticSlide) -> str:
+    blob = json.dumps({
         "source_lines": [u.text for u in sorted(units, key=lambda x: x.order)][:80],
         "deterministic_blocks": [e.to_dict() for e in deterministic.elements],
-    }
-    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return (
-        "重构源页为 16:9 投影语义大纲，只输出 JSON。"
-        "字段:title,kicker,elements[cards|bullets|callout],notes;"
-        "cards:{kind,pairs:[{label,value,note?}]};bullets:{kind,items};"
-        "callout:{kind,text}须最后;保留数字/单位/百分比/英文术语/路径，禁止编造。"
-        f"源页:{blob}"
-    )
-
-
-def _extract_llm_json(raw: Any) -> Any | None:
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    for candidate in (text, text[text.find("{") : text.rfind("}") + 1]):
-        try:
-            return json.loads(candidate)
-        except Exception:
-            pass
-    return None
-
-
-def _with_llm_status(
-    result: SemanticSlide, slide_index: int, status: str, reason: str
-) -> SemanticSlide:
-    result.stats["llm_status"] = status
-    result.stats["llm_reason"] = reason
-    result.warnings = tuple(_semantic_warning_lines(slide_index, result.stats))
-    return result
+    }, ensure_ascii=False, sort_keys=True)
+    return "只输出JSON语义大纲,保留源数字/单位/百分比/英文术语/路径:" + blob
 
 
 def _apply_llm_refinement(
-    deterministic: SemanticSlide, *, units: Sequence[SemanticUnit],
+    d: SemanticSlide, *, units: Sequence[SemanticUnit],
     raw_lines: Sequence[str], slide_index: int, llm_backend: Any,
 ) -> SemanticSlide:
-    prompt = _build_llm_prompt(units=units, deterministic=deterministic)
+    def bad(status: str, reason: str) -> SemanticSlide:
+        d.stats["llm_status"] = _safe_warning_token(status, _MAX_WARNING_CODE)
+        d.stats["llm_reason"] = _safe_warning_token(reason, _MAX_WARNING_REASON)
+        d.warnings = tuple(_semantic_warning_lines(slide_index, d.stats))
+        return d
+
+    source = "\n".join(p for p in [d.title, d.kicker, *(u.text for u in units)] if p)
+    prompt = _build_llm_prompt(units=units, deterministic=d)
     complete = getattr(llm_backend, "complete", llm_backend)
     try:
-        raw_response = complete(prompt)
+        raw = complete(prompt)
     except TimeoutError:
-        return _with_llm_status(deterministic, slide_index, "fallback", "timeout")
+        return bad("fallback", "timeout")
     except Exception as exc:
-        return _with_llm_status(
-            deterministic, slide_index, "fallback", f"request_error_{type(exc).__name__}"
-        )
-    payload = _extract_llm_json(raw_response)
+        return bad("fallback", f"request_error_{type(exc).__name__}")
+    text = raw.strip() if isinstance(raw, str) else ""
+    payload = None
+    for cand in (text, text[text.find("{") : text.rfind("}") + 1]):
+        try:
+            payload = json.loads(cand)
+            break
+        except Exception:
+            pass
     if payload is None:
-        return _with_llm_status(deterministic, slide_index, "fallback", "json_invalid")
-    validated, reason = _allowed_llm_payload(payload)
-    if validated is None:
-        return _with_llm_status(deterministic, slide_index, "rejected", reason)
-    new_elements: list[SlideElement] = []
-    block_counts: dict[str, int] = {}
+        return bad("fallback", "json_invalid")
+    v, reason = _allowed_llm_payload(payload)
+    if v is None:
+        return bad("rejected", reason)
+    visible = json.dumps(
+        [v["title"], v["kicker"], v["elements"]], ensure_ascii=False)
+    if _ground_tokens(visible) - _ground_tokens(source):
+        return bad("rejected", "ungrounded_output")
+    new: list[SlideElement] = []
+    counts: dict[str, int] = {}
     tails: list[str] = []
-    for element in validated["elements"]:
-        kind = element["kind"]
-        if kind == "cards":
-            raw_pairs = [_new_label_value(p["label"], p["value"], p.get("note", ""))
-                         for p in element["pairs"]]
-            fitted, _ = fit_card_pairs(
-                raw_pairs, label_limit=CARD_LABEL_UNITS, value_limit=26,
-                max_value_lines=2 if len(raw_pairs) >= 5 else 3, trimmed_notes=tails)
-            pairs = tuple(fitted)
-            new_elements.append(_new_slide_element(
-                kind=kind, title=element.get("title", ""), pairs=pairs))
-            block_counts[kind] = len(pairs)
-        elif kind == "bullets":
-            items_out, _ = trim_items_budget(list(element["items"]), trimmed_notes=tails)
-            items = tuple(items_out)
-            new_elements.append(_new_slide_element(
-                kind=kind, title=element.get("title", ""), items=items))
-            block_counts[kind] = len(items)
-        else:
-            shown, tail = _complete_prefix(element["text"], CALLOUT_UNITS, split_colon=False)
-            if tail:
-                tails.append(tail)
-            new_elements.append(_new_slide_element(kind=kind, text=shown or element["text"]))
-            block_counts[kind] = block_counts.get(kind, 0) + 1
-    primary = validated["elements"][0]
-    role_hint = (
-        "cards" if primary["kind"] == "cards" and len(primary["pairs"]) >= 2 else
-        "key-points" if primary["kind"] == "bullets" and len(primary["items"]) >= 2 else
-        "content"
-    )
-    stats = dict(deterministic.stats)
-    stats.update(llm_status="applied", llm_reason="", blocks=dict(block_counts))
-    base_archive = tuple(dict.fromkeys((*raw_lines, *deterministic.archive_lines,
-                                        *(u.text for u in units if u.text.strip()))))
-    archive_lines = _extract_archive_lines(base_archive, extra=tuple(tails))
+    trimmed_total = 0
+    try:
+        for el in v["elements"]:
+            kind = el["kind"]
+            title = el.get("title", "")
+            if kind == "cards":
+                raw_pairs = [_new_label_value(p["label"], p["value"], p.get("note", ""))
+                             for p in el["pairs"]]
+                fit, tr = fit_card_pairs(
+                    raw_pairs, label_limit=CARD_LABEL_UNITS, value_limit=26,
+                    max_value_lines=2 if len(raw_pairs) >= 5 else 3, trimmed_notes=tails)
+                new.append(_new_slide_element(kind=kind, title=title, pairs=tuple(fit)))
+                counts[kind] = len(fit)
+            elif kind == "bullets":
+                its, tr = trim_items_budget(list(el["items"]), trimmed_notes=tails)
+                new.append(_new_slide_element(kind=kind, title=title, items=tuple(its)))
+                counts[kind] = len(its)
+            else:
+                shown, tail = _complete_prefix(el["text"], CALLOUT_UNITS, split_colon=False)
+                tr = 0
+                if tail:
+                    tails.append(tail)
+                    tr = 1
+                new.append(_new_slide_element(kind=kind, text=shown or el["text"]))
+                counts[kind] = counts.get(kind, 0) + 1
+            trimmed_total += tr
+        if not _llm_post_fit_ok(new):
+            return bad("rejected", "post_fit_invalid")
+    except DesignValidationError:
+        return bad("rejected", "validation_failed")
+    role = ("cards" if counts.get("cards", 0) >= 2 else
+            "key-points" if counts.get("bullets", 0) >= 2 else "content")
+    stats = dict(d.stats)
+    stats.update(llm_status="applied", llm_reason="", blocks=dict(counts))
+    stats["trimmed_units"] = int(d.stats.get("trimmed_units", 0) or 0) + trimmed_total
+    base = tuple(dict.fromkeys((*raw_lines, *d.archive_lines,
+                                *(u.text for u in units if u.text.strip()))))
+    archive = _extract_archive_lines(base, extra=tuple(tails))
     result = SemanticSlide(
-        elements=tuple(new_elements), title=validated["title"],
-        kicker=validated["kicker"] or deterministic.kicker, role_hint=role_hint,
-        block_counts=block_counts, stats=stats, warnings=(),
-        archive_lines=archive_lines, needs_archive=True,
-        overflow_count=deterministic.overflow_count, headings=deterministic.headings,
+        elements=tuple(new), title=v["title"],
+        kicker=v["kicker"] or d.kicker, role_hint=role,
+        block_counts=counts, stats=stats, warnings=(), archive_lines=archive,
+        needs_archive=True, overflow_count=d.overflow_count,
+        headings=d.headings, element_units=_llm_element_groups(new, units), llm_notes=v["notes"],
     )
-    return _with_llm_status(result, slide_index, "applied", "")
+    result.warnings = tuple(_semantic_warning_lines(slide_index, result.stats))
+    return result
 
 
 def reconstruct_slide_body(
@@ -2851,8 +2913,16 @@ def reconstruct_slide_body(
         headings=tuple(meta), element_units=tuple(tuple(g) for g in groups))
     if not llm_enabled:
         return deterministic
+    if not any(u.text and u.text.strip() for u in units) or not deterministic.elements:
+        deterministic.stats["llm_status"] = "fallback"
+        deterministic.stats["llm_reason"] = "no_source"
+        deterministic.warnings = tuple(_semantic_warning_lines(slide_index, deterministic.stats))
+        return deterministic
     if llm_backend is None:
-        return _with_llm_status(deterministic, slide_index, "fallback", "llm_unavailable")
+        deterministic.stats["llm_status"] = "fallback"
+        deterministic.stats["llm_reason"] = "llm_unavailable"
+        deterministic.warnings = tuple(_semantic_warning_lines(slide_index, deterministic.stats))
+        return deterministic
     return _apply_llm_refinement(
         deterministic,
         units=units,
@@ -2890,6 +2960,7 @@ __all__ = [
     "reconstruct_slide_atoms",
     "MAX_CARDS",
     "SemanticSlide",
+    "merge_notes_bounded",
     "is_llm_enabled",
     "resolve_llm_backend",
     "reconstruct_slide_body",

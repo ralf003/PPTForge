@@ -37,6 +37,7 @@ from pptforge.design.content_semantics import (
     build_noise_profile,
     clean_slide_units,
     is_llm_enabled,
+    merge_notes_bounded,
     reconstruct_slide_body,
     resolve_llm_backend,
     semantic_warning_lines,
@@ -1358,6 +1359,7 @@ def _map_pptx_slide(
             notes = "\n".join(
                 part for part in [notes, *archive_note_lines] if part
             )
+        notes = merge_notes_bounded(notes, semantic_result.llm_notes)
     else:
         append_data_elements(0)
         notes = _append_clean_archive_note(
@@ -1668,8 +1670,6 @@ def outline_from_pptx(
     )
     effective_llm = bool(llm_on and resolved_backend is not None)
     report = _Report()
-    if llm_on and llm_error_code:
-        report.warn(f"语义重构：LLM 后端不可用（{llm_error_code}）")
     mapped: list[_MappedSlide] = []
     total = len(ir.slides)
     for position, source_slide in enumerate(ir.slides):
@@ -1728,6 +1728,9 @@ def outline_from_pptx(
     source_total = 0
     kept_total = 0
     llm_counts = {"applied": 0, "fallback": 0, "rejected": 0}
+    if llm_on and llm_error_code:
+        semantic_warnings.append(str(llm_error_code)[:64])
+        llm_counts["fallback"] = 1
     for item in mapped:
         for warning in item.semantic_warnings:
             if warning not in semantic_warnings:
@@ -1769,7 +1772,7 @@ def outline_from_pptx(
         "llm": {
             "enabled": bool(llm_on),
             "available": bool(resolved_backend is not None),
-            "error_code": llm_error_code or "",
+            "error_code": str(llm_error_code),
             **llm_counts,
         },
     }

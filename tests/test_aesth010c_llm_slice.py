@@ -1,24 +1,20 @@
-from pptx import Presentation
-from pptx.util import Inches, Pt
+import json
 
-from pptforge.design.content_outline import outline_from_pptx
+from pptforge.design import content_outline as co
+from pptforge.design import content_semantics as cs
 
-
-def _src(tmp):
-    prs = Presentation()
-    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
-    for items in ([("封面", 36)], [("核心发现", 30), ("下降 35%", 20), ("API 99.95%", 20)]):
-        slide = prs.slides.add_slide(prs.slide_layouts[6])
-        frame = slide.shapes.add_textbox(
-            Inches(.8), Inches(.6), Inches(8.5), Inches(2.4)).text_frame
-        for i, (text, size) in enumerate(items):
-            run = (frame.paragraphs[0] if i == 0 else frame.add_paragraph()).add_run()
-            run.text, run.font.size, run.font.name = text, Pt(size), "Microsoft YaHei"
-    prs.save(str(tmp / "llm.pptx"))
-    return tmp / "llm.pptx"
+rec = cs.reconstruct_slide_body
+merge = cs.merge_notes_bounded
+resolve = cs.resolve_llm_backend
+warn = cs.semantic_warning_lines
+SRC = "examples/product/ugly_decks/product_launch_ugly.pptx"
+A, B, T = "发布周期压缩 25%", "上线成功率目标 99.5%", "发布目标与节奏"
+AT, CT = "25%", "99.5%"
+REPLY = ('{"title":"25%","elements":[{"kind":"bullets","items":["25%"]},'
+         '{"kind":"callout","text":"99.5%"}],"notes":"备注"}')
 
 
-class _Fake:
+class Fake:
     def __init__(self, response="", exc=None):
         self.response, self.exc, self.calls = response, exc, 0
 
@@ -29,40 +25,75 @@ class _Fake:
         return self.response
 
 
-def test_llm_opt_in_and_archive(tmp_path):
-    src = _src(tmp_path)
-    reply = ('{"title":"改写标题","elements":[{"kind":"bullets","items":["要点"]},'
-             '{"kind":"callout","text":"结论"}]}')
-    got = outline_from_pptx(src, semantic_llm=True, llm_backend=_Fake(reply))
-    slide = got.outline.slides[1]
-    assert slide.title == "改写标题"
-    assert [e.kind for e in slide.elements] == ["bullets", "callout"]
-    assert "原文：" in slide.notes and "下降 35%" in slide.notes
-    assert got.semantic_stats["llm"]["applied"] == 1
+def u(t, o=0):
+    return cs.SemanticUnit("s", "text", o, 0, t, 20.0, 1.0, 1.0, 6.0, 0.5)
 
 
-def test_llm_bad_json_and_timeout(tmp_path):
-    src = _src(tmp_path)
-    bad = outline_from_pptx(src, semantic_llm=True, llm_backend=_Fake("not-json"))
-    timed = outline_from_pptx(src, semantic_llm=True, llm_backend=_Fake(exc=TimeoutError()))
-    assert bad.outline.slides[1].title == timed.outline.slides[1].title == "核心发现"
-    assert any("json_invalid" in w for w in bad.semantic_warnings)
-    assert any("llm_fallback(timeout)" in w for w in timed.semantic_warnings)
+def run(us, rp, ls=()):
+    return rec(us, slide_index=2, slide_width=13.333, slide_height=7.5, title=T,
+               kicker="", raw_lines=list(ls), llm_enabled=True,
+               llm_backend=Fake(json.dumps(rp, ensure_ascii=False)))
 
 
-def test_llm_exception_fallback(tmp_path):
-    src = _src(tmp_path)
-    broken = outline_from_pptx(
-        src, semantic_llm=True, llm_backend=_Fake(exc=RuntimeError("down")))
-    assert broken.outline.slides[1].title == "核心发现"
-    assert broken.semantic_stats["llm"]["fallback"] >= 1
-    assert any("request_error_RuntimeError" in w for w in broken.semantic_warnings)
+def test_llm_ok_archive_groups_trim():
+    f = Fake(REPLY)
+    g = co.outline_from_pptx(SRC, semantic_llm=True, llm_backend=f)
+    sl = g.outline.slides[1]
+    assert f.calls == 4 and g.outline.slides[0].role == "cover"
+    assert sl.title == AT and [e.kind for e in sl.elements] == ["bullets", "callout"]
+    assert all(x in sl.notes for x in ("原文：", A, "备注"))
+    assert g.semantic_stats["llm"]["applied"] == 1
+    us = [u(A), u(B, 1)]
+    r = run(us, json.loads(REPLY), [A, B])
+    assert r.element_units == ((0,), (1,))
+    m = merge("原文：A", r.llm_notes)
+    assert "备注" in m and merge(m, "备注") == m
+    assert len(merge("", "x" * 900)) <= 610
+    lv = "字" * 26 + " 25%"
+    tr = run([u(lv), u(B, 1)], {"title": AT, "elements": [
+        {"kind": "cards", "pairs": [{"label": AT, "value": lv} for _ in range(5)]},
+        {"kind": "callout", "text": B}]}, [lv, B])
+    assert tr.stats["llm_status"] == "applied" and tr.block_counts == {"cards": 5, "callout": 1}
+    assert tr.stats["trimmed_units"] >= 1 and lv in "\n".join(tr.archive_lines)
 
 
-def test_llm_offline_default(tmp_path):
-    src = _src(tmp_path)
-    off = _Fake("unused")
-    default = outline_from_pptx(src, llm_backend=off)
-    assert off.calls == 0 and default.semantic_stats["llm"]["enabled"] is False
-    unavailable = outline_from_pptx(src, semantic_llm=True)
-    assert unavailable.semantic_stats["llm"]["error_code"] == "llm_unavailable"
+def test_llm_fallbacks():
+    for kw, needle in (({"response": "not-json"}, "json_invalid"),
+                       ({"exc": TimeoutError()}, "llm_fallback(timeout)"),
+                       ({"exc": RuntimeError()}, "request_error_RuntimeError")):
+        g = co.outline_from_pptx(SRC, semantic_llm=True, llm_backend=Fake(**kw))
+        assert g.outline.slides[1].title == T and any(needle in w for w in g.semantic_warnings)
+    off = Fake("x")
+    d = co.outline_from_pptx(SRC, llm_backend=off)
+    llm = d.semantic_stats["llm"]
+    assert off.calls == 0 and llm["enabled"] is False and llm["error_code"] == ""
+    un = co.outline_from_pptx(SRC, semantic_llm=True)
+    llm = un.semantic_stats["llm"]
+    assert llm["error_code"] == "llm_unavailable" and llm["fallback"] == 1
+    assert un.warnings.count("llm_unavailable") == 1
+
+
+def test_llm_grounding_guard_capacity():
+    us = [u(A), u(B, 1)]
+    for reply in ({"title": "57%", "elements": [{"kind": "bullets", "items": ["57%"]}]},
+                  {"title": AT, "elements": [{"kind": "bullets", "items": ["NewRAG " + AT]}]}):
+        r = run(us, reply, [A, B])
+        assert r.stats["llm_reason"] == "ungrounded_output"
+    b = Fake("{}")
+    e = rec([], slide_index=1, slide_width=13.333, slide_height=7.5, title="C", kicker="",
+            llm_enabled=True, llm_backend=b)
+    assert b.calls == 0 and not e.elements
+    assert e.title == "C" and e.stats["llm_reason"] == "no_source"
+    ps = [{"label": AT, "value": CT} for _ in range(6)]
+    c = run(us, {"title": AT, "elements": [
+        {"kind": "cards", "pairs": ps}, {"kind": "callout", "text": CT}]}, [A, B])
+    assert c.stats["llm_reason"] == "capacity_exceeded"
+
+
+def test_llm_codes_warnings():
+    assert resolve(None, enabled=False) == (None, "")
+    m = object()
+    assert resolve(m, enabled=True) == (m, "")
+    assert resolve(None, enabled=True) == (None, "llm_unavailable")
+    line = warn(3, {"llm_status": "\n" * 100, "llm_reason": " " * 250})[0]
+    assert len(line) < 260 and " " not in line.split(": ", 1)[1] and "\n" not in line
