@@ -32,9 +32,6 @@ SEMANTIC_ENGINE_VERSION = "1.0.0"
 MAX_BULLETS = 4
 
 
-MAX_TITLE_CHARS = 120
-
-
 MAX_ITEM_CHARS = 300
 
 
@@ -2557,10 +2554,6 @@ class _Reject(Exception):
     pass
 
 
-def _norm_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
-
-
 def is_llm_enabled(explicit: bool | None) -> bool:
     return bool(explicit) if explicit is not None else False
 
@@ -2570,16 +2563,14 @@ def resolve_llm_backend(
 ) -> tuple[Any | None, str | None]:
     if not enabled:
         return None, None
-    if explicit_backend is not None:
-        return explicit_backend, None
-    return None, "llm_unavailable"
+    return (explicit_backend, None) if explicit_backend is not None else (None, "llm_unavailable")
 
 
 def _txt(value: Any, code: str, n: int | None = None, w: int | None = None,
          empty: bool = False) -> str:
     if not isinstance(value, str):
         raise _Reject("schema_invalid")
-    text = _norm_text(value)
+    text = re.sub(r"\s+", " ", value).strip()
     if (not text and not empty) or (n is not None and len(text) > n) or (
         w is not None and _display_width(text) > w
     ):
@@ -2593,7 +2584,7 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
             "title", "kicker", "elements", "notes"
         }:
             raise _Reject("schema_invalid")
-        title = _txt(payload.get("title", ""), "title_invalid", n=MAX_TITLE_CHARS)
+        title = _txt(payload.get("title", ""), "title_invalid", n=120)
         kicker = _txt(payload.get("kicker", ""), "schema_invalid", n=80, empty=True)
         notes = _txt(payload.get("notes", ""), "schema_invalid", n=600, empty=True)
         raw = payload.get("elements")
@@ -2615,7 +2606,7 @@ def _allowed_llm_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | N
                 vals = it.get(key)
                 if not isinstance(vals, list) or not vals:
                     raise _Reject("schema_invalid")
-                t = _txt(it.get("title", ""), "title_invalid", n=MAX_TITLE_CHARS, empty=True)
+                t = _txt(it.get("title", ""), "title_invalid", n=120, empty=True)
                 if kind == "cards":
                     ps: list[dict[str, str]] = []
                     for pair in vals:
@@ -2670,11 +2661,11 @@ def _build_llm_prompt(
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return (
-        "把源页碎片文本重构为 16:9 投影语义大纲，只输出 JSON 对象。"
-        "字段：title:str,kicker:str,elements:[cards|bullets|callout],notes:str；"
-        "cards:{kind,pairs:[{label,value,note?}]};bullets:{kind,items:[str]};"
-        "callout:{kind,text} 必须最后；保留数字/单位/百分比/英文术语/路径，禁止编造。"
-        f"源页信息：{blob}"
+        "重构源页为 16:9 投影语义大纲，只输出 JSON。"
+        "字段:title,kicker,elements[cards|bullets|callout],notes;"
+        "cards:{kind,pairs:[{label,value,note?}]};bullets:{kind,items};"
+        "callout:{kind,text}须最后;保留数字/单位/百分比/英文术语/路径，禁止编造。"
+        f"源页:{blob}"
     )
 
 
@@ -2682,15 +2673,11 @@ def _extract_llm_json(raw: Any) -> Any | None:
     if not isinstance(raw, str):
         return None
     text = raw.strip()
-    if text.startswith("```"):
-        text = "\n".join(x for x in text.splitlines() if "```" not in x).strip()
-    candidates = (text, text[text.find("{") : text.rfind("}") + 1]
-                  if "{" in text and "}" in text else "")
-    for candidate in candidates:
+    for candidate in (text, text[text.find("{") : text.rfind("}") + 1]):
         try:
             return json.loads(candidate)
         except Exception:
-            continue
+            pass
     return None
 
 

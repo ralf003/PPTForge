@@ -1669,7 +1669,7 @@ def outline_from_pptx(
     effective_llm = bool(llm_on and resolved_backend is not None)
     report = _Report()
     if llm_on and llm_error_code:
-        report.warn(f"语义重构：LLM 后端不可用，回退确定性结果（{llm_error_code}）")
+        report.warn(f"语义重构：LLM 后端不可用（{llm_error_code}）")
     mapped: list[_MappedSlide] = []
     total = len(ir.slides)
     for position, source_slide in enumerate(ir.slides):
