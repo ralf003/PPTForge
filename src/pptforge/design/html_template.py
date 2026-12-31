@@ -1287,9 +1287,9 @@ def _diagram_style(ctx: _Context, spec: DiagramSpec, *, compact: bool = False) -
         node_max_w = max(node_min_w, ctx.col(2))
         node_max_h = max(ctx.type_px["body"] * 2, caption * 2)
     else:
-        node_min_w = max(ctx.col(1), caption * 4)
+        node_min_w = max(ctx.col(1), body_px * 2)
         node_max_w = max(node_min_w, ctx.col(3))
-        node_max_h = max(ctx.type_px["body"] * 3, caption * 3)
+        node_max_h = max(body_px * 4, caption * 3)
         node_pad = max(1, ctx.spx("xs"))
         group_pad = max(1, ctx.spx("xs"))
         node_gap = max(1, ctx.spx("sm"))
@@ -1451,12 +1451,12 @@ class _BaseStyle:
         self, text: str, width: float, max_h: float, max_px: int, min_px: int,
         line_height: float,
     ) -> tuple[str, int, float]:
-        if not text.strip():
+        if not text.strip() or max_h <= 0:
             return "", max_px, 0.0
         floor_px = max(1, min(min_px, max_px))
-        size = self.fit(text, width, max_h, max_px, floor_px, line_height)
         if floor_px * line_height > max_h + 0.01:
             return "", floor_px, 0.0
+        size = self.fit(text, width, max_h, max_px, floor_px, line_height)
         line = text
         if self.est(line, width, size, line_height) > max_h + 0.01:
             lo, hi = 0, len(line)
@@ -1478,14 +1478,19 @@ class _BaseStyle:
             return "", size, 0.0
         return line, size, height
 
-    def _single_bullet(self, s, element, x, y, w, h, role):
-        text = "；".join(i.strip() for i in element.items if i.strip())
-        if not text:
+    def _single_bullet(self, s, element, x, y, w, h, role, valign="top"):
+        parts = [f"{i + 1:02d} {item.strip()}" for i, item in enumerate(element.items)
+                 if item.strip()]
+        if not parts:
             return
-        d, z, th = self._fit_text_box(text, w, h, self.type["body"], self.type["footnote"], 1.4)
+        inset = self.d(14)
+        tx, tw = x + inset, max(1.0, w - 2 * inset)
+        d, z, th = self._fit_text_box(
+            "\n".join(parts), tw, h, self.type["body"], self.type["footnote"], 1.4
+        )
         if d and th > 0:
-            s.text(x, y, w, th, d, font="body", size=z, color="ink",
-                   weight=self.weights["body"], line_height=1.4, role=role)
+            s.text(tx, y, tw, h, d, font="body", size=z, color="ink",
+                   weight=self.weights["body"], line_height=1.4, valign=valign, role=role)
 
     def _split_quote_clause(self, text: str) -> str:
         if "\n" in text:
@@ -3161,39 +3166,46 @@ class _BaseStyle:
                     color="on_accent" if first else "ink", weight=W["label"],
                     align="center", valign="middle", line_height=1.1, role="timeline-step",
                 )
-                nh = (
+                gap = self.d(4)
+                ltext, lsize, lheight = self._fit_text_box(
+                    pair.label, tw, min(lh, row_h), T["caption"], T["footnote"], 1.2
+                )
+                rem = max(0.0, row_h - (lheight + gap if ltext else 0.0))
+                ncap = (
                     min(row_h * 0.28, self.est(pair.note, tw, T["footnote"], 1.3) + 2)
                     if pair.note else 0.0
                 )
-                vh = max(
-                    1.0, row_h - lh - self.d(4) - (nh + self.d(4) if pair.note else 0.0)
-                )
+                ntext, nh_used = "", 0.0
+                if pair.note and rem > gap:
+                    ntext, _, nh_used = self._fit_text_box(
+                        pair.note, tw, min(ncap, rem - gap), T["footnote"], T["footnote"], 1.3
+                    )
+                vmax = max(0.0, rem - (gap + nh_used if ntext else 0.0))
                 vtext, vs, va = self._fit_text_box(
-                    pair.value, tw, vh, T["body"], T["footnote"], 1.32
+                    pair.value, tw, vmax, T["body"], T["footnote"], 1.32
                 )
-                block_h = lh + self.d(4) + va + (nh + self.d(4) if pair.note else 0.0)
+                if not vtext and ntext:
+                    ntext, nh_used = "", 0.0
+                    vtext, vs, va = self._fit_text_box(
+                        pair.value, tw, rem, T["body"], T["footnote"], 1.32
+                    )
+                block_h = min(
+                    row_h, (lheight + gap if ltext else 0.0) + va
+                    + (gap + nh_used if ntext else 0.0)
+                )
                 top = cy - block_h / 2.0
-                s.text(
-                    tx, top, tw, lh, pair.label, font="mono",
-                    size=self.fit(
-                        pair.label, tw, lh, T["caption"], T["footnote"], 1.2,
-                        single_line=True,
-                    ),
-                    color="ink", weight=W["label"], line_height=1.2,
-                    role="timeline-time",
-                )
+                if ltext:
+                    s.text(tx, top, tw, lheight, ltext, font="mono", size=lsize,
+                           color="ink", weight=W["label"], line_height=1.2,
+                           role="timeline-time")
                 if vtext and va > 0:
-                    s.text(
-                        tx, top + lh + self.d(4), tw, va, vtext, font="body", size=vs,
-                        color="ink", weight=W["body"], line_height=1.32,
-                        role="timeline-body",
-                    )
-                if pair.note:
-                    s.text(
-                        tx, top + lh + self.d(4) + va + self.d(4), tw, nh, pair.note,
-                        font="mono", size=T["footnote"], color="muted",
-                        weight=W["body"], line_height=1.3, role="timeline-note",
-                    )
+                    s.text(tx, top + (lheight + gap if ltext else 0.0), tw, va, vtext,
+                           font="body", size=vs, color="ink", weight=W["body"],
+                           line_height=1.32, role="timeline-body")
+                if ntext and nh_used > 0:
+                    s.text(tx, top + (lheight + gap if ltext else 0.0) + va + gap, tw,
+                           nh_used, ntext, font="mono", size=T["footnote"], color="muted",
+                           weight=W["body"], line_height=1.3, role="timeline-note")
 
     def _timeline_cell(
         self,
@@ -4040,7 +4052,7 @@ class _EditorialStyle(_BaseStyle):
         col_w = (w - col_gap * (cols - 1)) / cols
         row_h = h / rows
         if row_h - self.d(8) < self.type["footnote"] * 1.4 + 2:
-            self._single_bullet(s, element, x, y, w, h, "bullet")
+            self._single_bullet(s, element, x, y, w, h, "bullet", "middle" if centered else "top")
             return
         for idx, item in enumerate(element.items):
             col = idx // rows

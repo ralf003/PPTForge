@@ -448,17 +448,39 @@ def _shrink_floor_px(base: int) -> int:
     return max(1, min(base, max(26, base * 3 // 4)))
 
 
+def _clip_lines(text: str, lw: float, lh: float, size: int, lh_mul: float) -> list[str]:
+    if size * lh_mul > lh + 0.51:
+        return []
+    wrap = _wrap_text(text, lw, size)
+    cap = max(1, int((lh + 0.51) / (size * lh_mul)))
+    lines = wrap[:cap] if wrap else []
+    if not lines:
+        return []
+    tail = lines[-1]
+    while tail and _width(tail + "…", size) > lw + 0.01:
+        tail = tail[:-1]
+    ell = "…" if _width("…", size) <= lw + 0.01 else ""
+    lines[-1] = tail + ell if tail else ell
+    return lines if lines[-1] else []
+
+
 def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> DiagramText:
     pad = float(style.node_pad)
     cw, ch = box.w - 2 * pad, box.h - 2 * pad
     if ch <= 0:
         _fail("node text overflow", "nodes")
-    lines, size = _fit_lines(
-        node.label, cw, ch, style.label_px, _shrink_floor_px(style.label_px)
-    )
+    min_px = _shrink_floor_px(style.label_px)
+    lines, size = _fit_lines(node.label, cw, ch, style.label_px, min_px)
     label_h = len(lines) * size * 1.22
-    if label_h > ch + 0.51 or any(_width(line, size) > cw + 0.01 for line in lines):
-        _fail("label overflow", "nodes")
+    if not lines or label_h > ch + 0.51 or any(_width(line, size) > cw + 0.01 for line in lines):
+        size = min_px
+        head = node.label.strip()[:1]
+        if not head or _width(head, size) > cw + 0.01:
+            _fail("label overflow", "nodes")
+        lines = _clip_lines(node.label, cw, ch, size, 1.22)
+        label_h = len(lines) * size * 1.22
+        if not lines or label_h > ch + 0.51:
+            _fail("label overflow", "nodes")
     top = box.y + (box.h - label_h) / 2.0
     return DiagramText(
         box.x + pad, top, cw, label_h, "\n".join(lines),
@@ -690,19 +712,7 @@ def layout_diagram(
         th = len(lines) * size * 1.2
         if th > lh + 0.51 or any(_width(line, size) > lw + 0.01 for line in lines):
             size = min_px
-            if size * 1.2 > lh + 0.51:
-                lines = []
-            else:
-                lines = _wrap_text(g.label, lw, size)
-                lines = lines[:max(1, int((lh + 0.01) / (size * 1.2)))]
-                if lines:
-                    tail = lines[-1]
-                    while tail and _width(tail + "…", size) > lw + 0.01:
-                        tail = tail[:-1]
-                    ell = "…" if _width("…", size) <= lw + 0.01 else ""
-                    lines[-1] = tail + ell if tail else ell
-                    if not lines[-1]:
-                        lines = []
+            lines = _clip_lines(g.label, lw, lh, size, 1.2)
             th = len(lines) * size * 1.2
         if lines:
             texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
