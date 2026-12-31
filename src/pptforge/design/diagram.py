@@ -448,9 +448,8 @@ def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> Diagra
     cw, ch = box.w - 2 * pad, box.h - 2 * pad
     if ch <= 0:
         _fail("node text overflow", "nodes")
-    lines, size = _fit_lines(
-        node.label, cw, ch, style.label_px, max(1, style.label_px)
-    )
+    min_px = min(style.label_px, max(26, style.label_px * 3 // 4))
+    lines, size = _fit_lines(node.label, cw, ch, style.label_px, min_px)
     label_h = len(lines) * size * 1.22
     if label_h > ch + 0.51 or any(_width(line, size) > cw + 0.01 for line in lines):
         _fail("label overflow", "nodes")
@@ -680,9 +679,11 @@ def layout_diagram(
     texts: list[DiagramText] = []
     for g, gb in zip(spec.groups, gbs, strict=True):
         lw, lh = max(4.0, gb.w - 2 * channel), max(4.0, band - 2 * channel)
-        lines, size = _fit_lines(g.label, lw, lh, st.group_px,
-                                 max(1, st.group_px), 1.2, True)
+        min_px = min(st.group_px, max(26, st.group_px * 3 // 4))
+        lines, size = _fit_lines(g.label, lw, lh, st.group_px, min_px, 1.2, True)
         th = len(lines) * size * 1.2
+        if th > lh + 0.51:
+            _fail("group label overflow", "groups")
         texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
                                  "\n".join(lines), "diagram-group-label", size, group_id=g.id))
     by_id = {n.id: n for n in spec.nodes}
