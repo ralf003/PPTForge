@@ -301,12 +301,12 @@ def test_cover_title_word_wrap_preserves_tokens_and_fits() -> None:
             assert title.y + title.h <= top + max_h + 0.01
 
 
-def test_fit_text_box_tiny_height_returns_empty_and_statement_skips_zero() -> None:
+def test_fit_text_box_tiny_height_keeps_bounded_text_and_statement_draws() -> None:
     style = _ctx_style()
     shown, _, shown_h = style._fit_text_box(
         "很长的文本", 40.0, 5.0, style.type["caption"], style.type["footnote"], 1.2
     )
-    assert shown == "" and shown_h == 0.0
+    assert shown and shown_h > 0.0
     canvas = _cv()
     style.statement_split(
         canvas,
@@ -319,14 +319,14 @@ def test_fit_text_box_tiny_height_returns_empty_and_statement_skips_zero() -> No
             LabelValue(label="标签三", value="值", note="注释"),
             LabelValue(label="标签四", value="值", note="注释"),
         )),
-        100.0, 100.0, 420.0, 280.0,
+        100.0, 100.0, 420.0, 360.0,
     )
     ledger = [
         t for t in canvas.texts
         if t.role in ("statement-split-label", "statement-split-value", "statement-split-note")
     ]
-    assert ledger
+    assert len(ledger) == 12
     for item in ledger:
-        assert item.h > 0.0
-        assert item.y + item.h <= 100.0 + 280.0 + 0.01
+        assert item.text.strip() and item.h > 0.0
+        assert item.y + item.h <= 100.0 + 360.0 + 0.01
         assert style.est(item.text, item.w, item.size_px, item.line_height) <= item.h + 0.01

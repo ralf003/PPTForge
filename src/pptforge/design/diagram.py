@@ -443,13 +443,20 @@ def _runs(nodes: Sequence[DiagramNode]) -> list[list[DiagramNode]]:
     return runs
 
 
+def _shrink_floor_px(base: int) -> int:
+    base = max(1, base)
+    target = max(26, base * 3 // 4) if base > 26 else base * 3 // 4
+    return max(1, min(target, base - 1 if base > 1 else 1))
+
+
 def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> DiagramText:
     pad = float(style.node_pad)
     cw, ch = box.w - 2 * pad, box.h - 2 * pad
     if ch <= 0:
         _fail("node text overflow", "nodes")
-    min_px = min(style.label_px, max(26, style.label_px * 3 // 4))
-    lines, size = _fit_lines(node.label, cw, ch, style.label_px, min_px)
+    lines, size = _fit_lines(
+        node.label, cw, ch, style.label_px, _shrink_floor_px(style.label_px)
+    )
     label_h = len(lines) * size * 1.22
     if label_h > ch + 0.51 or any(_width(line, size) > cw + 0.01 for line in lines):
         _fail("label overflow", "nodes")
@@ -679,13 +686,27 @@ def layout_diagram(
     texts: list[DiagramText] = []
     for g, gb in zip(spec.groups, gbs, strict=True):
         lw, lh = max(4.0, gb.w - 2 * channel), max(4.0, band - 2 * channel)
-        min_px = min(st.group_px, max(26, st.group_px * 3 // 4))
+        min_px = _shrink_floor_px(st.group_px)
         lines, size = _fit_lines(g.label, lw, lh, st.group_px, min_px, 1.2, True)
         th = len(lines) * size * 1.2
-        if th > lh + 0.51:
-            _fail("group label overflow", "groups")
-        texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
-                                 "\n".join(lines), "diagram-group-label", size, group_id=g.id))
+        if th > lh + 0.51 or any(_width(line, size) > lw + 0.01 for line in lines):
+            size = min_px
+            if size * 1.2 > lh + 0.51:
+                lines = []
+            else:
+                lines = _wrap_text(g.label, lw, size)
+                lines = lines[:max(1, int((lh + 0.01) / (size * 1.2)))]
+                tail = lines[-1]
+                while tail and _width(tail + "…", size) > lw + 0.01:
+                    tail = tail[:-1]
+                lines[-1] = tail + "…" if tail else ("…" if _width("…", size) <= lw + 0.01 else "")
+                if not lines[-1]:
+                    lines = []
+            th = len(lines) * size * 1.2
+        if lines:
+            texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
+                                     "\n".join(lines), "diagram-group-label", size,
+                                     group_id=g.id))
     by_id = {n.id: n for n in spec.nodes}
     for b in boxes:
         texts.append(_fit_node(by_id[b.node_id], b, st))
