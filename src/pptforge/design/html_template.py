@@ -26,7 +26,7 @@ import re
 import tempfile
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Self
 
@@ -43,6 +43,7 @@ from pptforge.design.html_templates import (
 )
 from pptforge.design.models import DesignModel
 from pptforge.design.stylepacks import StylePack, get_stylepack
+from pptforge.design.template_master import normalize_master_blueprint
 from pptforge.design.tokens import (
     PALETTE_KEYS,
     TYPE_SCALE_KEYS,
@@ -1050,6 +1051,7 @@ class BrandInjection:
     canvas_reason: str | None
     metadata: dict[str, Any]
     warnings: tuple[str, ...]
+    master: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1086,6 +1088,7 @@ class BrandInjection:
             "warnings": [
                 _sanitize_report_fragment(item) for item in self.warnings
             ],
+            "master": self.master,
         }
         cleaned = sanitize_json_value(payload, "brand_injection")
         if not isinstance(cleaned, dict):
@@ -6809,6 +6812,7 @@ def _extract_brand_payload(brand_tokens: Any) -> dict[str, Any] | None:
                 if isinstance(value, str)
                 else value
             )
+    master_raw = raw_meta.get("master") if isinstance(raw_meta, Mapping) else None
     return {
         "origin": origin,
         "palette": palette_raw if isinstance(palette_raw, Mapping) else None,
@@ -6816,6 +6820,7 @@ def _extract_brand_payload(brand_tokens: Any) -> dict[str, Any] | None:
         "canvas_width_in": canvas_width,
         "canvas_height_in": canvas_height,
         "metadata": metadata,
+        "master": master_raw if isinstance(master_raw, Mapping) else None,
     }
 
 
@@ -7157,6 +7162,89 @@ def _resolve_brand_canvas(
     return width, height, True, None
 
 
+def _validate_master_colors(
+    master: dict[str, Any], palette: Mapping[str, str], warnings: list[str]
+) -> None:
+    def ok(color: str) -> bool:
+        return (
+            contrast_ratio(color, palette["ink"]) + 1e-9 >= 4.5
+            and contrast_ratio(color, palette["muted"]) + 1e-9 >= 4.5
+        )
+
+    bg = master.get("background")
+    if bg and not ok("#" + bg):
+        master["background"] = None
+        warnings.append("模板母版背景对比度不足，已回退内置背景")
+    for role, entry in master.get("roles", {}).items():
+        color = entry.get("background")
+        if color and not ok("#" + color):
+            entry.pop("background", None)
+            warnings.append(f"模板版式 {role} 背景对比度不足，已回退母版/内置背景")
+
+
+def _hex_literal(color: str) -> str:
+    return color if color.startswith("#") else "#" + color
+
+
+def _apply_master_inheritance(layouts: Sequence[_SlideCanvas], ctx: _Context) -> None:
+    master = ctx.brand.master
+    if not master:
+        return
+    typo = master.get("typography", {})
+    for canvas in layouts:
+        entry = master.get("roles", {}).get(canvas.bridge_role, {})
+        bg = entry.get("background") or master.get("background")
+        if bg:
+            canvas.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
+                         fill=_hex_literal(bg), role="brand-background", kind_hint="rect")
+        effective_bg = _hex_literal(bg) if bg else _hex_literal(ctx.palette["background"])
+        logo = entry.get("logo") or master.get("logo")
+        if isinstance(logo, Mapping):
+            _add_master_logo(canvas, logo, ctx)
+        title_color = typo.get("title")
+        body_color = typo.get("body")
+        emphasis = typo.get("emphasis")
+        new_texts = []
+        for text in canvas.texts:
+            color = text.color
+            if text.role == "title" and title_color:
+                lit = _hex_literal(title_color)
+                if contrast_ratio(lit, effective_bg) + 1e-9 >= 4.5:
+                    color = lit
+            elif body_color and text.color in ("ink", "muted"):
+                lit = _hex_literal(body_color)
+                if contrast_ratio(lit, effective_bg) + 1e-9 >= 4.5:
+                    color = lit
+            elif emphasis and text.color in ("accent", "accent_alt"):
+                lit = _hex_literal(emphasis)
+                if contrast_ratio(lit, effective_bg) + 1e-9 >= 4.5:
+                    color = lit
+            new_texts.append(text if color == text.color else replace(text, color=color))
+        canvas.texts = new_texts
+
+
+def _add_master_logo(canvas: _SlideCanvas, logo: Mapping[str, Any], ctx: _Context) -> None:
+    x, y = float(logo["x"]) * HTML_DECK_WIDTH_PX, float(logo["y"]) * HTML_DECK_HEIGHT_PX
+    w, h = float(logo["w"]) * HTML_DECK_WIDTH_PX, float(logo["h"]) * HTML_DECK_HEIGHT_PX
+    if logo.get("kind") == "placeholder":
+        canvas.shape(x, y, w, h, stroke=ctx.palette["rule"], stroke_px=2.0,
+                     radius_px=8.0, role="brand-logo-placeholder", kind_hint="rounded_rect")
+        return
+    kind = str(logo.get("shape_kind", "rect"))
+    fill = _hex_literal(str(logo["fill"])) if logo.get("fill") else None
+    line = _hex_literal(str(logo["line"])) if logo.get("line") else None
+    if kind == "line":
+        canvas.line(x, y, x + w, y + h, line or fill or ctx.palette["rule"],
+                    max(1.0, float(logo.get("line_width_pt", 1.0)) * ctx.px_per_pt),
+                    dashed=bool(logo.get("dashed", False)), role="brand-logo-line")
+        return
+    radius = min(w, h) * (0.5 if kind == "circle" else (0.12 if kind == "rounded_rect" else 0.0))
+    canvas.shape(x, y, w, h, fill=fill, stroke=line,
+                 stroke_px=max(0.0, float(logo.get("line_width_pt", 0.0)) * ctx.px_per_pt),
+                 dashed=bool(logo.get("dashed", False)), radius_px=radius,
+                 role="brand-logo", kind_hint=kind)
+
+
 def _resolve_brand_style(
     style_id: str,
     template: HtmlTemplate,
@@ -7349,6 +7437,18 @@ def _resolve_brand_style(
         if payload is not None and override_canvas is None:
             warnings.append("品牌 tokens 未提供画布尺寸，使用默认画布")
 
+    master = (
+        normalize_master_blueprint(payload.get("master"))
+        if payload is not None and payload.get("master") is not None
+        else {}
+    )
+    if master:
+        _validate_master_colors(master, palette, warnings)
+        limits = master.get("limitations") or []
+        if "picture_logo_safe_degrade" in limits:
+            warnings.append("模板/源稿 Logo 为图片：未嵌入源图/SVG，按可编辑占位框安全降级")
+        if "background_image_unsupported" in limits:
+            warnings.append("模板/源稿背景图为图片：当前仅支持纯色背景，已回退内置背景")
     deduped_warnings = tuple(
         dict.fromkeys(
             _sanitize_report_fragment(item) for item in warnings if item.strip()
@@ -7370,6 +7470,7 @@ def _resolve_brand_style(
         canvas_reason=canvas_reason,
         metadata=metadata,
         warnings=deduped_warnings,
+        master=master,
     )
 
 
@@ -7445,6 +7546,8 @@ def _css_font_stack(families: Sequence[str]) -> str:
 
 
 def _color_var(token: str) -> str:
+    if token.startswith("#"):
+        return token
     if token not in PALETTE_KEYS:
         raise DesignValidationError(f"未知 palette token {token!r}", field="color")
     return f"var(--color-{token.replace('_', '-')})"
@@ -7757,6 +7860,7 @@ def _build_layouts(
     layouts = [
         renderer.render_slide(slide, index, total) for index, slide in enumerate(outline.slides)
     ]
+    _apply_master_inheritance(layouts, ctx)
     return ctx, layouts
 
 
@@ -7879,7 +7983,7 @@ def render_html_deck(
 
 def _canvas_to_snapshot_page(canvas: _SlideCanvas, ctx: _Context) -> dict[str, Any]:
     def hex_color(token: str) -> str:
-        return ctx.palette[token].upper()
+        return token.upper() if token.startswith("#") else ctx.palette[token].upper()
 
     shapes: list[dict[str, Any]] = []
     for shape in canvas.shapes:
@@ -7896,7 +8000,11 @@ def _canvas_to_snapshot_page(canvas: _SlideCanvas, ctx: _Context) -> dict[str, A
                 "line_width_px": (shape.stroke_px if shape.stroke else 1.0),
                 "dashed": shape.dashed,
                 "radius_px": shape.radius_px,
-                "kind": "rect",
+                "kind": (
+                    shape.kind_hint
+                    if shape.kind_hint in ("rect", "rounded_rect", "circle", "pill")
+                    else "rect"
+                ),
                 "shadow": False,
             }
         )
