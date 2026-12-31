@@ -7162,87 +7162,69 @@ def _resolve_brand_canvas(
     return width, height, True, None
 
 
-def _validate_master_colors(
-    master: dict[str, Any], palette: Mapping[str, str], warnings: list[str]
-) -> None:
-    def ok(color: str) -> bool:
-        return (
-            contrast_ratio(color, palette["ink"]) + 1e-9 >= 4.5
-            and contrast_ratio(color, palette["muted"]) + 1e-9 >= 4.5
-        )
-
-    bg = master.get("background")
-    if bg and not ok("#" + bg):
+def _validate_master_colors(master, palette, warnings) -> None:
+    def ok(c):
+        return contrast_ratio(c, palette["ink"]) + 1e-9 >= 4.5 and contrast_ratio(
+            c, palette["muted"]
+        ) + 1e-9 >= 4.5
+    if master.get("background") and not ok("#" + master["background"]):
         master["background"] = None
         warnings.append("模板母版背景对比度不足，已回退内置背景")
     for role, entry in master.get("roles", {}).items():
-        color = entry.get("background")
-        if color and not ok("#" + color):
-            entry.pop("background", None)
+        if entry.get("background") and not ok("#" + entry["background"]):
+            entry.pop("background")
             warnings.append(f"模板版式 {role} 背景对比度不足，已回退母版/内置背景")
 
 
-def _hex_literal(color: str) -> str:
-    return color if color.startswith("#") else "#" + color
-
-
-def _apply_master_inheritance(layouts: Sequence[_SlideCanvas], ctx: _Context) -> None:
+def _apply_master_inheritance(layouts, ctx) -> None:
     master = ctx.brand.master
     if not master:
         return
     typo = master.get("typography", {})
-    for canvas in layouts:
-        entry = master.get("roles", {}).get(canvas.bridge_role, {})
+    for cv in layouts:
+        entry = master.get("roles", {}).get(cv.bridge_role, {})
         bg = entry.get("background") or master.get("background")
         if bg:
-            canvas.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
-                         fill=_hex_literal(bg), role="brand-background", kind_hint="rect")
-        effective_bg = _hex_literal(bg) if bg else _hex_literal(ctx.palette["background"])
+            cv.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
+                     fill="#" + bg, role="brand-background")
+        eff = "#" + bg if bg else "#" + ctx.palette["background"]
         logo = entry.get("logo") or master.get("logo")
         if isinstance(logo, Mapping):
-            _add_master_logo(canvas, logo, ctx)
-        title_color = typo.get("title")
-        body_color = typo.get("body")
-        emphasis = typo.get("emphasis")
-        new_texts = []
-        for text in canvas.texts:
-            color = text.color
-            if text.role == "title" and title_color:
-                lit = _hex_literal(title_color)
-                if contrast_ratio(lit, effective_bg) + 1e-9 >= 4.5:
-                    color = lit
-            elif body_color and text.color in ("ink", "muted"):
-                lit = _hex_literal(body_color)
-                if contrast_ratio(lit, effective_bg) + 1e-9 >= 4.5:
-                    color = lit
-            elif emphasis and text.color in ("accent", "accent_alt"):
-                lit = _hex_literal(emphasis)
-                if contrast_ratio(lit, effective_bg) + 1e-9 >= 4.5:
-                    color = lit
-            new_texts.append(text if color == text.color else replace(text, color=color))
-        canvas.texts = new_texts
-
-
-def _add_master_logo(canvas: _SlideCanvas, logo: Mapping[str, Any], ctx: _Context) -> None:
-    x, y = float(logo["x"]) * HTML_DECK_WIDTH_PX, float(logo["y"]) * HTML_DECK_HEIGHT_PX
-    w, h = float(logo["w"]) * HTML_DECK_WIDTH_PX, float(logo["h"]) * HTML_DECK_HEIGHT_PX
-    if logo.get("kind") == "placeholder":
-        canvas.shape(x, y, w, h, stroke=ctx.palette["rule"], stroke_px=2.0,
-                     radius_px=8.0, role="brand-logo-placeholder", kind_hint="rounded_rect")
-        return
-    kind = str(logo.get("shape_kind", "rect"))
-    fill = _hex_literal(str(logo["fill"])) if logo.get("fill") else None
-    line = _hex_literal(str(logo["line"])) if logo.get("line") else None
-    if kind == "line":
-        canvas.line(x, y, x + w, y + h, line or fill or ctx.palette["rule"],
-                    max(1.0, float(logo.get("line_width_pt", 1.0)) * ctx.px_per_pt),
-                    dashed=bool(logo.get("dashed", False)), role="brand-logo-line")
-        return
-    radius = min(w, h) * (0.5 if kind == "circle" else (0.12 if kind == "rounded_rect" else 0.0))
-    canvas.shape(x, y, w, h, fill=fill, stroke=line,
-                 stroke_px=max(0.0, float(logo.get("line_width_pt", 0.0)) * ctx.px_per_pt),
-                 dashed=bool(logo.get("dashed", False)), radius_px=radius,
-                 role="brand-logo", kind_hint=kind)
+            x = float(logo["x"]) * HTML_DECK_WIDTH_PX
+            y = float(logo["y"]) * HTML_DECK_HEIGHT_PX
+            w = float(logo["w"]) * HTML_DECK_WIDTH_PX
+            h = float(logo["h"]) * HTML_DECK_HEIGHT_PX
+            if logo.get("kind") == "placeholder":
+                cv.shape(x, y, w, h, stroke=ctx.palette["rule"], stroke_px=2.0,
+                         radius_px=8.0, role="brand-logo-placeholder", kind_hint="rounded_rect")
+            else:
+                kind = str(logo.get("shape_kind", "rect"))
+                fill = "#" + logo["fill"] if logo.get("fill") else None
+                line = "#" + logo["line"] if logo.get("line") else None
+                width = float(logo.get("line_width_pt", 0.0)) * ctx.px_per_pt
+                dashed = bool(logo.get("dashed"))
+                if kind == "line":
+                    cv.line(x, y, x + w, y + h, line or fill or ctx.palette["rule"],
+                            max(1.0, width), dashed=dashed, role="brand-logo-line")
+                else:
+                    factor = 0.5 if kind == "circle" else (0.12 if kind == "rounded_rect" else 0.0)
+                    cv.shape(x, y, w, h, fill=fill, stroke=line, stroke_px=max(0.0, width),
+                             dashed=dashed, radius_px=min(w, h) * factor,
+                             role="brand-logo", kind_hint=kind)
+        out = []
+        for t in cv.texts:
+            color = t.color
+            lit = None
+            if t.role == "title":
+                lit = typo.get("title")
+            elif color in ("ink", "muted"):
+                lit = typo.get("body")
+            elif color in ("accent", "accent_alt"):
+                lit = typo.get("emphasis")
+            if lit and contrast_ratio("#" + lit, eff) + 1e-9 >= 4.5:
+                color = "#" + lit
+            out.append(t if color == t.color else replace(t, color=color))
+        cv.texts = out
 
 
 def _resolve_brand_style(

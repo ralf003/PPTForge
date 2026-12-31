@@ -1,6 +1,5 @@
-"""AESTH-013 最小切片：模板背景、Logo 形状/占位与标题/正文/强调色提取。"""
+"""AESTH-013：源模板背景、Logo 与字色提取（只读、无私有内容）。"""
 
-from __future__ import annotations
 
 import math
 from collections.abc import Mapping
@@ -12,11 +11,10 @@ from pptx.oxml.ns import qn
 from pptforge.design.errors import DesignValidationError
 from pptforge.design.tokens import normalize_hex_color
 
-MASTER_SCHEMA_VERSION = 1
-MASTER_ROLES = ("cover", "section", "summary", "content")
+ROLES = ("cover", "section", "summary", "content")
 _EMU = 914400.0
 _MAP = {"bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2"}
-_KIND = {
+_KINDS = {
     "rect": "rect",
     "roundRect": "rounded_rect",
     "ellipse": "circle",
@@ -36,19 +34,35 @@ def default_master_blueprint() -> dict[str, Any]:
     }
 
 
-def _loc(tag: Any) -> str:
-    return str(tag).rsplit("}", 1)[-1]
+def _err(msg, field):
+    return DesignValidationError(msg, field=field)
 
 
-def _hex(v: Any, f: str) -> str | None:
+def _hex(v, field):
     if v is None:
         return None
     if not isinstance(v, str) or not v.strip():
-        raise DesignValidationError("颜色必须为空或十六进制", field=f)
-    return normalize_hex_color(v.strip(), field=f)
+        raise _err("颜色必须为空或十六进制", field)
+    return normalize_hex_color(v.strip(), field)
 
 
-def _box(s: Any, wi: float, hi: float) -> tuple[float, float, float, float] | None:
+def _color(node, slots):
+    for c in node if node is not None else ():
+        tag = str(c.tag).rsplit("}", 1)[-1]
+        raw = c.get("val") if tag == "srgbClr" else None
+        if tag == "schemeClr":
+            raw = slots.get(_MAP.get(c.get("val") or "", c.get("val") or ""))
+        elif tag == "sysClr":
+            raw = c.get("lastClr") or slots.get("dk1")
+        if raw:
+            try:
+                return normalize_hex_color(str(raw).strip(), "master.color")
+            except DesignValidationError:
+                return None
+    return None
+
+
+def _box(s, wi, hi):
     try:
         left, top, w, h = (float(v) for v in (s.left, s.top, s.width, s.height))
     except (TypeError, ValueError, OverflowError):
@@ -65,26 +79,7 @@ def _box(s: Any, wi: float, hi: float) -> tuple[float, float, float, float] | No
     )
 
 
-def _clr(node: Any, slots: Mapping[str, str]) -> str | None:
-    if node is None:
-        return None
-    for c in node:
-        n, raw = _loc(c.tag), None
-        if n == "srgbClr":
-            raw = c.get("val")
-        elif n == "schemeClr":
-            raw = slots.get(_MAP.get(c.get("val") or "", c.get("val") or ""))
-        elif n == "sysClr":
-            raw = c.get("lastClr") or slots.get("dk1")
-        if raw:
-            try:
-                return normalize_hex_color(str(raw).strip(), "master.color")
-            except DesignValidationError:
-                return None
-    return None
-
-
-def _bg(el: Any, slots: Mapping[str, str], lim: list[str]) -> str | None:
+def _bg(el, slots, lim):
     try:
         bg = next(el.iter(qn("p:bg")), None)
     except Exception:
@@ -95,18 +90,18 @@ def _bg(el: Any, slots: Mapping[str, str], lim: list[str]) -> str | None:
     if pr.find(qn("a:blipFill")) is not None:
         lim.append("background_image_unsupported")
         return None
-    return _clr(pr.find(qn("a:solidFill")), slots)
+    return _color(pr.find(qn("a:solidFill")), slots)
 
 
-def _cols(s: Any, slots: Mapping[str, str]) -> tuple[str | None, str | None, float, bool]:
+def _cols(s, slots):
     el = getattr(s, "_element", None)
     sp = el.find(qn("p:spPr")) if el is not None else None
     if sp is None:
         return None, None, 0.0, False
     ln = sp.find(qn("a:ln"))
-    fill, line, width, dashed = _clr(sp.find(qn("a:solidFill")), slots), None, 0.0, False
+    fill, line, width, dashed = _color(sp.find(qn("a:solidFill")), slots), None, 0.0, False
     if ln is not None:
-        line = _clr(ln.find(qn("a:solidFill")), slots)
+        line = _color(ln.find(qn("a:solidFill")), slots)
         try:
             width = max(0.0, round(float(ln.get("w", "0")) / 12700.0, 2))
         except (TypeError, ValueError):
@@ -116,21 +111,19 @@ def _cols(s: Any, slots: Mapping[str, str]) -> tuple[str | None, str | None, flo
     return fill, line, width, dashed
 
 
-def _kind(s: Any) -> str | None:
+def _kind(s):
     el = getattr(s, "_element", None)
     sp = el.find(qn("p:spPr")) if el is not None else None
     g = sp.find(qn("a:prstGeom")) if sp is not None else None
-    return _KIND.get((g.get("prst") if g is not None else "") or "")
+    return _KINDS.get((g.get("prst") if g is not None else "") or "")
 
 
-def _logo(
-    shapes: Any, slots: Mapping[str, str], wi: float, hi: float, lim: list[str]
-) -> dict[str, Any] | None:
+def _logo(shapes, slots, wi, hi, lim):
     try:
         items = list(shapes)
     except Exception:
         return None
-    best: tuple[float, dict[str, Any]] | None = None
+    best = None
     for s in items:
         try:
             if bool(getattr(s, "is_placeholder", False)):
@@ -150,7 +143,7 @@ def _logo(
         if st == MSO_SHAPE_TYPE.PICTURE:
             if not ("logo" in name or corner or len(items) == 1):
                 continue
-            rec: dict[str, Any] = {"kind": "placeholder", "x": x, "y": y, "w": w, "h": h}
+            rec = {"kind": "placeholder", "x": x, "y": y, "w": w, "h": h}
             lim.append("picture_logo_safe_degrade")
         elif "logo" in name or "brand" in name or (corner and area <= 0.09):
             k = _kind(s)
@@ -176,20 +169,19 @@ def _logo(
     return best[1] if best else None
 
 
-def _tc(el: Any, slots: Mapping[str, str], style: str) -> str | None:
+def _tc(el, slots, style):
     try:
         node = el.find(qn("p:txStyles")).find(qn(f"p:{style}"))
     except Exception:
         node = None
-    if node is not None:
-        for d in node.iter(qn("a:solidFill")):
-            c = _clr(d, slots)
-            if c:
-                return c
+    for d in node.iter(qn("a:solidFill")) if node is not None else ():
+        color = _color(d, slots)
+        if color:
+            return color
     return None
 
 
-def _role(name: str) -> tuple[str, int] | None:
+def _role(name):
     t = " ".join((name or "").casefold().split())
     if "title slide" in t or "cover" in t or "封面" in t:
         return "cover", 0
@@ -209,7 +201,7 @@ def _role(name: str) -> tuple[str, int] | None:
 
 
 def extract_master_blueprint(
-    prs: Any, theme_slots: Mapping[str, str], wi: float, hi: float
+    prs, theme_slots, wi, hi
 ) -> dict[str, Any]:
     res = default_master_blueprint()
     lim: list[str] = []
@@ -235,18 +227,14 @@ def extract_master_blueprint(
                 choices[cls[0]] = (cls[1], layout)
     except Exception:
         pass
-    for role in MASTER_ROLES:
+    for role in ROLES:
         if role not in choices:
             continue
         layout = choices[role][1]
         entry: dict[str, Any] = {}
-        bg, logo = (
-            _bg(getattr(layout, "_element", None), slots, lim),
-            _logo(layout.shapes, slots, wi, hi, lim),
-        )
-        if bg:
+        if bg := _bg(getattr(layout, "_element", None), slots, lim):
             entry["background"] = bg
-        if logo:
+        if logo := _logo(layout.shapes, slots, wi, hi, lim):
             entry["logo"] = logo
         if entry:
             res["roles"][role] = entry
@@ -254,34 +242,32 @@ def extract_master_blueprint(
     return normalize_master_blueprint(res)
 
 
-def _norm_logo(raw: Any, f: str) -> dict[str, Any] | None:
+def _norm_logo(raw, field):
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
-        raise DesignValidationError("master.logo 必须是映射或空", field=f)
-    vals: list[float] = []
+        raise _err("master.logo 必须是映射或空", field)
+    vals = []
     for k in ("x", "y", "w", "h"):
         v = raw.get(k)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-            raise DesignValidationError("master.logo 坐标非法", field=f)
+            raise _err("master.logo 坐标非法", field)
         vals.append(round(float(v), 4))
     x, y, w, h = vals
     if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > 1.0001 or y + h > 1.0001:
-        raise DesignValidationError("master.logo 坐标越界", field=f)
-    kind = raw.get("kind")
-    if kind == "placeholder":
+        raise _err("master.logo 坐标越界", field)
+    if raw.get("kind") == "placeholder":
         return {"kind": "placeholder", "x": x, "y": y, "w": w, "h": h}
-    sk = raw.get("shape_kind")
-    if kind != "shape" or sk not in ("rect", "rounded_rect", "circle", "line"):
-        raise DesignValidationError("master.logo kind/shape_kind 非法", field=f)
-    wr = raw.get("line_width_pt", 0.0)
+    sk, wr = raw.get("shape_kind"), raw.get("line_width_pt", 0.0)
+    if raw.get("kind") != "shape" or sk not in ("rect", "rounded_rect", "circle", "line"):
+        raise _err("master.logo kind/shape_kind 非法", field)
     if (
         isinstance(wr, bool)
         or not isinstance(wr, (int, float))
         or not math.isfinite(float(wr))
         or not 0 <= float(wr) <= 20
     ):
-        raise DesignValidationError("master.logo line_width_pt 非法", field=f)
+        raise _err("master.logo line_width_pt 非法", field)
     return {
         "kind": "shape",
         "shape_kind": sk,
@@ -289,20 +275,20 @@ def _norm_logo(raw: Any, f: str) -> dict[str, Any] | None:
         "y": y,
         "w": w,
         "h": h,
-        "fill": _hex(raw.get("fill"), f"{f}.fill"),
-        "line": _hex(raw.get("line"), f"{f}.line"),
+        "fill": _hex(raw.get("fill"), f"{field}.fill"),
+        "line": _hex(raw.get("line"), f"{field}.line"),
         "line_width_pt": round(float(wr), 2),
         "dashed": bool(raw.get("dashed", False)),
     }
 
 
-def normalize_master_blueprint(data: Any) -> dict[str, Any]:
+def normalize_master_blueprint(data) -> dict[str, Any]:
     if data is None:
         return default_master_blueprint()
     if not isinstance(data, Mapping):
-        raise DesignValidationError("master 必须是映射", field="master")
+        raise _err("master 必须是映射", "master")
     if data.get("schema_version", 1) != 1:
-        raise DesignValidationError("不支持的 master schema_version", field="master.schema_version")
+        raise _err("不支持的 master schema_version", "master.schema_version")
     unknown = set(data) - {
         "schema_version",
         "background",
@@ -312,7 +298,7 @@ def normalize_master_blueprint(data: Any) -> dict[str, Any]:
         "limitations",
     }
     if unknown:
-        raise DesignValidationError(f"master 未知字段：{sorted(unknown)}", field="master")
+        raise _err(f"master 未知字段：{sorted(unknown)}", "master")
     res = default_master_blueprint()
     res["background"], res["logo"] = (
         _hex(data.get("background"), "master.background"),
@@ -320,7 +306,7 @@ def normalize_master_blueprint(data: Any) -> dict[str, Any]:
     )
     tp = data.get("typography", {})
     if not isinstance(tp, Mapping):
-        raise DesignValidationError("master.typography 必须是映射", field="master.typography")
+        raise _err("master.typography 必须是映射", "master.typography")
     res["typography"] = {
         k: _hex(tp.get(k), f"master.typography.{k}")
         for k in ("title", "body", "emphasis")
@@ -328,36 +314,19 @@ def normalize_master_blueprint(data: Any) -> dict[str, Any]:
     }
     rs = data.get("roles", {})
     if not isinstance(rs, Mapping):
-        raise DesignValidationError("master.roles 必须是映射", field="master.roles")
+        raise _err("master.roles 必须是映射", "master.roles")
     for role, e in rs.items():
-        if (
-            role not in MASTER_ROLES
-            or not isinstance(e, Mapping)
-            or set(e) - {"background", "logo"}
-        ):
-            raise DesignValidationError("master.roles 条目非法", field="master.roles")
+        if role not in ROLES or not isinstance(e, Mapping) or set(e) - {"background", "logo"}:
+            raise _err("master.roles 条目非法", "master.roles")
         norm: dict[str, Any] = {}
-        bg, logo = (
-            _hex(e.get("background"), f"master.roles.{role}.background"),
-            _norm_logo(e.get("logo"), f"master.roles.{role}.logo"),
-        )
-        if bg:
+        if bg := _hex(e.get("background"), f"master.roles.{role}.background"):
             norm["background"] = bg
-        if logo:
+        if logo := _norm_logo(e.get("logo"), f"master.roles.{role}.logo"):
             norm["logo"] = logo
         if norm:
             res["roles"][str(role)] = norm
     lim = data.get("limitations", [])
     if not isinstance(lim, (list, tuple)):
-        raise DesignValidationError("master.limitations 必须是数组", field="master.limitations")
+        raise _err("master.limitations 必须是数组", "master.limitations")
     res["limitations"] = sorted({str(x) for x in lim if isinstance(x, str) and x})
     return res
-
-
-__all__ = [
-    "MASTER_SCHEMA_VERSION",
-    "MASTER_ROLES",
-    "default_master_blueprint",
-    "extract_master_blueprint",
-    "normalize_master_blueprint",
-]
