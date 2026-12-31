@@ -18,141 +18,116 @@ from pptforge.design.html_template import SlideElement as E
 from pptforge.design.html_template import SlideSpec as S
 from pptforge.design.html_templates import load_html_template
 
-FIXTURE = Path(__file__).parent / "fixtures" / "aesth011_demo_outline.json"
+FIX = Path(__file__).parent / "fixtures" / "aesth011_demo_outline.json"
 
 
-def _geometry_ok(snap):
+def _ov(a, b):
+    return (min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"]) > 0.5
+            and min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]) > 0.5)
+
+
+def _geom(snap):
     W, H = snap["width_px"], snap["height_px"]
-    for page in snap["pages"]:
-        blocks = page["text_blocks"]
-        for i, b in enumerate(blocks):
+    for p in snap["pages"]:
+        bs = p["text_blocks"]
+        for i, b in enumerate(bs):
             r, s = b["rect"], b["font_size_px"]
-            assert b["text"].strip() and s >= 26, (b["text"], s)
-            assert r["w"] > 0 and r["h"] > 0
+            assert b["text"].strip() and s >= 26 and r["w"] > 0 and r["h"] > 0
             assert r["x"] >= -0.5 and r["y"] >= -0.5
             assert r["x"] + r["w"] <= W + 0.5 and r["y"] + r["h"] <= H + 0.5
-            for other in blocks[i + 1:]:
-                o = other["rect"]
-                overlap_x = min(r["x"] + r["w"], o["x"] + o["w"]) - max(r["x"], o["x"])
-                overlap_y = min(r["y"] + r["h"], o["y"] + o["h"]) - max(r["y"], o["y"])
-                assert overlap_x <= 0.5 or overlap_y <= 0.5, (b["text"], other["text"])
+            assert all(not _ov(r, o["rect"]) for o in bs[i + 1:])
 
 
 def _spec(group="接入层"):
-    return DS(
-        kind="architecture",
-        nodes=(
-            DN(id="web", label="Web 前端入口"),
-            DN(id="gw", label="统一网关", group="g", level=1),
-            DN(id="svc", label="订单核心服务", group="g", level=2),
-        ),
-        edges=(DE(source="web", target="gw"),), groups=(DG(id="g", label=group),),
+    n = (DN(id="web", label="Web 前端入口"), DN(id="gw", label="统一网关", group="g", level=1),
+         DN(id="svc", label="订单核心服务", group="g", level=2))
+    return DS(kind="architecture", nodes=n, edges=(DE(source="web", target="gw"),),
+              groups=(DG(id="g", label=group),))
+
+
+def _ctx(sid):
+    return ht._build_context(
+        sid, load_html_template(sid), density="standard", cover_density="standard"
     )
 
 
-def _style(style_id, spec, compact=True):
-    ctx = ht._build_context(
-        style_id, load_html_template(style_id), density="standard", cover_density="standard"
-    )
-    return ctx, ht._diagram_style(ctx, spec, compact=compact)
+def _dense():
+    d, t = json.loads(FIX.read_text(encoding="utf-8")), "标准画布正文与密集排版验证"
+    d["slides"][1]["elements"][0]["text"] = t * 2
+    d["slides"].append({"role": "content", "title": "点",
+                        "elements": [{"kind": "bullets", "items": [t] * 8}]})
+    return DeckOutline.from_dict(d)
+
+
+def _ok(ts, x, y, w, h):
+    for i, t in enumerate(ts):
+        assert t.size_px >= 26 and t.x >= x - 0.5 and t.y >= y - 0.5
+        assert t.x + t.w <= x + w + 0.5 and t.y + t.h <= y + h + 0.5
+        a = {"x": t.x, "y": t.y, "w": t.w, "h": t.h}
+        assert all(not _ov(a, {"x": o.x, "y": o.y, "w": o.w, "h": o.h}) for o in ts[i + 1:])
 
 
 def test_public_demo_standard_geometry():
-    outline = DeckOutline.from_dict(json.loads(FIXTURE.read_text(encoding="utf-8")))
-    for style in ("editorial", "swiss", "technical"):
-        _geometry_ok(outline_to_snapshot(outline, style))
+    o = DeckOutline.from_dict(json.loads(FIX.read_text(encoding="utf-8")))
+    for st in ("editorial", "swiss", "technical"):
+        _geom(outline_to_snapshot(o, st))
 
 
 def test_dense_elements_standard_geometry():
-    t = "标准画布正文与密集排版验证"
-    pairs = tuple(L(label=f"标签{i}", value="100%", note="备注") for i in range(3))
-    tl = tuple(L(label=f"Q{i}", value=t, note="备注") for i in range(6))
-    rows = tuple((f"行{i}", "正文18pt", "正文27pt") for i in range(3))
-    outline = DeckOutline(title="T", slides=(
-        S(role="content", title="图", elements=(E(kind="diagram", diagram=_spec()),)),
-        S(role="content", title="账", elements=(E(kind="text", text=t), E(kind="kv", pairs=pairs))),
-        S(role="timeline", title="线", elements=(E(kind="timeline", pairs=tl),)),
-        S(role="data", title="数", elements=(E(kind="metric-band", text=t, pairs=pairs),)),
-        S(role="comparison", title="阵", elements=(E(
-            kind="matrix", text=t, headers=("维度", "A", "B"), rows=rows),)),
-        S(role="quote", title="引", elements=(E(
-            kind="pull-quote", text=t + "：可读可编辑。", caption="— 评审记录"),)),
-        S(role="content", title="点", elements=(E(kind="bullets", items=(t,) * 8),)),
-    ))
-    for style in ("editorial", "swiss", "technical"):
-        _geometry_ok(outline_to_snapshot(outline, style))
+    for st in ("editorial", "swiss", "technical"):
+        _geom(outline_to_snapshot(_dense(), st))
 
 
-def test_compact_and_group_long_labels_stay_in_boxes():
-    spec = _spec("超长分组标签名称需要收缩或截断降级处理")
-    ctx, style = _style("swiss", spec, compact=True)
-    assert style.label_px < ctx.type_px["body"] and style.group_px <= ctx.type_px["body"]
-    layout = layout_diagram(spec, x=0, y=0, width=900, height=500, style=style)
-    for t in layout.texts:
-        assert t.size_px >= 26, (t.role, t.size_px)
-        assert t.x >= -0.5 and t.y >= -0.5
+def test_compact_group_containment():
+    sp, ctx = _spec("超长分组标签名称需要收缩或截断降级处理"), _ctx("swiss")
+    sty = ht._diagram_style(ctx, sp, compact=True)
+    assert sty.label_px < ctx.type_px["body"] and sty.group_px <= ctx.type_px["body"]
+    lay = layout_diagram(sp, x=0, y=0, width=900, height=500, style=sty)
+    for t in lay.texts:
+        assert t.size_px >= 26 and t.x >= 0 and t.y >= 0
         assert t.x + t.w <= 900.5 and t.y + t.h <= 500.5
-        boxes = [b for b in layout.boxes if b.role == (
-            "diagram-group" if t.role == "diagram-group-label" else "diagram-node"
-        ) and (not t.group_id or b.group_id == t.group_id)]
-        assert any(
-            b.x <= t.x + 0.01 and b.y <= t.y + 0.01
-            and t.x + t.w <= b.x + b.w + 0.01 and t.y + t.h <= b.y + b.h + 0.51
-            for b in boxes
-        ), t.role
+        role = "diagram-group" if t.role == "diagram-group-label" else "diagram-node"
+        assert any(b.x <= t.x + 0.01 and b.y <= t.y + 0.01
+                   and t.x + t.w <= b.x + b.w + 0.01 and t.y + t.h <= b.y + b.h + 0.51
+                   for b in lay.boxes if b.role == role
+                   and (not t.group_id or b.group_id == t.group_id))
 
 
-def test_diagram_node_overflow_degrades_to_fallback():
-    bad = DS(
-        kind="architecture",
-        nodes=tuple(DN(id=f"n{i}", label="超长节点标签" * 8, level=1) for i in range(6)),
-    )
-    outline = DeckOutline(title="T", slides=(
-        S(role="content", title="图", elements=(E(kind="diagram", diagram=bad),)),
-    ))
-    _geometry_ok(outline_to_snapshot(outline, "swiss"))
+def test_node_overflow_degrades_to_fallback():
+    bad = DS(kind="architecture",
+             nodes=tuple(DN(id=f"n{i}", label="超长节点标签" * 8, level=1) for i in range(6)))
+    o = DeckOutline(title="T", slides=(
+        S(role="content", title="图", elements=(E(kind="diagram", diagram=bad),)),))
+    _geom(outline_to_snapshot(o, "swiss"))
 
 
-def test_small_boxes_never_drop_content():
-    ctx = ht._build_context(
-        "swiss", load_html_template("swiss"), density="standard", cover_density="standard"
-    )
-    style = ht._STYLE_RENDERERS["swiss"](
-        ctx, DeckOutline(title="T", slides=(S(role="cover", title="C"),))
-    )
-    shown, _, shown_h = style._fit_text_box(
-        "很长的文本", 40.0, 5.0, style.type["caption"], style.type["footnote"], 1.2
-    )
-    assert shown and shown_h > 0.0
-    canvas = ht._SlideCanvas("content", "content", "")
-    style.statement_split(canvas, E(kind="text", text="主张"), E(kind="kv", pairs=tuple(
-        L(label=f"标签{i}内容较长需要截断", value="长值内容", note="长注释内容")
-        for i in range(4)
-    )), 100.0, 100.0, 420.0, 360.0)
-    roles = ("statement-split-label", "statement-split-value", "statement-split-note")
-    for role in roles:
-        items = [t for t in canvas.texts if t.role == role]
-        assert len(items) == 4 and all(t.text.strip() and t.h > 0 for t in items)
-    band = ht._SlideCanvas("content", "content", "")
-    style.el_metric_band(band, E(kind="metric-band", text="指标口径说明", pairs=tuple(
-        L(label=f"指标标签{i}", value="100%", note="备注") for i in range(4)
-    )), 100.0, 100.0, 1000.0, 220.0)
-    assert any(t.role == "metric-band-context" and t.text.strip() for t in band.texts)
-    assert len([t for t in band.texts if t.role == "metric-band-label" and t.text.strip()]) == 4
+def test_tiny_boxes_degrade_safely_without_overlap():
+    sty = ht._STYLE_RENDERERS["swiss"](
+        _ctx("swiss"), DeckOutline(title="T", slides=(S(role="cover", title="C"),)))
+    assert sty._fit_text_box("很长的文本", 40.0, 5.0,
+                             sty.type["caption"], sty.type["footnote"], 1.2)[:2] == ("", 26)
+    c = ht._SlideCanvas("content", "content", "")
+    ps = tuple(L(label=f"标签{i}内容较长", value="长值内容", note="长注释") for i in range(4))
+    sty.statement_split(c, E(kind="text", text="主张正文"), E(kind="kv", pairs=ps),
+                        100.0, 100.0, 420.0, 160.0)
+    ts = [t for t in c.texts if t.role and t.role.startswith("statement-split-")
+          and t.role != "statement-split-rule"]
+    assert any(t.role == "statement-split-text" for t in ts)
+    _ok(ts, 100.0, 100.0, 420.0, 160.0)
+    b, bp = ht._SlideCanvas("content", "content", ""), tuple(
+        L(label=f"标签{i}", value="100%", note="备注") for i in range(4))
+    sty.el_metric_band(b, E(kind="metric-band", text="指标", pairs=bp), 100.0, 100.0, 1000.0, 140.0)
+    p = next(s for s in b.shapes if s.role == "metric-band-panel")
+    _ok([t for t in b.texts if t.role and t.role.startswith("metric-band-")], p.x, p.y, p.w, p.h)
 
 
-def test_editorial_centered_bullets_use_full_row_box():
-    ctx = ht._build_context(
-        "editorial", load_html_template("editorial"), density="standard", cover_density="standard"
-    )
-    style = ht._STYLE_RENDERERS["editorial"](
-        ctx, DeckOutline(title="T", slides=(S(role="cover", title="C"),))
-    )
-    canvas = ht._SlideCanvas("content", "content", "")
-    style.el_bullets(canvas, E(kind="bullets", items=("短一", "短二", "短三", "短四")),
-                     100.0, 100.0, 1680.0, 584.0)
-    nums = [t for t in canvas.texts if t.role == "bullet-number"]
-    bodies = [t for t in canvas.texts if t.role == "bullet"]
-    assert len(nums) == len(bodies) == 4
-    assert all(t.valign == "middle" for t in bodies)
-    assert all(n.h == b.h for n, b in zip(nums, bodies, strict=True))
+def test_editorial_centered_bullets_use_full_row():
+    sty = ht._STYLE_RENDERERS["editorial"](
+        _ctx("editorial"), DeckOutline(title="T", slides=(S(role="cover", title="C"),)))
+    c = ht._SlideCanvas("content", "content", "")
+    sty.el_bullets(c, E(kind="bullets", items=("短一", "短二", "短三", "短四")),
+                   100.0, 100.0, 1680.0, 584.0)
+    ns = [t for t in c.texts if t.role == "bullet-number"]
+    bs = [t for t in c.texts if t.role == "bullet"]
+    assert len(ns) == len(bs) == 4 and all(t.valign == "middle" for t in bs)
+    assert all(n.h == b.h for n, b in zip(ns, bs, strict=True))

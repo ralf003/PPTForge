@@ -445,8 +445,7 @@ def _runs(nodes: Sequence[DiagramNode]) -> list[list[DiagramNode]]:
 
 def _shrink_floor_px(base: int) -> int:
     base = max(1, base)
-    target = max(26, base * 3 // 4) if base > 26 else base * 3 // 4
-    return max(1, min(target, base - 1 if base > 1 else 1))
+    return max(1, min(base, max(26, base * 3 // 4)))
 
 
 def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> DiagramText:
@@ -696,12 +695,14 @@ def layout_diagram(
             else:
                 lines = _wrap_text(g.label, lw, size)
                 lines = lines[:max(1, int((lh + 0.01) / (size * 1.2)))]
-                tail = lines[-1]
-                while tail and _width(tail + "…", size) > lw + 0.01:
-                    tail = tail[:-1]
-                lines[-1] = tail + "…" if tail else ("…" if _width("…", size) <= lw + 0.01 else "")
-                if not lines[-1]:
-                    lines = []
+                if lines:
+                    tail = lines[-1]
+                    while tail and _width(tail + "…", size) > lw + 0.01:
+                        tail = tail[:-1]
+                    ell = "…" if _width("…", size) <= lw + 0.01 else ""
+                    lines[-1] = tail + ell if tail else ell
+                    if not lines[-1]:
+                        lines = []
             th = len(lines) * size * 1.2
         if lines:
             texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
