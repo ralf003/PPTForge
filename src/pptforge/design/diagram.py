@@ -448,25 +448,40 @@ def _shrink_floor_px(base: int) -> int:
     return max(1, min(base, max(26, base * 3 // 4)))
 
 
+def _trim_line(line: str, lw: float, size: int, ell: str) -> str:
+    while line and _width(line + ell, size) > lw + 0.01:
+        line = line[:-1]
+    return line + ell if line else (ell if _width(ell, size) <= lw + 0.01 else "")
+
+
 def _clip_lines(text: str, lw: float, lh: float, size: int, lh_mul: float) -> list[str]:
-    if size * lh_mul > lh + 0.51:
+    if not text.strip() or size * lh_mul > lh + 0.51:
         return []
     wrap = _wrap_text(text, lw, size)
-    cap = max(1, int((lh + 0.51) / (size * lh_mul)))
-    lines = wrap[:cap] if wrap else []
-    if not lines:
+    if not wrap:
         return []
-    tail = lines[-1]
-    while tail and _width(tail + "…", size) > lw + 0.01:
-        tail = tail[:-1]
+    cap = max(1, int((lh + 0.51) / (size * lh_mul)))
+    kept = wrap[:cap]
     ell = "…" if _width("…", size) <= lw + 0.01 else ""
-    lines[-1] = tail + ell if tail else ell
-    return lines if lines[-1] else []
+    out: list[str] = []
+    clipped = len(wrap) > cap
+    for line in kept:
+        if _width(line, size) <= lw + 0.01:
+            out.append(line)
+        else:
+            out.append(_trim_line(line, lw, size, ell))
+            clipped = True
+    if clipped and out and ell:
+        out[-1] = _trim_line(out[-1], lw, size, ell)
+    return [line for line in out if line]
 
 
 def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> DiagramText:
     pad = float(style.node_pad)
     cw, ch = box.w - 2 * pad, box.h - 2 * pad
+    if not node.label.strip():
+        return DiagramText(box.x + pad, box.y + box.h / 2.0, max(0.0, cw), 0.0, "",
+                           "diagram-node-label", style.label_px)
     if ch <= 0:
         _fail("node text overflow", "nodes")
     min_px = _shrink_floor_px(style.label_px)
@@ -479,7 +494,8 @@ def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> Diagra
             _fail("label overflow", "nodes")
         lines = _clip_lines(node.label, cw, ch, size, 1.22)
         label_h = len(lines) * size * 1.22
-        if not lines or label_h > ch + 0.51:
+        if (not lines or label_h > ch + 0.51
+                or any(_width(line, size) > cw + 0.01 for line in lines)):
             _fail("label overflow", "nodes")
     top = box.y + (box.h - label_h) / 2.0
     return DiagramText(
@@ -706,6 +722,8 @@ def layout_diagram(
                                        i == len(xy) - 1, ei))
     texts: list[DiagramText] = []
     for g, gb in zip(spec.groups, gbs, strict=True):
+        if not g.label.strip():
+            continue
         lw, lh = max(4.0, gb.w - 2 * channel), max(4.0, band - 2 * channel)
         min_px = _shrink_floor_px(st.group_px)
         lines, size = _fit_lines(g.label, lw, lh, st.group_px, min_px, 1.2, True)
@@ -714,7 +732,8 @@ def layout_diagram(
             size = min_px
             lines = _clip_lines(g.label, lw, lh, size, 1.2)
             th = len(lines) * size * 1.2
-        if lines:
+        if (lines and th <= lh + 0.51
+                and not any(_width(line, size) > lw + 0.01 for line in lines)):
             texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
                                      "\n".join(lines), "diagram-group-label", size,
                                      group_id=g.id))

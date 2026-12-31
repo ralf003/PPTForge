@@ -1479,8 +1479,8 @@ class _BaseStyle:
         return line, size, height
 
     def _single_bullet(self, s, element, x, y, w, h, role, valign="top"):
-        parts = [f"{i + 1:02d} {item.strip()}" for i, item in enumerate(element.items)
-                 if item.strip()]
+        items = [item.strip() for item in element.items if item.strip()]
+        parts = [f"{i + 1:02d} {item}" for i, item in enumerate(items)]
         if not parts:
             return
         inset = self.d(14)

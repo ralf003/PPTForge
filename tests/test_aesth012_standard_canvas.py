@@ -6,7 +6,7 @@ from pptforge.design.diagram import DiagramEdge as DE
 from pptforge.design.diagram import DiagramGroup as DG
 from pptforge.design.diagram import DiagramNode as DN
 from pptforge.design.diagram import DiagramSpec as DS
-from pptforge.design.diagram import layout_diagram
+from pptforge.design.diagram import _clip_lines, _fit_node, _width, layout_diagram
 from pptforge.design.html_template import (
     DeckOutline,
     outline_to_snapshot,
@@ -49,10 +49,10 @@ def _ctx(sid):
 
 
 def _dense():
-    d, t = json.loads(FIX.read_text(encoding="utf-8")), "标准画布正文与密集排版验证"
+    d, t = json.loads(FIX.read_text(encoding="utf-8")), "标准画布正文密集排版验证"
     d["slides"][1]["elements"][0]["text"] = t * 2
     tl = d["slides"][2]["elements"][0]
-    tl["pairs"] = [dict(p, note="较长备注用于验证多行时间线行内限高与不重叠")
+    tl["pairs"] = [dict(p, note="较长备注用于验证多行时间线限高不重叠")
                    for p in (tl["pairs"] * 2)[:6]]
     d["slides"].append({"role": "content", "title": "点",
                         "elements": [{"kind": "bullets", "items": [t] * 8}]})
@@ -62,6 +62,7 @@ def _dense():
 def _layout_ok(lay, w, h):
     _rects_ok([(t.x, t.y, t.w, t.h) for t in lay.texts], 0, 0, w, h)
     for t in lay.texts:
+        assert all(_width(line, t.size_px) <= t.w + 0.01 for line in t.text.split("\n"))
         role = "diagram-group" if t.role == "diagram-group-label" else "diagram-node"
         assert any(b.x <= t.x + 0.01 and b.y <= t.y + 0.01
                    and t.x + t.w <= b.x + b.w + 0.01 and t.y + t.h <= b.y + b.h + 0.51
@@ -79,8 +80,8 @@ def test_dense_swiss_technical_geometry():
 
 
 def test_compact_and_noncompact_diagram_geometry():
-    ctx, sp = _ctx("swiss"), _spec("超长分组标签名称需要收缩或截断降级处理",
-                                   "超长节点标签内容需要收缩截断并保持框内几何")
+    ctx, sp = _ctx("swiss"), _spec("超长分组标签名称需要收缩截断",
+                                   "超长节点标签内容需要收缩截断保持框内")
     for compact in (True, False):
         sty = ht._diagram_style(ctx, sp, compact=compact)
         if compact:
@@ -89,6 +90,20 @@ def test_compact_and_noncompact_diagram_geometry():
     sp1 = _spec("组")
     assert layout_diagram(sp1, x=0, y=0, width=680, height=420,
                           style=ht._diagram_style(ctx, sp1, compact=True)).texts
+    tok = _spec("group: verylongtoken0123456789",
+                "note: verylongtoken0123456789")
+    for compact in (True, False):
+        sty = ht._diagram_style(ctx, tok, compact=compact)
+        _layout_ok(layout_diagram(tok, x=0, y=0, width=900, height=500, style=sty), 900, 500)
+    assert _clip_lines("短", 100, 100, 20, 1.2) == ["短"]
+    assert _clip_lines("  ", 100, 100, 20, 1.2) == []
+    node_box = next(b for b in layout_diagram(sp, x=0, y=0, width=900, height=500,
+                                               style=ht._diagram_style(ctx, sp, compact=True)).boxes
+                    if b.role == "diagram-node")
+    node = DN(id="a", label="A")
+    object.__setattr__(node, "label", "")
+    empty = _fit_node(node, node_box, ht._diagram_style(ctx, sp, compact=True))
+    assert empty.text == "" and empty.h == 0.0 and empty.x >= node_box.x and empty.y >= node_box.y
 
 
 def test_tiny_boxes_degrade_safely_without_overlap():
@@ -110,11 +125,13 @@ def test_tiny_boxes_degrade_safely_without_overlap():
     se = ht._STYLE_RENDERERS["editorial"](
         _ctx("editorial"), DeckOutline(title="T", slides=(S(role="cover", title="C"),)))
     cb = ht._SlideCanvas("content", "content", "")
-    se.el_bullets(cb, E(kind="bullets", items=("条目一", "条目二", "条目三", "条目四")),
-                  100.0, 100.0, 800.0, 60.0)
+    be = E(kind="bullets", items=("条目一", "条目二"))
+    object.__setattr__(be, "items", ("条目一", "", "条目三"))
+    se.el_bullets(cb, be, 100.0, 100.0, 800.0, 120.0)
     bl = [t for t in cb.texts if t.role == "bullet"]
-    assert bl[0].text.startswith("01 ")
-    _rects_ok([(t.x, t.y, t.w, t.h) for t in bl], 100.0, 100.0, 800.0, 60.0)
+    assert bl[0].text.startswith("01 条目一") and "02 条目三" in bl[0].text
+    assert "03 " not in bl[0].text
+    _rects_ok([(t.x, t.y, t.w, t.h) for t in bl], 100.0, 100.0, 800.0, 120.0)
 
 
 def test_fit_text_box_early_returns():
