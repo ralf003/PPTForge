@@ -41,7 +41,7 @@ done
 ## 限制与安全边界
 
 - 默认离线只读；仅 `review --critic vlm` 需 `PPTFORGE_VISION_*` 联网。
-- 模板/品牌按「模板 > 显式 > 源稿 > 预设」注入色板/字体/画布 tokens（AESTH-009）；Logo/母版/layout 未继承。
+- 模板/源品牌能力与限制以 CLI 帮助及 `docs/design/design-template-priority.md` 为准；本 PR 不新增模板能力声明。
 - 图片占位、图表原生重绘、默认 `wide`；Heuristic 通常 `needs_human`（Golden 未通过）；VLM 未校准，PyPI 未发布，0.x。
 
 ## 为什么做这个
@@ -106,8 +106,8 @@ pptforge check-visual /tmp/slide-*.png --roles cover,section,content,summary
 - 设计侧：3 套自有风格模板包（editorial / swiss / technical，AESTH-004）+ 通用 HTML 风格模板引擎（STYLE-002：严格 `DeckOutline` → standalone 1920×1080 HTML / 离线 DOM snapshot）+ 内容抽取/大纲映射（AESTH-007a：旧 PPT/md/txt/docx/pdf → `DeckOutline`）。
 - 原生侧：浏览器实时 HTML 提取（AESTH-005b）或 DOM snapshot / `NativeDeckBlueprint` → SlideForge 原生适配器（AESTH-003，受控 vendor MIT `pptx_kit.py`）→ 原生可编辑 PPTX（清除 `<p:style>`/阴影、字体/富文本/斜体/字距、notes、原生比例/可编辑语义门、静态/OOXML 校验与原子交付）。
 - 评审侧：离线确定性设计评审内核（5 套中文 profile、红线/AI-slop、heuristic/replay/composite，AESTH-001）+ `pptforge review <deck.pptx>`（真实渲染 contact sheet、可编辑语义门、可选 VLM adapter，AESTH-002）。
-- **当前 main 可用**：`pptforge redesign`（`--style`/`--template`/`--preview`）、`pptforge design html-to-pptx`、`pptforge review`；默认 `wide`，`--preview` 视觉门阻断（失败 rc=2），Heuristic 为 advisory；`--template`/源稿品牌已注入色板/字体/画布 tokens（AESTH-009，不含 Logo/母版/layout）；旧命令保留。
-- **验证边界**：本地 `redesign-v2` 技术闭环通过（rc=0、visual 0 issues、native/edit=1.0、notes 全页、`needs_human`）；**标准 13.333×7.5in 密集页有限制，`wide` 20×11.25in 为当前合格主交付画布；PowerPoint 未核；模板/源品牌色板/字体/画布 tokens/优先级已完成（AESTH-009）；Logo/母版/layout 深度继承未完成；VLM 仅 mock、人工盲评 0 份、Golden A/B 尚未通过。** 详见 [`docs/status.md`](docs/status.md)、[`docs/design/product/golden-acceptance.md`](docs/design/product/golden-acceptance.md)、[`docs/design/redesign-pipeline.md`](docs/design/redesign-pipeline.md)、[`docs/design/redesign-quality-calibration.md`](docs/design/redesign-quality-calibration.md)、[`docs/design/content-outline.md`](docs/design/content-outline.md)、[`docs/design/design-review-core.md`](docs/design/design-review-core.md)、[`docs/design/design-review-cli.md`](docs/design/design-review-cli.md)、[`docs/design/native-adapter.md`](docs/design/native-adapter.md)、[`docs/design/design-template-priority.md`](docs/design/design-template-priority.md)、[`docs/design/html-native-bridge.md`](docs/design/html-native-bridge.md)、[`docs/design/style-002-html-template-engine.md`](docs/design/style-002-html-template-engine.md)。
+- **当前 main 可用**：一条命令端到端 `pptforge redesign <source> --out <dir> [--style editorial|swiss|technical] --preview`（AESTH-007b/008）；`pptforge design html-to-pptx` 支持 `.html/.htm` 实时提取与 snapshot/blueprint 离线输入（AESTH-005a/b）；`pptforge review` 可独立复核。默认画布 `wide 20×11.25in`；`--preview` 下渲染视觉门为阻断硬门（阈值未放宽，失败 rc=2 无假产物）；`design-review` 为离线 heuristic advisory（verdict 通常 `needs_human`，不伪报 pass）；**`--template` 当前仅 provenance/limitations，不注入用户模板母版/主题（AESTH-009 待做）**；旧 `plan/generate/refine` 命令保留但非新主线。
+- **验证边界**：本地 `redesign-v2` 7 稿（真实私有稿 × 三风格 + 4 份源文档 × swiss）全部 rc=0、visual 0 issues、native/edit=1.0、notes 全页、`design-review` verdict=`needs_human`（私有 100.0、文档 94.6–98.2）；**标准 13.333×7.5in 密集页仍有字号/溢出限制，`wide` 20×11.25in 是当前唯一合格主交付画布；PowerPoint 桌面端未核；模板/源品牌注入未完成；真实 VLM 视觉评审/校准仅本地 mock；人工盲评 0 份（目标 ≥4/5“可直接交付或小改”），新路线技术闭环通过但正式 Golden A/B 尚未通过。** 详见 [`docs/status.md`](docs/status.md)、[`docs/design/product/golden-acceptance.md`](docs/design/product/golden-acceptance.md)、[`docs/design/redesign-pipeline.md`](docs/design/redesign-pipeline.md)、[`docs/design/redesign-quality-calibration.md`](docs/design/redesign-quality-calibration.md)、[`docs/design/content-outline.md`](docs/design/content-outline.md)、[`docs/design/design-review-core.md`](docs/design/design-review-core.md)、[`docs/design/design-review-cli.md`](docs/design/design-review-cli.md)、[`docs/design/native-adapter.md`](docs/design/native-adapter.md)、[`docs/design/design-template-priority.md`](docs/design/design-template-priority.md)、[`docs/design/html-native-bridge.md`](docs/design/html-native-bridge.md)、[`docs/design/style-002-html-template-engine.md`](docs/design/style-002-html-template-engine.md)。
 
 ### 设计先行路线可用命令
 
@@ -134,7 +134,7 @@ pptforge design html-to-pptx deck.snapshot.json --out out/native --canvas wide
 ```
 
 - `--critic vlm` 需 `PPTFORGE_VISION_BASE_URL/API_KEY/MODEL`，是唯一会发起网络请求的评审路径；当前仅本地 mock 测试，未做真实 VLM 校准。
-- `redesign` 默认 `wide`；标准 13.333×7.5in 密集页有限制；`--template` 已注入主题色/字体/画布 tokens（AESTH-009，不含 Logo/母版/layout）。
+- `redesign` 默认 `--canvas wide`（20×11.25in）；`--canvas standard` 可用但标准 13.333×7.5in 密集页仍有字号/溢出限制；`--template` 当前仅解析 provenance 并写入 limitations，不注入模板母版/主题（AESTH-009）。
 - `design html-to-pptx` 的 `--canvas standard` 为 13.333×7.5in 默认、密集稿保真建议 `--canvas wide`；实时 `.html` 提取默认 Chromium 沙箱/网络阻断/栅格隔离，安全边界写入 `report.security`，工具缺失显式报 `html_extraction_not_available`。
 
 ## 评审委员会（YAML spec）
@@ -281,13 +281,13 @@ pptforge generate --from examples/product/source_docs/ai_ops_market_report.md \
 - **当前主线（设计先行新路线，已合并到 `origin/main` `390cab3`）**：AESTH-001 设计评审内核、AESTH-002 `review` CLI/渲染/可编辑语义门/VLM adapter（仅 mock 测试）、AESTH-003 SlideForge 原生适配器、AESTH-004 模板优先级与 3 stylepacks、AESTH-006a/b 原生保真与门禁校准、AESTH-005a/b HTML→原生桥接（`design html-to-pptx`，含实时 `.html` 提取/安全隔离）、STYLE-002 通用 HTML 模板引擎、AESTH-007a 内容→outline 映射、AESTH-007b 端到端 `redesign` CLI、AESTH-008 分页/稀疏页布局与阻断式视觉门、DOC-004；C0 #156（`9919e88`）已完成 base-ref 修复、`fonts-noto-cjk` 与 Open XML SDK schema 门接入。
 - **保留的旧管线（非主线）**：YAML→PPTX（实际 CLI 为 `doctor / validate / build / verify / review / check-visual / plan / generate / refine / design / redesign`；11 骨架含 flow/matrix/cover/summary；静态门 ST001–ST006、OOXML 预检、按页型分档视觉门及真实渲染证据）；Refine v1（`diagnose / plan / transform / normalize / rewrite` 保真/规范化/拆页/质量验证）；文档生成旧管线 GEN-001..005（`plan/generate --from`，含模板/多画布；GEN-005 live 端点评测已执行并如实留档 `completed_with_failures`）；SV-001/SV-002 Golden 语料仅语料与验收入口。
 - **未实现 / 未验证 / 已知缺口**：
-  - **AESTH-009 tokens 已实现**（主题色/字体/画布/优先级；不含 Logo/母版/layout 克隆）；图片字体资产复制未实现。
+  - **AESTH-009 模板/源品牌注入（pending/new）**：`--template`/源稿品牌目前仅 provenance/limitations，不注入用户模板母版/版式/主题色/字体（STYLE-002 仅内置三风格 tokens）；不得宣称模板已套用。
   - **人工盲评 / Golden A/B 正式验收**：本地 `redesign-v2` 7 稿技术闭环通过（rc=0/visual 0 issues/native=1/edit=1/notes 全页/needs_human），但人工盲评 **0 份**（目标 ≥4/5“可直接交付或小改”），新路线正式 Golden A/B **尚未通过**；旧路线 Golden A 冻结；验收步骤见 `golden-acceptance.md` §3.5。
   - 标准 13.333×7.5in 密集页仍有字号/溢出问题，`wide` 20×11.25in 是当前唯一合格主交付画布（也是 redesign 默认）；默认 profile 未定稿；PowerPoint 桌面端未核验。
   - 真实 VLM 视觉评审/校准未完成（仅本地 mock，profile 阈值未统计校准）；Heuristic 不判断纯审美、redesign 中为 advisory；旧规则化 optimize 已暂停/被取代（RF-027 #153 CLOSED）。
   - 旧 Golden B 仅有老管线 GEN-001..005/GEN-005 证据（生产提示词 generate 0/4、诊断 2/4、规则 fallback 4/4），待新路线复验；`rewrite` 仅建议报告未自动应用；主 CLI **没有** `inspect / mcp` 命令，也没有 stdio MCP 工具集；外部用户验收/分发尚未完成。
   - 旧 inline workflows 仍因上游 collector 401（issue #1297）临时保留（PR #142）；#149 draft（迁移最新 change-harness templates）待推进；C0 #156 已完成字体/schema 接入。
-  - 下一步：人工盲评/Golden A/B（0→≥4/5）→ 模板母版深度继承/AESTH-013 → 真实 VLM/PowerPoint/标准画布核验 → 对外分发。
+  - 下一步主线：AESTH-009 模板/源品牌注入 → 人工盲评/Golden A/B（0→≥4/5）→ 真实 VLM 校准/PowerPoint 核验/标准画布与默认 profile → docs/分发与外部用户（详见 `docs/status.md`、`docs/design/product/delivery-plan.md`）。
 
 未实现的能力不会写进“已实现”清单。
 

@@ -1,22 +1,30 @@
 import json
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
-from pptforge.cli import build_parser, main
+from pptforge.cli import build_parser
 
 ROOT = Path(__file__).resolve().parents[1]
 GALLERY = ROOT / "examples" / "gallery"
 
 
-def test_readme_cli_and_text_only_gallery(capsys) -> None:
+def test_readme_cli_and_text_only_gallery() -> None:
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert main(["--help"]) == 0
-    help_text = capsys.readouterr().out
-    assert all(c in help_text for c in ("redesign", "review", "generate", "build", "doctor"))
-    for pat in (r"^##\s+.*安装", r"^##\s+.*(演示|画廊)", r"^##\s+.*(限制|安全)"):
-        assert re.search(pat, text, re.M)
-    assert not re.search(r"Logo\s*元数据|模板/源品牌注入未完成", text)
+    help_proc = subprocess.run(
+        [sys.executable, "-c", "from pptforge.cli import main; raise SystemExit(main())", "--help"],
+        capture_output=True, text=True, check=False,
+    )
+    assert help_proc.returncode == 0
+    assert all(
+        cmd in help_proc.stdout for cmd in ("redesign", "review", "generate", "build", "doctor")
+    )
+    assert "pip install -e ." in text and "pptforge --help" in text
+    assert "examples/gallery/README.md" in text
+    assert "pptforge redesign examples/gallery/demo_brief.md" in text
+    assert len(re.findall(r"^##\s+", text, re.M)) >= 4
     for link in re.findall(r"\]\(([^)]+)\)", text):
         if not link.startswith(("http", "#", "mailto")):
             assert (ROOT / link.split("#")[0]).exists(), link

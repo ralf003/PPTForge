@@ -11,4 +11,5 @@ done
 ```
 
 需 Python≥3.11、`pip install -e .`、soffice/pdftoppm；生成 `out/gallery-<style>/` 交付包。全离线；
-图片占位、图表原生重绘、模板仅注入色/字体/画布 tokens；Heuristic 非人工签收/Golden。
+图片占位、图表原生重绘；模板/源品牌能力与限制见 CLI 帮助及 `docs/design/design-template-priority.md`；
+Heuristic 非人工签收/Golden。
