@@ -17,6 +17,13 @@ def test_card_fit_keeps_numbers_and_english_terms_whole() -> None:
         ".google.com/path",
     )
     assert cs._split_top_level("1,234,567 8,448", ",") == ["1,234,567 8,448"]
+    assert cs._split_top_level("1,234, foo", ",") == ["1,234,", " foo"]
+    assert cs._split_top_level("foo, 1,234", ",") == ["foo,", " 1,234"]
+    assert cs._split_top_level("1,234, 5,678, foo", ",") == [
+        "1,234,",
+        " 5,678,",
+        " foo",
+    ]
     assert cs._split_top_level("1,2,3", ",") == ["1,", "2,", "3"]
     assert cs._split_top_level("2024,2025", ",") == ["2024,", "2025"]
     assert cs._split_top_level("１２,３４", ",") == ["１２,", "３４"]

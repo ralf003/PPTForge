@@ -540,7 +540,12 @@ def _ascii_digit(ch: str) -> bool:
 
 
 def _is_thousands_comma(text: str, index: int) -> bool:
-    if index < 0 or index >= len(text) or text[index] != ",":
+    if (
+        index <= 0
+        or index >= len(text) - 1
+        or text[index] != ","
+        or not (_ascii_digit(text[index - 1]) and _ascii_digit(text[index + 1]))
+    ):
         return False
     left, right = index, index + 1
     while left > 0 and (
@@ -551,7 +556,8 @@ def _is_thousands_comma(text: str, index: int) -> bool:
         _ascii_digit(text[right]) or text[right] == ","
     ):
         right += 1
-    return re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+", text[left:right]) is not None
+    chunk = text[left:right].strip(",")
+    return re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+", chunk) is not None
 
 
 def _ascii_token_char(text: str, i: int) -> bool:
