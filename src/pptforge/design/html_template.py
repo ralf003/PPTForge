@@ -883,15 +883,14 @@ class _SlideCanvas:
         role: str = "shape",
         kind_hint: str = "",
         image_path: str = "",
-    ) -> None:
+    ) -> _Shape | None:
         left = max(0.0, min(float(x), float(HTML_DECK_WIDTH_PX)))
         top = max(0.0, min(float(y), float(HTML_DECK_HEIGHT_PX)))
         width = max(0.0, min(float(w), HTML_DECK_WIDTH_PX - left))
         height = max(0.0, min(float(h), HTML_DECK_HEIGHT_PX - top))
         if width <= 0.01 or height <= 0.01:
-            return
-        self.shapes.append(
-            _Shape(
+            return None
+        created = _Shape(
                 x=_round2(left),
                 y=_round2(top),
                 w=_round2(width),
@@ -905,7 +904,8 @@ class _SlideCanvas:
                 kind_hint=kind_hint,
                 image_path=image_path,
             )
-        )
+        self.shapes.append(created)
+        return created
 
     def line(
         self,
@@ -1088,7 +1088,7 @@ class BrandInjection:
             "warnings": [
                 _sanitize_report_fragment(item) for item in self.warnings
             ],
-            "master": self.master,
+            "master": normalize_master_blueprint(self.master) if self.master else {},
         }
         cleaned = sanitize_json_value(payload, "brand_injection")
         if not isinstance(cleaned, dict):
@@ -6851,6 +6851,8 @@ def _extract_brand_payload(brand_tokens: Any) -> dict[str, Any] | None:
                 else value
             )
     master_raw = raw_meta.get("master") if isinstance(raw_meta, Mapping) else None
+    if master_raw is None:
+        master_raw = _field_value(brand_tokens, "master")
     return {
         "origin": origin,
         "palette": palette_raw if isinstance(palette_raw, Mapping) else None,
@@ -7201,36 +7203,61 @@ def _resolve_brand_canvas(
 
 
 def _hx(color: str) -> str:
-    return color if color.startswith("#") else "#" + color
+    raw = color.strip()
+    if not re.fullmatch(r"#?[0-9A-Fa-f]{6}", raw):
+        raise DesignValidationError("颜色必须是 #RRGGBB", field="color")
+    return "#" + normalize_hex_color(raw, "color")
 
 
-def _validate_master_colors(master, palette, warnings) -> None:
-    def ok(c):
-        return contrast_ratio(c, palette["ink"]) + 1e-9 >= 4.5 and contrast_ratio(
-            c, palette["muted"]
-        ) + 1e-9 >= 4.5
-    if master.get("background") and not ok(_hx(master["background"])):
-        master["background"] = None
-        warnings.append("模板母版背景对比度不足，已回退内置背景")
-    for role, entry in master.get("roles", {}).items():
-        if entry.get("background") and not ok(_hx(entry["background"])):
+def _validate_master_colors(master, palette, warnings) -> dict[str, Any]:
+    out = normalize_master_blueprint(master)
+
+    def fails(fg, bg) -> bool:
+        return contrast_ratio(_hx(str(fg)), _hx(str(bg))) + 1e-9 < 4.5
+
+    typo = out.get("typography") or {}
+    text_colors = [palette["ink"], palette["muted"], *typo.values()]
+
+    def bg_ok(bg) -> bool:
+        return not any(fails(c, bg) for c in text_colors)
+
+    if out.get("background") and not bg_ok(out["background"]):
+        out["background"] = None
+        warnings.append("背景对比度不足，回退")
+    for role, entry in out.get("roles", {}).items():
+        if entry.get("background") and not bg_ok(entry["background"]):
             entry.pop("background")
-            warnings.append(f"模板版式 {role} 背景对比度不足，已回退母版/内置背景")
+            warnings.append(f"版式 {role} 对比度不足，回退")
+    base_bg = out.get("background") or palette["background"]
+    effective_bgs = [base_bg] + [
+        entry.get("background") or base_bg for entry in out.get("roles", {}).values()
+    ]
+    for key in list(typo):
+        if any(fails(typo[key], bg) for bg in effective_bgs):
+            typo.pop(key)
+            warnings.append(f"字色 {key} 对比度不足，回退")
+    out["typography"] = typo
+    return out
 
 
 def _apply_master_inheritance(layouts, ctx) -> None:
     master = ctx.brand.master
-    if not master:
+    if not master or not (
+        master.get("background") or master.get("logo")
+        or master.get("typography") or master.get("roles")
+    ):
         return
     typo = master.get("typography", {})
     for cv in layouts:
         entry = master.get("roles", {}).get(cv.bridge_role, {})
         bg = entry.get("background") or master.get("background")
         if bg:
-            cv.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
-                     fill=_hx(bg), role="brand-background")
-            cv.shapes.insert(0, cv.shapes.pop())
-        eff = _hx(bg if bg else ctx.palette["background"])
+            created = cv.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
+                               fill=_hx(str(bg)), role="brand-background")
+            if created is not None:
+                cv.shapes.remove(created)
+                cv.shapes.insert(0, created)
+        eff = _hx(str(bg if bg else ctx.palette["background"]))
         logo = entry.get("logo") or master.get("logo")
         if isinstance(logo, Mapping):
             x = float(logo["x"]) * HTML_DECK_WIDTH_PX
@@ -7465,18 +7492,26 @@ def _resolve_brand_style(
         if payload is not None and override_canvas is None:
             warnings.append("品牌 tokens 未提供画布尺寸，使用默认画布")
 
+    master_raw = payload.get("master") if payload is not None else None
+    has_master_content = isinstance(master_raw, Mapping) and bool(
+        master_raw.get("background") or master_raw.get("logo")
+        or master_raw.get("typography") or master_raw.get("roles")
+    )
+    allow_master = origin not in ("user_style", "preset_style")
     master = (
-        normalize_master_blueprint(payload.get("master"))
-        if payload is not None and payload.get("master") is not None
+        normalize_master_blueprint(master_raw)
+        if has_master_content and allow_master
         else {}
     )
     if master:
-        _validate_master_colors(master, palette, warnings)
+        master = _validate_master_colors(master, palette, warnings)
         limits = master.get("limitations") or []
         if "picture_logo_safe_degrade" in limits:
-            warnings.append("模板/源稿 Logo 为图片：未嵌入源图/SVG，按可编辑占位框安全降级")
-        if "background_image_unsupported" in limits:
-            warnings.append("模板/源稿背景图为图片：当前仅支持纯色背景，已回退内置背景")
+            warnings.append("Logo 图片未嵌入，占位降级")
+        for code in ("background_image_unsupported", "background_gradient_unsupported",
+                     "background_style_unsupported"):
+            if code in limits:
+                warnings.append(f"背景不支持（{code}）")
     deduped_warnings = tuple(
         dict.fromkeys(
             _sanitize_report_fragment(item) for item in warnings if item.strip()

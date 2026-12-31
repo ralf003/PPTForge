@@ -1042,8 +1042,11 @@ def _inspect_pptx(path: str | Path, role: str) -> _Inspection:
     logo = _extract_logo_metadata(prs)
     try:
         master_bp = extract_master_blueprint(prs, theme.slots, width_in, height_in)
-    except Exception:
+    except Exception as exc:
         master_bp = default_master_blueprint()
+        master_bp["limitations"] = [
+            f"master_extraction_failed:{type(exc).__name__[:40]}"
+        ]
     return _Inspection(
         sha256=sha256,
         size_bytes=size,
