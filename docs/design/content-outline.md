@@ -12,6 +12,8 @@
 | `UnsupportedElement(slide, element_id, source_kind, reason, detail="")` | 单个未支持元素/属性的结构化记录；`to_dict()` 省略空 `detail` |
 | 常量 | `CONTENT_OUTLINE_SCHEMA_VERSION=1`、`CONTENT_OUTLINE_ENGINE_VERSION="1.0.0"`、`DEFAULT_ASSET_PREFIX="assets"`、`DEFAULT_DOCUMENT_ITEMS_PER_PAGE=5` |
 
+可选离线精炼：`outline_from_pptx(..., semantic_refine=True, llm_backend=...)`；`semantic_llm=True` 仅保留旧占位兼容并告警 `AESTH-010b`，两者同为 True 时 `semantic_refine` 优先。
+
 结果契约：
 
 - `.outline` 构造时即通过 `DeckOutline`/`SlideSpec`/`SlideElement`/`ChartSeries` 严格校验（`DesignValidationError` 显式失败，不产出假大纲）。

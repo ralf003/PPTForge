@@ -36,7 +36,10 @@ from pptforge.design.content_semantics import (
     archive_lines_from_raw,
     build_noise_profile,
     clean_slide_units,
+    is_llm_enabled,
+    merge_notes_bounded,
     reconstruct_slide_body,
+    resolve_llm_backend,
     semantic_warning_lines,
 )
 from pptforge.design.errors import DesignValidationError
@@ -931,6 +934,8 @@ def _map_pptx_slide(
     noise_profile: NoiseProfile | None = None,
     slide_width: float = 13.333,
     slide_height: float = 7.5,
+    semantic_llm: bool = False,
+    llm_backend: Any | None = None,
 ) -> _MappedSlide:
     index = source_slide.index
     leaves = _walk_leaf_elements(source_slide.elements, slide_index=index, report=report)
@@ -1314,6 +1319,8 @@ def _map_pptx_slide(
             raw_lines=cleaned_slide.raw_lines,
             skipped_counts=cleaned_slide.skipped_counts,
             duplicate_count=cleaned_slide.duplicate_count,
+            llm_enabled=semantic_llm,
+            llm_backend=llm_backend,
         )
         if semantic_result.elements:
             offset = len(elements)
@@ -1352,6 +1359,7 @@ def _map_pptx_slide(
             notes = "\n".join(
                 part for part in [notes, *archive_note_lines] if part
             )
+        notes = merge_notes_bounded(notes, semantic_result.llm_notes)
     else:
         append_data_elements(0)
         notes = _append_clean_archive_note(
@@ -1612,6 +1620,7 @@ def outline_from_pptx(
     asset_dir: str | Path | None = None,
     asset_prefix: str = DEFAULT_ASSET_PREFIX,
     semantic_llm: bool | None = None,
+    semantic_refine: bool = False,
     llm_backend: Any | None = None,
 ) -> ContentOutlineResult:
     """把既有 PPTX 只读映射为 STYLE-002 DeckOutline + provenance/warnings。
@@ -1619,7 +1628,10 @@ def outline_from_pptx(
     - 源文件始终只读；不联网、不写源目录（仅显式传 ``asset_dir`` 时导出图片）；
     - 输出保证为合法 ``DeckOutline``（构造时通过 STYLE-002 严格校验）；
     - 表格/图表真实数值、分类/系列、源文本与 notes 原样保留；
-    - 无对应槽位的元素/属性进入 warnings + unsupported，不静默丢弃。
+    - 无对应槽位的元素/属性进入 warnings + unsupported，不静默丢弃；
+    - 默认离线；显式 ``semantic_refine=True`` + 注入 ``llm_backend`` 才启用 LLM 精炼；
+      ``semantic_llm=True`` 仅保留旧占位兼容（忽略并告警 AESTH-010b），二者同为 True 时
+      ``semantic_refine`` 优先。
     """
     normalized_prefix = _validate_relative_prefix(asset_prefix)
     if asset_dir is not None:
@@ -1656,12 +1668,14 @@ def outline_from_pptx(
     noise_profile = build_noise_profile(
         prescanned, slide_width=slide_width, slide_height=slide_height
     )
-    del llm_backend
-    llm_on = False
-    resolved_backend = None
-    llm_error_code = ""
+    llm_on = is_llm_enabled(semantic_refine)
+    legacy_placeholder = bool(semantic_llm) and not llm_on
+    resolved_backend, llm_error_code = resolve_llm_backend(
+        llm_backend, enabled=llm_on
+    )
+    effective_llm = bool(llm_on and resolved_backend is not None)
     report = _Report()
-    if semantic_llm:
+    if legacy_placeholder:
         report.warn("语义重构：LLM 路径位于 AESTH-010b，本核心版忽略 semantic_llm")
     mapped: list[_MappedSlide] = []
     total = len(ir.slides)
@@ -1678,6 +1692,8 @@ def outline_from_pptx(
                 noise_profile=noise_profile,
                 slide_width=slide_width,
                 slide_height=slide_height,
+                semantic_llm=effective_llm,
+                llm_backend=resolved_backend,
             )
         )
     slides = [item.slide for item in mapped if item.slide is not None]
@@ -1719,6 +1735,9 @@ def outline_from_pptx(
     source_total = 0
     kept_total = 0
     llm_counts = {"applied": 0, "fallback": 0, "rejected": 0}
+    if llm_on and llm_error_code:
+        semantic_warnings.append(str(llm_error_code)[:64])
+        llm_counts["fallback"] = 1
     for item in mapped:
         for warning in item.semantic_warnings:
             if warning not in semantic_warnings:
@@ -1760,7 +1779,7 @@ def outline_from_pptx(
         "llm": {
             "enabled": bool(llm_on),
             "available": bool(resolved_backend is not None),
-            "error_code": llm_error_code or "",
+            "error_code": str(llm_error_code),
             **llm_counts,
         },
     }
