@@ -45,7 +45,7 @@ permissions:
 jobs:
   change-harness-enforce:
     if: github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion == 'success' || (github.event.workflow_run.name == 'reviewer-evidence' && github.event.workflow_run.conclusion == 'failure'))
-    uses: Agentic-Harness-Stack/change-harness/.github/workflows/change-harness-enforce.yml@83e35bb65f31efac88f084267e5167d001dac64c
+    uses: Agentic-Harness-Stack/change-harness/.github/workflows/change-harness-enforce.yml@8a1b8f0f6401da19b1c1e391b2bdb19204477fb7
     with:
       mode: enforce
       autonomy: R2
@@ -80,7 +80,7 @@ jobs:
 
   root-approval-upload:
     if: github.event_name == 'workflow_dispatch'
-    uses: Agentic-Harness-Stack/change-harness/.github/workflows/change-harness-enforce.yml@83e35bb65f31efac88f084267e5167d001dac64c
+    uses: Agentic-Harness-Stack/change-harness/.github/workflows/change-harness-enforce.yml@8a1b8f0f6401da19b1c1e391b2bdb19204477fb7
     with:
       root_approval_upload: true
       upload_pr: ${{ inputs.pr }}
