@@ -1279,6 +1279,7 @@ def _summarize_slide(slide: SlideSpec) -> str:
 def _diagram_style(ctx: _Context, spec: DiagramSpec, *, compact: bool = False) -> DiagramStyle:
     caption = ctx.type_px["caption"]
     footnote = ctx.type_px["footnote"]
+    body_px = ctx.type_px["body"]
     line_px = max(1, ctx.hairline_px)
     group_px = max(1, footnote)
     if compact:
@@ -1300,7 +1301,7 @@ def _diagram_style(ctx: _Context, spec: DiagramSpec, *, compact: bool = False) -
         palette=ctx.palette,
         fonts={role: ", ".join(ctx.fonts[role]) for role in ("display", "body", "mono")},
         weights=ctx.weights,
-        label_px=caption,
+        label_px=body_px,
         group_px=group_px,
         node_min_w=node_min_w,
         node_max_w=node_max_w,
@@ -1884,8 +1885,9 @@ class _BaseStyle:
             avail = value_limit - vtop
             value_text, vs, vh = ("", T["item_name"], 0.0)
             if avail > 0:
+                value_min = T["body"] if avail >= T["body"] * 1.28 else T["footnote"]
                 value_text, vs, vh = self._fit_text_box(
-                    pair.value, tw, avail, T["item_name"], T["footnote"], 1.28
+                    pair.value, tw, avail, T["item_name"], value_min, 1.28
                 )
             if value_text and vh > 0:
                 s.text(
@@ -2246,7 +2248,7 @@ class _BaseStyle:
         ctx_note: tuple[float, float, int] | None = None
         if element.text.strip():
             note_h = min(h * 0.18, T["body"] * 2.0)
-            n_size = self.fit(element.text, w, note_h, T["body"], T["footnote"], 1.35)
+            n_size = self.fit(element.text, w, note_h, T["body"], T["body"], 1.35)
             note_h = min(
                 note_h, max(T["footnote"] * 1.3, self.est(element.text, w, n_size, 1.35) + 2)
             )
@@ -2284,7 +2286,7 @@ class _BaseStyle:
             lh = max(0.0, avail - (na + self.d(4) if na > 0 else 0.0))
             if lh <= 0:
                 continue
-            ls = self.fit(pair.label, iw, lh, T["body"], T["footnote"], 1.3)
+            ls = self.fit(pair.label, iw, lh, T["body"], T["body"], 1.3)
             self._put_txt(s, ix, lab_top, iw, lh, pair.label, "metric-band-label", ls,
                           color="on_accent", weight="strong")
             if pair.note and na > 0:
@@ -2329,7 +2331,7 @@ class _BaseStyle:
         lw_text = label_w - pad_x
         if lw_text > 1.0:
             h_text = header_h - self.d(8)
-            c_size = self.fit(headers[0], lw_text, h_text, T["caption"], T["footnote"], 1.2)
+            c_size = self.fit(headers[0], lw_text, h_text, T["body"], T["body"], 1.2)
             self._put_txt(s, x, y + self.d(8), lw_text, h_text, headers[0], "matrix-header",
                           c_size, font="mono", weight="label", valign="middle", lh=1.2)
         cw_text = col_w - 2 * pad_x
@@ -2339,7 +2341,7 @@ class _BaseStyle:
             cx = x + label_w + ci * col_w
             sz = self.fit(
                 title, cw_text, header_h - self.d(8),
-                T["item_name"], T["caption"], 1.15,
+                T["item_name"], T["body"], 1.15,
             )
             self._put_txt(s, cx + pad_x, y + self.d(8), cw_text, header_h - self.d(8),
                           title, "matrix-header", sz, font="display", weight="strong",
@@ -2359,7 +2361,7 @@ class _BaseStyle:
                 s.hline(x, ry, w, "rule", lw, role="matrix-rule")
             label = row[0] if row else ""
             if label.strip() and label_avail > 1.0:
-                sz = self.fit(label, label_avail, cell_h, T["body"], T["footnote"], 1.28)
+                sz = self.fit(label, label_avail, cell_h, T["body"], T["body"], 1.28)
                 self._put_txt(s, x, ry + self.d(4), label_avail, cell_h, label,
                               "matrix-row-label", sz, font="mono", weight="strong",
                               valign="middle", lh=1.28)
@@ -2369,7 +2371,7 @@ class _BaseStyle:
                 if not value.strip():
                     continue
                 cx = x + label_w + ci * col_w
-                sz = self.fit(value, cw_text, cell_h, T["body"], T["footnote"], 1.28)
+                sz = self.fit(value, cw_text, cell_h, T["body"], T["body"], 1.28)
                 self._put_txt(s, cx + pad_x, ry + self.d(4), cw_text, cell_h, value,
                               "matrix-cell", sz, weight="strong" if ci == 0 else "body",
                               valign="middle", lh=1.28)
@@ -2416,7 +2418,7 @@ class _BaseStyle:
         a_avail = below if rail_w > 0 else below * 0.32
         actual = 0.0
         if attr and a_avail >= 1.0:
-            size_a = self.fit(attr, pw, a_avail, T["body"], T["footnote"], 1.35)
+            size_a = self.fit(attr, pw, a_avail, T["body"], T["body"], 1.35)
             actual = min(a_avail, self.fit_height(attr, pw, size_a, 1.35, max_h=a_avail))
             self._put_txt(s, px, y + h - actual, pw, actual, attr, "pull-quote-attribution",
                           size_a, font="mono", lh=1.35)
@@ -3071,7 +3073,7 @@ class _BaseStyle:
                         if pair.note else 0.0
                     )
                     vh = max(1.0, body_h - (nh + self.d(8) if nh > 0 else 0.0))
-                    vs = self.fit(pair.value, cw, vh, T["body"], T["footnote"], 1.35)
+                    vs = self.fit(pair.value, cw, vh, T["body"], T["body"], 1.35)
                     va = min(vh, self.fit_height(pair.value, cw, vs, 1.35, max_h=vh))
                     block = va + (self.d(8) + nh if nh > 0 else 0.0)
                     top = body_top + max(0.0, (body_h - block) / 2.0)
@@ -3140,7 +3142,7 @@ class _BaseStyle:
                 vh = max(
                     1.0, row_h - lh - self.d(4) - (nh + self.d(4) if pair.note else 0.0)
                 )
-                vs = self.fit(pair.value, tw, vh, T["body"], T["footnote"], 1.32)
+                vs = self.fit(pair.value, tw, vh, T["body"], T["body"], 1.32)
                 va = min(vh, self.fit_height(pair.value, tw, vs, 1.32, max_h=vh))
                 block_h = lh + self.d(4) + va + (nh + self.d(4) if pair.note else 0.0)
                 top = cy - block_h / 2.0
@@ -4045,7 +4047,7 @@ class _EditorialStyle(_BaseStyle):
             body_x = cx + num_w + self.d(14)
             body_w = max(40.0, col_w - num_w - self.d(14))
             body_h = max(1.0, row_h - self.d(8))
-            b_size = self.fit(item, body_w, body_h, self.type["body"], self.type["footnote"], 1.4)
+            b_size = self.fit(item, body_w, body_h, self.type["body"], self.type["body"], 1.4)
             s.text(
                 body_x,
                 cy + self.d(4),
@@ -5016,7 +5018,7 @@ class _SwissStyle(_BaseStyle):
             pad = self.d(20)
             inner_h = max(24.0, row_h - 2 * pad)
             line_height = 1.3
-            min_px = self.type["footnote"]
+            min_px = self.type["body"]
             max_px = self.type["page_title"]
             multi_wrap_w = body_w * 0.92
             rows_layout: list[tuple[int, float]] = []
@@ -5159,7 +5161,7 @@ class _SwissStyle(_BaseStyle):
                 )
                 body_top = cy + pad_top + num_h + self.d(8)
                 body_h = max(1.0, cy + cell_h - body_top)
-                b_size = self.fit(item, cell_w, body_h, max_px, self.type["footnote"], 1.4)
+                b_size = self.fit(item, cell_w, body_h, max_px, self.type["body"], 1.4)
                 s.text(
                     cx,
                     body_top,
@@ -6245,7 +6247,7 @@ class _TechnicalStyle(_BaseStyle):
             )
             body_top = cy + pad_top + num_h + self.d(6)
             body_h = max(1.0, cy + cell_h - body_top)
-            b_size = self.fit(item, cell_w, body_h, self.type["body"], self.type["footnote"], 1.4)
+            b_size = self.fit(item, cell_w, body_h, self.type["body"], self.type["body"], 1.4)
             s.text(
                 cx,
                 body_top,

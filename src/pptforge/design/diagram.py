@@ -449,7 +449,7 @@ def _fit_node(node: DiagramNode, box: DiagramBox, style: DiagramStyle) -> Diagra
     if ch <= 0:
         _fail("node text overflow", "nodes")
     lines, size = _fit_lines(
-        node.label, cw, ch, style.label_px, max(1, style.label_px * 3 // 4)
+        node.label, cw, ch, style.label_px, max(1, style.label_px)
     )
     label_h = len(lines) * size * 1.22
     if label_h > ch + 0.51 or any(_width(line, size) > cw + 0.01 for line in lines):
@@ -681,7 +681,7 @@ def layout_diagram(
     for g, gb in zip(spec.groups, gbs, strict=True):
         lw, lh = max(4.0, gb.w - 2 * channel), max(4.0, band - 2 * channel)
         lines, size = _fit_lines(g.label, lw, lh, st.group_px,
-                                 max(1, st.group_px * 3 // 4), 1.2, True)
+                                 max(1, st.group_px), 1.2, True)
         th = len(lines) * size * 1.2
         texts.append(DiagramText(gb.x + channel, gb.y + channel, lw, th,
                                  "\n".join(lines), "diagram-group-label", size, group_id=g.id))
