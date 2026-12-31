@@ -7162,16 +7162,20 @@ def _resolve_brand_canvas(
     return width, height, True, None
 
 
+def _hx(color: str) -> str:
+    return color if color.startswith("#") else "#" + color
+
+
 def _validate_master_colors(master, palette, warnings) -> None:
     def ok(c):
         return contrast_ratio(c, palette["ink"]) + 1e-9 >= 4.5 and contrast_ratio(
             c, palette["muted"]
         ) + 1e-9 >= 4.5
-    if master.get("background") and not ok("#" + master["background"]):
+    if master.get("background") and not ok(_hx(master["background"])):
         master["background"] = None
         warnings.append("模板母版背景对比度不足，已回退内置背景")
     for role, entry in master.get("roles", {}).items():
-        if entry.get("background") and not ok("#" + entry["background"]):
+        if entry.get("background") and not ok(_hx(entry["background"])):
             entry.pop("background")
             warnings.append(f"模板版式 {role} 背景对比度不足，已回退母版/内置背景")
 
@@ -7186,8 +7190,8 @@ def _apply_master_inheritance(layouts, ctx) -> None:
         bg = entry.get("background") or master.get("background")
         if bg:
             cv.shape(0, 0, HTML_DECK_WIDTH_PX, HTML_DECK_HEIGHT_PX,
-                     fill="#" + bg, role="brand-background")
-        eff = "#" + bg if bg else "#" + ctx.palette["background"]
+                     fill=_hx(bg), role="brand-background")
+        eff = _hx(bg if bg else ctx.palette["background"])
         logo = entry.get("logo") or master.get("logo")
         if isinstance(logo, Mapping):
             x = float(logo["x"]) * HTML_DECK_WIDTH_PX
@@ -7199,8 +7203,8 @@ def _apply_master_inheritance(layouts, ctx) -> None:
                          radius_px=8.0, role="brand-logo-placeholder", kind_hint="rounded_rect")
             else:
                 kind = str(logo.get("shape_kind", "rect"))
-                fill = "#" + logo["fill"] if logo.get("fill") else None
-                line = "#" + logo["line"] if logo.get("line") else None
+                fill = _hx(str(logo["fill"])) if logo.get("fill") else None
+                line = _hx(str(logo["line"])) if logo.get("line") else None
                 width = float(logo.get("line_width_pt", 0.0)) * ctx.px_per_pt
                 dashed = bool(logo.get("dashed"))
                 if kind == "line":
@@ -7221,8 +7225,8 @@ def _apply_master_inheritance(layouts, ctx) -> None:
                 lit = typo.get("body")
             elif color in ("accent", "accent_alt"):
                 lit = typo.get("emphasis")
-            if lit and contrast_ratio("#" + lit, eff) + 1e-9 >= 4.5:
-                color = "#" + lit
+            if lit and contrast_ratio(_hx(str(lit)), eff) + 1e-9 >= 4.5:
+                color = _hx(str(lit))
             out.append(t if color == t.color else replace(t, color=color))
         cv.texts = out
 
